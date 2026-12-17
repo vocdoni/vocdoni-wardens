@@ -1,0 +1,102 @@
+{
+  "entities": {
+    "constraint.no_cors_on_session": {
+      "verifier_symbols": {
+        "crates::wardens-hub::tests::cors::write_routes_carry_cors_headers_for_the_write_origin_only": {
+          "file": "crates/wardens-hub/tests/cors.rs",
+          "signature_hash": "5770350db1e876006bce09fcb68bf9bce50f7c956b84155c500996fc378796fb",
+          "body_hash": "50211393a18013cc31570da6d5211568c0063858d50e2d2751881ea1eb8d8fe6"
+        },
+        "crates::wardens-hub::tests::cors::write_routes_without_the_flag_carry_no_cors_headers": {
+          "file": "crates/wardens-hub/tests/cors.rs",
+          "signature_hash": "8758a8e82d1007a19ea00a5a1592808359745873651d77de37480527215a975f",
+          "body_hash": "37c8de20ee7f6254f25d5a6249f02e2c25d6cbac1e6d7ca56a11c2c2b35bd0b8"
+        }
+      }
+    },
+    "invariant.no_test_hooks_shipped": {
+      "verifier_files": {
+        "scripts/no-test-hooks.sh": {
+          "content_hash": "6ffa799058ed6e3c09349bde1a516ae3541aaccf059a114082b7be05689a312f"
+        }
+      }
+    },
+    "invariant.private_ciphertexts_stay_private": {
+      "verifier_symbols": {
+        "crates::wardens-hub::tests::admission_nack::each_member_is_offered_only_its_own_ciphertexts": {
+          "file": "crates/wardens-hub/tests/admission_nack.rs",
+          "signature_hash": "a88e72d8cce8df56cc7ba75c9c04e554f8c46f30fc985326fdf0f9853efa9511",
+          "body_hash": "cc664de00b16530c2c7022d31bbcd5dbca830f7bae48f1c8f896d766c1f71e9f"
+        },
+        "crates::wardens-hub::tests::explorer::no_explorer_answer_holds_a_ciphertext": {
+          "file": "crates/wardens-hub/tests/explorer.rs",
+          "signature_hash": "3df31db3538564a1defaaa17c1e7f6d45fe2918b23f42717e3b51df7a649e752",
+          "body_hash": "8a88e14819bc5d19686158be0985cae8d75b85e16967afdab3ce3eb16b67e090"
+        }
+      }
+    },
+    "invariant.refuted_means_proven_wrong": {
+      "verifier_symbols": {
+        "crates::wardens-sdk-wasm::tests::fixtures::a_closing_election_without_an_exclusion_set_is_not_closed": {
+          "file": "crates/wardens-sdk-wasm/tests/fixtures.rs",
+          "signature_hash": "363b4004c3a70bc89d9279c7e094a58214af0fecb7061c825e844f45f01dbc69",
+          "body_hash": "6618c382064ff8201a1b340778c101d7e0b63918042c008d0fa9271a2e7ed153"
+        },
+        "crates::wardens-sdk-wasm::tests::fixtures::a_forged_receipt_does_not_refute_an_honest_election": {
+          "file": "crates/wardens-sdk-wasm/tests/fixtures.rs",
+          "signature_hash": "e6af3d70a98c6a88b1a9b71b69733b569bf9491a8801fb14e816413177bfd500",
+          "body_hash": "34423cd169da6ee0add2aba3a0677256405187c338db533376fd2681d9bdd658"
+        },
+        "crates::wardens-sdk-wasm::tests::fixtures::one_altered_partial_is_refuted": {
+          "file": "crates/wardens-sdk-wasm/tests/fixtures.rs",
+          "signature_hash": "36c107d4db93287254c41b261143dfe37c83af5ff92f27e1f7ce986ee9bafdb2",
+          "body_hash": "90ca90b7c1349b45fbc71f40f1c1d77e23f013e93186f17d1c8e0d55364f9295"
+        }
+      }
+    },
+    "invariant.registry_is_not_a_trust_anchor": {
+      "verifier_symbols": {
+        "crates::wardens-sdk-wasm::tests::fixtures::the_self_consistency_check_uses_the_hub_warden_list": {
+          "file": "crates/wardens-sdk-wasm/tests/fixtures.rs",
+          "signature_hash": "98fa29ce86f7ee8e12658922511e460ba6b1ed5c84b152a68646e044bc0724bc",
+          "body_hash": "91948f59d7e18b77dd333072717048073a3d702bc2bc4b56451e598f1b06e3d4"
+        }
+      }
+    },
+    "operation.hub::serve_explorer_reads": {
+      "signatures": {
+        "crates::wardens-hub::src::explorer::reader::Readers": {
+          "file": "crates/wardens-hub/src/explorer/reader.rs",
+          "signature_hash": "f87673b0988773e1f2692eb4d8299370189e51a247614bd9d5a84b34055a1375"
+        }
+      },
+      "verifier_symbols": {
+        "crates::wardens-hub::tests::explorer::no_explorer_answer_holds_a_ciphertext": {
+          "file": "crates/wardens-hub/tests/explorer.rs",
+          "signature_hash": "3df31db3538564a1defaaa17c1e7f6d45fe2918b23f42717e3b51df7a649e752",
+          "body_hash": "8a88e14819bc5d19686158be0985cae8d75b85e16967afdab3ce3eb16b67e090"
+        }
+      }
+    },
+    "operation.sdk_wasm::verify_election": {
+      "signatures": {
+        "crates::wardens-sdk-wasm::src::verify::verify_election": {
+          "file": "crates/wardens-sdk-wasm/src/verify.rs",
+          "signature_hash": "66d48761a38ecb2091ceb6b025eef37eae75937dd46535fb4cf8ab2075358acd"
+        }
+      },
+      "verifier_symbols": {
+        "crates::wardens-sdk-wasm::tests::fixtures::a_forged_receipt_does_not_refute_an_honest_election": {
+          "file": "crates/wardens-sdk-wasm/tests/fixtures.rs",
+          "signature_hash": "e6af3d70a98c6a88b1a9b71b69733b569bf9491a8801fb14e816413177bfd500",
+          "body_hash": "34423cd169da6ee0add2aba3a0677256405187c338db533376fd2681d9bdd658"
+        },
+        "crates::wardens-sdk-wasm::tests::fixtures::an_election_without_a_manifest_is_not_closed": {
+          "file": "crates/wardens-sdk-wasm/tests/fixtures.rs",
+          "signature_hash": "84c0a1340ccc910a3c03fa96bba08449f288fcd480cd2ad2d4b85e8945a60350",
+          "body_hash": "524af9c24b31d9e69734e5bf98ec188f019656d142f8aec9d9eaa121b77910d3"
+        }
+      }
+    }
+  }
+}

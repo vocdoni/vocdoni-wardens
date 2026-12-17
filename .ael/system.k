@@ -1,0 +1,377 @@
+import ael
+import ael.impl
+import ael.ref
+
+# ---------------------------------------------------------------------------------------------
+# Intent
+# ---------------------------------------------------------------------------------------------
+
+ael.Requirement("universal_verifiability") {
+    title = "Anyone re-checks an election"
+    statement = "Anyone recomputes and checks an election's tally from public hub data against a wardens list they trust."
+    description = "Native through wardens-sdk and wardens-cli, in browsers through wardens-sdk-wasm and the TypeScript SDK; SPEC.md section 7."
+}
+
+ael.Requirement("ballot_privacy") {
+    title = "No single party reads a vote"
+    statement = "Neither the hub nor fewer than theta wardens of the committee can open an individual ballot."
+    description = "Masked Shamir shares under ML-KEM, lattice commitments, aggregate openings; SPEC.md sections 3, 9 and 15.3."
+}
+
+ael.Requirement("public_read_api") {
+    title = "Public read API"
+    statement = "The hub serves a read-only JSON view of elections, batches, ballots and results with an OpenAPI 3.1 document."
+    description = "Prefix /explorer/v1; SPEC.md section 13.5."
+}
+
+ael.Requirement("browser_clients") {
+    title = "Browser clients"
+    statement = "Browser and Node applications read, verify, organize and vote through a TypeScript SDK that runs the Rust code in WebAssembly."
+}
+
+ael.Invariant("private_ciphertexts_stay_private") {
+    title = "Ciphertexts never served publicly"
+    category = "security"
+    statement = "No public hub route serves a warden's delivery ciphertext, except inside the complaint blob that concerns it."
+    description = "The cts table holds them for custody only; the explorer readers run under an SQLite authorizer that denies the table."
+    scope = [ref.component("hub")]
+}
+
+ael.Invariant("registry_is_not_a_trust_anchor") {
+    title = "Hub registry is not trusted"
+    category = "security"
+    statement = "Verification never takes its trusted wardens from the hub being checked unless the caller asks for a self-consistency check."
+    description = "A self-consistency report carries trustSource hub and is never shown as verified."
+    scope = [ref.component("sdk_wasm"), ref.component("sdk_js"), ref.component("explorer")]
+}
+
+ael.Invariant("refuted_means_proven_wrong") {
+    title = "Refuted only on proven faults"
+    category = "safety"
+    statement = "A verification report says refuted only when authenticated data fails a check, never for missing data or a mismatched receipt."
+    description = "Missing exclusion set, freeze or policy give notClosed or incomplete; a receipt with other params gives incomplete with receipt_params_mismatch."
+    scope = [ref.component("sdk_wasm")]
+}
+
+ael.Invariant("no_test_hooks_shipped") {
+    title = "No test hooks shipped"
+    category = "security"
+    statement = "Release binaries and the shipped WebAssembly module contain no test-hook code or exports."
+    scope = [ref.component("hub"), ref.component("warden"), ref.component("sdk_wasm"), ref.component("verified"), ref.component("tooling")]
+}
+
+ael.Constraint("no_cors_on_session") {
+    title = "No CORS on the session"
+    category = "security"
+    statement = "The warden WebSocket session route never carries CORS headers; write routes carry them only with an explicit flag."
+    scope = [ref.component("hub")]
+}
+
+# ---------------------------------------------------------------------------------------------
+# Architecture
+# ---------------------------------------------------------------------------------------------
+
+ael.Component("crypto") {
+    title = "Cryptographic primitives"
+    statement = "Provides Shamir shares, lattice commitments, ML-KEM, ML-DSA and SLH-DSA wrappers and their parameter scripts."
+    runtime = "in_process_rust_crate"
+    forbids = [
+        ael.Forbid(ref.component("protocol")) {reason = "Primitives stay free of protocol types."}
+        ael.Forbid(ref.component("hub")) {reason = "Foundation layer never imports servers."}
+        ael.Forbid(ref.component("warden")) {reason = "Foundation layer never imports servers."}
+    ]
+}
+
+ael.Component("protocol") {
+    title = "Protocol types and rules"
+    statement = "Defines wire formats, packages, ceremonies, admission, tally and complaint rules shared by every party."
+    runtime = "in_process_rust_crate"
+    uses = [ael.Use(ref.component("crypto")) {purpose = "Signatures, shares, commitments and KEM"}]
+    forbids = [
+        ael.Forbid(ref.component("hub")) {reason = "Shared rules never depend on one party's server."}
+        ael.Forbid(ref.component("warden")) {reason = "Shared rules never depend on one party's server."}
+        ael.Forbid(ref.component("sdk")) {reason = "Clients build on the protocol, not the reverse."}
+    ]
+}
+
+ael.Component("hub") {
+    title = "Hub server"
+    statement = "Registers wardens, admits and logs ballot batches, runs election lifecycles and serves the protocol and explorer APIs."
+    runtime = "rust_binary_wardens_hub"
+    uses = [
+        ael.Use(ref.component("protocol")) {purpose = "Wire types, admission and tally rules"}
+        ael.Use(ref.component("crypto")) {purpose = "Signature checks"}
+    ]
+    forbids = [ael.Forbid(ref.component("sdk")) {reason = "The server never depends on client code."}]
+    satisfies = [ref.requirement("public_read_api")]
+    preserves = [ref.invariant("private_ciphertexts_stay_private")]
+}
+
+ael.Component("warden") {
+    title = "Warden node"
+    statement = "Holds an election key share, takes custody of its own ciphertexts, files complaints and publishes partial sums."
+    runtime = "rust_binary_warden"
+    uses = [
+        ael.Use(ref.component("protocol")) {purpose = "Ceremony, custody and tally rules"}
+        ael.Use(ref.component("crypto")) {purpose = "KEM decapsulation and signatures"}
+    ]
+    satisfies = [ref.requirement("ballot_privacy")]
+}
+
+ael.Component("csp") {
+    title = "Credential service library"
+    statement = "Issues ML-DSA credentials that bind an election, a voter id and a weight after a pluggable condition passes."
+    runtime = "in_process_rust_crate"
+    uses = [ref.component("protocol"), ref.component("crypto")]
+}
+
+ael.Component("ballot") {
+    title = "Ballot statement"
+    statement = "Defines ballot modes, packing into lanes and the per-election policy bound into the election params."
+    runtime = "in_process_rust_crate"
+    uses = [ref.component("protocol"), ref.component("crypto")]
+}
+
+ael.Component("circuit") {
+    title = "Ballot STARK circuit"
+    statement = "Proves and verifies a ballot's validity with a Plonky3 STARK against the registered policy."
+    runtime = "in_process_rust_crate"
+    uses = [ref.component("ballot"), ref.component("protocol"), ref.component("crypto")]
+}
+
+ael.Component("complaint") {
+    title = "Complaint proofs"
+    statement = "Proves and verifies that a warden's ciphertext does not open, so a malformed ballot can be excluded."
+    runtime = "in_process_rust_crate"
+    uses = [ref.component("circuit"), ref.component("ballot"), ref.component("protocol"), ref.component("crypto")]
+}
+
+ael.Component("verified") {
+    title = "Verified binaries"
+    statement = "Wraps the hub and warden with the ballot STARK validator, complaint proofs and policy directories."
+    runtime = "rust_binaries_verified"
+    uses = [ref.component("hub"), ref.component("warden"), ref.component("circuit"), ref.component("complaint"), ref.component("ballot"), ref.component("protocol")]
+}
+
+ael.Component("sdk") {
+    title = "Rust SDK"
+    statement = "Gives organizers, voters, sequencers and auditors typed clients and a sans-IO flow shared with the WebAssembly build."
+    runtime = "in_process_rust_crate"
+    uses = [ref.component("protocol"), ref.component("crypto")]
+    forbids = [
+        ael.Forbid(ref.component("hub")) {reason = "Clients talk to the hub over HTTP only."}
+        ael.Forbid(ref.component("warden")) {reason = "Clients talk to wardens through the hub only."}
+    ]
+    satisfies = [ref.requirement("universal_verifiability")]
+}
+
+ael.Component("sdk_wasm") {
+    title = "SDK WebAssembly module"
+    statement = "Exposes the Rust SDK's verification, organizer, voter and CSP logic to JavaScript with typed reports."
+    runtime = "wasm32_module_and_rlib"
+    uses = [ref.component("sdk"), ref.component("protocol"), ref.component("circuit"), ref.component("complaint"), ref.component("ballot")]
+    satisfies = [ref.requirement("universal_verifiability"), ref.requirement("browser_clients")]
+    preserves = [ref.invariant("refuted_means_proven_wrong"), ref.invariant("registry_is_not_a_trust_anchor")]
+}
+
+ael.Component("browser_prover") {
+    title = "Browser prover bindings"
+    statement = "Exposes the ballot STARK prover to browsers and the Node timing harness through wasm-bindgen."
+    runtime = "wasm32_module"
+    uses = [ref.component("circuit"), ref.component("ballot"), ref.component("protocol")]
+}
+
+ael.Component("cli") {
+    title = "Verification CLI"
+    statement = "Verifies an election or a receipt natively and prints the same report as the WebAssembly verifier."
+    runtime = "rust_binary_wardens_cli"
+    uses = [ael.Use(ref.component("sdk_wasm")) {purpose = "Native verify_election and check_receipt and their Report"}]
+    satisfies = [ref.requirement("universal_verifiability")]
+}
+
+ael.Component("sim") {
+    title = "Load simulator"
+    statement = "Runs whole elections in process or as subprocesses to measure throughput and check end-to-end behaviour."
+    runtime = "rust_binary_wardens_sim"
+    uses = [ref.component("hub"), ref.component("warden"), ref.component("sdk"), ref.component("protocol"), ref.component("crypto")]
+}
+
+ael.Component("test_harness") {
+    title = "End-to-end test crates"
+    statement = "Run full elections over real hubs and wardens, in stock and verified modes, as integration tests."
+    runtime = "rust_test_crates"
+}
+
+ael.Component("sdk_js") {
+    title = "TypeScript SDK"
+    statement = "Provides the WardensSDK facade with JSON API clients, signers, organizer, voter, CSP and verifier services over WebAssembly."
+    runtime = "npm_package_browser_and_node"
+    uses = [ael.Use(ref.component("sdk_wasm")) {purpose = "All cryptography, encoding and verification run in the WebAssembly module"}]
+    satisfies = [ref.requirement("browser_clients"), ref.requirement("universal_verifiability")]
+    preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
+}
+
+ael.Component("explorer") {
+    title = "Web explorer"
+    statement = "Shows any hub's elections, ballots and results and verifies them in the browser against a trusted wardens list."
+    runtime = "static_spa_behind_nginx"
+    uses = [ael.Use(ref.component("sdk_js")) {purpose = "API reads, trust lists and in-browser verification"}]
+    forbids = [ael.Forbid(ref.component("sdk_wasm")) {reason = "The explorer reaches WebAssembly only through the SDK runtime and its integrity pin."}]
+    satisfies = [ref.requirement("universal_verifiability")]
+    preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
+}
+
+ael.Component("tooling") {
+    title = "Repository scripts"
+    statement = "Build the WebAssembly artifacts, check for test hooks and run smoke and population scripts against live hubs."
+    runtime = "shell_and_node_scripts"
+    preserves = [ref.invariant("no_test_hooks_shipped")]
+}
+
+# ---------------------------------------------------------------------------------------------
+# Reasoning
+# ---------------------------------------------------------------------------------------------
+
+ael.Decision("private_ciphertexts") {
+    title = "Ciphertexts off the public log"
+    statement = "The public package carries a digest of each warden's ciphertext, and each warden receives only its own ciphertext."
+    rationale = "A recorded public log would otherwise open every ballot if ML-KEM or MLWE ever broke; harvest now, decrypt later."
+    governs = [ref.component("hub"), ref.component("warden"), ref.component("protocol")]
+    motivated_by = [ref.requirement("ballot_privacy")]
+    rejected_alternatives = {all_ciphertexts_public = "Long-term privacy toward the public would rest on ML-KEM as well as MLWE."}
+}
+
+ael.Decision("separate_explorer_api") {
+    title = "Separate JSON explorer prefix"
+    statement = "The JSON explorer API lives under its own prefix and reader connections, apart from the binary protocol API."
+    rationale = "The protocol API serves postcard protocol types; a separate view can version, paginate and budget independently."
+    governs = [ref.component("hub")]
+    motivated_by = [ref.requirement("public_read_api")]
+    rejected_alternatives = {
+        content_negotiation = "Doubles every protocol handler and ties the explorer view to protocol versions."
+        separate_backend = "A second process on the same SQLite file adds deployment and locking concerns."
+    }
+}
+
+ael.Decision("sans_io_flow") {
+    title = "One flow for native and WebAssembly"
+    statement = "Every request the SDKs build or check comes from pure flow functions with an injected RNG, shared by native and WebAssembly clients."
+    rationale = "The TypeScript SDK must produce bytes identical to the Rust SDK; conformance vectors check it."
+    governs = [ref.component("sdk"), ref.component("sdk_wasm"), ref.component("sdk_js")]
+    motivated_by = [ref.requirement("browser_clients")]
+    rejected_alternatives = {typescript_crypto = "A second implementation would drift and could pass bad tallies."}
+}
+
+ael.Decision("user_selected_trust_anchor") {
+    title = "The user selects the trust anchor"
+    statement = "Verification requires a trusted wardens list the user or the explorer operator supplies, with its provenance and fingerprint in the report."
+    rationale = "A list taken from the hub being checked lets that hub vouch for itself."
+    governs = [ref.component("sdk_wasm"), ref.component("sdk_js"), ref.component("explorer")]
+    motivated_by = [ref.invariant("registry_is_not_a_trust_anchor")]
+    rejected_alternatives = {hub_fallback = "First-time visitors would see verified for a hub that invents its wardens."}
+}
+
+ael.Decision("stock_and_verified_hubs") {
+    title = "Stock and verified hubs split"
+    statement = "A hub serves either stock elections or verified STARK elections, never both, chosen by the binary it runs."
+    rationale = "The verified hub needs the STARK validator, complaint proofs and per-election policy files the stock hub does not ship."
+    governs = [ref.component("hub"), ref.component("verified")]
+}
+
+# ---------------------------------------------------------------------------------------------
+# Behavior
+# ---------------------------------------------------------------------------------------------
+
+ael.Operation(ref.component("hub"), "serve_explorer_reads") {
+    title = "Serve explorer reads"
+    statement = "Answers JSON explorer reads from dedicated read-only connections within a work budget and bounded admission."
+    errors = {
+        busy_5030 = "Admission full; the caller may retry after Retry-After."
+        over_budget_5031 = "The query exceeds the work budget; retrying will not help."
+        bad_parameter_4000 = "Unknown, duplicate or malformed parameters are refused, never ignored."
+    }
+    satisfies = [ref.requirement("public_read_api")]
+    preserves = [ref.invariant("private_ciphertexts_stay_private")]
+}
+
+ael.Operation(ref.component("sdk_wasm"), "verify_election") {
+    title = "Verify an election"
+    statement = "Streams an election's public data from a hub and returns a typed report: verified, refuted, incomplete or notClosed."
+    errors = {
+        receipt_params_mismatch = "A receipt whose params differ from the authenticated params gives incomplete, never refuted."
+        missing_evidence = "Evidence published only at the tally gives notClosed while the election is open, else incomplete."
+    }
+    satisfies = [ref.requirement("universal_verifiability")]
+    preserves = [ref.invariant("refuted_means_proven_wrong"), ref.invariant("registry_is_not_a_trust_anchor")]
+}
+
+# ---------------------------------------------------------------------------------------------
+# Bindings
+# ---------------------------------------------------------------------------------------------
+
+impl.Bind(ref.component("crypto")) {owns = [impl.glob("crates/wardens-crypto/**")]}
+impl.Bind(ref.component("protocol")) {owns = [impl.glob("crates/wardens-protocol/**")]}
+impl.Bind(ref.component("hub")) {owns = [impl.glob("crates/wardens-hub/**")]}
+impl.Bind(ref.component("warden")) {owns = [impl.glob("crates/wardens-node/**")]}
+impl.Bind(ref.component("csp")) {owns = [impl.glob("crates/csp/**")]}
+impl.Bind(ref.component("ballot")) {owns = [impl.glob("crates/wardens-ballot/**")]}
+impl.Bind(ref.component("circuit")) {owns = [impl.glob("crates/wardens-circuit/**")]}
+impl.Bind(ref.component("complaint")) {owns = [impl.glob("crates/wardens-complaint/**")]}
+impl.Bind(ref.component("verified")) {owns = [impl.glob("crates/wardens-verified/**")]}
+impl.Bind(ref.component("sdk")) {owns = [impl.glob("crates/wardens-sdk/**")]}
+impl.Bind(ref.component("sdk_wasm")) {owns = [impl.glob("crates/wardens-sdk-wasm/**")]}
+impl.Bind(ref.component("browser_prover")) {owns = [impl.glob("crates/wardens-wasm/**")]}
+impl.Bind(ref.component("cli")) {owns = [impl.glob("crates/wardens-cli/**")]}
+impl.Bind(ref.component("sim")) {owns = [impl.glob("crates/wardens-sim/**")]}
+impl.Bind(ref.component("test_harness")) {
+    owns = [impl.glob("crates/wardens-e2e/**"), impl.glob("crates/wardens-e2e-verified/**")]
+}
+impl.Bind(ref.component("sdk_js")) {owns = [impl.glob("packages/wardens-sdk-js/**")]}
+impl.Bind(ref.component("explorer")) {owns = [impl.glob("apps/explorer/**")]}
+impl.Bind(ref.component("tooling")) {owns = [impl.glob("scripts/**")]}
+
+impl.Bind(ref.invariant("private_ciphertexts_stay_private")) {
+    verified_by = [
+        impl.symbol("no_explorer_answer_holds_a_ciphertext", "crates/wardens-hub/tests/explorer.rs", "Scans every explorer route's answer for the live ciphertexts of logged, quarantined and rejected packages")
+        impl.symbol("each_member_is_offered_only_its_own_ciphertexts", "crates/wardens-hub/tests/admission_nack.rs", "Each warden's custody offer holds only its own ciphertext")
+    ]
+    unverified = [impl.Gap {reason = "The postcard protocol routes are not scanned for ciphertexts; a new route serving the cts table would pass."}]
+}
+
+impl.Bind(ref.invariant("refuted_means_proven_wrong")) {
+    verified_by = [
+        impl.symbol("a_forged_receipt_does_not_refute_an_honest_election", "crates/wardens-sdk-wasm/tests/fixtures.rs", "A receipt with altered params gives incomplete")
+        impl.symbol("a_closing_election_without_an_exclusion_set_is_not_closed", "crates/wardens-sdk-wasm/tests/fixtures.rs", "Missing tally evidence is notClosed, not refuted")
+        impl.symbol("one_altered_partial_is_refuted", "crates/wardens-sdk-wasm/tests/fixtures.rs", "Authenticated data that fails a check is refuted")
+    ]
+}
+
+impl.Bind(ref.invariant("registry_is_not_a_trust_anchor")) {
+    verified_by = [impl.symbol("the_self_consistency_check_uses_the_hub_warden_list", "crates/wardens-sdk-wasm/tests/fixtures.rs", "The hub's list is used only when the caller asks and the report says trustSource hub")]
+    unverified = [impl.Gap {reason = "The explorer's no-fallback rule is covered by vitest and Playwright suites outside this binding."}]
+}
+
+impl.Bind(ref.invariant("no_test_hooks_shipped")) {
+    verified_by = [impl.file("scripts/no-test-hooks.sh", "Fails when a release binary or the shipped wasm holds hook strings or exports; run in CI and image builds")]
+}
+
+impl.Bind(ref.constraint("no_cors_on_session")) {
+    verified_by = [
+        impl.symbol("write_routes_without_the_flag_carry_no_cors_headers", "crates/wardens-hub/tests/cors.rs", "Without --cors-write-origin no POST answer carries CORS headers")
+        impl.symbol("write_routes_carry_cors_headers_for_the_write_origin_only", "crates/wardens-hub/tests/cors.rs", "With the flag, POSTs do and the session upgrade does not")
+    ]
+}
+
+impl.Bind(ref.component("hub").operation("serve_explorer_reads")) {
+    code = [impl.symbol("Readers", "crates/wardens-hub/src/explorer/reader.rs", "Explorer connections, authorizer, budget and admission")]
+    verified_by = [impl.symbol("no_explorer_answer_holds_a_ciphertext", "crates/wardens-hub/tests/explorer.rs", "Every route answers without ciphertexts")]
+    unverified = [impl.Gap {reason = "Admission and budget limits are checked by unit and integration tests not bound here."}]
+}
+
+impl.Bind(ref.component("sdk_wasm").operation("verify_election")) {
+    code = [impl.symbol("verify_election", "crates/wardens-sdk-wasm/src/verify.rs", "Export entry point")]
+    verified_by = [
+        impl.symbol("a_forged_receipt_does_not_refute_an_honest_election", "crates/wardens-sdk-wasm/tests/fixtures.rs", "Receipt mismatch is incomplete")
+        impl.symbol("an_election_without_a_manifest_is_not_closed", "crates/wardens-sdk-wasm/tests/fixtures.rs", "No manifest is notClosed")
+    ]
+}
