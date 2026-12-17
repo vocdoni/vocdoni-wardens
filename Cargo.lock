@@ -3117,6 +3117,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-gate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "csp",
+ "hex",
+ "hmac",
+ "rand 0.10.4",
+ "rand_core 0.10.1",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "wardens-crypto",
+ "wardens-protocol",
+ "wardens-sdk",
+ "zeroize",
+]
+
+[[package]]
 name = "wardens-hub"
 version = "0.1.0"
 dependencies = [

@@ -5,10 +5,10 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-verified -p wardens-cli \
+    cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-verified -p wardens-cli -p wardens-gate \
       --features wardens-verified/parallel \
     && mkdir /out \
-    && for b in wardens-hub warden wardens-hub-verified warden-verified wardens-cli; do \
+    && for b in wardens-hub warden wardens-hub-verified warden-verified wardens-cli wardens-gate; do \
          cp target/release/$b /out/; \
        done \
     && scripts/no-test-hooks.sh /out/*

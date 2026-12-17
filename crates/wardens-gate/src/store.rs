@@ -1,0 +1,240 @@
+//! The gate's SQLite store: CSP bindings, consumed challenges and the limit counters. Every
+//! counter is checked and incremented in the transaction that allows the action; a failure
+//! refuses the request (fail closed).
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use csp::{Bound, IssuanceStore, StoreError};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use wardens_protocol::{ElectionId, VoterId};
+
+pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS bindings (
+    election_id  BLOB NOT NULL CHECK (length(election_id) = 32),
+    identity_key BLOB NOT NULL CHECK (length(identity_key) = 32),
+    voter_id     BLOB NOT NULL CHECK (length(voter_id) = 32),
+    weight       INTEGER NOT NULL CHECK (weight >= 1),
+    PRIMARY KEY (election_id, identity_key)
+) STRICT;
+-- A solution is consumed by inserting its challenge: a second insert fails.
+CREATE TABLE IF NOT EXISTS used_challenges (
+    challenge TEXT PRIMARY KEY,
+    expires   INTEGER NOT NULL
+) STRICT;
+-- `window` is the start of the counted period (unix seconds; 0 for counters without one).
+CREATE TABLE IF NOT EXISTS counters (
+    key    TEXT PRIMARY KEY,
+    window INTEGER NOT NULL,
+    count  INTEGER NOT NULL CHECK (count >= 0)
+) STRICT;
+"#;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The store's connection, shared by the handlers.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+/// One limit: at most `max` in the period of `window` seconds that holds `now` (0: forever).
+#[derive(Clone, Debug)]
+pub struct Limit {
+    pub key: String,
+    pub max: u64,
+    pub window: u64,
+}
+
+/// Why [`Store::take`] refused: the first limit reached, and when its period ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reached {
+    pub key: String,
+    pub retry_after: Option<u64>,
+}
+
+fn start_of(window: u64, now: u64) -> u64 {
+    if window == 0 { 0 } else { now - now % window }
+}
+
+/// `limits` all below their max: increments each and commits. Otherwise nothing changes.
+fn take_in(
+    tx: &rusqlite::Transaction<'_>,
+    limits: &[Limit],
+    now: u64,
+) -> Result<Result<(), Reached>, rusqlite::Error> {
+    for l in limits {
+        let start = start_of(l.window, now);
+        let count: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT window, count FROM counters WHERE key = ?1",
+                [&l.key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let used = match count {
+            Some((w, c)) if w as u64 == start => c as u64,
+            _ => 0,
+        };
+        if used >= l.max {
+            let retry_after = (l.window > 0).then(|| start + l.window - now);
+            return Ok(Err(Reached {
+                key: l.key.clone(),
+                retry_after,
+            }));
+        }
+    }
+    for l in limits {
+        let start = start_of(l.window, now) as i64;
+        tx.execute(
+            "INSERT INTO counters (key, window, count) VALUES (?1, ?2, 1)
+             ON CONFLICT (key) DO UPDATE SET
+               count = CASE WHEN window = excluded.window THEN count + 1 ELSE 1 END,
+               window = excluded.window",
+            params![l.key, start],
+        )?;
+    }
+    Ok(Ok(()))
+}
+
+impl Store {
+    /// Opens (or creates) `<dir>/gate.db`; another schema version is refused.
+    pub fn open(path: &Path) -> Result<Store, rusqlite::Error> {
+        let mut conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match v {
+            0 => {
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            _ => {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "gate.db schema {v} is not supported"
+                )));
+            }
+        }
+        tx.commit()?;
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> T {
+        f(&mut self.conn.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Consumes a solution: true the first time its challenge is inserted, false after. Expired
+    /// rows are pruned on the way.
+    pub fn consume(
+        &self,
+        challenge: &str,
+        expires: u64,
+        now: u64,
+    ) -> Result<bool, rusqlite::Error> {
+        self.with(|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM used_challenges WHERE expires <= ?1",
+                [now as i64],
+            )?;
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO used_challenges (challenge, expires) VALUES (?1, ?2)",
+                params![challenge, expires as i64],
+            )?;
+            tx.commit()?;
+            Ok(n == 1)
+        })
+    }
+
+    /// Increments every limit of `limits` in one transaction if none is reached.
+    pub fn take(&self, limits: &[Limit], now: u64) -> Result<Result<(), Reached>, rusqlite::Error> {
+        self.with(|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let r = take_in(&tx, limits, now)?;
+            tx.commit()?;
+            Ok(r)
+        })
+    }
+
+    /// A store for one credential request: a new binding also takes `limit` (the requester's
+    /// hourly count); a voter already bound takes nothing.
+    pub fn for_request(&self, limit: Limit, now: u64) -> RequestStore {
+        RequestStore {
+            store: self.clone(),
+            limit,
+            now,
+            reached: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// [`IssuanceStore`] of one request; [`RequestStore::reached`] says why it refused.
+pub struct RequestStore {
+    store: Store,
+    limit: Limit,
+    now: u64,
+    reached: Arc<Mutex<Option<Reached>>>,
+}
+
+/// The store error a reached request limit becomes inside the issuer.
+pub const LIMIT_REACHED: &str = "request limit reached";
+
+impl RequestStore {
+    pub fn reached(&self) -> Arc<Mutex<Option<Reached>>> {
+        self.reached.clone()
+    }
+}
+
+impl IssuanceStore for RequestStore {
+    fn bind(
+        &self,
+        eid: &ElectionId,
+        identity_key: &[u8; 32],
+        voter_id: &VoterId,
+        weight: u64,
+        cap: Option<u32>,
+    ) -> Result<Bound, StoreError> {
+        let err = |e: rusqlite::Error| StoreError(e.to_string());
+        self.store.with(|c| {
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(err)?;
+            let stored: Option<(Vec<u8>, i64)> = tx
+                .query_row(
+                    "SELECT voter_id, weight FROM bindings WHERE election_id = ?1 AND identity_key = ?2",
+                    params![eid.as_slice(), identity_key.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(err)?;
+            if let Some((v, w)) = stored {
+                let v: VoterId = v.try_into().map_err(|_| StoreError("voter id".into()))?;
+                return Ok(Bound::Stored(v, w as u64));
+            }
+            let n: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM bindings WHERE election_id = ?1",
+                    [eid.as_slice()],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if cap.is_some_and(|c| n as u64 >= u64::from(c)) {
+                return Ok(Bound::CapReached);
+            }
+            if let Err(r) = take_in(&tx, std::slice::from_ref(&self.limit), self.now).map_err(err)? {
+                *self.reached.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+                return Err(StoreError(LIMIT_REACHED.into()));
+            }
+            tx.execute(
+                "INSERT INTO bindings (election_id, identity_key, voter_id, weight) VALUES (?1, ?2, ?3, ?4)",
+                params![eid.as_slice(), identity_key.as_slice(), voter_id.as_slice(), weight as i64],
+            )
+            .map_err(err)?;
+            tx.commit().map_err(err)?;
+            Ok(Bound::Stored(*voter_id, weight))
+        })
+    }
+}

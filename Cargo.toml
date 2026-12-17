@@ -12,6 +12,7 @@ default-members = [
     "crates/wardens-node",
     "crates/wardens-hub",
     "crates/wardens-sdk",
+    "crates/wardens-gate",
     "crates/wardens-e2e",
     "crates/wardens-sim",
 ]

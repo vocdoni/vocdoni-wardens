@@ -49,7 +49,7 @@ cargo build --release -p wardens-sim -p wardens-hub -p wardens-node   # simulato
 cargo build --release --locked -p wardens-verified --features parallel # verified-mode binaries
 ```
 
-A plain `cargo build` or `cargo test` covers the eight workspace default members, the crates
+A plain `cargo build` or `cargo test` covers the nine workspace default members, the crates
 without STARK proofs. The proof crates need `--workspace` or `-p`.
 
 ### Quick start
@@ -215,6 +215,23 @@ authentication, never from the request body. `MemoryStore` is not durable. The o
 `Organizer::create_csp_election(spec, csp_pk, max_voters, &trusted)`; an unverified ballot uses
 `Voter::build_csp_ballot`, a verified one `wardens_circuit::voter::build_ballot` at its weight.
 [Credentials (CSP)](SPEC.md#12-credentials-csp) gives the format, the rules and the caveats.
+
+## Running the gate
+
+`wardens-gate` mails voting links for e-mail elections and issues CSP credentials behind a
+proof-of-work challenge for open ones, for one hub ([Gate](SPEC.md#127-gate)):
+
+```sh
+RESEND_API_KEY=... MAIL_FROM='Votes <votes@example.org>' MAIL_ABUSE_CONTACT=abuse@example.org \
+  target/release/wardens-gate --listen 0.0.0.0:8095 --hub http://127.0.0.1:8700 \
+    --vote-url https://vote.example.org --cors-origin https://vote.example.org --data-dir ./gate
+```
+
+Without the Resend variables it sends no mail; `--mail-outbox <dir>` writes each mail to a file
+instead, for tests. Behind a proxy, `--client-ip-header <name>` keys the limits on that header's
+last value; the gate must then be reachable through that proxy only. Back up `csp.seed` in the
+data directory: an open election pins the gate's key in its params. The caps are flags
+(`wardens-gate --help`).
 
 ## Using the SDK
 
@@ -472,6 +489,7 @@ BENCHMARK.md refreshes.
 | `wardens-node` | The warden daemon: custody, catch-up, tally, secret destruction (binary `warden`) |
 | `wardens-sdk` | Organizer, voter, sequencer and verifier clients |
 | `csp` | Credential service provider library |
+| `wardens-gate` | The voting app's invitation mailer and challenge-gated CSP (binary `wardens-gate`) |
 | `wardens-sim` | Election simulator and load tester (binary `wardens-sim`) |
 | `wardens-e2e` | End-to-end tests over real sockets |
 | `wardens-ballot` | Ballot modes, policy, packing and witness encoding, without Plonky3 |

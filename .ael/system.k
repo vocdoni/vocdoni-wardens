@@ -245,6 +245,22 @@ ael.Component("votingapp") {
     preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
 }
 
+ael.Component("gate") {
+    title = "Mail and CSP gate"
+    statement = "Mails invitation links for e-mail elections and issues CSP credentials behind a proof-of-work challenge, under abuse limits."
+    runtime = "rust_binary_wardens_gate"
+    uses = [
+        ael.Use(ref.component("csp")) {purpose = "Credential issuance with its durable store"}
+        ael.Use(ref.component("protocol")) {purpose = "Params, wire types and tags"}
+        ael.Use(ref.component("crypto")) {purpose = "Voter keys from seeds"}
+        ael.Use(ref.component("sdk")) {purpose = "Metadata validation, the invitation signature and the hub's HTTP client"}
+    ]
+    forbids = [
+        ael.Forbid(ref.component("hub")) {reason = "The gate reaches its hub over HTTP only."}
+        ael.Forbid(ref.component("warden")) {reason = "The gate never talks to wardens."}
+    ]
+}
+
 ael.Component("tooling") {
     title = "Repository scripts"
     statement = "Build the WebAssembly artifacts, check for test hooks and run smoke and population scripts against live hubs."
@@ -354,6 +370,7 @@ impl.Bind(ref.component("sdk_js")) {owns = [impl.glob("packages/wardens-sdk-js/*
 impl.Bind(ref.component("ui")) {owns = [impl.glob("packages/wardens-ui/**")]}
 impl.Bind(ref.component("explorer")) {owns = [impl.glob("apps/explorer/**")]}
 impl.Bind(ref.component("votingapp")) {owns = [impl.glob("apps/votingapp/**")]}
+impl.Bind(ref.component("gate")) {owns = [impl.glob("crates/wardens-gate/**")]}
 impl.Bind(ref.component("tooling")) {owns = [impl.glob("scripts/**")]}
 
 impl.Bind(ref.invariant("private_ciphertexts_stay_private")) {

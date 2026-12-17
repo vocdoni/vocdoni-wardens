@@ -71,6 +71,7 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [12.4 Conditions](#124-conditions)
   - [12.5 CSP caveats](#125-csp-caveats)
   - [12.6 Test vectors](#126-test-vectors)
+  - [12.7 Gate](#127-gate)
 - [13. Operation](#13-operation)
   - [13.1 Registry and trusted list](#131-registry-and-trusted-list)
   - [13.2 Signals, timeouts and versions](#132-signals-timeouts-and-versions)
@@ -639,7 +640,7 @@ These encodings are little endian; `var(x)` is a u32 length followed by `x`.
 - The organizer signs `canonical(params)` under `organizer-request/create`, `election_id ||
   u64(issued_at)` under `organizer-request/close-at` and `election_id || u64(tally_deadline)` under
   `organizer-request/extend` (unix seconds), all with its ML-DSA-65 key.
-- An organizer asks a mail gate to send invitations by signing
+- An organizer asks a mail gate ([Gate](#127-gate)) to send invitations by signing
   `election_id || H("gate-invitations", u32(n) || var(email_1) || seed_1 || ... || var(email_n)
   || seed_n)` under `gate/invitations`, in request order, each address ASCII-trimmed and
   ASCII-lowercased and each `seed` the 32-byte voter key seed its link carries
@@ -2005,7 +2006,8 @@ credential that binds the person's voter key and weight. It serves both
 [eligibility modes](#51-census-and-csp-modes): the organizer can build a census from the
 credentials it issued (one `(voter_id, weight)` entry each), or create a CSP-mode election whose
 params carry the CSP key, so voters get credentials while the election runs and each ballot carries
-its own. It is a library, not a service: you wrap it in your own HTTP layer.
+its own. It is a library, not a service: you wrap it in your own HTTP layer, as
+[`wardens-gate`](#127-gate) does for the voting app.
 
 ### 12.1 Credential format
 
@@ -2140,6 +2142,65 @@ impl Condition for Token {
 
 Test vectors for other-language verifiers are in `crates/csp/tests/vectors/credential_v2.json`,
 with a credential signed over a hash of the tuple that every verifier must refuse.
+
+### 12.7 Gate
+
+`wardens-gate` is a small service for the voting app, built on the `csp` library: it mails
+invitation links for elections whose description says `access: email`, and issues CSP
+credentials behind a proof-of-work challenge for `access: open`. It serves one hub (`--hub`),
+reaches it over HTTP only and trusts it only as far as the checks below allow. Its routes answer
+JSON; a refusal is `{error, message, retryAfter?}` with `Retry-After` where it applies, and CORS
+is open to the `--cors-origin` origins only.
+
+- `GET /config`: the hub, the CSP public key, whether mail is on, the caps. `GET /health`.
+- `GET /challenge`: an ALTCHA challenge (`SHA-256(salt || number) = challenge`, the expiry in the
+  salt, 5 minutes, `signature = HMAC-SHA-256(key, challenge)`, `number` up to
+  `--challenge-max-number`, 50,000 by default). A solution is checked, then consumed by inserting
+  its challenge in the store before any check that costs work; a consumed solution is not given
+  back on a later refusal, and expired rows are pruned.
+- `POST /csp/credential {electionId, voterId, solution}`: the solution; then the election, as
+  the hub serves it, must derive its id from its organizer key and nonce, be `ready` and have CSP
+  eligibility with the gate's key. The credential is `csp::Issuer::issue` with the voter id as
+  the identity and weight 1, over a durable SQLite store, capped at 4 × `maxVoters` bindings per
+  election (the hub caps logged voters at `maxVoters`; this cap only bounds the store). A voter id
+  already bound gets a credential again. A new binding also counts against 60 per client address
+  per hour, in the same transaction; a re-issue does not.
+- `POST /mail/invitations {electionId, solution, invitations: [{email, seed}], signature}`, in
+  order: body size, solution, `1 ≤ n ≤ 50`, the election as above with a census of at most 50
+  (`census_too_large` before any census fetch), the organizer's signature over the invitations
+  ([Election params and organizer requests](#44-election-params-and-organizer-requests)), a
+  description that validates against the params with `access: email`, addresses (one `@`, at most
+  254 bytes, no control or whitespace character, ASCII-trimmed and lowercased) all distinct, and
+  every seed's voter id in the census the hub serves, checked against the census root. Then each
+  invitation, in request order: the per-election (50), per-address (2 per election), per-day (100,
+  UTC) and per-month (1,000) counters are checked and incremented in one transaction, then the
+  mail is sent; a counter is not given back when the provider fails. The answer is HTTP 200 with
+  `{results: [{email, status: sent | limit | failed, error?}]}`.
+
+The gate builds the link itself, `<--vote-url>/vote/<electionId>#<seed hex>`, and accepts no URL
+or free text. The subject is fixed, and the body is a fixed template that quotes the title only
+when it holds no `://`, no `www.` and no `.` before a letter (else it says "an election"), and
+ends with why the mail came and the `MAIL_ABUSE_CONTACT`. Mail goes through Resend
+(`RESEND_API_KEY` and `MAIL_FROM`, a `text` part only, so click tracking rewrites no link) or, for
+tests, `--mail-outbox <dir>` (one file per mail, a warning at start); the two exclude each other,
+and with neither `/config.mail` is false and invitations answer `mail_disabled`. Seeds are held
+in memory only, and the gate never logs a request body, a seed or a link.
+
+Every route takes a token of the client's bucket (`--burst`, `--per-minute`); bodies are capped
+at 64 KiB. The client is the socket peer, or with `--client-ip-header <name>` that header's last
+value, and the gate must then be reachable only through the proxy that sets it; an IPv6 client is
+its /64. Every counter is read and written in the transaction that allows the action, so a store
+failure refuses the request (`store_unavailable`). The CSP seed, the HMAC key and the store live
+in `--data-dir`: losing `csp.seed` ends every running open election, whose params pin the old key,
+so it is backed up.
+
+What it leaves open: the challenge slows automation and identifies nobody, so one person can take
+many open-mode credentials from many addresses, and a script can take every one of the
+`maxVoters` places; in e-mail mode the organizer's browser, the gate (in memory) and the mail
+provider (which keeps sent mail) see every voter's key and can cast or replace that voter's
+ballot, though none can read one; and on a hub that creates elections for any organizer, anyone
+can send the template, with a title of their choice, to addresses of their own census up to the
+caps.
 
 ## 13. Operation
 

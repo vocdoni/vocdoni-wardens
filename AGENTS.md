@@ -26,6 +26,7 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-node` | The warden: session, custody (`custody.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. Binary `warden` |
 | `crates/wardens-sdk` | Organizer, voter, sequencer and verifier clients |
 | `crates/csp` | The credential service provider library (conditions, issuer, store) |
+| `crates/wardens-gate` | The voting app's mail and CSP service: invitations, ALTCHA challenges, credentials, limits. Binary `wardens-gate` |
 | `crates/wardens-ballot` | Ballot modes, policy and `ballot_rules`, packing, witness encoding, and the native `keccak_ref.rs` and `rq_ref.rs` references that only `wardens-complaint` uses; no Plonky3 |
 | `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
@@ -65,8 +66,9 @@ scripts/check-vendor.sh                         # each vendored crate equals ups
 
 Gotchas:
 
-- `default-members` in `Cargo.toml` lists the eight fast crates (`csp`, `wardens-crypto`,
-  `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-e2e`, `wardens-sim`).
+- `default-members` in `Cargo.toml` lists the nine fast crates (`csp`, `wardens-crypto`,
+  `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-gate`, `wardens-e2e`,
+  `wardens-sim`).
   A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`, `-complaint`,
   `-verified`, `-e2e-verified` and `-wasm`. Use `--workspace` or `-p` for them.
 - Proving tests need `--release`: debug builds prove slowly, and Plonky3's debug constraint checks
@@ -79,7 +81,7 @@ Gotchas:
 
   ```sh
   cargo test --release --all-features --locked -p csp -p wardens-crypto -p wardens-protocol \
-    -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-sim -- --test-threads=1
+    -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-gate -p wardens-sim -- --test-threads=1
   cargo test --release -p wardens-e2e --locked -- --test-threads=1
   cargo test --release --locked -p wardens-ballot -p wardens-circuit -p wardens-complaint \
     -p wardens-verified -p wardens-e2e-verified -p wardens-wasm -- --test-threads=2

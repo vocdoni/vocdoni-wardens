@@ -1,0 +1,44 @@
+[package]
+name = "wardens-gate"
+description = "Mail invitations and a challenge-gated CSP for the wardens voting app: one small service with abuse limits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wardens-gate"
+path = "src/main.rs"
+
+[dependencies]
+wardens-protocol.workspace = true
+wardens-crypto.workspace = true
+# The hub's HTTP client and the description and invitation rules; the gate reaches the hub over
+# HTTP only.
+wardens-sdk.workspace = true
+csp.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "signal", "fs"] }
+reqwest = { workspace = true, features = ["rustls"] }
+rusqlite.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+rand_core.workspace = true
+# Already in the graph through slh-dsa: ALTCHA's SHA-256 and HMAC-SHA-256.
+sha2 = "0.11"
+hmac = "0.13"
+# Already in the graph through reqwest: ALTCHA's base64 payload.
+base64 = "0.22"
+
+[dev-dependencies]
+rand = { version = "0.10", default-features = false, features = ["chacha"] }

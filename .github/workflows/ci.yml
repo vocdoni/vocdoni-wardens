@@ -73,7 +73,7 @@ jobs:
       # Release because the timing-scaled admission tests sign many times and debug SLH-DSA is far slower.
       - run: >-
           cargo test --release --all-features --locked
-          -p csp -p wardens-crypto -p wardens-protocol -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-sim
+          -p csp -p wardens-crypto -p wardens-protocol -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-gate -p wardens-sim
           -- --test-threads=1
 
   e2e:
@@ -177,7 +177,7 @@ jobs:
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified -p wardens-cli
+      - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified -p wardens-cli -p wardens-gate
       - name: release binaries contain no test hooks
         run: scripts/no-test-hooks.sh
       - name: simulator smoke (separate processes, 200 voters)
