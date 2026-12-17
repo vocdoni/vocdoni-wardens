@@ -201,9 +201,9 @@ mod tests {
         }
     }
 
-    /// A query over the budget is interrupted and answered busy (5030).
+    /// A query over the budget is interrupted and answered 5031, which is not retryable.
     #[tokio::test]
-    async fn a_query_over_the_work_budget_is_busy() {
+    async fn a_query_over_the_work_budget_is_over_budget() {
         let path = db("explorer-budget");
         let readers = Readers::open(&path, 10_000).unwrap();
         let sql =
@@ -213,7 +213,14 @@ mod tests {
             .read(move |c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?))
             .await
             .unwrap_err();
-        assert_eq!(e.code, super::super::error::Code::Busy);
+        assert_eq!(e.code, super::super::error::Code::OverBudget);
+        let resp = axum::response::IntoResponse::into_response(e);
+        assert_eq!(resp.status(), 503);
+        assert!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
+        );
         // The budget is per request: a small query on the same connection still runs.
         for _ in 0..2 * READERS {
             let n = readers

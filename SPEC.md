@@ -2249,6 +2249,7 @@ its voter and not excluded. These flags are what the hub computes, not a verifie
 | 4050 | 405 | The explorer serves `GET` only |
 | 5000 | 500 | Internal error, without detail; also a response over 1 MiB |
 | 5030 | 503 | Busy; `Retry-After: 1` |
+| 5031 | 503 | The query exceeds the work budget; not retryable, no `Retry-After` |
 
 #### Pagination
 
@@ -2266,10 +2267,11 @@ The explorer has two read-only SQLite connections of its own, apart from the fou
 API. Their authorizer allows only what a `SELECT` needs and denies any read of the `cts` table,
 `count(*)` included, so no query written for the explorer can return a delivery ciphertext. A
 progress handler counts SQLite VM steps for each request and interrupts one that passes the
-budget (`HubConfig::explorer_work_budget`, 20,000,000 steps); the answer is 503 code 5030, not
-500. At most 2 requests run at once and up to 16 wait, each for at most 2 s, then get 503 code
-5030 with `Retry-After: 1`. Bodies over 1 MiB are not sent (500, code 5000); a page of 100 items
-stays far below that. The SDK retries a 5030 after its `Retry-After`.
+budget (`HubConfig::explorer_work_budget`, 20,000,000 steps); the answer is 503 code 5031, not
+500, with no `Retry-After`: the same query would pass the budget again. At most 2 requests run
+at once and up to 16 wait, each for at most 2 s, then get 503 code 5030 with `Retry-After: 1`.
+Bodies over 1 MiB are not sent (500, code 5000); a page of 100 items stays far below that. The
+SDK retries a 5030 after its `Retry-After`, never a 5031.
 
 #### Policy route
 
@@ -2849,12 +2851,12 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   running and 16 waiting for at most 2 s; the rest get 503 code 5030 with `Retry-After: 1`. The
   SQLite authorizer allows only reads and refuses the `cts` table. Each request has a work budget
   of 20,000,000 SQLite VM steps (`HubConfig::explorer_work_budget`, no flag); a query over it is
-  interrupted and answered 503 code 5030, never 500. A page is at most 100 items and a response at
-  most 1 MiB. Explorer traffic therefore never takes a protocol read connection, but a flood of it
-  can keep every explorer reader busy.
+  interrupted and answered 503 code 5031, never 500 and not retryable. A page is at most 100
+  items and a response at most 1 MiB. Explorer traffic therefore never takes a protocol read
+  connection, but a flood of it can keep every explorer reader busy.
 - The election list is bounded by its work budget, not by an index. `ballotCount` is `sum(k)` over
   the batches of each listed election, so a page costs about its `limit` times the batches of
-  those elections, and a hub with elections of very many batches answers 5030 for a large page.
+  those elections, and a hub with elections of very many batches answers 5031 for a large page.
   The page is the lever (`limit` 1 to 100). Keyset pagination, which would not read earlier
   elections, is a follow-up.
 - Heavy reads. `GET /census`, `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` share
