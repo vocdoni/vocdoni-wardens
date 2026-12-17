@@ -31,7 +31,7 @@ const pin = (sha256: string) => ({ define: { __WARDENS_WASM_SHA256__: JSON.strin
 export default async function setup() {
   if (!REAL) {
     console.warn(
-      'wasm/ is not built (scripts/wasm-dev.sh): the real-WASM runtime tests are skipped'
+      'wasm/ is not built (scripts/sdk-wasm-build.sh): the real-WASM runtime tests are skipped'
     );
   }
   mkdirSync(CACHE, { recursive: true });

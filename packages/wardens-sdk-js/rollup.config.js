@@ -6,7 +6,7 @@ import { readManifest } from './scripts/wasm-manifest.mjs';
 
 const manifest = readManifest();
 if (!manifest) {
-  throw new Error('no wasm/manifest.json: build the wasm first (scripts/wasm-dev.sh)');
+  throw new Error('no wasm/manifest.json: build the wasm first (scripts/sdk-wasm-build.sh)');
 }
 
 const src = path => fileURLToPath(new URL(path, import.meta.url));
