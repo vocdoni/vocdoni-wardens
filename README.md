@@ -274,17 +274,18 @@ Verified elections use `verify_verified_election` and, for a voter's receipt,
 CPU-heavy steps under `tokio::task::block_in_place`, so call them on a multi-thread Tokio runtime
 (`#[tokio::main]` is one); on a current-thread runtime they block it while they verify.
 
-## Railway testnet
+## Published images
 
-A public testnet runs on Railway (project `wardens-testnet`): one stock hub and five wardens on
-the `ghcr.io/vocdoni/wardens` image, and the explorer on `ghcr.io/vocdoni/wardens-explorer`.
-`.github/workflows/images.yml` publishes both images (`latest` and `sha-<commit>`) on every push
-to `main`, and Railway's image auto-updates redeploy the services that track `latest`. Each
-warden keeps its identity on a volume; the hub's registry, the wardens' trusted list and the
-explorer's trusted list (`EXPLORER_TRUSTED_LIST_TESTNET`) are service variables. Hub:
-https://hub-production-1ce9bc85.up.railway.app, explorer:
-https://explorer-production-e79cbc69.up.railway.app. `scripts/testnet-smoke.mjs <hub> <trusted
-list>` runs a census election through the SDK and checks the verified result.
+`.github/workflows/images.yml` publishes `ghcr.io/vocdoni/wardens` (hub, warden and CLI binaries)
+and `ghcr.io/vocdoni/wardens-explorer` on every push to `main`, tagged `latest` and
+`sha-<commit>`. A deployment can track `latest` to follow `main`, or pin a `sha-` tag. The
+explorer image also serves trusted-wardens lists given as `EXPLORER_TRUSTED_LIST_<NAME>`
+variables at `/trusted/<name>.txt`, for hosts without a shared volume.
+
+Against a running stock hub, `node scripts/testnet-smoke.mjs <hub url> <trusted list>` runs one
+census election through the TypeScript SDK and checks the verified result, and
+`node scripts/testnet-populate.mjs <hub url> <trusted list> <out dir>` fills it with elections of
+different shapes.
 
 ## TypeScript SDK
 
