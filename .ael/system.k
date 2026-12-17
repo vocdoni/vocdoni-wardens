@@ -42,7 +42,7 @@ ael.Invariant("registry_is_not_a_trust_anchor") {
     category = "security"
     statement = "Verification never takes its trusted wardens from the hub being checked unless the caller asks for a self-consistency check."
     description = "A self-consistency report carries trustSource hub and is never shown as verified."
-    scope = [ref.component("sdk_wasm"), ref.component("sdk_js"), ref.component("explorer")]
+    scope = [ref.component("sdk_wasm"), ref.component("sdk_js"), ref.component("explorer"), ref.component("votingapp")]
 }
 
 ael.Invariant("refuted_means_proven_wrong") {
@@ -221,6 +221,15 @@ ael.Component("explorer") {
     preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
 }
 
+ael.Component("votingapp") {
+    title = "Demo voting app"
+    statement = "Creates demo elections and casts ballots in the browser with demo keys, linking each election and ballot to the explorer."
+    runtime = "static_spa_behind_nginx"
+    uses = [ael.Use(ref.component("sdk_js")) {purpose = "Organizer and voter services, trust lists and API reads"}]
+    forbids = [ael.Forbid(ref.component("sdk_wasm")) {reason = "The app reaches WebAssembly only through the SDK runtime and its integrity pin."}]
+    preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
+}
+
 ael.Component("tooling") {
     title = "Repository scripts"
     statement = "Build the WebAssembly artifacts, check for test hooks and run smoke and population scripts against live hubs."
@@ -328,6 +337,7 @@ impl.Bind(ref.component("test_harness")) {
 }
 impl.Bind(ref.component("sdk_js")) {owns = [impl.glob("packages/wardens-sdk-js/**")]}
 impl.Bind(ref.component("explorer")) {owns = [impl.glob("apps/explorer/**")]}
+impl.Bind(ref.component("votingapp")) {owns = [impl.glob("apps/votingapp/**")]}
 impl.Bind(ref.component("tooling")) {owns = [impl.glob("scripts/**")]}
 
 impl.Bind(ref.invariant("private_ciphertexts_stay_private")) {
