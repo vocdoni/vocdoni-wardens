@@ -101,6 +101,7 @@ export class WardensSDK {
       fetch: this.config.fetch,
       timeoutMs: settings.timeouts.requestMs,
       logger: this.config.logger,
+      runtime: () => this.runtime(),
     });
     if (this.config.trustedWardens !== undefined) {
       const source = settings.trustSource ?? 'user';

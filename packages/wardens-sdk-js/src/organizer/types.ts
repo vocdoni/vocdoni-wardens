@@ -1,5 +1,6 @@
 import type { ElectionState, FailureKind } from '../api/types';
 import type { CallOptions, WaitOptions } from '../config';
+import type { MetadataDraft } from '../metadata';
 import type { Hex, UnixSeconds } from '../types';
 import type { Report, VerifyOptions } from '../verifier/types';
 
@@ -37,9 +38,23 @@ export interface ElectionConfig {
   eligibility:
     | { type: 'census'; voters: readonly CensusVoter[] }
     | { type: 'csp'; cspPublicKey: Uint8Array | Hex; maxVoters: number };
-  ballot:
+  /** Required unless `metadata` lays out the stock ballot; with `metadata` it must match. */
+  ballot?:
     | { type: 'stock'; numFields: number; maxValue: bigint | number }
     | { type: 'verified'; mode: BallotMode; maxWeight: bigint | number };
+  /**
+   * The election's description (createElection only): built with a fresh salt, bound to the id
+   * through the nonce, checked against the params before anything is sent, uploaded after.
+   */
+  metadata?: MetadataDraft;
+  /** 32-byte hex; default random. `buildMetadata`'s nonce binds a description to the id. */
+  organizerNonce?: Hex;
+}
+
+/** An invitation for a mail gate: the address and the voter key seed its link carries. */
+export interface GateInvitation {
+  email: string;
+  seed: Uint8Array | Hex;
 }
 
 /** Every `ElectionParams` field; u64 values as bigint. */
@@ -110,6 +125,10 @@ export interface CreatedElection {
   params: ElectionParamsInfo;
   paramsHex: Hex;
   state: ElectionState;
+  /** With `metadata`: the document's bytes. */
+  metadata?: Uint8Array;
+  /** With `metadata`: false when the hub did not take it; the election is then unnamed. */
+  metadataUploaded?: boolean;
 }
 
 export interface ReadyElection {
@@ -172,4 +191,10 @@ export interface OrganizerService {
     options?: CallOptions
   ): Promise<{ tallyDeadline: UnixSeconds }>;
   waitForResult(electionId: Hex, options?: WaitForResultOptions): Promise<ElectionResultInfo>;
+  /** The organizer's signature over a gate invitation request (SPEC.md "Gate"). */
+  signGateInvitations(
+    electionId: Hex,
+    invitations: readonly GateInvitation[],
+    options?: CallOptions
+  ): Promise<Uint8Array>;
 }

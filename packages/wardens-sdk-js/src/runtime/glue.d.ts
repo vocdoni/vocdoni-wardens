@@ -223,3 +223,21 @@ export function credential_verify(
   election_id_hex: string,
   voter_id_hex: string
 ): bigint;
+
+// Election descriptions, ballots by question, verification codes and gate invitations.
+export function metadata_build(draft_json: string): string;
+export function metadata_open(doc: Uint8Array, params: Uint8Array, election_id_hex: string): string;
+export function metadata_layout(doc: Uint8Array): string;
+export function metadata_nonce_hex(doc: Uint8Array): string;
+export function ballot_encode(doc: Uint8Array, answers_json: string): BigUint64Array;
+export function tally_decode(
+  doc: Uint8Array,
+  params: Uint8Array,
+  tally: BigUint64Array,
+  counted: bigint
+): string;
+export function params_digest(params: Uint8Array): string;
+export function receipt_code_encode(pkg_digest_hex: string, params: Uint8Array): string;
+export function receipt_code_decode(code: string): string;
+export function receipt_code_resolve(code: string, election_info: Uint8Array): string;
+export function gate_invitations_signing(election_id_hex: string, invitations_json: string): string;

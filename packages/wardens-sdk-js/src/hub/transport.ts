@@ -67,6 +67,8 @@ export interface PostOptions extends CallOptions {
   timeoutMs?: number;
   /** `true` retries under the transport's policy; default false (one try). */
   retry?: boolean | RetryPolicy;
+  /** Default `application/octet-stream` (postcard). */
+  contentType?: string;
   onRetry?: (err: unknown, waitMs: number, attempt: number) => void;
 }
 
@@ -127,7 +129,7 @@ export class HubTransport {
         route,
         {
           method: 'POST',
-          headers: { Accept: OCTETS, 'Content-Type': OCTETS },
+          headers: { Accept: OCTETS, 'Content-Type': options.contentType ?? OCTETS },
           body: body as BodyInit,
         },
         {

@@ -47,6 +47,10 @@ const SECTIONS = [
         'cast a ballot, recover with `onBuilt`, revotes, signers, CSP credentials, the private envelope and ballot statuses.',
       ],
       [
+        'guides/descriptions.md',
+        'election descriptions (questions and options), ballots by question, results with their sum checks, verification codes and the gate client.',
+      ],
+      [
         'guides/verify.md',
         'verify an election, check a receipt, read a report, size limits and the native CLI.',
       ],

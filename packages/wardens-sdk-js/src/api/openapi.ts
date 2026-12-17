@@ -36,6 +36,22 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/explorer/v1/elections/{electionId}/activity': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get: operations['activity'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/explorer/v1/elections/{electionId}/ballots/{pkgDigest}': {
     parameters: {
       query?: never;
@@ -132,6 +148,22 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/explorer/v1/elections/{electionId}/metadata': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get: operations['metadata'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/explorer/v1/elections/{electionId}/result': {
     parameters: {
       query?: never;
@@ -212,6 +244,22 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/explorer/v1/wardens/{wardenId}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get: operations['warden'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -220,6 +268,28 @@ export interface components {
     AbstainEntry: {
       /** Format: int32 */
       index: number;
+    };
+    /**
+     * @description `GET /elections/{electionId}/activity`: logged packages per equal time bucket, by the cast
+     *     time each voter signed (revotes included).
+     */
+    Activity: {
+      /**
+       * Format: int64
+       * @description Bucket `i` counts casts in `[from + i·bucketSeconds, from + (i+1)·bucketSeconds)`.
+       */
+      bucketSeconds: number;
+      counts: number[];
+      /**
+       * Format: int64
+       * @description The election's `start`, unix seconds.
+       */
+      from: number;
+      /**
+       * Format: int64
+       * @description `min(now, end + clock skew)`, unix seconds; `from` before the start.
+       */
+      to: number;
     };
     /**
      * @description `GET /elections/{electionId}/ballots/{pkgDigest}`: what became of a receipt, as the hub
@@ -371,6 +441,11 @@ export interface components {
        * @description Packages held in quarantine now (verified elections).
        */
       quarantinedCount: number;
+      /**
+       * @description The steps the hub recorded, in order; `ready` and the end are missing for changes made
+       *     before this hub kept them.
+       */
+      timeline: components['schemas']['TimelineStep'][];
     };
     /** @description One election of the list. */
     ElectionSummary: {
@@ -399,6 +474,12 @@ export interface components {
       state: components['schemas']['StateName'];
       /** Format: int32 */
       theta: number;
+      /**
+       * @description The stored description's title as this hub reads it, unchecked; `null` without a
+       *     description or a plain title of at most 120 characters. Readers check the document
+       *     (`GET /elections/{electionId}/metadata`) before trusting it.
+       */
+      title: string | null;
       /** @description The params' verified flag (ballot and complaint proofs). */
       verified: boolean;
       /**
@@ -489,7 +570,7 @@ export interface components {
       envelopeVersion: number;
       /**
        * Format: int32
-       * @example 16
+       * @example 17
        */
       hubSchemaVersion: number;
       /**
@@ -608,6 +689,12 @@ export interface components {
       consistency: null | components['schemas']['ConsistencyName'];
       /**
        * Format: int64
+       * @description Ballots counted: distinct voters minus those whose final package is excluded; `null`
+       *     before the exclusion set exists.
+       */
+      countedCount: number | null;
+      /**
+       * Format: int64
        * @description `null` before the exclusion set exists.
        */
       excludedCount: number | null;
@@ -658,10 +745,40 @@ export interface components {
      * @example 2026-12-16T10:00:00Z
      */
     Time: string;
+    /** @description When the hub saw a step, by its own clock; unsigned. */
+    TimelineStep: {
+      /**
+       * Format: int64
+       * @description Unix milliseconds.
+       * @example 1797000000000
+       */
+      at: number;
+      step: components['schemas']['TimelineStepName'];
+    };
+    /**
+     * @description A step of an election's life.
+     * @enum {string}
+     */
+    TimelineStepName: 'created' | 'ready' | 'closing' | 'tallying' | 'finished' | 'failed';
     /** @description A registered warden; informational, never a trust anchor. */
     Warden: {
       connected: boolean;
+      /**
+       * Format: int64
+       * @description Start of the open session, unix ms; `null` when not connected.
+       */
+      connectedSince: number | null;
       displayName: string;
+      /**
+       * Format: int64
+       * @description Committees this warden is on.
+       */
+      electionCount: number;
+      /**
+       * Format: int64
+       * @description Last time the hub saw a session of it, unix ms (now while connected); `null` if never.
+       */
+      lastSeen: number | null;
       slhPk: components['schemas']['HexBytes'];
       wardenId: components['schemas']['Hex32'];
     };
@@ -690,6 +807,8 @@ export interface operations {
         state?: components['schemas']['StateName'];
         /** @description Only elections of this organizer key (hex) */
         organizer?: string;
+        /** @description Only elections whose committee holds this warden id */
+        warden?: string;
       };
       header?: never;
       path?: never;
@@ -758,6 +877,60 @@ export interface operations {
         };
       };
       /** @description Malformed id (4002) or a query parameter */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description Election not found (4040) */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
+      503: {
+        headers: {
+          /** @description Seconds; with 5030 only */
+          'Retry-After'?: number;
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+    };
+  };
+  activity: {
+    parameters: {
+      query?: {
+        /** @description Number of equal buckets (default 48) */
+        buckets?: number;
+      };
+      header?: never;
+      path: {
+        electionId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Logged packages per bucket by their voter-signed cast time, revotes included */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['Activity'];
+        };
+      };
+      /** @description Malformed id (4002) or a bad parameter (4000, 4001) */
       400: {
         headers: {
           [name: string]: unknown;
@@ -1118,6 +1291,57 @@ export interface operations {
       };
     };
   };
+  metadata: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        electionId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The stored description document, byte for byte; check that `H("election-metadata", bytes)` is the params' `organizerNonce` before use */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': unknown;
+        };
+      };
+      /** @description Malformed id (4002) or a query parameter (4001) */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description Election not found (4040) or no description (4046) */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
+      503: {
+        headers: {
+          /** @description Seconds; with 5030 only */
+          'Retry-After'?: number;
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+    };
+  };
   result: {
     parameters: {
       query?: never;
@@ -1307,6 +1531,68 @@ export interface operations {
       /** @description Page past the last one (4043) */
       404: {
         headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
+      503: {
+        headers: {
+          /** @description Seconds; with 5030 only */
+          'Retry-After'?: number;
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+    };
+  };
+  warden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        wardenId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description A registered warden; informational, never a trust anchor */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['Warden'];
+        };
+      };
+      /** @description Malformed id (4002) or a query parameter (4001) */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description Not in the hub's registry (4045) */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
+      503: {
+        headers: {
+          /** @description Seconds; with 5030 only */
+          'Retry-After'?: number;
           [name: string]: unknown;
         };
         content: {

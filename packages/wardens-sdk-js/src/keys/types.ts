@@ -2,7 +2,12 @@ import type { Hex, UnixSeconds } from '../types';
 
 /** What a request asks a signer to sign; each purpose has one protocol tag. */
 export type SignPurpose =
-  'create-election' | 'close-election' | 'extend-tally-deadline' | 'csp-credential' | 'ballot';
+  | 'create-election'
+  | 'close-election'
+  | 'extend-tally-deadline'
+  | 'csp-credential'
+  | 'ballot'
+  | 'gate-invitations';
 
 interface SignRequestBase {
   electionId: Hex;
@@ -18,6 +23,7 @@ export type SignRequest =
   | (SignRequestBase & { purpose: 'close-election' }) // body: election_id || issued_at
   | (SignRequestBase & { purpose: 'extend-tally-deadline' }) // body: election_id || deadline
   | (SignRequestBase & { purpose: 'csp-credential' }) // body: eid || voter_id || weight
+  | (SignRequestBase & { purpose: 'gate-invitations' }) // body: eid || H(invitation list)
   | (SignRequestBase & {
       purpose: 'ballot'; // body: pkgDigest
       /** The canonical public form of the package and the params it was built for. */

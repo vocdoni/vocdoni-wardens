@@ -9,6 +9,8 @@
 import type { components } from './openapi';
 
 type Schemas = components['schemas'];
+/** `K` of `T` made optional: a hub before schema 17 does not send them. */
+type Since17<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 
 export type HubInfo = Schemas['Info'];
 export type StateCounts = Schemas['StateCounts'];
@@ -20,8 +22,13 @@ export type EligibilityParams = Schemas['EligibilityParams'];
 export type Pagination = Schemas['Pagination'];
 export type ApiErrorBody = Schemas['ErrorBody'];
 
-export type ElectionSummary = Schemas['ElectionSummary'];
-export type ElectionDetail = Schemas['ElectionDetail'];
+/** `title` is the hub's reading of the description, unchecked: show it as such. */
+export type ElectionSummary = Since17<Schemas['ElectionSummary'], 'title'>;
+export type ElectionDetail = Since17<Schemas['ElectionDetail'], 'title' | 'timeline'>;
+/** A step of an election's life as the hub's clock saw it (unix ms), unsigned. */
+export type TimelineStep = Schemas['TimelineStep'];
+/** Logged packages per bucket by their voter-signed cast time, revotes included. */
+export type ElectionActivity = Schemas['Activity'];
 /** Every field of the organizer-signed `ElectionParams`. */
 export type ElectionParams = Schemas['Params'];
 export type CommitteeMember = Schemas['CommitteeMember'];
@@ -39,14 +46,17 @@ export type BallotLookupStatus = BallotDetail['status'];
 export type LoggedBallot = Extract<BallotDetail, { status: 'logged' }>;
 export type RejectedBallot = Extract<BallotDetail, { status: 'rejected' }>;
 
-export type ResultDetail = Schemas['ResultView'];
+export type ResultDetail = Since17<Schemas['ResultView'], 'countedCount'>;
 export type PartialSum = Schemas['Partial'];
 export type FreezeView = Schemas['FreezeView'];
 export type Exclusion = Schemas['Exclusion'];
 export type ComplaintSummary = Schemas['Complaint'];
 export type ComplaintKind = Schemas['ComplaintKind'];
 /** Informational: never a trust anchor. */
-export type WardenInfo = Schemas['Warden'];
+export type WardenInfo = Since17<
+  Schemas['Warden'],
+  'electionCount' | 'connectedSince' | 'lastSeen'
+>;
 export type SearchHit = Schemas['SearchHit'];
 
 /** A list answer: the items under `K`, and the page position. */
@@ -62,6 +72,8 @@ export interface ElectionsQuery extends PageQuery {
   state?: ElectionState;
   /** Organizer public key, hex. */
   organizer?: string;
+  /** Elections whose committee holds this warden id. */
+  warden?: string;
 }
 
 export const ELECTION_STATES: readonly ElectionState[] = Object.freeze([

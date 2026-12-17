@@ -27,6 +27,9 @@ pub enum Purpose {
     ExtendTallyDeadline,
     CspCredential,
     Ballot,
+    /// A mail gate invitation list: `election_id || H("gate-invitations", ...)`, whose list the
+    /// signer cannot see; the request builder is `gate_invitations_signing`.
+    GateInvitations,
 }
 
 /// The JSON part of a request; `body`, `message` and the ballot's package and params are bytes.
@@ -156,6 +159,18 @@ fn check(
             info.voter_id = Some(hex::encode(vid));
             info.weight = Some(weight.to_string());
             (flow::credential_signing(&eid, &vid, weight), None)
+        }
+        Purpose::GateInvitations => {
+            let (eid, digest) = body
+                .split_first_chunk::<32>()
+                .filter(|(_, d)| d.len() == 32)
+                .ok_or_else(|| bad("body: 64 bytes expected"))?;
+            same_election(eid, &id)?;
+            let signing = Signing {
+                tag: wardens_protocol::tags::sig::GATE_INVITATIONS,
+                body: [eid.as_slice(), digest].concat(),
+            };
+            (signing, None)
         }
         Purpose::Ballot => {
             let params = params.ok_or_else(|| bad("ballot: params missing"))?;

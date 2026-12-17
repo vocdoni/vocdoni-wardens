@@ -26,7 +26,8 @@ import type { WardensRuntime } from '../runtime/types';
 import type { Lease, WorkChannel } from '../runtime/work';
 import { trustFor, type TrustedCall } from '../trust/rules';
 import type { Hex, UnixSeconds } from '../types';
-import { hexToBytes, normalizeId } from '../utils/hex';
+import { bytesToHex, hexToBytes, normalizeId } from '../utils/hex';
+import type { MetadataLayout } from '../metadata';
 import type { Report, VerifyOptions } from '../verifier/types';
 import {
   configToJson,
@@ -44,6 +45,7 @@ import type {
   ElectionConfig,
   ElectionResultInfo,
   ElectionStateInfo,
+  GateInvitation,
   OrganizerService,
   PreparedElection,
   ReadyElection,
@@ -261,10 +263,73 @@ export class Organizer implements OrganizerService {
     options: CreateOptions = {}
   ): Promise<CreatedElection> {
     const { onPrepared, ...rest } = options;
+    const { signal } = options;
     hookOption(onPrepared, 'onPrepared');
-    const prepared = await this.prepareElection(config, { signal: options.signal });
-    if (onPrepared) await abortable(Promise.resolve(onPrepared(prepared)), options.signal);
-    return this.submitElection(prepared, rest);
+    let doc: { bytes: string; nonce: string; layout: MetadataLayout } | undefined;
+    if (config.metadata !== undefined) {
+      doc = JSON.parse(
+        await this.call('metadata_build', [JSON.stringify(config.metadata)], signal)
+      ) as { bytes: string; nonce: string; layout: MetadataLayout };
+      const { numFields, maxValue } = doc.layout;
+      config = {
+        ...config,
+        organizerNonce: doc.nonce,
+        ballot: config.ballot ?? { type: 'stock', numFields, maxValue },
+      };
+    }
+    const prepared = await this.prepareElection(config, { signal });
+    const bytes = doc && hexToBytes(doc.bytes);
+    // Access mode, eligibility and the ballot are checked against the params before any POST.
+    if (bytes)
+      await this.call(
+        'metadata_open',
+        [bytes, hexToBytes(prepared.paramsHex), prepared.electionId],
+        signal
+      );
+    if (onPrepared) await abortable(Promise.resolve(onPrepared(prepared)), signal);
+    const created = await this.submitElection(prepared, rest);
+    if (!bytes) return created;
+    const uploaded = await this.uploadMetadata(created.electionId, bytes, signal);
+    return { ...created, metadata: bytes, metadataUploaded: uploaded };
+  }
+
+  // 404 (the hub has not stored the election yet) and 5xx are tried 3 more times: a missing
+  // description leaves the election unnamed, never wrong, so the create still succeeds.
+  private async uploadMetadata(id: Hex, bytes: Uint8Array, signal?: AbortSignal): Promise<boolean> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.ctx.transport().post(`${electionRoute(id)}/metadata`, bytes, {
+          signal,
+          contentType: 'application/json',
+        });
+        return true;
+      } catch (err) {
+        if (signal?.aborted) throw signal.reason;
+        const status = err instanceof HubHttpError || err instanceof HubApiError ? err.status : 0;
+        if (attempt >= 3 || !(notFound(err) || status >= 500 || transient(err))) {
+          this.ctx.logger.warn('metadata not uploaded', { electionId: id, attempt });
+          return false;
+        }
+        await this.sleep(500 * 2 ** attempt, signal);
+      }
+    }
+  }
+
+  async signGateInvitations(
+    electionId: Hex,
+    invitations: readonly GateInvitation[],
+    options: CallOptions = {}
+  ): Promise<Uint8Array> {
+    this.ctx.requireInit('signGateInvitations');
+    const id = normalizeId(electionId, 'election id');
+    const { signal } = options;
+    const { signer } = await this.organizerKey(signal);
+    const list = invitations.map(({ email, seed }) => ({
+      email,
+      seed: typeof seed === 'string' ? normalizeId(seed, 'seed') : bytesToHex(seed),
+    }));
+    const signing = await this.call('gate_invitations_signing', [id, JSON.stringify(list)], signal);
+    return this.sign(signer, signing, signal);
   }
 
   /** Yields the election's state as the hub states it, at each change, until it is terminal. */

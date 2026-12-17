@@ -30,7 +30,8 @@ export type WardensErrorCode =
   | 'BALLOT_SUBMISSION'
   | 'ELECTION_SUBMISSION'
   | 'WAIT_TIMEOUT'
-  | 'VERIFICATION_LIMIT';
+  | 'VERIFICATION_LIMIT'
+  | 'GATE';
 
 export interface WardensErrorOptions {
   retryable?: boolean;

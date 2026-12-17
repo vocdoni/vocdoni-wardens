@@ -14,9 +14,11 @@ export {
 } from './config';
 export * from './csp';
 export * from './errors';
+export * from './gate';
 export * from './hub';
 export * from './integers';
 export * from './keys';
+export * from './metadata';
 export * from './organizer';
 export * from './protocol';
 export * from './receipt';

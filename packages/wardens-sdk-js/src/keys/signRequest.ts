@@ -12,6 +12,7 @@ const PURPOSES: readonly SignPurpose[] = [
   'extend-tally-deadline',
   'csp-credential',
   'ballot',
+  'gate-invitations',
 ];
 
 /** The arguments of `sign_request_check` and `SecretKey.sign_request`, after it. */

@@ -134,6 +134,64 @@ pub async fn check_receipt(
     r
 }
 
+/// [`check_receipt`] of a verification code (SPEC.md "Verification code"), for native callers:
+/// the code is resolved against the hub's params, then checked pinned to them. A code of other
+/// params is `incomplete` `receipt_params_mismatch`, never refuted.
+pub async fn check_receipt_code(
+    hub_url: &str,
+    code: &str,
+    trusted_list_text: &str,
+    trust_source: &str,
+) -> Report {
+    let decoded = wardens_sdk::ReceiptCode::decode(code);
+    let id_hex = decoded
+        .map(|c| hex::encode(c.election_id))
+        .unwrap_or_default();
+    let mut r = Report::new(
+        Some(hub_url),
+        &id_hex,
+        trusted_list_text,
+        trust_source,
+        CheckKind::Light,
+    );
+    let c = match decoded {
+        Ok(c) => c,
+        Err(e) => {
+            r.stop(Verdict::Incomplete, format!("verification code: {e}"));
+            return r;
+        }
+    };
+    let client = match HubClient::new(hub_url, REQUEST_TIMEOUT) {
+        Ok(client) => client,
+        Err(e) => {
+            r.fetch_failed(e);
+            return r;
+        }
+    };
+    match wardens_sdk::resolve_receipt_code(&client, &c).await {
+        Ok(params) => {
+            let args = Args {
+                election_id_hex: &id_hex,
+                trusted_list_text,
+                trust_source,
+            };
+            let (digest, params) = (hex::encode(c.pkg_digest), hex::encode(params.canonical()));
+            light(&client, &mut r, &args, &digest, &params).await;
+        }
+        Err(SdkError::ReceiptCodeParams) => {
+            r.receipt = Some(ReceiptReport {
+                pkg_digest: hex::encode(c.pkg_digest),
+                pinned: true,
+                ..ReceiptReport::default()
+            });
+            r.receipt_mismatch();
+        }
+        Err(e) => r.fetch_failed(e),
+    }
+    r.bytes_received = client.bytes_received();
+    r
+}
+
 /// [`check_receipt`] over a recorded [`Transcript`]; native tests only, not exported.
 pub async fn check_receipt_bytes(
     transcript: &[u8],

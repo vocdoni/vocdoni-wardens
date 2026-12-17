@@ -15,6 +15,8 @@ import {
 } from '../errors';
 import { exchange, getWithRetry, retryAfterMs, sleep as realSleep, type Sleep } from '../hub/http';
 import { requireSafeUint, requireU32 } from '../integers';
+import { openMetadata, type MetadataDocument } from '../metadata';
+import type { WardensRuntime } from '../runtime/types';
 import type { Hex } from '../types';
 import { isDecimalString } from '../utils/decimal';
 import { isId, normalizeHex, normalizeId } from '../utils/hex';
@@ -26,6 +28,7 @@ import {
   type BatchDetail,
   type BatchSummary,
   type ComplaintSummary,
+  type ElectionActivity,
   type ElectionDetail,
   type ElectionsQuery,
   type ElectionSummary,
@@ -51,6 +54,8 @@ export interface ExplorerApiOptions {
   logger?: Logger;
   /** Test seam: the wait between busy retries. */
   sleep?: Sleep;
+  /** Where `elections.metadata` checks a description; default: the shared runtime. */
+  runtime?: () => WardensRuntime;
 }
 
 type Query = Record<string, string | number | undefined>;
@@ -92,9 +97,9 @@ export class ExplorerApi {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUTS.requestMs;
     this.logger = options.logger ?? silentLogger;
     this.wait = options.sleep ?? realSleep;
-    const get = <T>(path: string, query?: Query, call?: CallOptions) =>
-      this.request<T>(path, query, call);
-    this.elections = new ElectionsApi(get);
+    const get = <T>(path: string, query?: Query, call?: CallOptions, raw?: boolean) =>
+      this.request<T>(path, query, call, raw);
+    this.elections = new ElectionsApi(get, options.runtime);
     this.wardens = new WardensApi(get);
   }
 
@@ -147,7 +152,12 @@ export class ExplorerApi {
   }
 
   /** A GET; code 5030 is retried after `Retry-After`, at most 8 tries and 60 s of waits. */
-  private request<T>(path: string, query?: Query, options: CallOptions = {}): Promise<T> {
+  private request<T>(
+    path: string,
+    query?: Query,
+    options: CallOptions = {},
+    raw = false
+  ): Promise<T> {
     const route = EXPLORER_API_PREFIX + path;
     const url = this.urlOf(path, query);
     const busy = (err: unknown) =>
@@ -159,7 +169,7 @@ export class ExplorerApi {
     const onRetry = (_err: unknown, waitMs: number, attempt: number) =>
       this.logger.warn('explorer busy, retrying', { route, attempt, waitMs });
     return getWithRetry(
-      () => this.once<T>(route, url, options.signal),
+      () => this.once<T>(route, url, options.signal, raw),
       busy,
       this.wait,
       options.signal,
@@ -167,7 +177,8 @@ export class ExplorerApi {
     );
   }
 
-  private async once<T>(route: string, url: string, signal?: AbortSignal): Promise<T> {
+  // `raw`: the 200 body's bytes, for a document whose hash is checked.
+  private async once<T>(route: string, url: string, signal?: AbortSignal, raw = false): Promise<T> {
     const started = Date.now();
     const res = await exchange(
       this.fetchImpl,
@@ -200,12 +211,17 @@ export class ExplorerApi {
         hint !== undefined ? hint / 1000 : apiCode === ExplorerErrorCode.Busy ? 1 : undefined;
       throw new ExplorerApiError({ apiCode, status: res.status, detail: error, retryAfter });
     }
+    if (raw) return res.body as T;
     if (!isObject(body)) throw new HubDecodeError(route, 'not a JSON object');
     return body as T;
   }
 }
 
-type Getter = <T>(path: string, query?: Query, options?: CallOptions) => Promise<T>;
+type Getter = <T>(path: string, query?: Query, options?: CallOptions, raw?: boolean) => Promise<T>;
+
+// A route or document a hub before schema 17 lacks (4044), or a missing description (4046).
+const absent = (err: unknown, ...codes: number[]) =>
+  err instanceof ExplorerApiError && [4044, ...codes].includes(err.apiCode);
 
 // A u64 that arrived as a JSON number may already have lost digits; never pass it on.
 const requireDecimal = (route: string, value: unknown, what: string) => {
@@ -226,7 +242,10 @@ const requireDecimals = (route: string, values: unknown, what: string) => {
 
 /** The election routes: `sdk.api.elections`. */
 export class ElectionsApi {
-  constructor(private readonly fetchJson: Getter) {}
+  constructor(
+    private readonly fetchJson: Getter,
+    private readonly runtime?: () => WardensRuntime
+  ) {}
 
   /** Summaries, newest first, optionally of one state or one organizer. */
   async list(
@@ -238,9 +257,10 @@ export class ElectionsApi {
     }
     const organizer =
       query.organizer === undefined ? undefined : normalizeHex(query.organizer, 'organizer');
+    const warden = query.warden === undefined ? undefined : id(query.warden, 'warden id');
     const page = await this.fetchJson<Page<'elections', ElectionSummary>>(
       '/elections',
-      { ...pageQuery(query), state: query.state, organizer },
+      { ...pageQuery(query), state: query.state, organizer, warden },
       options
     );
     requirePage('/explorer/v1/elections', page, 'elections');
@@ -255,6 +275,51 @@ export class ElectionsApi {
     requireDecimal(EXPLORER_API_PREFIX + path, detail.maxValue, 'maxValue');
     requireDecimal(EXPLORER_API_PREFIX + path, detail.params?.maxValue, 'params.maxValue');
     return detail;
+  }
+
+  /**
+   * The election's description, checked: its hash must be the nonce of the params the hub
+   * serves, whose id derives from it, and it must fit them. `null` without one (or on a hub
+   * that has none); a mismatch throws `VerificationError` `metadata_mismatch`, never shown.
+   */
+  async metadata(electionId: Hex, options?: CallOptions): Promise<MetadataDocument | null> {
+    const eid = id(electionId);
+    let bytes: Uint8Array;
+    try {
+      bytes = await this.fetchJson<Uint8Array>(
+        `/elections/${eid}/metadata`,
+        undefined,
+        options,
+        true
+      );
+    } catch (err) {
+      if (absent(err, 4046)) return null;
+      throw err;
+    }
+    const { paramsHex } = await this.get(eid, options);
+    return openMetadata(bytes, paramsHex, eid, { runtime: this.runtime?.() });
+  }
+
+  /** Logged packages per time bucket (1 to 96, default 48); `null` on a hub without the route. */
+  async activity(
+    electionId: Hex,
+    query: { buckets?: number } = {},
+    options?: CallOptions
+  ): Promise<ElectionActivity | null> {
+    const buckets =
+      query.buckets === undefined
+        ? undefined
+        : requireSafeUint(query.buckets, 'buckets', { min: 1, max: 96 });
+    try {
+      return await this.fetchJson<ElectionActivity>(
+        `/elections/${id(electionId)}/activity`,
+        { buckets },
+        options
+      );
+    } catch (err) {
+      if (absent(err)) return null;
+      throw err;
+    }
   }
 
   /** The election's log entries, by batch number. */
@@ -364,6 +429,20 @@ export class WardensApi {
       options
     );
     return requirePage(`${EXPLORER_API_PREFIX}/wardens`, page, 'wardens');
+  }
+
+  /** One registered warden; `null` when the hub does not know it or lacks the route. */
+  async get(wardenId: Hex, options?: CallOptions): Promise<WardenInfo | null> {
+    try {
+      return await this.fetchJson<WardenInfo>(
+        `/wardens/${id(wardenId, 'warden id')}`,
+        undefined,
+        options
+      );
+    } catch (err) {
+      if (absent(err, 4045)) return null;
+      throw err;
+    }
   }
 }
 

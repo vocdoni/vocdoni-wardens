@@ -51,6 +51,8 @@ export interface ElectionConfigJson {
   ballot:
     | { type: "stock"; numFields: number; maxValue: string }
     | { type: "verified"; mode: BallotModeJson; maxWeight: string };
+  /** 32-byte hex; absent: a random nonce. A described election's is its document's nonce. */
+  organizerNonce?: string;
 }
 export interface BallotModeJson {
   numFields: number;
@@ -148,6 +150,8 @@ struct ConfigJson {
     end: Dec,
     eligibility: EligibilityConfig,
     ballot: BallotConfig,
+    #[serde(default)]
+    organizer_nonce: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -492,7 +496,10 @@ pub fn election_draft(
         verified: ballot.is_some(),
         ballot_rules: rules,
         committee,
-        organizer_nonce: None,
+        organizer_nonce: c
+            .organizer_nonce
+            .map(|n| parse_hex32(&n).ok_or_else(|| config_err("organizerNonce: 32-byte hex")))
+            .transpose()?,
     };
     Ok(Draft {
         spec,

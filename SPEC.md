@@ -3165,6 +3165,11 @@ receipts. No protocol or verification logic is written in TypeScript. Its limits
   followed by its receipt but is not retried with a new signature.
 - Writes from a page need `--cors-write-origin` on the hub; a page that reads needs
   `--cors-origin` ([CORS](#cors)).
+- A stored election description is returned by `api.elections.metadata` only after WASM binds it
+  to the election id and its params ([Election metadata](#45-election-metadata)); a mismatch is an
+  error, never a label. A verification code is resolved against the digest of the params the hub
+  serves before any receipt check ([Verification code](#46-verification-code)). The gate client
+  solves the gate's proof-of-work challenge with WebCrypto, which proves nothing about the voter.
 
 ## 16. Building a voting protocol on it
 

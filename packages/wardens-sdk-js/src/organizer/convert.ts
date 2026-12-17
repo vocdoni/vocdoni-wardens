@@ -124,6 +124,11 @@ export const configToJson = (input: ElectionConfig): string => {
     if (typeof input.allowThetaOne !== 'boolean') throw config('allowThetaOne must be a boolean');
     out.allowThetaOne = input.allowThetaOne;
   }
+  if (input.organizerNonce !== undefined) {
+    out.organizerNonce = normalizeId(input.organizerNonce, 'organizerNonce');
+  } else if (input.metadata !== undefined) {
+    throw config('metadata needs createElection, or organizerNonce from buildMetadata');
+  }
   if (input.start !== undefined) out.start = String(toUnixSeconds(input.start, 'start'));
   out.end = String(toUnixSeconds(input.end, 'end'));
 

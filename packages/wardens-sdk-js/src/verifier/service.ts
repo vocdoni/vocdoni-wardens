@@ -3,6 +3,7 @@ import type { CallOptions } from '../config';
 import { HubApiError, HubHttpError, ReceiptError, VerificationError } from '../errors';
 import { MAX_POLICY_BYTES, type HubTransport } from '../hub/transport';
 import { toBigUint64Array } from '../integers';
+import { isReceiptCode } from '../receipt/code';
 import { receiptOf, receiptShape, type Receipt } from '../receipt/receipt';
 import type { OpArgs, OpName, OpResult } from '../runtime/ops';
 import { messageOf } from '../runtime/protocol';
@@ -11,7 +12,7 @@ import type { Hex } from '../types';
 import { normalizeId } from '../utils/hex';
 import type { VerificationPlan } from './limits';
 import { planVerification, VerificationLimitError } from './plan';
-import { contextOf, localReport } from './report';
+import { RECEIPT_PARAMS_MISMATCH, contextOf, localReport } from './report';
 import type {
   BallotPolicy,
   DecodedTally,
@@ -113,7 +114,13 @@ export class ElectionVerifier implements VerifierService {
     });
     const id = normalizeId(electionId, 'election id');
     const checkBallotProofs = options.checkBallotProofs ?? false;
-    const receipt = receiptArgs(options.receipt, id);
+    let given = options.receipt;
+    if (isReceiptCode(given)) {
+      const resolved = await this.resolveCode(given, options.signal);
+      if (!('paramsHex' in resolved)) return resolved;
+      given = resolved;
+    }
+    const receipt = receiptArgs(given, id);
     const runner = this.ctx.runner();
     const { signal } = options;
     const listed = anchor === 'list' ? list : undefined;
@@ -158,7 +165,14 @@ export class ElectionVerifier implements VerifierService {
     const list = this.ctx.trustedList();
     trustFor('checkReceipt', list !== undefined);
     const { text, source } = list as NonNullable<typeof list>;
-    const parsed = receiptOf(receipt);
+    let parsed: Receipt;
+    if (isReceiptCode(receipt)) {
+      const resolved = await this.resolveCode(receipt, options.signal);
+      if (!('paramsHex' in resolved)) return resolved;
+      parsed = resolved;
+    } else {
+      parsed = receiptOf(receipt);
+    }
     return this.ctx.runner().checkReceipt(
       {
         hubUrl: this.ctx.hubUrl,
@@ -213,6 +227,40 @@ export class ElectionVerifier implements VerifierService {
       policy: policyOf(view),
       authenticated: pinned !== undefined,
     };
+  }
+
+  /**
+   * A verification code as the receipt it stands for, pinned to the params the hub serves once
+   * their digest is the code's (SPEC.md "Verification code"). A code of other params is an
+   * `incomplete` report with `receipt_params_mismatch`: the code is unsigned.
+   */
+  private async resolveCode(code: string, signal?: AbortSignal): Promise<Receipt | Report> {
+    const parts = JSON.parse(await this.ctx.call('receipt_code_decode', [code], 'wasm')) as {
+      electionId: Hex;
+      pkgDigest: Hex;
+    };
+    const route = `/v1/elections/${parts.electionId}`;
+    const info = await this.ctx.transport().get(route, { signal });
+    try {
+      return JSON.parse(
+        await this.ctx.call('receipt_code_resolve', [code, info], route)
+      ) as Receipt;
+    } catch (err) {
+      if (!(err instanceof VerificationError) || err.reason !== RECEIPT_PARAMS_MISMATCH) throw err;
+      const list = this.ctx.trustedList();
+      const context = {
+        hubUrl: this.ctx.hubUrl,
+        electionId: parts.electionId,
+        checkKind: 'light' as const,
+        trustSource: list?.source ?? ('hub' as const),
+        trustListSha256: null,
+        receipt: null,
+      };
+      return {
+        ...localReport('incomplete', context, err.detail),
+        errorCode: RECEIPT_PARAMS_MISMATCH,
+      };
+    }
   }
 
   private async policyView(

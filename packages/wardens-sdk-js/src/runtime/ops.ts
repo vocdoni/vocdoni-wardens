@@ -330,6 +330,33 @@ export const OPS = {
       glue.credential_verify(credential, cspPk, electionId, voterId)
   ),
 
+  // Descriptions, ballots by question, verification codes, gate invitations (wasm metadata.rs).
+  metadata_build: def(UNTRUSTED, ({ glue }, draftJson: string) => glue.metadata_build(draftJson)),
+  metadata_open: def(UNTRUSTED, ({ glue }, doc: Bytes, params: Bytes, id: string) =>
+    glue.metadata_open(doc, params, id)
+  ),
+  metadata_layout: def(UNTRUSTED, ({ glue }, doc: Bytes) => glue.metadata_layout(doc)),
+  metadata_nonce_hex: def(UNTRUSTED, ({ glue }, doc: Bytes) => glue.metadata_nonce_hex(doc)),
+  ballot_encode: def(UNTRUSTED, ({ glue }, doc: Bytes, answersJson: string) =>
+    glue.ballot_encode(doc, answersJson)
+  ),
+  tally_decode: def(
+    UNTRUSTED,
+    ({ glue }, doc: Bytes, params: Bytes, tally: BigUint64Array, counted: bigint) =>
+      glue.tally_decode(doc, params, tally, counted)
+  ),
+  params_digest: def(UNTRUSTED, ({ glue }, params: Bytes) => glue.params_digest(params)),
+  receipt_code_encode: def(UNTRUSTED, ({ glue }, pkgDigest: string, params: Bytes) =>
+    glue.receipt_code_encode(pkgDigest, params)
+  ),
+  receipt_code_decode: def(UNTRUSTED, ({ glue }, code: string) => glue.receipt_code_decode(code)),
+  receipt_code_resolve: def(UNTRUSTED, ({ glue }, code: string, info: Bytes) =>
+    glue.receipt_code_resolve(code, info)
+  ),
+  gate_invitations_signing: def(UNTRUSTED, ({ glue }, id: string, invitationsJson: string) =>
+    glue.gate_invitations_signing(id, invitationsJson)
+  ),
+
   verify_election: def(
     VERIFY,
     (

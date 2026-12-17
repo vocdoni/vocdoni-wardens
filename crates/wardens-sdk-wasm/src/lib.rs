@@ -60,6 +60,14 @@ pub use voter::{
     keyset_open, policy_open, policy_view, submit_request, submit_response, verify_rejection,
 };
 
+// Election descriptions, ballots by question, verification codes and gate invitations.
+pub mod metadata;
+pub use metadata::{
+    ballot_encode, gate_invitations_signing, metadata_build, metadata_build_with, metadata_layout,
+    metadata_nonce_hex, metadata_open, params_digest, receipt_code_decode, receipt_code_encode,
+    receipt_code_resolve, tally_decode,
+};
+
 // Verifier: the whole-election check and the light receipt check, with their JSON report.
 #[cfg(target_arch = "wasm32")]
 mod js;
@@ -69,4 +77,6 @@ pub use report::{
     CheckKind, Consistency, RECEIPT_NOT_OF_ELECTION, ReceiptReport, Report, ReportCode,
     TrustSource, Verdict,
 };
-pub use verify::{check_receipt, check_receipt_bytes, verify_election, verify_election_bytes};
+pub use verify::{
+    check_receipt, check_receipt_bytes, check_receipt_code, verify_election, verify_election_bytes,
+};

@@ -104,6 +104,7 @@ A verified election also needs its policy file installed on the hub and the ward
 | [Trust](guides/trust.md) | The trusted-wardens list, which calls need it, self-consistency checks |
 | [Organizer](guides/organizer.md) | Creating, following, closing and reading an election; policy installation; recovery after a lost answer |
 | [Voting](guides/voting.md) | Casting, `onBuilt` recovery, revotes, signers, CSP credentials, the private envelope, ballot statuses |
+| [Descriptions](guides/descriptions.md) | Election descriptions, ballots by question, results with their sum checks, verification codes, the gate client |
 | [Verify](guides/verify.md) | Verifying an election, checking a receipt, reading a report, size limits |
 | [Errors](guides/errors.md) | Every error class and what to do about it |
 
