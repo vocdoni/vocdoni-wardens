@@ -62,7 +62,7 @@ const DashboardPage = () => {
           <StatTile label='Voting open' value={count(byState?.ready)} />
           <StatTile
             label='In progress'
-            value={count(byState ? byState.key_ceremony + byState.closing + byState.tallying : undefined)}
+            value={count(byState ? byState.keyCeremony + byState.closing + byState.tallying : undefined)}
             help='Key ceremony, closing or tallying'
           />
           <StatTile label='Finished' value={count(byState?.finished)} />

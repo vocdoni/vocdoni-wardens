@@ -40,6 +40,8 @@
     "lint:fix": "eslint . --ext .ts --fix",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
+    "gen:api": "openapi-typescript ../../apps/explorer/openapi.json -o src/api/openapi.ts && prettier --write src/api/openapi.ts",
+    "gen:api:check": "openapi-typescript ../../apps/explorer/openapi.json | prettier --stdin-filepath src/api/openapi.ts | diff -u src/api/openapi.ts - && echo \"src/api/openapi.ts matches openapi.json\"",
     "test": "vitest run --config vitest.unit.config.ts",
     "test:unit": "vitest run --config vitest.unit.config.ts",
     "test:e2e": "vitest run --config vitest.e2e.config.ts"
@@ -70,6 +72,7 @@
     "@typescript-eslint/parser": "^6.21.0",
     "esbuild": "^0.25.2",
     "eslint": "^8.57.1",
+    "openapi-typescript": "^7.13.0",
     "prettier": "^3.0.3",
     "rimraf": "^5.0.1",
     "rollup": "^4.0.0",

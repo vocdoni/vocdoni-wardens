@@ -1,4 +1,4 @@
-import { WardensSDK } from '@vocdoni/wardens-sdk'
+import { HubNetworkError, WardensSDK, stateCount, ELECTION_STATES } from '@vocdoni/wardens-sdk'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,15 +15,16 @@ describe('mock hubs, read through the SDK', () => {
   it('covers every election state on each hub, and pages the list', async () => {
     const sdk = new WardensSDK({ hubUrl: stock.url })
     const info = await sdk.api.info()
-    expect(Object.values(info.elections).every((n) => n > 0)).toBe(true)
+    expect(info).toMatchObject({ protocolVersion: WardensSDK.protocol.protocol, envelopeVersion: WardensSDK.protocol.envelope })
+    expect(ELECTION_STATES.every((state) => stateCount(info, state) > 0)).toBe(true)
     const first = await sdk.api.elections.list()
     expect(first.pagination).toMatchObject({ totalItems: 25, lastPage: 1, nextPage: 1, previousPage: null })
     expect(first.elections).toHaveLength(20)
-    await expect(sdk.api.elections.list({ page: 2 })).rejects.toMatchObject({ code: 4043, status: 404 })
+    await expect(sdk.api.elections.list({ page: 2 })).rejects.toMatchObject({ apiCode: 4043, status: 404 })
 
     const verifiedInfo = await new WardensSDK({ hubUrl: verified.url }).api.info()
     expect(verifiedInfo.verified).toBe(true)
-    expect(Object.values(verifiedInfo.elections).every((n) => n > 0)).toBe(true)
+    expect(ELECTION_STATES.every((state) => stateCount(verifiedInfo, state) > 0)).toBe(true)
   })
 
   it('serves superseded, excluded and counted ballots, complaints and an exact u64', async () => {
@@ -34,12 +35,12 @@ describe('mock hubs, read through the SDK', () => {
     const excluded = await sdk.api.elections.ballot(main.electionId, pkgDigestAt(main, [1, 0]))
     expect(excluded).toMatchObject({ excluded: true, counted: false })
     expect(await sdk.api.elections.ballot(main.electionId, main.quarantined[0])).toMatchObject({ status: 'quarantined' })
-    expect(await sdk.api.elections.ballot(main.electionId, main.rejected[0].pkgDigest)).toMatchObject({ status: 'rejected', rejectedBy: 0 })
+    expect(await sdk.api.elections.ballot(main.electionId, main.rejected[0].pkgDigest)).toMatchObject({ status: 'rejected', rejectedBy: 1 })
     expect(await sdk.api.elections.ballot(main.electionId, 'ee'.repeat(32))).toMatchObject({ status: 'unknown' })
     expect((await sdk.api.elections.complaints(main.electionId)).complaints.map((c) => c.kind)).toEqual(['seed', 'malformed'])
-    expect((await sdk.api.elections.exclusions(main.electionId)).exclusions).toEqual([pkgDigestAt(main, [1, 0])])
-    await expect(sdk.api.elections.get('00'.repeat(32))).rejects.toMatchObject({ code: 4040 })
-    await expect(sdk.api.elections.batch(main.electionId, 99)).rejects.toMatchObject({ code: 4041 })
+    expect((await sdk.api.elections.exclusions(main.electionId)).exclusions).toEqual([{ pkgDigest: pkgDigestAt(main, [1, 0]) }])
+    await expect(sdk.api.elections.get('00'.repeat(32))).rejects.toMatchObject({ apiCode: 4040 })
+    await expect(sdk.api.elections.batch(main.electionId, 99)).rejects.toMatchObject({ apiCode: 4041 })
 
     const weights = mockElection(stock, 'weights')
     const result = await new WardensSDK({ hubUrl: stock.url }).api.elections.result(weights.electionId)
@@ -48,7 +49,7 @@ describe('mock hubs, read through the SDK', () => {
   })
 
   it('treats any other host as unreachable', async () => {
-    await expect(new WardensSDK({ hubUrl: 'http://localhost:8799' }).api.info()).rejects.toMatchObject({ kind: 'unreachable' })
+    await expect(new WardensSDK({ hubUrl: 'http://localhost:8799' }).api.info()).rejects.toBeInstanceOf(HubNetworkError)
   })
 })
 

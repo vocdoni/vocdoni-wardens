@@ -1,4 +1,5 @@
-import { WardensInputError } from '../core/errors';
+import { InvalidInputError } from '../errors';
+import { U64_MAX } from '../integers';
 
 /**
  * A protocol u64 (a tally, a sum, a weight, `maxValue`) as the API serves it: canonical decimal
@@ -7,7 +8,6 @@ import { WardensInputError } from '../core/errors';
 export type DecimalString = string;
 
 const CANONICAL = /^(0|[1-9][0-9]*)$/;
-const U64_MAX = 18446744073709551615n;
 
 /** Whether `value` is a canonical decimal string: no sign, exponent, space or leading zero. */
 export const isDecimalString = (value: unknown): value is DecimalString =>
@@ -16,10 +16,10 @@ export const isDecimalString = (value: unknown): value is DecimalString =>
 /** The exact value of a decimal string; throws on anything else, numbers included. */
 export const parseDecimal = (value: unknown): bigint => {
   if (!isDecimalString(value)) {
-    throw new WardensInputError(`not a canonical decimal string: ${typeof value} ${String(value)}`);
+    throw new InvalidInputError('decimal', 'not a canonical decimal string');
   }
   const n = BigInt(value);
-  if (n > U64_MAX) throw new WardensInputError(`decimal string above u64: ${value}`);
+  if (n > U64_MAX) throw new InvalidInputError('decimal', 'decimal string above u64');
   return n;
 };
 

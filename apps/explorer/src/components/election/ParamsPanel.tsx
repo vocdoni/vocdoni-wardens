@@ -21,7 +21,7 @@ export const ParamsPanel = ({ election }: { election: ElectionDetail }) => {
         <DetailRow label='Voting opens'>{utc(election.start)}</DetailRow>
         <DetailRow label='Voting ends'>{utc(election.end)}</DetailRow>
         <DetailRow label='Eligibility'>
-          {eligibility.kind === 'census'
+          {eligibility.type === 'census'
             ? `Census of ${count(eligibility.size)} voters`
             : `CSP credentials, up to ${count(eligibility.maxVoters)} voters`}
         </DetailRow>
@@ -45,10 +45,10 @@ export const ParamsPanel = ({ election }: { election: ElectionDetail }) => {
             <TechnicalField label='Organizer public key'>
               <HashDisplay value={election.organizerPk} copyLabel='Organizer public key' left={16} right={12} />
             </TechnicalField>
-            <TechnicalField label={eligibility.kind === 'census' ? 'Census root' : 'CSP public key'}>
+            <TechnicalField label={eligibility.type === 'census' ? 'Census root' : 'CSP public key'}>
               <HashDisplay
-                value={eligibility.kind === 'census' ? eligibility.root : eligibility.cspPk}
-                copyLabel={eligibility.kind === 'census' ? 'Census root' : 'CSP public key'}
+                value={eligibility.type === 'census' ? eligibility.root : eligibility.cspPk}
+                copyLabel={eligibility.type === 'census' ? 'Census root' : 'CSP public key'}
                 left={16}
                 right={12}
               />

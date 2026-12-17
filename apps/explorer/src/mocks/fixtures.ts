@@ -99,7 +99,8 @@ const election = (hub: string, key: string, over: Partial<MockElection>): MockEl
   ...over,
 })
 
-const agree = (sums: string[], indexes = [0, 1, 2]) => indexes.map((index) => ({ index, sums }))
+// Committee indices are 1-based, as the hub serves them.
+const agree = (sums: string[], indexes = [1, 2, 3]) => indexes.map((index) => ({ index, sums }))
 
 const BIG = '76861433640456465'
 
@@ -109,7 +110,7 @@ const stockElections = (): MockElection[] => {
     e('open', { state: 'ready', batches: [4, 4, 4], start: at(30), end: at(-90) }),
     e('ceremony', { state: 'key_ceremony', start: at(-10), end: at(-130) }),
     e('closing', { state: 'closing', batches: [5, 2], start: at(200), end: at(5) }),
-    e('tallying', { state: 'tallying', batches: [3, 3], start: at(260), end: at(20), partials: agree(['4', '2'], [0]) }),
+    e('tallying', { state: 'tallying', batches: [3, 3], start: at(260), end: at(20), partials: agree(['4', '2'], [1]) }),
     e('main', {
       batches: [4, 3, 2],
       revotes: [{ old: [0, 1], new: [2, 0] }],
@@ -126,8 +127,8 @@ const stockElections = (): MockElection[] => {
       batches: [2],
       tally: [BIG, '12', '0'],
       consistency: 'no_cross_check',
-      partials: agree([BIG, '12', '0'], [0, 2]),
-      abstains: [1],
+      partials: agree([BIG, '12', '0'], [1, 3]),
+      abstains: [2],
       start: at(700),
       end: at(640),
     }),
@@ -154,9 +155,9 @@ const stockElections = (): MockElection[] => {
       failure: 'inconsistent',
       batches: [3, 3],
       partials: [
-        { index: 0, sums: ['4', '2'] },
         { index: 1, sums: ['4', '2'] },
-        { index: 2, sums: ['9', '2'] },
+        { index: 2, sums: ['4', '2'] },
+        { index: 3, sums: ['9', '2'] },
       ],
       start: at(1000),
       end: at(940),
@@ -190,13 +191,13 @@ const verifiedElections = (): MockElection[] => {
   return [
     e('open', { state: 'ready', batches: [3, 3], start: at(40), end: at(-80) }),
     e('ceremony', { state: 'key_ceremony', start: at(-5), end: at(-125) }),
-    e('closing', { state: 'closing', batches: [4, 1], start: at(180), end: at(4), freeze: { ready: [0, 1], acks: [] } }),
+    e('closing', { state: 'closing', batches: [4, 1], start: at(180), end: at(4), freeze: { ready: [1, 2], acks: [] } }),
     e('tallying', {
       state: 'tallying',
       batches: [3, 2],
       start: at(240),
       end: at(15),
-      freeze: { ready: [0, 1, 2], acks: [0, 1, 2] },
+      freeze: { ready: [1, 2, 3], acks: [1, 2, 3] },
     }),
     e('main', {
       batches: [3, 3, 3],
@@ -207,11 +208,11 @@ const verifiedElections = (): MockElection[] => {
         { index: 2, at: [1, 1], kind: 'malformed', packageStatus: 'logged' },
       ],
       quarantined: [mockHex('verified/main/quarantined')],
-      rejected: [{ pkgDigest: mockHex('verified/main/rejected'), rejectedBy: 0 }],
+      rejected: [{ pkgDigest: mockHex('verified/main/rejected'), rejectedBy: 1 }],
       tally: ['4', '3'],
       consistency: 'consistent',
       partials: agree(['4', '3']),
-      freeze: { ready: [0, 1, 2], acks: [0, 1, 2] },
+      freeze: { ready: [1, 2, 3], acks: [1, 2, 3] },
       start: at(420),
       end: at(360),
     }),
@@ -219,8 +220,8 @@ const verifiedElections = (): MockElection[] => {
       batches: { count: 30, k: 100 },
       tally: ['1702', '1298'],
       consistency: 'no_cross_check',
-      partials: agree(['1702', '1298'], [0, 1]),
-      freeze: { ready: [0, 1], acks: [0, 1] },
+      partials: agree(['1702', '1298'], [1, 2]),
+      freeze: { ready: [1, 2], acks: [1, 2] },
       start: at(2000),
       end: at(1400),
     }),
@@ -275,7 +276,7 @@ export const paramsHexOf = (e: MockElection) => [0, 1, 2, 3].map((i) => mockHex(
 export const logHeadAt = (e: MockElection, batchNo: number) => mockHex(`${e.key}/head/${batchNo}`)
 
 /** Whether exclusions are known yet: from the frozen exclusion set on. */
-const exclusionsKnown = (e: MockElection) =>
+export const exclusionsKnown = (e: MockElection) =>
   e.state === 'tallying' || e.state === 'finished' || (e.state === 'failed' && e.failure !== 'ceremony_timeout')
 
 export const ballotAt = (e: MockElection, coord: Coord) => {
@@ -286,6 +287,7 @@ export const ballotAt = (e: MockElection, coord: Coord) => {
   const superseded = Boolean(revote)
   const castAt = new Date(Date.parse(e.start) + (offsetOf(e, coord) + 1) * 60_000).toISOString().replace('.000Z', 'Z')
   return {
+    position: coord[1],
     pkgDigest: pkgDigestAt(e, coord),
     voterId: mockHex(`${e.key}/voter/${voterCoord[0]}/${voterCoord[1]}`),
     castAt,

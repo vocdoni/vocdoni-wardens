@@ -10,19 +10,26 @@
  */
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { WardensSDK, createWasmVerifier, isDecimalString, type VerifierModule } from '../../src';
+import {
+  WardensSDK,
+  createWasmVerifier,
+  isDecimalString,
+  parseReceipt,
+  type VerifierModule,
+} from '../../src';
 
 const { HUB_URL, ELECTION_ID, TRUSTED_LIST, VERIFIER_PKG, EXPECTED_TALLY, RECEIPT_FILE } =
   process.env;
 const canVerify = Boolean(HUB_URL && TRUSTED_LIST && VERIFIER_PKG);
 
 const newSdk = async () => {
-  const sdk = new WardensSDK({ hubUrl: HUB_URL as string });
-  if (TRUSTED_LIST) sdk.setTrustedWardens(await readFile(TRUSTED_LIST, 'utf8'));
-  if (VERIFIER_PKG) {
-    const url = pathToFileURL(VERIFIER_PKG).href;
-    sdk.setVerifier(createWasmVerifier(() => import(url) as Promise<VerifierModule>));
-  }
+  const url = VERIFIER_PKG ? pathToFileURL(VERIFIER_PKG).href : undefined;
+  const sdk = new WardensSDK({
+    hubUrl: HUB_URL as string,
+    trustedWardens: TRUSTED_LIST ? await readFile(TRUSTED_LIST, 'utf8') : undefined,
+    verifier: url ? createWasmVerifier(() => import(url) as Promise<VerifierModule>) : undefined,
+  });
+  await sdk.init();
   return sdk;
 };
 
@@ -60,8 +67,8 @@ describe.skipIf(!HUB_URL)('a live hub', () => {
     const result = await sdk.api.elections.result(id);
     expect(result.tally?.every(isDecimalString)).toBe(true);
     const hits = await sdk.api.search(id);
-    expect(hits.hits).toContainEqual({ type: 'election', electionId: id });
-    await expect(sdk.api.elections.get('00'.repeat(32))).rejects.toMatchObject({ code: 4040 });
+    expect(hits).toContainEqual({ type: 'election', electionId: id });
+    await expect(sdk.api.elections.get('00'.repeat(32))).rejects.toMatchObject({ apiCode: 4040 });
   });
 
   it.skipIf(!canVerify)('verifies the election with the wasm verifier', async () => {
@@ -76,7 +83,7 @@ describe.skipIf(!HUB_URL)('a live hub', () => {
 
   it.skipIf(!canVerify || !RECEIPT_FILE)('checks a receipt with the light check', async () => {
     const sdk = await newSdk();
-    const receipt = sdk.parseReceipt(await readFile(RECEIPT_FILE as string, 'utf8'));
+    const receipt = parseReceipt(await readFile(RECEIPT_FILE as string, 'utf8'));
     const report = await sdk.checkReceipt(receipt);
     expect(report).toMatchObject({ verdict: 'verified', checkKind: 'light' });
     expect(report.receipt?.counted).toBe(true);

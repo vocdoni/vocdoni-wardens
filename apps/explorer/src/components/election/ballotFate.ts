@@ -1,6 +1,6 @@
-import type { Ballot } from '~types/api'
+import type { BallotDetail } from '~types/api'
 
-export const BALLOT_STATUS: Record<Ballot['status'], { label: string; palette: 'green' | 'yellow' | 'red' | 'gray'; text: string }> = {
+export const BALLOT_STATUS: Record<BallotDetail['status'], { label: string; palette: 'green' | 'yellow' | 'red' | 'gray'; text: string }> = {
   logged: {
     label: 'Logged',
     palette: 'green',
@@ -24,7 +24,7 @@ export const BALLOT_STATUS: Record<Ballot['status'], { label: string; palette: '
 }
 
 /** What the hub says became of a logged ballot, in a sentence. */
-export const fateText = (ballot: Ballot): string => {
+export const fateText = (ballot: BallotDetail): string => {
   if (ballot.status !== 'logged') return BALLOT_STATUS[ballot.status].text
   if (ballot.superseded) return 'Not counted: the same voter cast a later ballot, and only a voter’s latest ballot counts.'
   if (ballot.excluded) return 'Not counted: it was excluded, because a warden reported it could not be opened.'

@@ -105,7 +105,11 @@ const VerifyReceiptPage = () => {
     const base = { hubUrl, electionId: target.electionId, checkBallotProofs: false, ...anchor }
     return {
       // The light check answers for one set of retained params, so they are part of the question.
-      light: target.paramsHex ? { ...base, kind: 'light', receipt: `${target.pkgDigest}/${target.paramsHex}` } : undefined,
+      // It has no self-consistency form: without a list there is nothing to run.
+      light:
+        target.paramsHex && resolved.status === 'ready'
+          ? { ...base, kind: 'light', receipt: `${target.pkgDigest}/${target.paramsHex}` }
+          : undefined,
       full: { ...base, kind: 'full', receipt: target.pkgDigest },
     }
   }, [target, resolved, hubUrl])
@@ -113,25 +117,36 @@ const VerifyReceiptPage = () => {
   const current = useMemo(() => [keys.light, keys.full].filter((k): k is RunKey => Boolean(k)), [keys])
   const { state, start, cancel } = useVerification(current)
 
-  const anchorSdk = () => {
-    if (resolved.status === 'ready') sdk.setTrustedWardens(resolved.text, resolved.source)
-    else sdk.useHubWardens()
+  /** Initializes the SDK and sets the selected list; `false` when the run checks against the hub's own list. */
+  const anchorSdk = async () => {
+    await sdk.init()
+    if (resolved.status !== 'ready') {
+      sdk.clearTrustedWardens()
+      return false
+    }
+    sdk.setTrustedWardens(resolved.text, resolved.source)
+    return true
   }
 
   const runLight = () => {
     if (!keys.light || !target?.paramsHex) return
     const receipt = { electionId: target.electionId, pkgDigest: target.pkgDigest, paramsHex: target.paramsHex }
-    start(keys.light, (signal) => {
-      anchorSdk()
+    start(keys.light, async (signal) => {
+      await anchorSdk()
       return sdk.checkReceipt(receipt, { signal })
     })
   }
 
   const runFull = () => {
     if (!keys.full || !target) return
-    start(keys.full, (signal, onProgress) => {
-      anchorSdk()
-      return sdk.verifyElection(target.electionId, { receipt: target.pkgDigest, onProgress, signal })
+    start(keys.full, async (signal, onProgress) => {
+      const listed = await anchorSdk()
+      return sdk.verifyElection(target.electionId, {
+        receipt: target.pkgDigest,
+        onProgress,
+        signal,
+        selfConsistency: !listed,
+      })
     })
   }
 
@@ -142,7 +157,9 @@ const VerifyReceiptPage = () => {
     ? 'The light check needs your receipt file: it holds the election parameters you saw when you voted.'
     : verified === false
       ? 'This is a stock election. The light check exists only for verified elections; use the full check.'
-      : undefined
+      : selfCheck
+        ? 'The light check needs a trusted-wardens list for this hub; add one above, or use the full check.'
+        : undefined
   const status = ballot.data ? (BALLOT_STATUS[ballot.data.status] ?? BALLOT_STATUS.unknown) : undefined
 
   return (
@@ -299,14 +316,8 @@ const VerifyReceiptPage = () => {
                       Fast. Uses the counted set the wardens signed and the parameters in your receipt. It relies on
                       fewer than r dishonest wardens and cannot tell why a receipt is not counted.
                     </Text>
-                    <Button
-                      size='sm'
-                      onClick={runLight}
-                      disabled={Boolean(lightBlocked) || !keys.light}
-                      variant={selfCheck ? 'outline' : 'solid'}
-                      colorPalette={selfCheck ? 'orange' : undefined}
-                    >
-                      {selfCheck ? 'Run the light check against the hub’s list' : 'Run the light check'}
+                    <Button size='sm' onClick={runLight} disabled={Boolean(lightBlocked) || !keys.light}>
+                      Run the light check
                     </Button>
                     {lightBlocked && (
                       <Text fontSize='xs' color='fg.muted' mt={2} data-testid='light-blocked'>

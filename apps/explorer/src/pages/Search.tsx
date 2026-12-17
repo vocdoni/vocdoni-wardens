@@ -17,7 +17,7 @@ const SearchPage = () => {
   useEffect(() => setDraft(q), [q])
   const canonical = parseSearchQuery(q)
   const search = useSearch(q)
-  const hits = search.data?.hits
+  const hits = search.data
 
   const submit = () => setParams(draft.trim() ? { q: draft.trim() } : {})
 
