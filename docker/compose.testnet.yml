@@ -1,6 +1,9 @@
 # A whole test network with throwaway keys: stock hub (8700) + 3 wardens, verified hub (8701) +
-# 3 wardens, explorer (8080); host ports from STOCK_HUB_PORT, VERIFIED_HUB_PORT, EXPLORER_PORT. `--allow-any-organizer` is for this network only.
+# 3 wardens, explorer (8080) and voting app (8090); host ports from STOCK_HUB_PORT,
+# VERIFIED_HUB_PORT, EXPLORER_PORT and VOTINGAPP_PORT. `--allow-any-organizer` is for this network only.
 #   docker compose -f docker/compose.testnet.yml up -d --wait
+# PUBLIC_HOST (default localhost) is the address a browser on another machine uses for the hubs,
+# the apps and the trusted lists.
 # Profile `e2e` holds the end-to-end runs that docker/e2e.sh drives.
 x-image: &image
   image: ${WARDENS_IMAGE:-wardens}
@@ -118,10 +121,28 @@ services:
     image: ${EXPLORER_IMAGE:-wardens-explorer}
     build: { context: .., dockerfile: docker/explorer.Dockerfile }
     environment:
-      EXPLORER_HUB_URL: http://localhost:${STOCK_HUB_PORT:-8700}
-      EXPLORER_HUBS: "Stock hub=http://localhost:${STOCK_HUB_PORT:-8700}|http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt,Verified hub=http://localhost:${VERIFIED_HUB_PORT:-8701}|http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt"
+      # URLs the browser follows, not the containers: PUBLIC_HOST is the address the browser reaches
+      # this machine by (an IP or a name) when it is not the one running the network.
+      EXPLORER_HUB_URL: http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}
+      EXPLORER_HUBS: "Stock hub=http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}/trusted/stock.txt,Verified hub=http://${PUBLIC_HOST:-localhost}:${VERIFIED_HUB_PORT:-8701}|http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}/trusted/verified.txt"
     volumes: [trusted:/trusted:ro]
     ports: ["${EXPLORER_PORT:-8080}:8080"]
+    depends_on:
+      hub-stock: { condition: service_healthy }
+      hub-verified: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Creates stock elections and casts ballots on the stock hub, for something to see in the explorer.
+  # It serves the same trusted lists as the explorer, from the same volume.
+  votingapp:
+    image: ${VOTINGAPP_IMAGE:-wardens-votingapp}
+    build: { context: .., dockerfile: docker/votingapp.Dockerfile }
+    environment:
+      VOTINGAPP_HUB_URL: http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}
+      VOTINGAPP_HUBS: "Stock hub=http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/stock.txt,Verified hub=http://${PUBLIC_HOST:-localhost}:${VERIFIED_HUB_PORT:-8701}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/verified.txt"
+      VOTINGAPP_EXPLORER_URL: http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}
+    volumes: [trusted:/trusted:ro]
+    ports: ["${VOTINGAPP_PORT:-8090}:8080"]
     depends_on:
       hub-stock: { condition: service_healthy }
       hub-verified: { condition: service_healthy }

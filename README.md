@@ -276,11 +276,12 @@ CPU-heavy steps under `tokio::task::block_in_place`, so call them on a multi-thr
 
 ## Published images
 
-`.github/workflows/images.yml` publishes `ghcr.io/vocdoni/wardens` (hub, warden and CLI binaries)
-and `ghcr.io/vocdoni/wardens-explorer` on every push to `main`, tagged `latest` and
-`sha-<commit>`. A deployment can track `latest` to follow `main`, or pin a `sha-` tag. The
-explorer image also serves trusted-wardens lists given as `EXPLORER_TRUSTED_LIST_<NAME>`
-variables at `/trusted/<name>.txt`, for hosts without a shared volume.
+`.github/workflows/images.yml` publishes `ghcr.io/vocdoni/wardens` (hub, warden and CLI binaries),
+`ghcr.io/vocdoni/wardens-explorer` and `ghcr.io/vocdoni/wardens-votingapp` on every push to
+`main`, tagged `latest` and `sha-<commit>`. A deployment can track `latest` to follow `main`, or
+pin a `sha-` tag. The explorer image also serves trusted-wardens lists given as
+`EXPLORER_TRUSTED_LIST_<NAME>` variables at `/trusted/<name>.txt`, for hosts without a shared
+volume; the voting app image does the same with `VOTINGAPP_TRUSTED_LIST_<NAME>`.
 
 Against a running stock hub, `node scripts/testnet-smoke.mjs <hub url> <trusted list>` runs one
 census election through the TypeScript SDK and checks the verified result, and
@@ -360,24 +361,44 @@ pnpm dev:mock                                 # http://localhost:3000 with mock 
 VITE_HUB_URL=http://localhost:8700 pnpm dev   # against a real hub started with --cors-origin '*'
 ```
 
+### Voting app
+
+`apps/votingapp` is a demo for a test network: it creates a stock election on a hub, with an
+organizer key and voter keys it makes in the browser, casts the voters' ballots and closes the
+election, so the explorer has elections, ballots and results to show. It is built on the same SDK
+and looks like the explorer; it keeps its throwaway keys in the browser's storage and is not for a
+real election. The hub needs `--cors-origin` and `--cors-write-origin` for the page's origin. See
+[apps/votingapp/README.md](apps/votingapp/README.md).
+
+```sh
+cd apps/votingapp
+VITE_HUB_URL=http://localhost:8700 VITE_EXPLORER_URL=http://localhost:8080 pnpm dev   # http://localhost:3001
+```
+
 ## Docker test network
 
-`docker/` holds three Dockerfiles (`wardens.Dockerfile` for every Rust binary,
-`explorer.Dockerfile` for the explorer behind nginx, `e2e.Dockerfile` for the SDK and browser
-tests) and compose files:
+`docker/` holds four Dockerfiles (`wardens.Dockerfile` for every Rust binary,
+`explorer.Dockerfile` and `votingapp.Dockerfile` for the two web apps behind nginx,
+`e2e.Dockerfile` for the SDK and browser tests) and compose files:
 
 | File | Runs |
 |---|---|
 | `docker/compose.hub.yml` | One hub and the explorer. Needs `REGISTRY_FILE` and `ORGANIZERS_FILE`; `HUB_BIN=wardens-hub-verified` selects a verified hub |
 | `docker/compose.wardens.yml` | Three wardens against an existing hub (`HUB_URL`, `TRUSTED_FILE`); `docker compose -f docker/compose.wardens.yml --profile keygen run --rm keygen-1` (and `-2`, `-3`) prints a warden's public key and needs neither variable |
-| `docker/compose.testnet.yml` | A whole network of throwaway keys: a stock hub (8700) and a verified hub (8701), three wardens each, and the explorer (8080) with both hubs preset |
+| `docker/compose.testnet.yml` | A whole network of throwaway keys: a stock hub (8700) and a verified hub (8701), three wardens each, the explorer (8080) and the voting app (8090), both with the two hubs preset |
 
 ```sh
 docker compose -f docker/compose.testnet.yml up -d --wait
-# stock hub  http://localhost:8700   verified hub  http://localhost:8701   explorer  http://localhost:8080
+# stock hub  http://localhost:8700   verified hub  http://localhost:8701
+# explorer   http://localhost:8080   voting app    http://localhost:8090
 # the trusted lists: http://localhost:8080/trusted/stock.txt and /trusted/verified.txt
 docker compose -f docker/compose.testnet.yml down -v
 ```
+
+The two apps' presets are URLs for the browser. From another machine set `PUBLIC_HOST` to the
+address that machine reaches the server by, and `EXPLORER_PORT` or `VOTINGAPP_PORT` if 8080 or
+8090 is taken:
+`PUBLIC_HOST=192.168.1.156 EXPLORER_PORT=8081 docker compose -f docker/compose.testnet.yml up -d --wait`.
 
 The test network starts its hubs with `--allow-any-organizer`, `--cors-origin '*'` and
 `--cors-write-origin '*'`, and has no TLS. Use it for development and tests only: a real
@@ -458,8 +479,8 @@ BENCHMARK.md refreshes.
 | `wardens-cli` | `wardens-cli verify election` and `verify receipt` |
 | `wardens-e2e-verified` | End-to-end tests of verified elections |
 
-The JavaScript side is a pnpm workspace: `packages/wardens-sdk-js` (the [TypeScript SDK](#typescript-sdk))
-and `apps/explorer` (the [explorer](#explorer)).
+The JavaScript side is a pnpm workspace: `packages/wardens-sdk-js` (the [TypeScript SDK](#typescript-sdk)),
+`apps/explorer` (the [explorer](#explorer)) and `apps/votingapp` (the [voting app](#voting-app)).
 
 `vendor/p3-goldilocks` is `p3-goldilocks` 0.8.0 without its Poseidon files, and
 `vendor/p3-batch-stark` is `p3-batch-stark` 0.8.0 with a patch that caches each instance's quotient
@@ -471,6 +492,7 @@ degree at setup; `scripts/check-vendor.sh` checks both against upstream.
   the [explorer API](SPEC.md#135-explorer-api).
 - [SDK README](packages/wardens-sdk-js/README.md) and its guides: the TypeScript SDK.
 - [apps/explorer/README.md](apps/explorer/README.md): the web explorer.
+- [apps/votingapp/README.md](apps/votingapp/README.md): the demo voting app of the test network.
 - [COMPARISON.md](COMPARISON.md): comparison with the published post-quantum voting protocols
   and a weighted scorecard.
 - [STATEMENT.md](crates/wardens-circuit/STATEMENT.md): the exact ballot STARK statement.
