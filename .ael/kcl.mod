@@ -9,4 +9,4 @@ packs = { path = ".gen/packs" }
 
 [ael]
 # Repository-relative globs excluded from source indexing.
-ignore = ["apps/explorer/.eslintrc.cjs", "apps/explorer/src/vite-env.d.ts", "apps/explorer/vite.config.ts", "packages/wardens-sdk-js/src/runtime/glue.d.ts"]
+ignore = ["packages/wardens-ui/.eslintrc.cjs", "apps/explorer/src/vite-env.d.ts", "apps/explorer/vite.config.ts", "packages/wardens-sdk-js/src/runtime/glue.d.ts"]

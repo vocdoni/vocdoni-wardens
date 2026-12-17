@@ -211,11 +211,23 @@ ael.Component("sdk_js") {
     preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
 }
 
+ael.Component("ui") {
+    title = "Shared web UI"
+    statement = "Gives both web apps their theme, layout and common components, the hub selection and the trusted wardens lists the reader or the operator supplies."
+    runtime = "typescript_source_package"
+    uses = [ael.Use(ref.component("sdk_js")) {purpose = "Hub URL normalisation, trust list parsing and fingerprints, the SDK instance and API reads"}]
+    forbids = [ael.Forbid(ref.component("sdk_wasm")) {reason = "The apps reach WebAssembly only through the SDK runtime and its integrity pin."}]
+    preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
+}
+
 ael.Component("explorer") {
     title = "Web explorer"
     statement = "Shows any hub's elections, ballots and results and verifies them in the browser against a trusted wardens list."
     runtime = "static_spa_behind_nginx"
-    uses = [ael.Use(ref.component("sdk_js")) {purpose = "API reads, trust lists and in-browser verification"}]
+    uses = [
+        ael.Use(ref.component("sdk_js")) {purpose = "API reads, trust lists and in-browser verification"}
+        ael.Use(ref.component("ui")) {purpose = "Theme, layout, hub selection and trust list handling"}
+    ]
     forbids = [ael.Forbid(ref.component("sdk_wasm")) {reason = "The explorer reaches WebAssembly only through the SDK runtime and its integrity pin."}]
     satisfies = [ref.requirement("universal_verifiability")]
     preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
@@ -225,7 +237,10 @@ ael.Component("votingapp") {
     title = "Demo voting app"
     statement = "Creates demo elections and casts ballots in the browser with demo keys, linking each election and ballot to the explorer."
     runtime = "static_spa_behind_nginx"
-    uses = [ael.Use(ref.component("sdk_js")) {purpose = "Organizer and voter services, trust lists and API reads"}]
+    uses = [
+        ael.Use(ref.component("sdk_js")) {purpose = "Organizer and voter services, trust lists and API reads"}
+        ael.Use(ref.component("ui")) {purpose = "Theme, layout, hub selection and trust list handling"}
+    ]
     forbids = [ael.Forbid(ref.component("sdk_wasm")) {reason = "The app reaches WebAssembly only through the SDK runtime and its integrity pin."}]
     preserves = [ref.invariant("registry_is_not_a_trust_anchor")]
 }
@@ -336,6 +351,7 @@ impl.Bind(ref.component("test_harness")) {
     owns = [impl.glob("crates/wardens-e2e/**"), impl.glob("crates/wardens-e2e-verified/**")]
 }
 impl.Bind(ref.component("sdk_js")) {owns = [impl.glob("packages/wardens-sdk-js/**")]}
+impl.Bind(ref.component("ui")) {owns = [impl.glob("packages/wardens-ui/**")]}
 impl.Bind(ref.component("explorer")) {owns = [impl.glob("apps/explorer/**")]}
 impl.Bind(ref.component("votingapp")) {owns = [impl.glob("apps/votingapp/**")]}
 impl.Bind(ref.component("tooling")) {owns = [impl.glob("scripts/**")]}
