@@ -15,13 +15,14 @@ use wardens_protocol::package::full_pkg_digest;
 use wardens_protocol::params::{ElectionParams, parse_warden_list};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    ApiError, CountedProofResponse, ErrorCode, ExclusionsResponse, FreezeResponse, ResultResponse,
-    WardenInfo, WardensResponse, decode, encode, routes,
+    ApiError, CountedProofResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse,
+    ResultResponse, WardenInfo, WardensResponse, decode, encode, routes,
 };
 use wardens_sdk::client::MAX_POLICY_BYTES;
 use wardens_sdk::{HubClient, Transcript, verify_election, verify_verified_election};
 use wardens_sdk_wasm::{
-    CheckKind, Report, TrustSource, Verdict, check_receipt_bytes, verify_election_bytes,
+    CheckKind, RECEIPT_NOT_OF_ELECTION, Report, ReportCode, TrustSource, Verdict,
+    check_receipt_bytes, verify_election_bytes,
 };
 
 /// `common::election_routes` as a transcript: `"GET /path"` keys become paths.
@@ -503,7 +504,8 @@ fn params_of(hex: &str) -> ElectionParams {
 }
 
 /// Preflight F5: a receipt's params pin the full check in any mode, before anything but the
-/// election is read; other params are refuted, params of another election stop the run.
+/// election is read; other params are `incomplete` (R36), params of another election stop the
+/// run.
 #[tokio::test]
 async fn a_receipt_pins_the_params_in_any_mode() {
     let (e, t, list) = stock();
@@ -534,15 +536,14 @@ async fn a_receipt_pins_the_params_in_any_mode() {
 
     let mut later = e.params.clone();
     later.end += 1;
-    // Only the election is served: a pinned run reads nothing else before refuting.
+    // Only the election is served: a pinned run reads nothing else before stopping.
     let mut only = Transcript::new();
     let path = routes::election(&e.params.election_id);
     only.responses
         .insert(path.clone(), t.responses[&path].clone());
     for b in [bytes.clone(), only.encode().unwrap()] {
         let r = pin(&bytes_hex(&later.canonical()), Some(&receipt), &b).await;
-        assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
-        assert!(r.error.unwrap().contains("params differ"));
+        assert_receipt_mismatch(&r);
         assert_eq!(r.tally, None);
     }
     let mut other = e.params.clone();
@@ -574,7 +575,7 @@ async fn a_receipt_pins_the_params_in_any_mode() {
     assert_eq!(r.verified_election, Some(true));
     let mut later = params_of(&v.params_hex);
     later.end += 1;
-    // Refuted before the policy is read.
+    // Stopped before the policy is read.
     let r = verify_election_bytes(
         &vb,
         &v.id,
@@ -585,8 +586,75 @@ async fn a_receipt_pins_the_params_in_any_mode() {
         Some(&bytes_hex(&later.canonical())),
     )
     .await;
-    assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
+    assert_receipt_mismatch(&r);
     assert_eq!(r.check_kind, CheckKind::Full);
+}
+
+/// R36: the receipt's params differing from the authenticated params is `incomplete` with
+/// `receipt_params_mismatch`, never `refuted`.
+fn assert_receipt_mismatch(r: &Report) {
+    assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+    assert_eq!(
+        r.error_code,
+        Some(ReportCode::ReceiptParamsMismatch),
+        "{r:?}"
+    );
+    assert_eq!(r.error.as_deref(), Some(RECEIPT_NOT_OF_ELECTION));
+    let v: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+    assert_eq!(v["errorCode"], "receipt_params_mismatch");
+}
+
+/// `t` with the organizer's signature of election `id` flipped: the served params fail
+/// authentication.
+fn with_bad_organizer_sig(t: &Transcript, id: &[u8; 32]) -> Vec<u8> {
+    let path = routes::election(id);
+    let mut info: ElectionInfo = decode(&t.responses[&path].1).unwrap();
+    info.organizer_sig[0] ^= 1;
+    let mut t = t.clone();
+    t.responses.insert(path, (200, encode(&info).unwrap()));
+    t.encode().unwrap()
+}
+
+/// R36: anyone can alter an unsigned receipt's params; an honest election checked with it is
+/// never refuted, by the full or the light check. Served params that fail authentication are
+/// still refuted, whatever the receipt says.
+#[tokio::test]
+async fn a_forged_receipt_does_not_refute_an_honest_election() {
+    let v = verified();
+    let eid = id_bytes(&v.id);
+    let honest = v.transcript.encode().unwrap();
+    let mut forged = params_of(&v.params_hex);
+    forged.max_value += 1;
+    let forged = bytes_hex(&forged.canonical());
+    let full = |t: Vec<u8>, p: String| async move {
+        verify_election_bytes(
+            &t,
+            &v.id,
+            &v.trusted,
+            "user",
+            false,
+            Some(&v.counted),
+            Some(&p),
+        )
+        .await
+    };
+
+    let r = full(honest.clone(), v.params_hex.clone()).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    let r = full(honest.clone(), forged.clone()).await;
+    assert_receipt_mismatch(&r);
+    assert_eq!((r.tally, r.params_digest), (None, None));
+    let r = light(&honest, &v.counted, &forged).await;
+    assert_receipt_mismatch(&r);
+    assert_eq!((r.params_digest, r.verified_election), (None, None));
+
+    let tampered = with_bad_organizer_sig(&v.transcript, &eid);
+    for p in [&v.params_hex, &forged] {
+        let r = full(tampered.clone(), p.clone()).await;
+        assert_eq!((r.verdict, r.error_code), (Verdict::Refuted, None), "{r:?}");
+        let r = light(&tampered, &v.counted, p).await;
+        assert_eq!((r.verdict, r.error_code), (Verdict::Refuted, None), "{r:?}");
+    }
 }
 
 /// Preflight F23: in the light path an uncounted receipt is a proven absence only from a
@@ -626,7 +694,7 @@ async fn the_light_check_proves_absence_or_gives_no_verdict() {
 }
 
 /// The light check pins the voter's params: counted, not counted, params of another election,
-/// params the hub does not serve.
+/// params other than the authenticated ones.
 #[tokio::test]
 async fn the_light_check_pins_the_receipt_params() {
     let v = verified();
@@ -652,7 +720,7 @@ async fn the_light_check_pins_the_receipt_params() {
     let mut later = p.clone();
     later.end += 1;
     let r = light(&bytes, &v.counted, &bytes_hex(&later.canonical())).await;
-    assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
+    assert_receipt_mismatch(&r);
     let mut other = p;
     other.election_id = [7; 32];
     let r = light(&bytes, &v.counted, &bytes_hex(&other.canonical())).await;
@@ -703,6 +771,7 @@ async fn the_report_json_has_the_spec_keys() {
             "consistency",
             "electionId",
             "error",
+            "errorCode",
             "excludedCount",
             "hubUrl",
             "manifestHead",
@@ -718,6 +787,7 @@ async fn the_report_json_has_the_spec_keys() {
         ]
     );
     assert_eq!(v["verdict"], "verified");
+    assert!(v["errorCode"].is_null());
     assert_eq!(v["checkKind"], "full");
     assert!(v["tally"][0].is_string());
     assert_eq!(v["verifiedElection"], false);

@@ -1198,8 +1198,8 @@ fn the_light_check_refuses_a_ballot_not_in_the_counted_set() {
     );
 }
 
-/// The light check pins the params, checks the organizer's signature and the key set, and needs
-/// a finished election.
+/// The light check checks the organizer's signature and the key set, then pins the params to
+/// the receipt's, and needs a finished election.
 #[test]
 fn the_light_check_pins_the_election() {
     let f = fixture();
@@ -1207,14 +1207,20 @@ fn the_light_check_pins_the_election() {
     let ev = light(f, &receipt);
     let mut other = f.params.clone();
     other.max_value += 1;
+    // An unsigned receipt with other params says nothing against authenticated data.
     assert_eq!(
         verify_ballot_counted_light_data(&f.trusted, &other, &receipt, &ev),
-        Err(ReceiptError::Verify(VerifyError::ParamsMismatch))
+        Err(ReceiptError::ReceiptParams)
     );
     let mut unsigned = ev.clone();
     unsigned.organizer_sig[0] ^= 1;
     assert!(matches!(
         light_check(f, &unsigned, &receipt),
+        Err(ReceiptError::Verify(VerifyError::OrganizerSignature(_)))
+    ));
+    // Data failing authentication is refused whatever the receipt says.
+    assert!(matches!(
+        verify_ballot_counted_light_data(&f.trusted, &other, &receipt, &unsigned),
         Err(ReceiptError::Verify(VerifyError::OrganizerSignature(_)))
     ));
     let mut open = ev.clone();

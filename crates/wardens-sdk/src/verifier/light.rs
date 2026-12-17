@@ -14,7 +14,7 @@ use wardens_protocol::wire::ResultResponse;
 use wardens_protocol::{Digest, ElectionId};
 
 use super::check::{check_finished, check_key_set, check_mode, check_records_of, election_matrix};
-use super::{cpu, pin};
+use super::cpu;
 use crate::client::HubClient;
 use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
 
@@ -44,8 +44,8 @@ pub struct LightReceipt {
     pub consistency: Consistency,
 }
 
-/// The light check on fetched evidence: pinned params, key set and organizer signature, r acks
-/// over the freeze and its sums, every partial opening its warden's certified sum, the tally
+/// The light check on fetched evidence: key set and organizer signature, then the receipt's
+/// params, r acks over the freeze and its sums, every partial opening its warden's certified sum, the tally
 /// from the partials, then the receipt's membership in the certified counted set.
 pub fn verify_ballot_counted_light_data(
     trusted: &TrustedWardens,
@@ -53,10 +53,36 @@ pub fn verify_ballot_counted_light_data(
     receipt: &Digest,
     ev: &LightEvidence,
 ) -> Result<LightReceipt, ReceiptError> {
-    pin(&ev.key_set.params, expected)?;
-    let id = expected.election_id;
-    let vks = check_key_set(&ev.key_set, &ev.organizer_sig, trusted, &id)?;
-    let params = &vks.params;
+    let vks = check_key_set(
+        &ev.key_set,
+        &ev.organizer_sig,
+        trusted,
+        &expected.election_id,
+    )?;
+    pin_receipt(&vks.params, expected)?;
+    check_evidence(trusted, &vks.params, receipt, ev)
+}
+
+/// The authenticated params must be the receipt's. The receipt is unsigned, so a difference is
+/// [`ReceiptError::ReceiptParams`], never evidence against the hub.
+fn pin_receipt(served: &ElectionParams, expected: &ElectionParams) -> Result<(), ReceiptError> {
+    if served != expected {
+        return Err(ReceiptError::ReceiptParams);
+    }
+    if !expected.verified() {
+        return Err(VerifyError::NotVerifiedElection.into());
+    }
+    Ok(())
+}
+
+/// The light check past the key set, on the authenticated and pinned `params`.
+fn check_evidence(
+    trusted: &TrustedWardens,
+    params: &ElectionParams,
+    receipt: &Digest,
+    ev: &LightEvidence,
+) -> Result<LightReceipt, ReceiptError> {
+    let id = params.election_id;
     check_mode(params, true)?;
     let freeze = &ev.certificate.freeze;
     ev.certificate
@@ -105,9 +131,9 @@ pub fn verify_ballot_counted_light_data(
     })
 }
 
-/// The light check against the hub or a mirror: the params are compared with `expected`
-/// before anything else is fetched. The outer error is a failed fetch, the inner result the
-/// answer; a hub that serves no evidence leaves the full check.
+/// The light check against the hub or a mirror: the key set is authenticated and its params
+/// compared with `expected` before anything else is fetched. The outer error is a failed fetch,
+/// the inner result the answer; a hub that serves no evidence leaves the full check.
 pub async fn verify_ballot_counted_light(
     client: &HubClient,
     id: &ElectionId,
@@ -117,13 +143,15 @@ pub async fn verify_ballot_counted_light(
 ) -> Result<Result<LightReceipt, ReceiptError>, SdkError> {
     let info = client.election(id).await?;
     let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
-    if let Err(e) = pin(&key_set.params, expected) {
-        return Ok(Err(e.into()));
+    let vks = match cpu(|| check_key_set(&key_set, &info.organizer_sig, trusted, id)) {
+        Ok(vks) => vks,
+        Err(e) => return Ok(Err(e.into())),
+    };
+    if let Err(e) = pin_receipt(&vks.params, expected) {
+        return Ok(Err(e));
     }
     let ev = fetch_rest(client, id, receipt, key_set, info.organizer_sig).await?;
-    Ok(cpu(|| {
-        verify_ballot_counted_light_data(trusted, expected, receipt, &ev)
-    }))
+    Ok(cpu(|| check_evidence(trusted, &vks.params, receipt, &ev)))
 }
 
 /// The [`LightEvidence`] of `receipt` in election `id`, as served; nothing is trusted before
