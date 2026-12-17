@@ -320,8 +320,10 @@ target/release/wardens-cli verify receipt --hub http://127.0.0.1:8700 --trusted 
 
 `--trusted` is the trusted list of [Running the hub and wardens by hand](#running-the-hub-and-wardens-by-hand);
 `receipt.json` is `{"electionId", "pkgDigest", "paramsHex"}`, as `castBallot` returns it. The report
-is printed as JSON, and the exit code is 0 for `verified`, 1 for `refuted` and 2 for anything
-else. `--proofs` also checks every ballot proof of a verified election. The CLI has no command
+is printed as JSON, and the exit code is 0 for `verified` (for a receipt: verified and counted), 1
+for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything else. A
+receipt whose params are not the election's signed params is `incomplete` (2), never `refuted`:
+receipts are unsigned. `--proofs` also checks every ballot proof of a verified election. The CLI has no command
 to create elections, vote or issue credentials: use the SDKs.
 
 ## Explorer
@@ -338,7 +340,8 @@ by stock and verified hubs. The OpenAPI document is at `/explorer/v1/openapi.jso
 
 ```sh
 pnpm install
-scripts/sdk-wasm-build.sh production
+scripts/sdk-wasm-build.sh production          # needs cargo and wasm-bindgen-cli (the script names the version)
+pnpm --filter @vocdoni/wardens-sdk build      # the explorer imports the SDK's dist/
 cd apps/explorer
 pnpm dev:mock                                 # http://localhost:3000 with mock hubs, no hub needed
 VITE_HUB_URL=http://localhost:8700 pnpm dev   # against a real hub started with --cors-origin '*'
@@ -353,7 +356,7 @@ tests) and compose files:
 | File | Runs |
 |---|---|
 | `docker/compose.hub.yml` | One hub and the explorer. Needs `REGISTRY_FILE` and `ORGANIZERS_FILE`; `HUB_BIN=wardens-hub-verified` selects a verified hub |
-| `docker/compose.wardens.yml` | Three wardens against an existing hub (`HUB_URL`, `TRUSTED_FILE`); `--profile keygen` prints their public keys |
+| `docker/compose.wardens.yml` | Three wardens against an existing hub (`HUB_URL`, `TRUSTED_FILE`); `docker compose -f docker/compose.wardens.yml --profile keygen run --rm keygen-1` (and `-2`, `-3`) prints a warden's public key and needs neither variable |
 | `docker/compose.testnet.yml` | A whole network of throwaway keys: a stock hub (8700) and a verified hub (8701), three wardens each, and the explorer (8080) with both hubs preset |
 
 ```sh
@@ -379,7 +382,10 @@ starts the network and runs the compose profile `e2e`:
   the ballots' delivery ciphertexts, tampered hub answers that must be refuted, and the same checks
   through the native `wardens-cli`;
 - `e2e-explorer` runs the explorer's Playwright suite against the explorer on that data, in strict
-  mode (a skipped test fails the run).
+  mode (a skipped test fails the run). Its container uses host networking (`network_mode: host`),
+  so the browser reaches the hubs at the same `localhost` URLs as the explorer's presets. On Docker
+  Desktop (macOS, Windows) host networking must be enabled in its settings, or this step cannot
+  reach the hubs.
 
 ```sh
 EXPLORER_PORT=8080 docker/e2e.sh   # ports 8700, 8701 and EXPLORER_PORT must be free

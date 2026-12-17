@@ -1252,8 +1252,9 @@ same question from a few hundred kilobytes, whatever the number of ballots. It r
 /elections/{id}`, the certificate from `GET /freeze`, `GET /sums` (the `CommitmentSums` encoding
 of the frozen counted set), `GET /counted/{digest}` (the receipt's Merkle path, or the two
 neighbouring leaves that show it absent) and `GET /result`; no log, census or batch. It checks, in
-order: the served params equal `expected_params` and are verified; the key set and the
-organizer's signature; the freeze certificate (r distinct trusted acks over one freeze); that the
+order: the key set and the organizer's signature; that the authenticated params equal
+`expected_params` (a difference is `ReceiptError::ReceiptParams`: the receipt is unsigned, so it
+is not evidence against the hub) and are verified; the freeze certificate (r distinct trusted acks over one freeze); that the
 served sums decode strictly and hash to the certified sums digest; every partial and abstain, one
 per index, signed and bound to the certified manifest head and exclusion digest; that the
 election is `Finished`; each partial's aggregate opening against its warden's certified sum with
@@ -2315,8 +2316,12 @@ wardens-cli verify receipt  --hub URL --trusted FILE --receipt FILE
 
 `--trusted` is the trusted list of [Registry and trusted list](#131-registry-and-trusted-list).
 The receipt file is `{"electionId", "pkgDigest", "paramsHex"}`. The report goes to stdout as JSON,
-the same `Report` the SDKs return. The exit code is 0 for `verified`, 1 for `refuted` and 2 for
-anything else, so a script can tell a bad hub from a failed run. The native check has none of the
+the same `Report` the SDKs return. The exit code is 0 for `verified` (for a receipt: verified and
+counted), 1 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything
+else, so a script can tell a bad hub from a failed run and a counted ballot from one that is not.
+A receipt whose params are not the election's authenticated params gives `incomplete` with
+`errorCode: "receipt_params_mismatch"`, never `refuted`: a receipt is unsigned, so anyone could
+write one that makes an honest election look refuted. The native check has none of the
 browser's ballot-count limits ([Limits](#155-limits)). It does not create elections, vote or issue
 credentials: the SDKs do that.
 
@@ -2326,12 +2331,14 @@ The `docker/` directory holds the images and compose files of a test network:
   `wardens-cli`), checks them with `scripts/no-test-hooks.sh` and runs them as user 10001.
 - `explorer.Dockerfile` builds the web explorer and serves it with nginx; the hub URL and preset
   hubs come from environment variables at start.
+- `e2e.Dockerfile` holds the SDK's end-to-end suite and the explorer's Playwright suite, which
+  `docker/e2e.sh` runs against the test network.
 - `compose.hub.yml` runs one hub and the explorer, `compose.wardens.yml` three wardens against
   an existing hub, and `compose.testnet.yml` a whole network of throwaway keys: a stock hub on
   8700 and a verified hub on 8701, three wardens each, and the explorer on 8080.
 
-The test network starts the hubs with `--allow-any-organizer` and `--cors-origin '*'`, which are
-for tests only. It has no TLS. A production deployment lists its organizers, names its origins and
+The test network starts the hubs with `--allow-any-organizer`, `--cors-origin '*'` and
+`--cors-write-origin '*'`, which are for tests only. It has no TLS. A production deployment lists its organizers, names its origins and
 puts a TLS proxy and a per-client rate limit in front of the hub ([Limits](#155-limits)).
 
 ## 14. Costs and benchmarks
@@ -3044,6 +3051,7 @@ receipts. No protocol or verification logic is written in TypeScript. Its limits
   the signer to sign.
 - A browser tab verifies at most 100,000 ballots, or 2,000 when it checks every ballot proof, and
   holds the whole run in memory. Above that it refuses with the equivalent `wardens-cli` command.
+  In Node the SDK applies no such limit.
 - Seeds, votes, credentials and package bytes are never logged, and hub text stays on the error
   object, cut at 512 characters.
 - Recovery after a lost answer is the caller's: `onPrepared` and `onBuilt` hand over the draft
