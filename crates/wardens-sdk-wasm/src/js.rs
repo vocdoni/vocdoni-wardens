@@ -12,7 +12,7 @@ use crate::report::{Report, progress_json};
 const TS_TYPES: &str = r#"
 /** The error value every export throws (a trap is a `RuntimeError` instead). */
 export interface WasmErrorObject {
-  kind: "invalidInput" | "trustAnchor" | "signer" | "hubDecode" | "internal";
+  kind: "invalidInput" | "trustAnchor" | "signer" | "hubDecode" | "verification" | "internal";
   reason: string;
   detail?: string;
   /** A u64 as a decimal string. */

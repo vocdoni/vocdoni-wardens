@@ -16,6 +16,8 @@ pub enum Kind {
     Signer,
     /// `HubDecodeError`: hub bytes that do not decode strictly.
     HubDecode,
+    /// `VerificationError`: hub data that fails a check against a signature or the trust anchor.
+    Verification,
     /// Cannot happen: a DTO that does not serialize.
     Internal,
 }
