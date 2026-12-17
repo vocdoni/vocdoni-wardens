@@ -18,7 +18,7 @@ export const REAL_CHILD = `${CACHE}child.real.mjs`;
 
 const MANIFEST = here('../../wasm/manifest.json');
 
-/** The wasm/ build (scripts/wasm-dev.sh), when there is one: the real-WASM tests need it. */
+/** The wasm/ build (scripts/sdk-wasm-build.sh), when there is one: the real-WASM tests need it. */
 export const REAL = existsSync(MANIFEST)
   ? (() => {
       const { file, sha256 } = JSON.parse(readFileSync(MANIFEST, 'utf8')) as {

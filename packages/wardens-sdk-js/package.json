@@ -84,7 +84,7 @@
     "test": "vitest run --config vitest.unit.config.ts",
     "test:unit": "vitest run --config vitest.unit.config.ts",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
-    "wasm:dev": "scripts/wasm-dev.sh"
+    "wasm:dev": "../../scripts/sdk-wasm-build.sh production"
   },
   "keywords": [
     "vocdoni",

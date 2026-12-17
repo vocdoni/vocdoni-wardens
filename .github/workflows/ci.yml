@@ -76,6 +76,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       # Proving tests are CPU and memory heavy on 4-vCPU runners: two test threads at a time.
       - run: >-
@@ -83,6 +84,13 @@ jobs:
           -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-verified -p wardens-e2e-verified -p wardens-wasm
           -p wardens-sdk-wasm
           -- --test-threads=2
+      # The test-hooks voter test and the ignored wasm32 export check of the shipped build.
+      - run: >-
+          cargo test --release --locked -p wardens-sdk-wasm --features test-hooks --test voter
+          the_hook_lists_every_delivery_ciphertext
+      - run: >-
+          cargo test --release --locked -p wardens-sdk-wasm --test voter
+          -- --ignored only_the_test_hooks_build_exports_the_ciphertext_hook
 
   release:
     name: release build and simulator smoke
@@ -96,12 +104,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified
       - name: release binaries contain no test hooks
-        run: |
-          for b in wardens-hub warden wardens-sim wardens-hub-verified warden-verified; do
-            n=$(strings "target/release/$b" | grep -cE 'AfterCustodyOffer|AfterPackagesStored|tamper_partial|ignore_ceremony|capture_seed|skip_admission|open_delay|reopen_chunk_read|AfterFreezeReadys|alter_offered_ct|alter_offered_cd|tamper_catch_up_cts|skip_ct_check' || true)
-            echo "$b: $n"
-            test "$n" -eq 0
-          done
+        run: scripts/no-test-hooks.sh
       - name: simulator smoke (separate processes, 200 voters)
         run: |
           target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
