@@ -160,6 +160,8 @@ export class WardensSDK {
       runner: () => this.runner(),
       sizeLimited: () => this.runtime().browser,
       fingerprint: request => this.fingerprint(request),
+      transport: () => this.transport,
+      call: (op, args, route) => this.runtime().call(op, args, { route }),
     });
     return this.verifierService;
   }

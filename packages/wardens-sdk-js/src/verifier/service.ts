@@ -1,7 +1,10 @@
 import type { ExplorerApi } from '../api/ExplorerApi';
 import type { CallOptions } from '../config';
-import { ReceiptError } from '../errors';
+import { HubApiError, HubHttpError, ReceiptError, VerificationError } from '../errors';
+import { MAX_POLICY_BYTES, type HubTransport } from '../hub/transport';
+import { toBigUint64Array } from '../integers';
 import { receiptOf, receiptShape, type Receipt } from '../receipt/receipt';
+import type { OpArgs, OpName, OpResult } from '../runtime/ops';
 import { messageOf } from '../runtime/protocol';
 import { trustFor } from '../trust/rules';
 import type { Hex } from '../types';
@@ -10,6 +13,9 @@ import type { VerificationPlan } from './limits';
 import { planVerification, VerificationLimitError } from './plan';
 import { contextOf, localReport } from './report';
 import type {
+  BallotPolicy,
+  DecodedTally,
+  DecodeTallyOptions,
   Report,
   Verifier,
   VerifierService,
@@ -31,7 +37,50 @@ export interface VerifierContext {
   sizeLimited(): boolean;
   /** The list's SHA-256 from WASM; `null` for `hub`. */
   fingerprint(request: { trustSource: string; trustedListText: string }): Promise<string | null>;
+  /** The postcard client of the hub's `/v1` routes. */
+  transport(): Pick<HubTransport, 'get'>;
+  /** A stateless WASM call on hub bytes of `route`. */
+  call<K extends OpName>(op: K, args: OpArgs<K>, route: string): Promise<OpResult<K>>;
 }
+
+/** `policy_view`'s JSON (the crate's `PolicyViewJson`). */
+interface PolicyViewJson {
+  electionId: string;
+  sha256: string;
+  policyDigest: string;
+  rulesDigest: string;
+  paramsDigest: string;
+  maxWeight: string;
+  mode: {
+    numFields: number;
+    minValue: string;
+    maxValue: string;
+    uniqueValues: boolean;
+    costExponent: number;
+    maxValueSum: string;
+    minValueSum: string;
+    costFromWeight: boolean;
+    weighted: boolean;
+  };
+  packing: { bits: number; slots: number; lanes: number };
+  fieldTally: string[] | null;
+}
+
+const policyOf = ({ fieldTally: _, maxWeight, mode, ...rest }: PolicyViewJson): BallotPolicy => ({
+  ...rest,
+  maxWeight: BigInt(maxWeight),
+  mode: {
+    ...mode,
+    minValue: BigInt(mode.minValue),
+    maxValue: BigInt(mode.maxValue),
+    maxValueSum: BigInt(mode.maxValueSum),
+    minValueSum: BigInt(mode.minValueSum),
+  },
+});
+
+const notFound = (err: unknown) =>
+  (err instanceof HubApiError && err.hubCode === 'NotFound') ||
+  (err instanceof HubHttpError && err.status === 404);
 
 // A full Receipt pins its params (SDK spec D19); a bare digest is an unpinned lookup.
 const receiptArgs = (receipt: Receipt | Hex | undefined, electionId: Hex) => {
@@ -122,5 +171,69 @@ export class ElectionVerifier implements VerifierService {
       },
       { signal: options.signal }
     );
+  }
+
+  /**
+   * The hub's policy of a verified election, strictly decoded in WASM: the ballot's fields and
+   * rules. It is the hub's word until its `paramsDigest` equals one you trust.
+   */
+  async describePolicy(electionId: Hex, options: CallOptions = {}): Promise<BallotPolicy | null> {
+    this.ctx.requireInit('describePolicy');
+    const view = await this.policyView(normalizeId(electionId, 'election id'), null, options);
+    return view && policyOf(view);
+  }
+
+  /**
+   * The per-field sums of a verified election's lane tally, decoded in WASM with the hub's
+   * policy. With `paramsDigest` (a verified report's), a policy of other params throws
+   * `VerificationError`; without it the result is `authenticated: false`.
+   */
+  async decodeTally(
+    electionId: Hex,
+    lanes: readonly (string | bigint)[],
+    options: DecodeTallyOptions = {}
+  ): Promise<DecodedTally | null> {
+    this.ctx.requireInit('decodeTally');
+    const id = normalizeId(electionId, 'election id');
+    const pinned =
+      options.paramsDigest === undefined
+        ? undefined
+        : normalizeId(options.paramsDigest, 'params digest');
+    const values = toBigUint64Array(
+      lanes.map(v => BigInt(v)),
+      'tally'
+    );
+    const view = await this.policyView(id, values, options);
+    if (!view) return null;
+    if (pinned !== undefined && view.paramsDigest !== pinned) {
+      throw new VerificationError('policy_mismatch', 'the policy is not of the trusted params');
+    }
+    return {
+      fields: view.fieldTally ?? [],
+      policy: policyOf(view),
+      authenticated: pinned !== undefined,
+    };
+  }
+
+  private async policyView(
+    id: Hex,
+    lanes: BigUint64Array | null,
+    { signal }: CallOptions
+  ): Promise<PolicyViewJson | null> {
+    const route = `/v1/elections/${id}/policy`;
+    let bytes: Uint8Array;
+    try {
+      bytes = await this.ctx.transport().get(route, { signal, maxBytes: MAX_POLICY_BYTES });
+    } catch (err) {
+      if (notFound(err)) return null;
+      throw err;
+    }
+    const view = JSON.parse(
+      await this.ctx.call('policy_view', [bytes, lanes], route)
+    ) as PolicyViewJson;
+    if (view.electionId !== id) {
+      throw new VerificationError('policy_mismatch', 'the policy is of another election');
+    }
+    return view;
   }
 }

@@ -229,6 +229,10 @@ export const OPS = {
   policy_open: def(UNTRUSTED, (ctx, bytes: Bytes, keys: HandleRef<'KeySet'>) =>
     ctx.handles.add('Policy', ctx.glue.policy_open(bytes, keySet(ctx, keys)))
   ),
+  /** The policy as its bytes state it, bound to no key set; with `lanes`, their field sums. */
+  policy_view: def(UNTRUSTED, ({ glue }, bytes: Bytes, lanes: BigUint64Array | null) =>
+    glue.policy_view(bytes, lanes)
+  ),
   'Policy.describe': def(UNTRUSTED, ({ handles }, ref: HandleRef<'Policy'>) =>
     handles.get<Glue.Policy>(ref, 'Policy').describe()
   ),

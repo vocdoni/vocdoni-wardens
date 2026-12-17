@@ -99,6 +99,8 @@ interface HubRun {
   /** Every logged ballot. */
   receipts: Sdk.Receipt[];
   tally: string[];
+  /** A verified election's tally per ballot field; `tally` is then its packed lanes. */
+  fieldTally: string[] | null;
 }
 
 describe.skipIf(!E2E)('the SDK on the docker test network', () => {
@@ -334,6 +336,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       revote: [casts[0].receipt, revote.receipt],
       receipts: [...casts.map(c => c.receipt), revote.receipt, browserReceipt],
       tally,
+      fieldTally: expected.map(String),
     };
   });
 
@@ -484,6 +487,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       revote: [early.receipt, recast.receipt],
       receipts: [...casts.map(c => c.receipt), early.receipt, recast.receipt],
       tally: expected.map(String),
+      fieldTally: null,
     };
   });
 
@@ -801,6 +805,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       hubUrl: r.hubUrl,
       electionId: r.electionId,
       tally: r.tally,
+      fieldTally: r.fieldTally,
       revote: { first: r.revote[0].pkgDigest, final: r.revote[1].pkgDigest },
       ballots: r.receipts.length,
     });
