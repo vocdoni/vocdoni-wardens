@@ -1,4 +1,4 @@
-import { WardensApiError, WardensNetworkError } from '@vocdoni/wardens-sdk'
+import { ExplorerApiError, HubError, HubNetworkError } from '@vocdoni/wardens-sdk'
 
 /** An error in the reader's terms. */
 export interface ErrorView {
@@ -28,20 +28,20 @@ export const MIXED_CONTENT_HINT =
   'URL, or open the explorer over http.'
 
 export const describeError = (err: unknown, hubUrl: string, pageProtocol = window.location.protocol): ErrorView => {
-  if (err instanceof WardensNetworkError) {
-    const unreachable = err.kind === 'unreachable' || err.kind === 'notAHub'
+  // Any other HubError is an answer that is not the explorer API's: not a hub that serves it.
+  if (err instanceof HubError) {
+    const timedOut = err instanceof HubNetworkError && err.timedOut
     return {
-      title: unreachable ? 'Hub unreachable' : 'The hub did not answer',
-      detail:
-        err.kind === 'timeout'
-          ? `${hubUrl} did not answer in time.`
-          : `${hubUrl} is unreachable, or not a hub that serves the explorer (CORS).`,
+      title: timedOut ? 'The hub did not answer' : 'Hub unreachable',
+      detail: timedOut
+        ? `${hubUrl} did not answer in time.`
+        : `${hubUrl} is unreachable, or not a hub that serves the explorer (CORS).`,
       hint: isMixedContent(pageProtocol, hubUrl) ? MIXED_CONTENT_HINT : undefined,
       hubProblem: true,
       notFound: false,
     }
   }
-  if (err instanceof WardensApiError) {
+  if (err instanceof ExplorerApiError) {
     if (err.busy) {
       return {
         title: 'The hub is busy',
@@ -52,7 +52,7 @@ export const describeError = (err: unknown, hubUrl: string, pageProtocol = windo
     }
     return {
       title: err.notFound ? 'Not found on this hub' : 'The hub refused the request',
-      detail: `${err.message} (code ${err.code})`,
+      detail: `${err.detail || err.message} (code ${err.apiCode})`,
       hubProblem: false,
       notFound: err.notFound,
     }

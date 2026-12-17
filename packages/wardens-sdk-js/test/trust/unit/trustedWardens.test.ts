@@ -1,13 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  ConfigError,
+  TrustAnchorError,
   TrustListError,
   WardensSDK,
   parseTrustedWardens,
   sha256,
   sha256Hex,
-  trustAnchorOf,
   trustListFingerprint,
-} from '../../src';
+} from '../../../src';
 
 const PK1 = '11'.repeat(32);
 const PK2 = 'Ab'.repeat(32);
@@ -45,6 +46,18 @@ describe('trusted-wardens list', () => {
     expect(() => parseTrustedWardens(`${PK1} a\n${PK1.toUpperCase()} again\n`)).toThrow(/twice/);
     expect(() => parseTrustedWardens('# nobody\n\n')).toThrow(TrustListError);
     expect(() => parseTrustedWardens(undefined as never)).toThrow(TrustListError);
+    const reason = (text: string) => {
+      try {
+        parseTrustedWardens(text);
+      } catch (err) {
+        return err instanceof TrustAnchorError ? err.reason : 'other';
+      }
+      return 'none';
+    };
+    expect(reason('zz nope\n')).toBe('malformed');
+    expect(reason(`${PK1} a\n${PK1} b\n`)).toBe('malformed');
+    expect(reason('# nobody\n')).toBe('empty');
+    expect(reason(`${PK1} a\n`)).toBe('none');
   });
 
   it('fingerprints the exact bytes, as sha256sum would', () => {
@@ -52,30 +65,35 @@ describe('trusted-wardens list', () => {
     const want = createHash('sha256').update(text, 'utf8').digest('hex');
     expect(trustListFingerprint(text)).toBe(want);
     expect(trustListFingerprint(text.trimEnd())).not.toBe(want);
-    expect(trustAnchorOf(text, 'config')).toMatchObject({ source: 'config', sha256: want, text });
   });
 
   it('keeps no anchor after a malformed list: no fallback to the previous one', () => {
-    const sdk = new WardensSDK({ hubUrl: 'http://hub.test', trustedWardens: `${PK1} a\n` });
-    expect(sdk.getTrustAnchor()?.source).toBe('user');
-    expect(() => sdk.setTrustedWardens('garbage')).toThrow(TrustListError);
-    expect(sdk.getTrustAnchor()).toBeUndefined();
+    const sdk = new WardensSDK({ hubUrl: 'http://hub.test' });
+    expect(sdk.setTrustedWardens(`${PK1} a\n${PK2} b\n`, 'config')).toEqual({
+      source: 'config',
+      count: 2,
+      sha256: null,
+    });
+    expect(sdk.trust).toEqual({ source: 'config', count: 2, sha256: null });
+    expect(() => sdk.setTrustedWardens('garbage')).toThrow(TrustAnchorError);
+    expect(sdk.trust).toBeNull();
   });
 
-  it('takes the hub source only without a list, and a list source only with one', () => {
-    const hub = new WardensSDK({ hubUrl: 'http://hub.test', trustSource: 'hub' });
-    expect(hub.getTrustAnchor()).toEqual({ source: 'hub', text: '', sha256: null, wardens: [] });
+  it('takes a list source only with a list, and no hub source at all', () => {
+    expect(
+      () => new WardensSDK({ hubUrl: 'http://hub.test', trustSource: 'hub' as never })
+    ).toThrow(/selfConsistency/);
     expect(
       () =>
         new WardensSDK({
           hubUrl: 'http://hub.test',
-          trustSource: 'hub',
+          trustSource: 'hub' as never,
           trustedWardens: `${PK1} a`,
         })
-    ).toThrow(TrustListError);
+    ).toThrow(ConfigError);
     expect(() => new WardensSDK({ hubUrl: 'http://hub.test', trustSource: 'config' })).toThrow(
-      TrustListError
+      ConfigError
     );
-    expect(new WardensSDK({ hubUrl: 'http://hub.test' }).getTrustAnchor()).toBeUndefined();
+    expect(new WardensSDK({ hubUrl: 'http://hub.test' }).trust).toBeNull();
   });
 });

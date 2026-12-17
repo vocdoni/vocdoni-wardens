@@ -23,6 +23,7 @@ import {
   type StoredUserList,
   type TrustSelection,
 } from '~config/trustStore'
+import { fetchConfigList } from '~config/fetchList'
 import { getVerifier } from '~verify/client'
 
 interface HubContextType {
@@ -58,17 +59,6 @@ const storage = () => {
   } catch {
     return undefined
   }
-}
-
-const fetchConfigList = async (url: string): Promise<string> => {
-  let response: Response
-  try {
-    response = await fetch(url, { redirect: 'error' })
-  } catch {
-    throw new Error('the list URL is unreachable')
-  }
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  return response.text()
 }
 
 export const HubProvider = ({ children }: { children: ReactNode }) => {

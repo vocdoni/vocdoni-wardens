@@ -13,6 +13,7 @@ import { BallotFlags } from '~components/shared/Tags'
 import { TechnicalDetails, TechnicalField } from '~components/shared/TechnicalDetails'
 import { useHub } from '~contexts/HubContext'
 import { BALLOT_STATUS, fateText } from '~components/election/ballotFate'
+import { memberName } from '~components/election/committee'
 import { ElectionBreadcrumb, ElectionMissing } from '~components/election/ElectionChrome'
 import { bytes, decimal, utc } from '~utils/format'
 
@@ -91,17 +92,15 @@ const BallotDetailPage = () => {
             <DetailRow label='Voter id'>
               <HashDisplay value={ballot.voterId} copyLabel='Voter id' left={12} right={8} />
             </DetailRow>
-            {ballot.header && <DetailRow label='Weight'>{decimal(ballot.header.weight)}</DetailRow>}
+            <DetailRow label='Weight'>{decimal(ballot.weight)}</DetailRow>
           </DetailGrid>
           <Box mt={4}>
             <TechnicalDetails title='Header and per-warden digests'>
-              {ballot.header && (
-                <TechnicalField label='Package nonce'>
-                  <HashDisplay value={ballot.header.nonce} full copyLabel='Package nonce' />
-                </TechnicalField>
-              )}
-              {(ballot.cds ?? []).map((cd, i) => (
-                <TechnicalField key={cd} label={`Ciphertext digest for ${committee?.[i]?.displayName || `warden ${i}`}`}>
+              <TechnicalField label='Package nonce'>
+                <HashDisplay value={ballot.nonce} full copyLabel='Package nonce' />
+              </TechnicalField>
+              {ballot.cds.map((cd, i) => (
+                <TechnicalField key={cd} label={`Ciphertext digest for ${memberName(committee, i + 1)}`}>
                   <HashDisplay value={cd} full copyLabel='Ciphertext digest' />
                 </TechnicalField>
               ))}
@@ -118,9 +117,7 @@ const BallotDetailPage = () => {
         <PageSection title='Rejection' right={<HubReported />}>
           <DetailGrid columns={{ base: 1, md: 2 }}>
             <DetailRow label='Rejected by'>
-              {typeof ballot.rejectedBy === 'number'
-                ? committee?.[ballot.rejectedBy]?.displayName || `warden ${ballot.rejectedBy}`
-                : '—'}
+              {memberName(committee, ballot.rejectedBy)}
             </DetailRow>
             <DetailRow label='Complaint proof digest'>
               <HashDisplay value={ballot.complaintProofDigest} copyLabel='Complaint proof digest' left={12} right={8} />

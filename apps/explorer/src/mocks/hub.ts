@@ -4,6 +4,7 @@ import {
   ballotCount,
   batchCount,
   batchSize,
+  exclusionsKnown,
   findBallot,
   logHeadAt,
   mockHex,
@@ -15,6 +16,20 @@ import {
   type MockElection,
   type MockHub,
 } from '~mocks/fixtures'
+import type {
+  BallotDetail,
+  BallotSummary,
+  BatchDetail,
+  BatchSummary,
+  ComplaintSummary,
+  ElectionDetail,
+  ElectionSummary,
+  Exclusion,
+  HubInfo,
+  ResultDetail,
+  SearchHit,
+  WardenInfo,
+} from '~types/api'
 
 export interface MockAnswer {
   status: number
@@ -23,7 +38,7 @@ export interface MockAnswer {
   text?: string
 }
 
-const ok = (body: unknown): MockAnswer => ({ status: 200, body })
+const ok = <T>(body: T): MockAnswer => ({ status: 200, body })
 const fail = (status: number, code: number, error: string): MockAnswer => ({ status, body: { error, code } })
 const ID = /^(0x)?[0-9a-fA-F]{64}$/
 const NUMBER = /^(0|[1-9][0-9]*)$/
@@ -75,7 +90,7 @@ const paged = <T>(name: string, total: number, page: number, limit: number, item
   })
 }
 
-const summaryOf = (hub: MockHub, e: MockElection) => ({
+const summaryOf = (hub: MockHub, e: MockElection): ElectionSummary => ({
   electionId: e.electionId,
   state: e.state,
   start: e.start,
@@ -93,7 +108,7 @@ const summaryOf = (hub: MockHub, e: MockElection) => ({
   voterCount: voterCount(e),
 })
 
-const detailOf = (hub: MockHub, e: MockElection) => {
+const detailOf = (hub: MockHub, e: MockElection): ElectionDetail => {
   const summary = summaryOf(hub, e)
   const keyed = e.state !== 'key_ceremony' && e.failure !== 'ceremony_timeout'
   return {
@@ -113,24 +128,24 @@ const detailOf = (hub: MockHub, e: MockElection) => {
       organizerPk: summary.organizerPk,
       eligibility:
         e.eligibility === 'census'
-          ? { kind: 'census', root: mockHex(`${e.key}/census`), size: Math.max(voterCount(e), 8) }
-          : { kind: 'csp', cspPk: mockHex(`${e.key}/csp`).repeat(2), maxVoters: 1000 },
+          ? { type: 'census', root: mockHex(`${e.key}/census`), size: Math.max(voterCount(e), 8) }
+          : { type: 'csp', cspPk: mockHex(`${e.key}/csp`).repeat(2), maxVoters: 1000 },
       ballotRules: e.verified ? mockHex(`${e.key}/rules`) : '00'.repeat(32),
       committee: hub.wardens.map((w) => w.wardenId),
     },
     paramsHex: paramsHexOf(e),
     failure: e.failure,
-    committee: hub.wardens.map((w) => ({ wardenId: w.wardenId, displayName: w.displayName })),
+    committee: hub.wardens.map((w, i) => ({ index: i + 1, wardenId: w.wardenId, displayName: w.displayName })),
     keySetDigest: keyed ? mockHex(`${e.key}/keyset`) : null,
     logHead: batchCount(e) > 0 ? logHeadAt(e, batchCount(e) - 1) : null,
     manifestHead: e.state === 'finished' || e.failure === 'inconsistent' ? mockHex(`${e.key}/manifest`) : null,
     quarantinedCount: e.quarantined.length,
-    excludedCount: e.excluded.length,
+    excludedCount: exclusionsKnown(e) ? e.excluded.length : null,
     complaintCount: e.complaints.length,
   }
 }
 
-const batchOf = (e: MockElection, batchNo: number) => ({
+const batchOf = (e: MockElection, batchNo: number): BatchSummary => ({
   batchNo,
   prevHead: batchNo === 0 ? '00'.repeat(32) : logHeadAt(e, batchNo - 1),
   dB: mockHex(`${e.key}/db/${batchNo}`),
@@ -139,56 +154,55 @@ const batchOf = (e: MockElection, batchNo: number) => ({
   signerCount: batchNo % 2 === 0 ? e.nu : e.quorumQ,
 })
 
-const ballotOf = (hub: MockHub, e: MockElection, pkgDigest: string) => {
+// The answer does not repeat the digest asked for, and only a logged package has a header.
+const ballotOf = (hub: MockHub, e: MockElection, pkgDigest: string): BallotDetail => {
   const coord = findBallot(e, pkgDigest)
   if (coord) {
     const b = ballotAt(e, coord)
     return {
       status: 'logged',
-      pkgDigest,
       batchNo: coord[0],
       position: coord[1],
       voterId: b.voterId,
       castAt: b.castAt,
       sizeBytes: b.sizeBytes,
-      header: {
-        electionId: e.electionId,
-        voterId: b.voterId,
-        nonce: mockHex(`${pkgDigest}/nonce`),
-        weight: '1',
-        castAt: b.castAt,
-      },
+      version: 8,
+      nonce: mockHex(`${pkgDigest}/nonce`),
+      weight: '1',
       cds: hub.wardens.map((w) => mockHex(`${pkgDigest}/cd/${w.wardenId}`)),
       superseded: b.superseded,
       excluded: b.excluded,
       counted: b.counted,
     }
   }
-  if (e.quarantined.includes(pkgDigest)) return { status: 'quarantined', pkgDigest }
+  if (e.quarantined.includes(pkgDigest)) return { status: 'quarantined' }
   const rejected = e.rejected.find((r) => r.pkgDigest === pkgDigest)
   if (rejected) {
     return {
       status: 'rejected',
-      pkgDigest,
       rejectedBy: rejected.rejectedBy,
       complaintProofDigest: mockHex(`${pkgDigest}/proof`),
     }
   }
-  return { status: 'unknown', pkgDigest }
+  return { status: 'unknown' }
 }
 
-const resultOf = (e: MockElection) => ({
+const resultOf = (e: MockElection): ResultDetail => ({
   state: e.state,
+  failure: e.failure,
   tally: e.tally,
   consistency: e.consistency,
   partials: e.partials.map((p) => ({ ...p, countedSetDigest: mockHex(`${e.key}/counted`) })),
   abstains: e.abstains.map((index) => ({ index })),
-  excludedCount: e.excluded.length,
+  excludedCount: exclusionsKnown(e) ? e.excluded.length : null,
   exclusionDigest: e.state === 'finished' || e.state === 'tallying' ? mockHex(`${e.key}/exclusions`) : null,
-  countedSetDigest: e.freeze && e.freeze.acks.length > 0 ? mockHex(`${e.key}/counted`) : null,
-  sumsDigest: e.freeze && e.freeze.acks.length > 0 ? mockHex(`${e.key}/sums`) : null,
-  freezeReady: e.freeze?.ready ?? null,
-  freezeAcks: e.freeze?.acks ?? null,
+  freeze: e.freeze && {
+    countedSetDigest: mockHex(`${e.key}/counted`),
+    sumsDigest: mockHex(`${e.key}/sums`),
+    readyIndices: e.freeze.ready,
+    ackIndices: e.freeze.acks,
+    certified: e.freeze.acks.length === e.nu,
+  },
 })
 
 const electionRoutes = (hub: MockHub, e: MockElection, rest: string[], params: URLSearchParams): MockAnswer => {
@@ -204,22 +218,24 @@ const electionRoutes = (hub: MockHub, e: MockElection, rest: string[], params: U
     const batchNo = Number(arg)
     if (batchNo >= batchCount(e)) return fail(404, 4041, 'batch not found')
     if (sub === undefined) {
-      return ok({ ...batchOf(e, batchNo), signers: Array.from({ length: batchOf(e, batchNo).signerCount }, (_, i) => i) })
+      const batch = batchOf(e, batchNo)
+      return ok<BatchDetail>({ ...batch, signerIndices: Array.from({ length: batch.signerCount }, (_, i) => i + 1) })
     }
     if (sub === 'ballots' && rest.length === 3) {
       const { page, limit } = query(params, ['page', 'limit'])
-      return paged('ballots', batchSize(e, batchNo), page, limit, (i) => ballotAt(e, [batchNo, i]))
+      return paged<BallotSummary>('ballots', batchSize(e, batchNo), page, limit, (i) => ballotAt(e, [batchNo, i]))
     }
   }
   if (section === 'ballots' && arg !== undefined && rest.length === 2) return ok(ballotOf(hub, e, idOf(arg)))
   if (section === 'result' && rest.length === 1) return ok(resultOf(e))
   if (section === 'exclusions' && rest.length === 1) {
     const { page, limit } = query(params, ['page', 'limit'])
-    return paged('exclusions', e.excluded.length, page, limit, (i) => pkgDigestAt(e, e.excluded[i]))
+    const total = exclusionsKnown(e) ? e.excluded.length : 0
+    return paged<Exclusion>('exclusions', total, page, limit, (i) => ({ pkgDigest: pkgDigestAt(e, e.excluded[i]) }))
   }
   if (section === 'complaints' && rest.length === 1) {
     const { page, limit } = query(params, ['page', 'limit'])
-    return paged('complaints', e.complaints.length, page, limit, (i) => {
+    return paged<ComplaintSummary>('complaints', e.complaints.length, page, limit, (i) => {
       const c = e.complaints[i]
       const pkgDigest = pkgDigestAt(e, c.at as Coord)
       return { index: c.index, pkgDigest, proofDigest: mockHex(`${pkgDigest}/proof`), kind: c.kind, packageStatus: c.packageStatus }
@@ -232,14 +248,17 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
   const [head, ...rest] = segments
 
   if (head === 'info' && rest.length === 0) {
-    const elections = Object.fromEntries(
-      ['key_ceremony', 'ready', 'closing', 'tallying', 'finished', 'failed'].map((state) => [
-        state,
-        hub.elections.filter((e) => e.state === state).length,
-      ])
-    )
-    return ok({
-      protocolVersion: 2,
+    const count = (state: string) => hub.elections.filter((e) => e.state === state).length
+    const elections = {
+      keyCeremony: count('key_ceremony'),
+      ready: count('ready'),
+      closing: count('closing'),
+      tallying: count('tallying'),
+      finished: count('finished'),
+      failed: count('failed'),
+    }
+    return ok<HubInfo>({
+      protocolVersion: 10,
       envelopeVersion: 2,
       hubSchemaVersion: 16,
       verified: hub.verified,
@@ -267,7 +286,7 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
 
   if (head === 'wardens' && rest.length === 0) {
     const { page, limit } = query(params, ['page', 'limit'])
-    return paged('wardens', hub.wardens.length, page, limit, (i) => hub.wardens[i])
+    return paged<WardenInfo>('wardens', hub.wardens.length, page, limit, (i) => hub.wardens[i])
   }
 
   if (head === 'search' && rest.length === 0) {
@@ -276,10 +295,10 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
     if (parts.length > 2 || !parts.every((p) => ID.test(p))) return fail(400, 4000, 'bad parameter: q')
     const [electionId, pkgDigest] = parts.map(idOf)
     const found = hub.elections.find((e) => e.electionId === electionId)
-    if (!found) return ok({ hits: [] })
-    if (pkgDigest === undefined) return ok({ hits: [{ type: 'election', electionId }] })
+    if (!found) return ok<{ hits: SearchHit[] }>({ hits: [] })
+    if (pkgDigest === undefined) return ok<{ hits: SearchHit[] }>({ hits: [{ type: 'election', electionId }] })
     const status = ballotOf(hub, found, pkgDigest).status
-    return ok({ hits: status === 'unknown' ? [] : [{ type: 'ballot', electionId, pkgDigest }] })
+    return ok<{ hits: SearchHit[] }>({ hits: status === 'unknown' ? [] : [{ type: 'ballot', electionId, pkgDigest }] })
   }
 
   return fail(404, 4044, 'route not found')

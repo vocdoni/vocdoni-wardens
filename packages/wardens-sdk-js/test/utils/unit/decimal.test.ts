@@ -1,11 +1,11 @@
 import {
-  WardensInputError,
+  InvalidInputError,
   compareDecimal,
   formatDecimal,
   isDecimalString,
   parseDecimal,
   sumDecimals,
-} from '../../src';
+} from '../../../src';
 
 describe('decimal strings', () => {
   it('accepts canonical decimal strings only', () => {
@@ -14,14 +14,14 @@ describe('decimal strings', () => {
     }
     for (const bad of ['', '01', '+1', '-1', '1e3', '1.0', ' 1', '1 ', '0x10', '१', 1, 1n, null]) {
       expect(isDecimalString(bad)).toBe(false);
-      expect(() => parseDecimal(bad)).toThrow(WardensInputError);
+      expect(() => parseDecimal(bad)).toThrow(InvalidInputError);
     }
   });
 
   it('parses exactly and refuses values above u64', () => {
     expect(parseDecimal('76861433640456465')).toBe(76861433640456465n);
     expect(parseDecimal('18446744073709551615')).toBe(2n ** 64n - 1n);
-    expect(() => parseDecimal('18446744073709551616')).toThrow(WardensInputError);
+    expect(() => parseDecimal('18446744073709551616')).toThrow(InvalidInputError);
   });
 
   it('formats without going through a float', () => {

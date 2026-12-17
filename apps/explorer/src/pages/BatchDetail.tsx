@@ -15,6 +15,7 @@ import { PaginationControls } from '~components/shared/PaginationControls'
 import { BallotFlags } from '~components/shared/Tags'
 import { useHub } from '~contexts/HubContext'
 import { ElectionBreadcrumb, ElectionMissing } from '~components/election/ElectionChrome'
+import { memberName } from '~components/election/committee'
 import { bytes, utc } from '~utils/format'
 
 /** A link to a neighbouring batch, or a disabled button at either end of the log. */
@@ -82,7 +83,7 @@ const BatchDetailPage = () => {
               {b.signerCount}
               {election.data ? ` of ${election.data.nu}` : ''}
               <Text fontSize='sm' fontWeight='normal' color='fg.muted'>
-                {b.signers.map((i) => committee?.[i]?.displayName || `warden ${i}`).join(', ')}
+                {b.signerIndices.map((i) => memberName(committee, i)).join(', ')}
               </Text>
             </DetailRow>
             <DetailRow label='Batch digest'>

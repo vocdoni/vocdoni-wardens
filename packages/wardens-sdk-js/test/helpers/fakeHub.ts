@@ -49,3 +49,27 @@ export const summary = (over: Record<string, unknown> = {}) => ({
   voterCount: 3,
   ...over,
 });
+
+/** `GET /explorer/v1/info` of a hub on this build's protocol versions. */
+export const info = (over: Record<string, unknown> = {}) => ({
+  protocolVersion: 10,
+  envelopeVersion: 2,
+  hubSchemaVersion: 16,
+  verified: false,
+  wardens: 3,
+  wardensConnected: 3,
+  elections: { keyCeremony: 1, ready: 2, closing: 0, tallying: 0, finished: 4, failed: 1 },
+  ...over,
+});
+
+/** A logger that keeps every line, to check what is and is not written. */
+export const recordingLogger = () => {
+  const lines: { level: string; message: string; fields?: Record<string, unknown> }[] = [];
+  const at = (level: string) => (message: string, fields?: Record<string, unknown>) =>
+    lines.push({ level, message, fields });
+  return {
+    logger: { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') },
+    lines,
+    text: () => JSON.stringify(lines),
+  };
+};

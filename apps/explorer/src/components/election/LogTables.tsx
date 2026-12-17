@@ -91,7 +91,7 @@ export const ExclusionsTable = ({ election }: { election: ElectionDetail }) => {
             {!q.data ? (
               <TableRowsSkeleton rows={2} columns={1} />
             ) : (
-              q.data.exclusions.map((digest) => (
+              q.data.exclusions.map(({ pkgDigest: digest }) => (
                 <Table.Row key={digest}>
                   <Table.Cell>
                     <HashDisplay

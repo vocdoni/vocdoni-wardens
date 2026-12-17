@@ -1,4 +1,4 @@
-import { ReceiptError, WardensInputError } from '../core/errors';
+import { InvalidInputError, ReceiptError } from '../errors';
 import { normalizeHex, normalizeId } from '../utils/hex';
 
 /**
@@ -38,7 +38,7 @@ export const parseReceipt = (json: unknown): Receipt => {
       paramsHex: normalizeHex(paramsHex as string, 'paramsHex'),
     };
   } catch (err) {
-    if (err instanceof WardensInputError) throw new ReceiptError(`the receipt's ${err.message}`);
+    if (err instanceof InvalidInputError) throw new ReceiptError(`the receipt's ${err.message}`);
     throw err;
   }
 };

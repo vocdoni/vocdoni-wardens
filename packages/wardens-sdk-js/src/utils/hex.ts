@@ -1,4 +1,4 @@
-import { WardensInputError } from '../core/errors';
+import { InvalidInputError } from '../errors';
 
 const HEX = /^[0-9a-f]*$/;
 
@@ -6,7 +6,7 @@ const HEX = /^[0-9a-f]*$/;
 export const normalizeHex = (raw: string, what = 'value'): string => {
   const hex = String(raw).trim().replace(/^0x/i, '').toLowerCase();
   if (!hex || hex.length % 2 !== 0 || !HEX.test(hex)) {
-    throw new WardensInputError(`${what} is not hex`);
+    throw new InvalidInputError('hex', `${what} is not hex`);
   }
   return hex;
 };
@@ -14,7 +14,7 @@ export const normalizeHex = (raw: string, what = 'value'): string => {
 /** A 32-byte id (election id, package digest, warden id) as 64 lowercase hex characters. */
 export const normalizeId = (raw: string, what = 'id'): string => {
   const hex = normalizeHex(raw, what);
-  if (hex.length !== 64) throw new WardensInputError(`${what} must be 64 hex characters`);
+  if (hex.length !== 64) throw new InvalidInputError('hex', `${what} must be 64 hex characters`);
   return hex;
 };
 

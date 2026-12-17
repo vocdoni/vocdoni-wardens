@@ -10,6 +10,8 @@
   "scripts": {
     "build": "pnpm -r build",
     "lint": "pnpm -r lint",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "gen:api": "pnpm --filter @vocdoni/wardens-sdk gen:api",
+    "gen:api:check": "pnpm --filter @vocdoni/wardens-sdk gen:api:check"
   }
 }

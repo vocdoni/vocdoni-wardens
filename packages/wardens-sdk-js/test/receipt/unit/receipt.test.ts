@@ -1,5 +1,5 @@
-import { ReceiptError, parseReceipt } from '../../src';
-import { ID_A, ID_B } from '../helpers/fakeHub';
+import { ReceiptError, parseReceipt } from '../../../src';
+import { ID_A, ID_B } from '../../helpers/fakeHub';
 
 describe('receipt files', () => {
   const receipt = { electionId: ID_A, pkgDigest: ID_B, paramsHex: '0a0b' };

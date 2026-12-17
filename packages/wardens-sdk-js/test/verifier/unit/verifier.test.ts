@@ -10,9 +10,9 @@ import {
   type MockVerifierCall,
   type VerificationProgress,
   type VerificationReport,
-} from '../../src';
-import { fakeFetch, ID_A, ID_B, pagination, summary } from '../helpers/fakeHub';
-import { loopbackWorker } from '../helpers/loopbackWorker';
+} from '../../../src';
+import { fakeFetch, ID_A, ID_B, info, pagination, summary } from '../../helpers/fakeHub';
+import { loopbackWorker } from '../../helpers/loopbackWorker';
 
 const HUB = 'http://hub.test:8700';
 const LIST = `${'11'.repeat(32)} warden-1\n${'22'.repeat(32)} warden-2\n`;
@@ -44,12 +44,19 @@ const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) =
 
 const hub = (ballotCount = 3) =>
   fakeFetch(url =>
-    url.pathname.endsWith('/ballots')
-      ? { body: { ballots: [{ sizeBytes: 1000 }, { sizeBytes: 3000 }], pagination: pagination(2) } }
-      : { body: summary({ ballotCount }) }
+    url.pathname.endsWith('/info')
+      ? { body: info() }
+      : url.pathname.endsWith('/ballots')
+        ? {
+            body: {
+              ballots: [{ sizeBytes: 1000 }, { sizeBytes: 3000 }],
+              pagination: pagination(2),
+            },
+          }
+        : { body: summary({ ballotCount, params: { maxValue: '1' } }) }
   );
 
-const sdkWith = (respond: (call: MockVerifierCall) => unknown, ballotCount = 3) => {
+const sdkWith = async (respond: (call: MockVerifierCall) => unknown, ballotCount = 3) => {
   const calls: MockVerifierCall[] = [];
   const mod = createMockVerifierModule(call => {
     calls.push(call);
@@ -61,12 +68,13 @@ const sdkWith = (respond: (call: MockVerifierCall) => unknown, ballotCount = 3) 
     trustedWardens: LIST,
     verifier: createWasmVerifier(() => Promise.resolve(mod)),
   });
+  await sdk.init();
   return { sdk, calls };
 };
 
 describe('verifier wrapper', () => {
   it('runs a whole-election check and returns the typed report with progress', async () => {
-    const { sdk, calls } = sdkWith(call => JSON.stringify(rawReport(call)));
+    const { sdk, calls } = await sdkWith(call => JSON.stringify(rawReport(call)));
     const progress: VerificationProgress[] = [];
     const report = await sdk.verifyElection(`0x${ID_A.toUpperCase()}`, {
       checkBallotProofs: true,
@@ -105,7 +113,7 @@ describe('verifier wrapper', () => {
       'notClosed',
       'cancelled',
     ] as const) {
-      const { sdk } = sdkWith(call =>
+      const { sdk } = await sdkWith(call =>
         rawReport(call, { verdict, error: verdict === 'refuted' ? 'bad sum' : null })
       );
       await expect(sdk.verifyElection(ID_A)).resolves.toMatchObject({ verdict });
@@ -113,7 +121,7 @@ describe('verifier wrapper', () => {
   });
 
   it('runs the light check with the receipt params, never fetched ones', async () => {
-    const { sdk, calls } = sdkWith(call => rawReport(call));
+    const { sdk, calls } = await sdkWith(call => rawReport(call));
     const report = await sdk.checkReceipt(
       JSON.stringify({ electionId: ID_A, pkgDigest: ID_B, paramsHex: 'C0FFEE' })
     );
@@ -128,7 +136,7 @@ describe('verifier wrapper', () => {
   });
 
   it('has no fallback: no trust anchor or no verifier is an error, not a run', async () => {
-    const { sdk, calls } = sdkWith(call => rawReport(call));
+    const { sdk, calls } = await sdkWith(call => rawReport(call));
     sdk.clearTrustedWardens();
     await expect(sdk.verifyElection(ID_A)).rejects.toBeInstanceOf(TrustListError);
     expect(() => sdk.setTrustedWardens('not a list')).toThrow(TrustListError);
@@ -139,13 +147,14 @@ describe('verifier wrapper', () => {
     expect(calls).toEqual([]);
 
     const bare = new WardensSDK({ hubUrl: HUB, fetch: hub().fetchImpl, trustedWardens: LIST });
+    await bare.init();
     await expect(bare.verifyElection(ID_A)).rejects.toBeInstanceOf(VerifierUnavailableError);
   });
 
   it('labels a check against the hub list as trustSource hub, with no list text', async () => {
-    const { sdk, calls } = sdkWith(call => rawReport(call, { trustListSha256: null }));
-    sdk.useHubWardens();
-    const report = await sdk.verifyElection(ID_A);
+    const { sdk, calls } = await sdkWith(call => rawReport(call, { trustListSha256: null }));
+    sdk.clearTrustedWardens();
+    const report = await sdk.verifyElection(ID_A, { selfConsistency: true });
     expect(calls[0]).toMatchObject({ trustSource: 'hub', trustedListText: '' });
     expect(report).toMatchObject({
       verdict: 'verified',
@@ -155,7 +164,7 @@ describe('verifier wrapper', () => {
   });
 
   it('refuses elections over the size limit and points to the CLI', async () => {
-    const plain = sdkWith(call => rawReport(call), 100_001);
+    const plain = await sdkWith(call => rawReport(call), 100_001);
     const err = await plain.sdk.verifyElection(ID_A).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VerificationLimitError);
     expect((err as VerificationLimitError).plan).toMatchObject({
@@ -165,7 +174,7 @@ describe('verifier wrapper', () => {
     });
     expect(plain.calls).toEqual([]);
 
-    const proofs = sdkWith(call => rawReport(call), 2_001);
+    const proofs = await sdkWith(call => rawReport(call), 2_001);
     await expect(
       proofs.sdk.verifyElection(ID_A, { checkBallotProofs: true })
     ).rejects.toBeInstanceOf(VerificationLimitError);
@@ -176,7 +185,7 @@ describe('verifier wrapper', () => {
   });
 
   it('turns a throwing module and a malformed report into incomplete', async () => {
-    const trap = sdkWith(() => {
+    const trap = await sdkWith(() => {
       throw new Error('unreachable executed');
     });
     await expect(trap.sdk.verifyElection(ID_A)).resolves.toMatchObject({
@@ -194,7 +203,7 @@ describe('verifier wrapper', () => {
       { verdict: 'verified', checkKind: 'full', trustSource: 'user', tally: ['01'] },
     ];
     for (const raw of cases) {
-      const { sdk } = sdkWith(() => raw);
+      const { sdk } = await sdkWith(() => raw);
       const report = await sdk.verifyElection(ID_A);
       expect(report.verdict).toBe('incomplete');
       expect(report.error).toMatch(/malformed report/);
@@ -230,6 +239,7 @@ describe('verifier wrapper', () => {
       trustedWardens: LIST,
       verifier: createWasmVerifier(() => Promise.resolve(mod)),
     });
+    await sdk.init();
     const controller = new AbortController();
     const run = sdk.verifyElection(ID_A, {
       signal: controller.signal,

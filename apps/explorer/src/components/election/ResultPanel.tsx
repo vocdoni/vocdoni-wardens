@@ -1,6 +1,7 @@
 import { Box, Flex, Skeleton, Stack, Table, Tag, Text } from '@chakra-ui/react'
 import { useResult } from '~api/hooks'
 import { TallyList } from '~components/election/TallyList'
+import { memberName } from '~components/election/committee'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { EmptyState } from '~components/shared/EmptyState'
 import { HashDisplay } from '~components/shared/HashDisplay'
@@ -8,7 +9,7 @@ import { HubReported, QueryError } from '~components/shared/Notice'
 import { PageSection } from '~components/shared/PageSection'
 import { failureLabel } from '~components/shared/Tags'
 import type { ElectionDetail } from '~types/api'
-import { decimal } from '~utils/format'
+import { count, decimal } from '~utils/format'
 
 const CONSISTENCY: Record<string, { label: string; palette: 'green' | 'yellow'; hint: string }> = {
   consistent: {
@@ -28,7 +29,7 @@ const names = (election: ElectionDetail, indexes: number[] | null) =>
     ? '—'
     : indexes.length === 0
       ? 'none yet'
-      : indexes.map((i) => election.committee[i]?.displayName || `warden ${i}`).join(', ')
+      : indexes.map((i) => memberName(election.committee, i)).join(', ')
 
 const WAITING: Record<string, string> = {
   key_ceremony: 'The wardens are still publishing their keys. Voting has not opened.',
@@ -101,7 +102,7 @@ export const ResultPanel = ({ election }: { election: ElectionDetail }) => {
                     {result.partials.map((p) => (
                       <Table.Row key={p.index}>
                         <Table.Cell whiteSpace='nowrap'>
-                          {election.committee[p.index]?.displayName || `warden ${p.index}`}
+                          {memberName(election.committee, p.index)}
                           <Text as='span' color='fg.muted'>
                             {' '}
                             #{p.index}
@@ -126,7 +127,7 @@ export const ResultPanel = ({ election }: { election: ElectionDetail }) => {
           )}
 
           <DetailGrid columns={{ base: 1, sm: 2 }}>
-            <DetailRow label='Excluded ballots'>{result.excludedCount}</DetailRow>
+            <DetailRow label='Excluded ballots'>{count(result.excludedCount)}</DetailRow>
             <DetailRow label='Exclusion set digest'>
               <HashDisplay value={result.exclusionDigest} copyLabel='Exclusion set digest' />
             </DetailRow>
@@ -140,13 +141,13 @@ export const ResultPanel = ({ election }: { election: ElectionDetail }) => {
             )}
             {election.verified && (
               <>
-                <DetailRow label='Freeze: ready'>{names(election, result.freezeReady)}</DetailRow>
-                <DetailRow label='Freeze: acknowledged'>{names(election, result.freezeAcks)}</DetailRow>
+                <DetailRow label='Freeze: ready'>{names(election, result.freeze?.readyIndices ?? null)}</DetailRow>
+                <DetailRow label='Freeze: acknowledged'>{names(election, result.freeze?.ackIndices ?? null)}</DetailRow>
                 <DetailRow label='Counted set digest'>
-                  <HashDisplay value={result.countedSetDigest} copyLabel='Counted set digest' />
+                  <HashDisplay value={result.freeze?.countedSetDigest ?? null} copyLabel='Counted set digest' />
                 </DetailRow>
                 <DetailRow label='Commitment sums digest'>
-                  <HashDisplay value={result.sumsDigest} copyLabel='Commitment sums digest' />
+                  <HashDisplay value={result.freeze?.sumsDigest ?? null} copyLabel='Commitment sums digest' />
                 </DetailRow>
               </>
             )}

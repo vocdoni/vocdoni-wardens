@@ -1,6 +1,6 @@
 import { Button, Flex, Grid } from '@chakra-ui/react'
 import { useMemo } from 'react'
-import { ELECTION_STATES } from '@vocdoni/wardens-sdk'
+import { ELECTION_STATES, stateCount } from '@vocdoni/wardens-sdk'
 import { useElections, useInfo } from '~api/hooks'
 import { ElectionsTable } from '~components/election/ElectionsTable'
 import { EmptyState } from '~components/shared/EmptyState'
@@ -22,8 +22,11 @@ const ElectionsPage = () => {
   const page = Math.max(0, Math.trunc(num('page')))
   const q = useElections(page, 20, filter)
   const info = useInfo()
-  const counts = info.data?.elections
-  const total = useMemo(() => (counts ? Object.values(counts).reduce((a, b) => a + b, 0) : undefined), [counts])
+  const counts = info.data
+  const total = useMemo(
+    () => (counts ? ELECTION_STATES.reduce((sum, s) => sum + stateCount(counts, s), 0) : undefined),
+    [counts]
+  )
 
   const chip = (value: ElectionState | '', label: string, n?: number) => (
     <Button
@@ -47,7 +50,7 @@ const ElectionsPage = () => {
 
       <Flex gap={2} wrap='wrap' role='group' aria-label='Filter by state'>
         {chip('', 'All', total)}
-        {ELECTION_STATES.map((s) => chip(s, stateLabel(s), counts?.[s]))}
+        {ELECTION_STATES.map((s) => chip(s, stateLabel(s), counts && stateCount(counts, s)))}
       </Flex>
 
       <PageSection title={filter ? `${stateLabel(filter)} elections` : 'All elections'} right={<HubReported />}>

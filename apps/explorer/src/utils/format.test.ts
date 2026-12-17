@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { describeError, isMixedContent } from '~api/errors'
-import { WardensApiError, WardensNetworkError } from '@vocdoni/wardens-sdk'
+import { ExplorerApiError, HubDecodeError, HubNetworkError } from '@vocdoni/wardens-sdk'
 import { bytes, count, decimal, shortHex, utc } from '~utils/format'
 
 describe('decimal-string formatting', () => {
@@ -35,7 +35,7 @@ describe('error wording', () => {
   const HUB = 'http://hub.test:8700'
 
   it('says unreachable-or-CORS for a failed fetch, with the mixed-content hint on https', () => {
-    const err = new WardensNetworkError('unreachable', `${HUB}/explorer/v1/info`)
+    const err = new HubNetworkError('/explorer/v1/info', false)
     const http = describeError(err, HUB, 'http:')
     expect(http.detail).toBe(`${HUB} is unreachable, or not a hub that serves the explorer (CORS).`)
     expect(http.hint).toBeUndefined()
@@ -51,8 +51,22 @@ describe('error wording', () => {
   })
 
   it('passes the hub message and code on for API errors', () => {
-    const view = describeError(new WardensApiError('election not found', 4040, 404), HUB, 'http:')
+    const notFound = new ExplorerApiError({ apiCode: 4040, status: 404, detail: 'election not found' })
+    const view = describeError(notFound, HUB, 'http:')
     expect(view).toMatchObject({ notFound: true, hubProblem: false, detail: 'election not found (code 4040)' })
-    expect(describeError(new WardensApiError('busy', 5030, 503, 1), HUB, 'http:').title).toBe('The hub is busy')
+    const busy = new ExplorerApiError({ apiCode: 5030, status: 503, detail: 'busy', retryAfter: 1 })
+    expect(describeError(busy, HUB, 'http:').title).toBe('The hub is busy')
+  })
+
+  it('says the hub did not answer on a timeout, and treats a non-API answer as not a hub', () => {
+    expect(describeError(new HubNetworkError('/explorer/v1/info', true), HUB, 'http:')).toMatchObject({
+      title: 'The hub did not answer',
+      detail: `${HUB} did not answer in time.`,
+      hubProblem: true,
+    })
+    expect(describeError(new HubDecodeError('/explorer/v1/info', 'not JSON'), HUB, 'http:')).toMatchObject({
+      title: 'Hub unreachable',
+      hubProblem: true,
+    })
   })
 })

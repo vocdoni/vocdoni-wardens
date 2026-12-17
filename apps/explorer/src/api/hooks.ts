@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { WardensApiError, parseSearchQuery } from '@vocdoni/wardens-sdk'
+import { ExplorerApiError, InvalidInputError, parseSearchQuery } from '@vocdoni/wardens-sdk'
 import { useHub } from '~contexts/HubContext'
 import type { ElectionState } from '~types/api'
 
@@ -9,7 +9,8 @@ export const POLL_MS = 10_000
 const isFinal = (state?: ElectionState) => state === 'finished' || state === 'failed'
 
 // A 4xx is the hub's answer, not a transient failure; the SDK already retried busy answers.
-const retry = (count: number, err: unknown) => !(err instanceof WardensApiError) && count < 1
+const retry = (count: number, err: unknown) =>
+  !(err instanceof ExplorerApiError || err instanceof InvalidInputError) && count < 1
 
 export const useInfo = () => {
   const { hubUrl, sdk } = useHub()
