@@ -1,0 +1,18 @@
+# Wardens SDK: documentation index
+
+TypeScript SDK for vocdoni-wardens, the post-quantum threshold voting protocol where a committee
+of wardens holds the ballots' secrets. Covers imports of `@vocdoni/wardens-sdk`: the
+`WardensSDK` facade, the explorer API client (`sdk.api`), the organizer, voter and CSP
+services, signers, the WASM runtime, and the whole-election and receipt verifier.
+
+## Entry point
+
+- [README.md](https://raw.githubusercontent.com/vocdoni/vocdoni-wardens/main/packages/wardens-sdk-js/README.md) - start here. What the SDK is, install, a quick start, configuration, reading the hub, the WASM runtime and the browser setup.
+
+## Guides
+
+- [trust.md](https://raw.githubusercontent.com/vocdoni/vocdoni-wardens/main/packages/wardens-sdk-js/guides/trust.md) - the trusted-wardens list, which calls need it, what the SDK calls verified, self-consistency checks.
+- [organizer.md](https://raw.githubusercontent.com/vocdoni/vocdoni-wardens/main/packages/wardens-sdk-js/guides/organizer.md) - create, follow, close and read an election: the config, installing a verified election's policy, prepare and submit recovery.
+- [voting.md](https://raw.githubusercontent.com/vocdoni/vocdoni-wardens/main/packages/wardens-sdk-js/guides/voting.md) - cast a ballot, recover with `onBuilt`, revotes, signers, CSP credentials, the private envelope and ballot statuses.
+- [verify.md](https://raw.githubusercontent.com/vocdoni/vocdoni-wardens/main/packages/wardens-sdk-js/guides/verify.md) - verify an election, check a receipt, read a report, size limits and the native CLI.
+- [errors.md](https://raw.githubusercontent.com/vocdoni/vocdoni-wardens/main/packages/wardens-sdk-js/guides/errors.md) - every error class, its fields and what to do about it.
