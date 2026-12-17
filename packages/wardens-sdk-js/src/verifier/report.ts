@@ -14,7 +14,7 @@ import {
 type Loose = Record<string, unknown>;
 type Check = (v: unknown) => boolean;
 
-// wasm-bindgen hands back a plain object; U0's module paths may give a JSON string or a Map.
+// wasm-bindgen hands back a plain object; JSON text or a Map (a serde map) is read the same way.
 const toObject = (raw: unknown): Loose | null => {
   let value = raw;
   if (typeof value === 'string') {

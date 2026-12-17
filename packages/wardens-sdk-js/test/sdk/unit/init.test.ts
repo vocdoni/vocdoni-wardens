@@ -1,12 +1,8 @@
-import {
-  HubVersionError,
-  NotInitializedError,
-  TrustAnchorError,
-  WardensSDK,
-  createWasmVerifier,
-  type Verifier,
-} from '../../../src';
+import { HubVersionError, NotInitializedError, TrustAnchorError, WardensSDK } from '../../../src';
+import { Runtime } from '../../../src/runtime/runtime';
 import { fakeFetch, ID_A, ID_B, info, recordingLogger } from '../../helpers/fakeHub';
+import { fakePlatform, type SpyWorker } from '../../helpers/fakeRuntime';
+import { FAKE_SHA256 } from '../../helpers/runtimeEnv';
 
 const HUB = 'http://hub.test:8700';
 const LIST = `${'11'.repeat(32)} warden-1\n${'22'.repeat(32)} warden-2\n`;
@@ -65,16 +61,19 @@ describe('init()', () => {
     expect(sdk.isInitialized()).toBe(true);
   });
 
-  it('loads no WASM and starts no verifier', async () => {
-    const loader = vi.fn(() => Promise.reject(new Error('must not load')));
+  it('loads no WASM and starts no worker', async () => {
+    const spawned: SpyWorker[] = [];
+    const readWasm = vi.fn(() => Promise.reject(new Error('must not load')));
+    const runtime = new Runtime({}, { ...fakePlatform(spawned), readWasm }, FAKE_SHA256);
     const sdk = new WardensSDK({
       hubUrl: HUB,
       fetch: hubAt().fetchImpl,
       trustedWardens: LIST,
-      verifier: createWasmVerifier(loader),
+      runtime,
     });
     await sdk.init();
-    expect(loader).not.toHaveBeenCalled();
+    expect(readWasm).not.toHaveBeenCalled();
+    expect(spawned).toEqual([]);
   });
 
   it('refuses every method but api.* before init()', async () => {
@@ -90,18 +89,6 @@ describe('init()', () => {
     await expect(bare.verifyElection(ID_A)).rejects.toBeInstanceOf(NotInitializedError);
     await bare.init();
     await expect(bare.verifyElection(ID_A)).rejects.toBeInstanceOf(TrustAnchorError);
-  });
-
-  it('destroy() leaves a verifier it was given alone', async () => {
-    const dispose = vi.fn();
-    const verifier: Verifier = {
-      verifyElection: () => Promise.reject(new Error('unused')),
-      checkReceipt: () => Promise.reject(new Error('unused')),
-      dispose,
-    };
-    const sdk = new WardensSDK({ hubUrl: HUB, fetch: hubAt().fetchImpl, verifier });
-    await sdk.destroy();
-    expect(dispose).not.toHaveBeenCalled();
   });
 
   it('logs the versions it checked, not the list', async () => {

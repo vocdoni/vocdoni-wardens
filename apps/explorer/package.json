@@ -12,7 +12,8 @@
   "scripts": {
     "dev": "vite",
     "dev:mock": "VITE_API_MOCK=1 VITE_VERIFY_MOCK=1 VITE_HUBS='Stock hub=http://localhost:8700|http://localhost:8700/mock/trusted.txt,Verified hub=http://localhost:8701|http://localhost:8701/mock/trusted.txt' vite",
-    "build": "chakra typegen ./src/theme/system.ts && vite build",
+    "build": "../../scripts/sdk-wasm-build.sh production && node \"$npm_execpath\" --filter @vocdoni/wardens-sdk build && node \"$npm_execpath\" run build:app",
+    "build:app": "chakra typegen ./src/theme/system.ts && vite build",
     "lint": "tsc --noEmit && eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview --port 4173",
     "test": "vitest run",

@@ -11,6 +11,10 @@ const start = async () => {
     const { installMockHubs } = await import('~mocks/install')
     installMockHubs()
   }
+  if (import.meta.env.VITE_VERIFY_MOCK) {
+    const { installMockVerifier } = await import('~mocks/install')
+    installMockVerifier()
+  }
   ReactDOM.createRoot(root).render(
     <StrictMode>
       <AppProviders />

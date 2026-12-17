@@ -72,8 +72,5 @@ export default [
   { input: 'src/runtime/worker.browser.ts', plugins: plugins('browser'), output: esm('worker.browser') },
   { input: 'src/runtime/worker.node.ts', plugins: plugins('node'), external, output: esm('worker.node') },
   { input: 'src/runtime/inline.ts', plugins: plugins('browser'), output: esm('inline') },
-  // U0's verifier worker entry, deprecated.
-  { input: 'src/worker.ts', plugins: plugins('browser'), output: both('verifier-worker') },
   types('src/index.ts', 'index'),
-  types('src/worker.ts', 'verifier-worker'),
 ];

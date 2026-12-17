@@ -3,7 +3,6 @@
 interface ImportMetaEnv {
   readonly VITE_HUB_URL?: string
   readonly VITE_HUBS?: string
-  readonly VITE_VERIFY_PKG_URL?: string
   readonly VITE_API_MOCK?: string
   readonly VITE_VERIFY_MOCK?: string
 }

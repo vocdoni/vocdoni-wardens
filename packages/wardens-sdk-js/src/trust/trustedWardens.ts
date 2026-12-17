@@ -1,6 +1,8 @@
-import { TrustAnchorError } from '../errors';
+import { TrustAnchorError, WasmError } from '../errors';
+import { runtimeOption } from '../keys/signRequest';
+import type { WardensRuntime } from '../runtime/types';
+import type { TrustedSetJson } from '../runtime/wasmTypes';
 import type { Hex } from '../types';
-import { sha256Hex } from '../utils/sha256';
 
 /**
  * Where a check's trust anchor comes from. `user`: a list the reader supplied. `config`: a list
@@ -55,9 +57,25 @@ export const parseTrustedWardens = (text: string): TrustedWarden[] => {
   return wardens;
 };
 
+/** A trusted list as the WASM reads it: its wardens and the SHA-256 of the exact text. */
+export interface TrustedWardensSummary {
+  count: number;
+  sha256: Hex;
+}
+
 /**
- * SHA-256 of the list text's UTF-8 bytes, lowercase hex: `sha256sum trusted.txt` when the text
- * is the file byte for byte.
- * @deprecated The WASM computes the fingerprint with the parsed list.
+ * Parses a trusted list in WASM, as every check does, and returns its size and fingerprint:
+ * what an application shows before a run. Throws {@link TrustAnchorError} on a malformed list.
  */
-export const trustListFingerprint = (text: string): string => sha256Hex(text);
+export const describeTrustedWardens = async (
+  text: string,
+  options?: { runtime?: WardensRuntime }
+): Promise<TrustedWardensSummary> => {
+  const runtime = runtimeOption(options);
+  parseTrustedWardens(text);
+  const described = JSON.parse(await runtime.call('trusted_describe', [text])) as TrustedSetJson;
+  if (!Number.isSafeInteger(described.count) || !/^[0-9a-f]{64}$/.test(described.sha256)) {
+    throw new WasmError('worker', 'the WASM described the trusted list wrongly');
+  }
+  return { count: described.count, sha256: described.sha256 };
+};

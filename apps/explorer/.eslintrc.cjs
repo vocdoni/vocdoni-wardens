@@ -7,7 +7,7 @@ module.exports = {
     'plugin:react-hooks/recommended',
     'eslint-config-prettier',
   ],
-  ignorePatterns: ['dist', '.eslintrc.cjs', 'src/verify/pkg', 'playwright-report', 'test-results'],
+  ignorePatterns: ['dist', '.eslintrc.cjs', 'playwright-report', 'test-results'],
   parser: '@typescript-eslint/parser',
   plugins: ['react-refresh'],
   rules: {

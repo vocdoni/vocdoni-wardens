@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { ExplorerApiError, InvalidInputError, parseSearchQuery } from '@vocdoni/wardens-sdk'
+import { ExplorerApiError, InvalidInputError, parseSearchQuery, planVerification } from '@vocdoni/wardens-sdk'
 import { useHub } from '~contexts/HubContext'
 import type { ElectionState } from '~types/api'
 
@@ -145,7 +145,7 @@ export const useVerificationPlan = (electionId: string, checkBallotProofs: boole
   const { hubUrl, sdk } = useHub()
   return useQuery({
     queryKey: [hubUrl, 'plan', electionId, checkBallotProofs],
-    queryFn: ({ signal }) => sdk.planVerification(electionId, { checkBallotProofs, signal }),
+    queryFn: ({ signal }) => planVerification(sdk.api, hubUrl, electionId, { checkBallotProofs, signal }),
     enabled,
     staleTime: POLL_MS,
     retry,

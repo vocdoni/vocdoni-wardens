@@ -9,6 +9,3 @@ coverage/
 test-results/
 playwright-report/
 blob-report/
-
-# The wasm-bindgen package is built by docker/explorer.Dockerfile, never committed.
-src/verify/pkg/

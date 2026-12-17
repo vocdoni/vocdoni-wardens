@@ -2,13 +2,16 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   ConfigError,
   TrustAnchorError,
-  TrustListError,
   WardensSDK,
+  createRuntime,
+  describeTrustedWardens,
   parseTrustedWardens,
   sha256,
   sha256Hex,
-  trustListFingerprint,
 } from '../../../src';
+import { fakeFetch, info } from '../../helpers/fakeHub';
+import { fakeRuntime, type SpyWorker } from '../../helpers/fakeRuntime';
+import { REAL, REAL_WASM } from '../../helpers/runtimeEnv';
 
 const PK1 = '11'.repeat(32);
 const PK2 = 'Ab'.repeat(32);
@@ -44,8 +47,8 @@ describe('trusted-wardens list', () => {
     expect(() => parseTrustedWardens('zz nope\n')).toThrow(/line 1/);
     expect(() => parseTrustedWardens(`${PK1} a\n${PK1.slice(2)} short\n`)).toThrow(/line 2/);
     expect(() => parseTrustedWardens(`${PK1} a\n${PK1.toUpperCase()} again\n`)).toThrow(/twice/);
-    expect(() => parseTrustedWardens('# nobody\n\n')).toThrow(TrustListError);
-    expect(() => parseTrustedWardens(undefined as never)).toThrow(TrustListError);
+    expect(() => parseTrustedWardens('# nobody\n\n')).toThrow(TrustAnchorError);
+    expect(() => parseTrustedWardens(undefined as never)).toThrow(TrustAnchorError);
     const reason = (text: string) => {
       try {
         parseTrustedWardens(text);
@@ -60,23 +63,46 @@ describe('trusted-wardens list', () => {
     expect(reason(`${PK1} a\n`)).toBe('none');
   });
 
-  it('fingerprints the exact bytes, as sha256sum would', () => {
-    const text = `${PK1} warden-1\n${PK2} wärden-2\n`;
-    const want = createHash('sha256').update(text, 'utf8').digest('hex');
-    expect(trustListFingerprint(text)).toBe(want);
-    expect(trustListFingerprint(text.trimEnd())).not.toBe(want);
+  it.skipIf(!REAL)(
+    'describes a list in WASM: its size and the SHA-256 of the exact bytes',
+    async () => {
+      const runtime = createRuntime({ inline: true, wasm: REAL_WASM });
+      const text = `${PK1} warden-1\n${PK2} wärden-2\n`;
+      const want = createHash('sha256').update(text, 'utf8').digest('hex');
+      await expect(describeTrustedWardens(text, { runtime })).resolves.toEqual({
+        count: 2,
+        sha256: want,
+      });
+      const trimmed = await describeTrustedWardens(text.trimEnd(), { runtime });
+      expect(trimmed.sha256).not.toBe(want);
+      await runtime.destroy();
+    }
+  );
+
+  it('refuses a malformed list before loading any WASM', async () => {
+    const spawned: SpyWorker[] = [];
+    const runtime = fakeRuntime({}, spawned);
+    await expect(describeTrustedWardens('garbage', { runtime })).rejects.toMatchObject({
+      name: 'TrustAnchorError',
+      reason: 'malformed',
+    });
+    expect(spawned).toEqual([]);
+    await expect(describeTrustedWardens(`${PK1} a\n`, { runtime })).resolves.toMatchObject({
+      count: 1,
+    });
+    expect(spawned).toHaveLength(1);
+    await runtime.destroy();
   });
 
-  it('keeps no anchor after a malformed list: no fallback to the previous one', () => {
-    const sdk = new WardensSDK({ hubUrl: 'http://hub.test' });
-    expect(sdk.setTrustedWardens(`${PK1} a\n${PK2} b\n`, 'config')).toEqual({
-      source: 'config',
-      count: 2,
-      sha256: null,
-    });
+  it('keeps no anchor for a malformed list: init refuses it', async () => {
+    const { fetchImpl } = fakeFetch(() => ({ body: info() }));
+    const config = { hubUrl: 'http://hub.test', fetch: fetchImpl, trustSource: 'config' as const };
+    const sdk = new WardensSDK({ ...config, trustedWardens: `${PK1} a\n${PK2} b\n` });
+    await sdk.init();
     expect(sdk.trust).toEqual({ source: 'config', count: 2, sha256: null });
-    expect(() => sdk.setTrustedWardens('garbage')).toThrow(TrustAnchorError);
-    expect(sdk.trust).toBeNull();
+    const bad = new WardensSDK({ ...config, trustedWardens: 'garbage' });
+    await expect(bad.init()).rejects.toBeInstanceOf(TrustAnchorError);
+    expect(bad.trust).toBeNull();
   });
 
   it('takes a list source only with a list, and no hub source at all', () => {

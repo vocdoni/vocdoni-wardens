@@ -28,7 +28,8 @@ COPY packages packages
 COPY --from=wasm /src/packages/wardens-sdk-js/wasm packages/wardens-sdk-js/wasm
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
-RUN pnpm --filter @vocdoni/wardens-sdk build && pnpm --filter wardens-explorer build
+# The wasm comes from the stage above; build:app is the explorer's build without it.
+RUN pnpm --filter @vocdoni/wardens-sdk build && pnpm --filter wardens-explorer build:app
 
 FROM nginxinc/nginx-unprivileged:alpine
 USER root

@@ -85,16 +85,3 @@ const COUNT_KEYS: Readonly<Record<ElectionState, keyof StateCounts>> = {
 /** The number of elections in `state`: `/info` counts `key_ceremony` under `keyCeremony`. */
 export const stateCount = (info: Pick<HubInfo, 'elections'>, state: ElectionState): number =>
   info.elections[COUNT_KEYS[state]];
-
-/** @deprecated Use {@link BallotDetail}. */
-export type Ballot = BallotDetail;
-/** @deprecated Use {@link BatchSummary}. */
-export type Batch = BatchSummary;
-/** @deprecated Use {@link BallotSummary}. */
-export type BatchBallot = BallotSummary;
-/** @deprecated Use {@link ComplaintSummary}. */
-export type Complaint = ComplaintSummary;
-/** @deprecated Use {@link ResultDetail}. */
-export type ElectionResult = ResultDetail;
-/** @deprecated Use {@link WardenInfo}. */
-export type Warden = WardenInfo;
