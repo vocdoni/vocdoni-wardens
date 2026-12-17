@@ -2775,6 +2775,7 @@ dependencies = [
  "wardens-sdk",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "zeroize",
 ]
 
 [[package]]

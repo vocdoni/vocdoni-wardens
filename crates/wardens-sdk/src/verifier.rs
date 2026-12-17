@@ -165,7 +165,11 @@ pub async fn verify_ballot_counted_online(
         complaints,
         validator,
     });
-    match verify_online(client, id, trusted, tally, Some(expected), None).await {
+    let pins = Pins {
+        expected: Some(expected),
+        pinned: None,
+    };
+    match verify_online(client, id, trusted, tally, pins, None).await {
         Ok(p) => Ok(receipt_answer(p.outcome, p.view, receipt)),
         Err(Stop::Verify(e)) => Ok(Err(e.into())),
         Err(Stop::Fetch(e)) => Err(e),
@@ -323,9 +327,11 @@ pub async fn verify_election(
     id: &ElectionId,
     trusted: &TrustedWardens,
 ) -> Result<VerifiedOutcome, SdkError> {
-    Ok(verify_online(client, id, trusted, None, None, None)
-        .await?
-        .outcome)
+    Ok(
+        verify_online(client, id, trusted, None, Pins::default(), None)
+            .await?
+            .outcome,
+    )
 }
 
 /// [`verify_election`] for a verified election, as [`verify_verified_election_data`] does: ballot
@@ -342,9 +348,11 @@ pub async fn verify_verified_election(
         complaints,
         validator,
     });
-    Ok(verify_online(client, id, trusted, tally, None, None)
-        .await?
-        .outcome)
+    Ok(
+        verify_online(client, id, trusted, tally, Pins::default(), None)
+            .await?
+            .outcome,
+    )
 }
 
 /// What an online check of a verified election is checked with.
@@ -415,6 +423,9 @@ pub struct CheckOptions<'a> {
     /// The served params must equal these, of a verified election, before anything else is
     /// fetched.
     pub expected: Option<&'a ElectionParams>,
+    /// The served params must equal these, in any mode, before anything else is fetched: a
+    /// receipt's params. A difference is `ParamsMismatch`.
+    pub pinned: Option<&'a ElectionParams>,
     /// Answers what became of this package in the verified log.
     pub receipt: Option<Digest>,
     pub progress: Option<OnProgress<'a>>,
@@ -456,7 +467,11 @@ pub async fn verify_election_with(
         complaints,
         validator: opts.validator,
     });
-    match verify_online(client, id, trusted, tally, opts.expected, opts.progress).await {
+    let pins = Pins {
+        expected: opts.expected,
+        pinned: opts.pinned,
+    };
+    match verify_online(client, id, trusted, tally, pins, opts.progress).await {
         Ok(p) => {
             let receipt = (opts.receipt).map(|r| receipt_status(&p.view, &r, p.outcome.state));
             Ok(Ok(CheckedElection {
@@ -517,19 +532,29 @@ struct Proven {
     manifest_head: Digest,
 }
 
-/// The two passes against the hub. With `expected`, the served params must equal it before
+/// The params an online check compares the served ones with, as [`CheckOptions`] names them.
+#[derive(Clone, Copy, Default)]
+struct Pins<'a> {
+    expected: Option<&'a ElectionParams>,
+    pinned: Option<&'a ElectionParams>,
+}
+
+/// The two passes against the hub. With pins, the served params must equal them before
 /// anything else is fetched.
 async fn verify_online(
     client: &HubClient,
     id: &ElectionId,
     trusted: &TrustedWardens,
     tally: Option<Online<'_>>,
-    expected: Option<&ElectionParams>,
+    pins: Pins<'_>,
     progress: Option<OnProgress<'_>>,
 ) -> Result<Proven, Stop> {
     let info = client.election(id).await?;
     let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
-    if let Some(expected) = expected {
+    if pins.pinned.is_some_and(|p| *p != key_set.params) {
+        return Err(VerifyError::ParamsMismatch.into());
+    }
+    if let Some(expected) = pins.expected {
         pin(&key_set.params, expected)?;
     }
     let vks = cpu(|| check_key_set(&key_set, &info.organizer_sig, trusted, id))?;

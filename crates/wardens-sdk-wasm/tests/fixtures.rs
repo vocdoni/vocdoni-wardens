@@ -12,9 +12,11 @@ use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::Fp;
 use wardens_protocol::package::full_pkg_digest;
+use wardens_protocol::params::{ElectionParams, parse_warden_list};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    ApiError, ErrorCode, ExclusionsResponse, FreezeResponse, ResultResponse, decode, encode, routes,
+    ApiError, CountedProofResponse, ErrorCode, ExclusionsResponse, FreezeResponse, ResultResponse,
+    WardenInfo, WardensResponse, decode, encode, routes,
 };
 use wardens_sdk::client::MAX_POLICY_BYTES;
 use wardens_sdk::{HubClient, Transcript, verify_election, verify_verified_election};
@@ -97,7 +99,16 @@ async fn run(
     proofs: bool,
     receipt: Option<&str>,
 ) -> Report {
-    verify_election_bytes(&t.encode().unwrap(), id, trusted, "user", proofs, receipt).await
+    verify_election_bytes(
+        &t.encode().unwrap(),
+        id,
+        trusted,
+        "user",
+        proofs,
+        receipt,
+        None,
+    )
+    .await
 }
 
 fn not_found() -> (u16, Vec<u8>) {
@@ -137,6 +148,9 @@ async fn a_stock_transcript_verifies_with_the_sdk_tally() {
         assert_eq!(r.excluded_count, Some(1));
         assert_eq!(r.partials, Some(sdk.partials as u64));
         assert_eq!(r.trust_source, Some(TrustSource::User));
+        assert_eq!(r.verified_election, Some(false));
+        let sha = r.trust_list_sha256.unwrap();
+        assert!(sha.len() == 64 && sha != hex32(&[0; 32]));
         assert_eq!(r.hub_url, None);
         assert!(r.bytes_received > 0 && r.error.is_none());
     }
@@ -188,6 +202,7 @@ async fn a_verified_transcript_verifies_with_the_sdk_tally() {
     let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
     assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
     assert_eq!(r.tally, Some(v.tally.clone()));
+    assert_eq!(r.verified_election, Some(true));
     assert_eq!(
         (r.check_kind, r.ballot_proofs_checked),
         (CheckKind::Full, false)
@@ -371,18 +386,243 @@ async fn the_trust_anchor_and_inputs_are_checked_first() {
         (id.as_str(), list.as_str(), "operator"),
     ];
     for (id, list, source) in bad {
-        let r = verify_election_bytes(&bytes, id, list, source, false, None).await;
+        let r = verify_election_bytes(&bytes, id, list, source, false, None, None).await;
         assert_eq!(
             (r.verdict, r.bytes_received),
             (Verdict::Incomplete, 0),
             "{r:?}"
         );
     }
-    let r = verify_election_bytes(&bytes, &id, &list, "hub", false, None).await;
+    // Preflight F2: `hub` never mixes with the caller's list.
+    let r = verify_election_bytes(&bytes, &id, &list, "hub", false, None, None).await;
     assert_eq!(r.trust_source, Some(TrustSource::Hub));
-    assert_eq!(r.verdict, Verdict::Verified);
-    let r = verify_election_bytes(b"\x02", &id, &list, "user", false, None).await;
+    assert_eq!(
+        (r.verdict, r.bytes_received),
+        (Verdict::Incomplete, 0),
+        "{r:?}"
+    );
+    assert!(r.error.unwrap().contains("must be empty"));
+    let r = verify_election_bytes(b"\x02", &id, &list, "user", false, None, None).await;
     assert_eq!(r.verdict, Verdict::Incomplete);
+}
+
+/// `t` serving `/v1/wardens` with these warden keys.
+fn with_hub_wardens(t: &Transcript, keys: Vec<Vec<u8>>) -> Transcript {
+    let mut t = t.clone();
+    let wardens = (keys.into_iter().enumerate())
+        .map(|(i, slh_pk)| WardenInfo {
+            warden_id: [i as u8; 32],
+            slh_pk,
+            display_name: format!("w{i}"),
+            connected: i % 2 == 0,
+        })
+        .collect();
+    let body = encode(&WardensResponse { wardens }).unwrap();
+    t.responses.insert(routes::WARDENS.to_string(), (200, body));
+    t
+}
+
+fn stock_keys(ix: impl Iterator<Item = usize>) -> Vec<Vec<u8>> {
+    ix.map(|i| warden_sk(i).public_key().as_bytes().to_vec())
+        .collect()
+}
+
+/// Preflight F2: the self-consistency check reads the hub's `/v1/wardens` (connected or not),
+/// reports `hub` with no list digest, and fails like any anchor; the light check refuses it.
+#[tokio::test]
+async fn the_self_consistency_check_uses_the_hub_warden_list() {
+    let (e, t, _) = stock();
+    let id = hex32(&e.params.election_id);
+    let hub = |t: &Transcript| t.encode().unwrap();
+    let r = verify_election_bytes(
+        &hub(&with_hub_wardens(&t, stock_keys(0..5))),
+        &id,
+        "",
+        "hub",
+        false,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    assert_eq!(
+        (r.trust_source, r.trust_list_sha256.as_deref()),
+        (Some(TrustSource::Hub), None)
+    );
+    let v: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+    assert!(v["trustListSha256"].is_null());
+    // A hub list without the committee refutes the key set, as a caller's list does.
+    let r = verify_election_bytes(
+        &hub(&with_hub_wardens(&t, stock_keys(3..5))),
+        &id,
+        "",
+        "hub",
+        false,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
+    let bad = [
+        (with_hub_wardens(&t, Vec::new()), "no warden"),
+        (with_hub_wardens(&t, vec![vec![1; 31]]), "hub warden list"),
+        (t.clone(), "404"),
+    ];
+    for (t, why) in bad {
+        let r = verify_election_bytes(&hub(&t), &id, "", "hub", false, None, None).await;
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert!(r.error.as_deref().unwrap().contains(why), "{r:?}");
+    }
+    // A user source still needs a list; its digest is the text's.
+    let r = verify_election_bytes(&hub(&t), &id, "", "user", false, None, None).await;
+    assert_eq!(r.verdict, Verdict::Incomplete);
+    assert_eq!(
+        r.trust_list_sha256.as_deref(),
+        Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    );
+
+    let v = verified();
+    let keys = parse_warden_list(&v.trusted).unwrap();
+    let t = with_hub_wardens(
+        &v.transcript,
+        keys.iter().map(|(pk, _)| pk.as_bytes().to_vec()).collect(),
+    );
+    let r = verify_election_bytes(&hub(&t), &v.id, "", "hub", false, None, None).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    let r = check_receipt_bytes(&hub(&t), &v.id, &v.counted, "", "hub", &v.params_hex).await;
+    assert_eq!(
+        (r.verdict, r.bytes_received),
+        (Verdict::Incomplete, 0),
+        "{r:?}"
+    );
+    assert!(r.error.unwrap().contains("needs a trusted list"));
+}
+
+fn params_of(hex: &str) -> ElectionParams {
+    ElectionParams::decode_canonical(&hex_bytes(hex)).unwrap()
+}
+
+/// Preflight F5: a receipt's params pin the full check in any mode, before anything but the
+/// election is read; other params are refuted, params of another election stop the run.
+#[tokio::test]
+async fn a_receipt_pins_the_params_in_any_mode() {
+    let (e, t, list) = stock();
+    let id = hex32(&e.params.election_id);
+    let bytes = t.encode().unwrap();
+    let receipt = hex32(&full_pkg_digest(&e.params, &e.batch_packages[0][0]).unwrap());
+    let own = bytes_hex(&e.params.canonical());
+    let pin = |p: &str, r: Option<&str>, b: &[u8]| {
+        let (b, id, list, p, r) = (
+            b.to_vec(),
+            id.clone(),
+            list.clone(),
+            p.to_string(),
+            r.map(str::to_string),
+        );
+        async move {
+            let r = r.as_deref();
+            verify_election_bytes(&b, &id, &list, "user", false, r, Some(&p)).await
+        }
+    };
+    let r = pin(&own, Some(&receipt), &bytes).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    assert_eq!(r.verified_election, Some(false));
+    let got = r.receipt.unwrap();
+    assert_eq!((got.pinned, got.counted), (true, true));
+    let r = run(&t, &id, &list, false, Some(&receipt)).await;
+    assert!(!r.receipt.unwrap().pinned);
+
+    let mut later = e.params.clone();
+    later.end += 1;
+    // Only the election is served: a pinned run reads nothing else before refuting.
+    let mut only = Transcript::new();
+    let path = routes::election(&e.params.election_id);
+    only.responses
+        .insert(path.clone(), t.responses[&path].clone());
+    for b in [bytes.clone(), only.encode().unwrap()] {
+        let r = pin(&bytes_hex(&later.canonical()), Some(&receipt), &b).await;
+        assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
+        assert!(r.error.unwrap().contains("params differ"));
+        assert_eq!(r.tally, None);
+    }
+    let mut other = e.params.clone();
+    other.election_id = [7; 32];
+    for p in [bytes_hex(&other.canonical()), "zz".into(), "00".into()] {
+        let r = pin(&p, Some(&receipt), &bytes).await;
+        assert_eq!(
+            (r.verdict, r.bytes_received),
+            (Verdict::Incomplete, 0),
+            "{r:?}"
+        );
+    }
+
+    let v = verified();
+    let vb = v.transcript.encode().unwrap();
+    let r = verify_election_bytes(
+        &vb,
+        &v.id,
+        &v.trusted,
+        "user",
+        true,
+        Some(&v.counted),
+        Some(&v.params_hex),
+    )
+    .await;
+    // The pin passes; the run goes on to the ballot proofs this transcript does not hold.
+    assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+    assert!(r.error.unwrap().contains("not in transcript"));
+    assert_eq!(r.verified_election, Some(true));
+    let mut later = params_of(&v.params_hex);
+    later.end += 1;
+    // Refuted before the policy is read.
+    let r = verify_election_bytes(
+        &vb,
+        &v.id,
+        &v.trusted,
+        "user",
+        true,
+        None,
+        Some(&bytes_hex(&later.canonical())),
+    )
+    .await;
+    assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
+    assert_eq!(r.check_kind, CheckKind::Full);
+}
+
+/// Preflight F23: in the light path an uncounted receipt is a proven absence only from a
+/// verified absence proof of the certified counted set (`NotCounted`); the light path never
+/// yields `NotFound`, and a hub that answers the counted route with 404 gives no verdict.
+#[tokio::test]
+async fn the_light_check_proves_absence_or_gives_no_verdict() {
+    let v = verified();
+    let eid = id_bytes(&v.id);
+    let counted = routes::counted(&eid, &id_bytes(&v.counted));
+    let superseded = routes::counted(&eid, &id_bytes(&v.superseded));
+    let absent: CountedProofResponse = decode(&v.transcript.responses[&superseded].1).unwrap();
+    assert!(matches!(
+        absent.proof,
+        wardens_protocol::counted::CountedProof::Absent { .. }
+    ));
+    let r = light(
+        &v.transcript.encode().unwrap(),
+        &v.superseded,
+        &v.params_hex,
+    )
+    .await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    assert_eq!(r.verified_election, Some(true));
+    assert!(!r.receipt.unwrap().counted);
+
+    let mut t = v.transcript.clone();
+    t.responses.insert(counted.clone(), not_found());
+    let r = light(&t.encode().unwrap(), &v.counted, &v.params_hex).await;
+    assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+    // Another receipt's absence proof does not prove this one absent.
+    let mut t = v.transcript.clone();
+    t.responses
+        .insert(counted, v.transcript.responses[&superseded].clone());
+    let r = light(&t.encode().unwrap(), &v.counted, &v.params_hex).await;
+    assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
 }
 
 /// The light check pins the voter's params: counted, not counted, params of another election,
@@ -394,11 +634,12 @@ async fn the_light_check_pins_the_receipt_params() {
     let r = light(&bytes, &v.counted, &v.params_hex).await;
     assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
     assert_eq!(r.check_kind, CheckKind::Light);
+    assert_eq!(r.verified_election, Some(true));
     assert_eq!(r.tally, Some(v.tally.clone()));
     let got = r.receipt.unwrap();
     assert_eq!(
-        (got.counted, got.counted_total, got.logged),
-        (true, Some(3), None)
+        (got.counted, got.counted_total, got.logged, got.pinned),
+        (true, Some(3), None, true)
     );
     let r = light(&bytes, &v.superseded, &v.params_hex).await;
     assert_eq!(
@@ -472,14 +713,17 @@ async fn the_report_json_has_the_spec_keys() {
             "tally",
             "trustListSha256",
             "trustSource",
-            "verdict"
+            "verdict",
+            "verifiedElection"
         ]
     );
     assert_eq!(v["verdict"], "verified");
     assert_eq!(v["checkKind"], "full");
     assert!(v["tally"][0].is_string());
+    assert_eq!(v["verifiedElection"], false);
     let receipt: Vec<_> = v["receipt"].as_object().unwrap().keys().cloned().collect();
-    assert_eq!(receipt.len(), 10);
+    assert_eq!(receipt.len(), 11);
+    assert_eq!(v["receipt"]["pinned"], false);
 }
 
 #[test]

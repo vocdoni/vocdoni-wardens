@@ -133,6 +133,39 @@ async fn verdicts_and_failed_fetches_stay_apart() {
     assert!(matches!(r, Err(SdkError::NotClosed)), "{r:?}");
 }
 
+/// `pinned` compares the served params in any mode, a stock election's included, before anything
+/// but the election is read: equal params verify, other params are `ParamsMismatch`.
+#[tokio::test]
+async fn pinned_params_are_compared_first_in_any_mode() {
+    let e = election();
+    let id = e.params.election_id;
+    let routes_all = election_routes(&e.data, None);
+    let mut t = Transcript::new();
+    for (k, v) in &routes_all {
+        t.responses
+            .insert(k.strip_prefix("GET ").unwrap().to_string(), v.clone());
+    }
+    let opts = |p| CheckOptions {
+        pinned: Some(p),
+        ..CheckOptions::default()
+    };
+    let replay = HubClient::replay(t.clone());
+    let r = verify_election_with(&replay, &id, &e.trusted, opts(&e.params)).await;
+    assert_eq!(r.unwrap().unwrap().outcome.tally, e.expected_tally);
+    let mut later = e.params.clone();
+    later.end += 1;
+    // Only the election is served: a later fetch would fail instead.
+    let path = routes::election(&id);
+    let only = Transcript {
+        responses: [(path.clone(), t.responses[&path].clone())].into(),
+        ..Transcript::new()
+    };
+    for t in [t, only] {
+        let r = verify_election_with(&HubClient::replay(t), &id, &e.trusted, opts(&later)).await;
+        assert!(matches!(r, Ok(Err(VerifyError::ParamsMismatch))), "{r:?}");
+    }
+}
+
 /// A recording client keeps every GET response by path; replayed, the transcript gives the same
 /// outcome without a hub, and its encoding is canonical.
 #[tokio::test]
