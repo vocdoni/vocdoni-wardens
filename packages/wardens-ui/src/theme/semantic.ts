@@ -179,6 +179,27 @@ export const colors = defineSemanticTokens.colors({
       },
     },
   },
+  // Chart colours: the dataviz reference palette, stepped per mode and checked
+  // with its validator against the panel surface. Series order is fixed.
+  viz: {
+    s1: { value: { _light: '#2a78d6', _dark: '#3987e5' } },
+    s2: { value: { _light: '#eb6834', _dark: '#d95926' } },
+    s3: { value: { _light: '#1baf7a', _dark: '#199e70' } },
+    s4: { value: { _light: '#eda100', _dark: '#c98500' } },
+    s5: { value: { _light: '#e87ba4', _dark: '#d55181' } },
+    s6: { value: { _light: '#008300', _dark: '#008300' } },
+    s7: { value: { _light: '#6250d6', _dark: '#9085e9' } },
+    s8: { value: { _light: '#e34948', _dark: '#e66767' } },
+    // State colours, always shown with an icon and a label.
+    good: { value: { _light: '#008300', _dark: '#008300' } },
+    warning: { value: { _light: '#eda100', _dark: '#c98500' } },
+    critical: { value: { _light: '#d03b3b', _dark: '#d03b3b' } },
+    neutral: { value: { _light: ink(0.4), _dark: creamInk(0.45) } },
+    // The unfilled part of a meter: a faint step of the series 1 blue.
+    track: { value: { _light: '#cde2fb', _dark: '#0d366b' } },
+    grid: { value: { _light: ink(0.08), _dark: creamInk(0.1) } },
+    axis: { value: { _light: ink(0.22), _dark: creamInk(0.26) } },
+  },
   input: {
     placeholder: {
       value: '{colors.fg.subtle}',
