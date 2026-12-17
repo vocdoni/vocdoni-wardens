@@ -322,6 +322,8 @@ limits.
 
 `wardens-cli` verifies natively, with the code the SDK runs in WebAssembly and none of the
 browser's size limits. It is the check to use for a large election and for an independent run.
+It reaches HTTPS hubs with the system's CA roots (`ca-certificates` on Debian), which its TLS
+client needs even for a plain-HTTP hub.
 
 ```sh
 cargo build --release --locked -p wardens-cli
