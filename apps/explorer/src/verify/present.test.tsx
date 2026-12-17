@@ -1,10 +1,10 @@
 import { ChakraProvider } from '@chakra-ui/react'
-import { render, screen, within } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '~theme'
 import type { VerificationReport } from '~types/api'
-import { NOT_COUNTED_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
+import { NOT_COUNTED_LABEL, RECEIPT_MISMATCH_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
 
 const BIG = '76861433640456465'
 
@@ -27,6 +27,7 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   trustListSha256: 'ab'.repeat(32),
   bytesReceived: 2048,
   error: null,
+  errorCode: null,
   ...over,
 })
 
@@ -146,6 +147,50 @@ describe('report presentation', () => {
     expect(screen.getByTestId('receipt-fate').textContent).toContain('The light check cannot tell why')
     const counted = presentReport(report({ checkKind: 'light', receipt: { ...light, counted: true } }))
     expect([counted.label, counted.tone]).toEqual(['Verified', 'green'])
+  })
+
+  it('a receipt never logged is explained by its absence alone', () => {
+    // Even with false, not null, in the fields an unlogged package cannot have.
+    show(report({ receipt: receipt({ logged: false, batchNo: null, position: null, finalForVoter: false, excluded: true }) }))
+    const fate = screen.getByTestId('receipt-fate')
+    expect(fate.textContent).toContain('It is not in the counted set: it is not in the election’s log.')
+    expect(fate.textContent).not.toContain('later ballot')
+    expect(fate.textContent).not.toContain('excluded')
+  })
+
+  it('a self-consistency run never shows a green "Counted", whatever the fate', () => {
+    for (const counted of [true, false]) {
+      show(report({ trustSource: 'hub', trustListSha256: null, receipt: receipt({ counted, finalForVoter: counted }) }))
+      const fate = screen.getByTestId('receipt-fate')
+      expect(fate.dataset.tone).toBe('orange')
+      const fateLabel = counted ? 'Counted' : 'Not counted'
+      expect(within(fate).getByText(`${fateLabel} according to this hub's own warden list`)).toBeTruthy()
+      expect(within(fate).queryByText(fateLabel)).toBeNull()
+      expect(fate.textContent).toContain("By the hub's own warden list,")
+      expect(fate.textContent).toContain('This is not an independent check.')
+      cleanup()
+    }
+  })
+
+  it('a receipt that does not match the signed parameters is a warning, never refuted', () => {
+    const mismatch = {
+      verdict: 'incomplete' as const,
+      state: null,
+      tally: null,
+      receipt: null,
+      error: "the receipt's params are not the params the trusted wardens and the organizer signed for this election",
+      errorCode: 'receipt_params_mismatch' as const,
+    }
+    for (const checkKind of ['light', 'full'] as const) {
+      const badge = show(report({ ...mismatch, checkKind }))
+      expect(badge.textContent).toBe(RECEIPT_MISMATCH_LABEL)
+      expect(badge.textContent).toBe("This receipt does not match the election's signed parameters")
+      expect(badge.dataset.tone).toBe('orange')
+      expect(screen.queryByText('Refuted')).toBeNull()
+      cleanup()
+    }
+    // Only the typed code counts: the same text without it is a plain incomplete run.
+    expect(presentReport(report({ ...mismatch, errorCode: null })).label).toBe('Incomplete')
   })
 
   it('shows a receipt fate only from a verified report', () => {

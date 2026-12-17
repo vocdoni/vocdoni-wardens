@@ -2,13 +2,16 @@
  * A scripted stand-in for the SDK's runtime worker (`VITE_VERIFY_MOCK=1`, see ~mocks/install): it
  * speaks the runtime's message protocol and answers from the fixtures. It verifies nothing.
  */
-import { TrustAnchorError, parseTrustedWardens, sha256Hex } from '@vocdoni/wardens-sdk'
+import { TrustAnchorError, parseTrustedWardens } from '@vocdoni/wardens-sdk'
+import { sha256Hex } from '~mocks/sha256'
 import {
   ballotAt,
   batchCount,
   findBallot,
   mockHex,
   mockHub,
+  MOCK_HUBS,
+  otherParamsHexOf,
   paramsHexOf,
   type MockElection,
   type MockHub,
@@ -97,11 +100,20 @@ const respond = (call: MockVerifierCall) => {
     trustListSha256: call.trustSource === 'hub' ? null : sha256Hex(call.trustedListText),
     bytesReceived: 0,
     error: null as string | null,
+    errorCode: null as string | null,
   }
   const answer = (verdict: string, over: Partial<typeof base> = {}, batches = 0) => ({
     report: { verdict, ...base, ...over },
     batches,
   })
+
+  // Receipts are unsigned: other params are the receipt's problem, never a refutation (ruling R36).
+  const receiptMismatch = () =>
+    answer('incomplete', {
+      paramsDigest: null,
+      error: "the receipt's params are not the params the trusted wardens and the organizer signed for this election",
+      errorCode: 'receipt_params_mismatch',
+    })
 
   if (!hub || !e) return answer('incomplete', { error: 'the hub does not know this election' })
   base.paramsDigest = mockHex(`${e.key}/params-digest`)
@@ -119,9 +131,7 @@ const respond = (call: MockVerifierCall) => {
   base.verifiedElection = e.verified
   if (light) {
     if (!e.verified) return answer('incomplete', { error: 'the light check needs a verified election' })
-    if (call.expectedParamsHex !== paramsHexOf(e)) {
-      return answer('refuted', { error: "the receipt's params are not the params this election was created with" })
-    }
+    if (call.expectedParamsHex !== paramsHexOf(e)) return receiptMismatch()
     if (e.state !== 'finished') return answer('notClosed')
     return answer('verified', {
       state: 'finished',
@@ -133,9 +143,7 @@ const respond = (call: MockVerifierCall) => {
   }
 
   // A receipt file pins its params before anything else is read.
-  if (call.expectedParamsHex !== undefined && call.expectedParamsHex !== paramsHexOf(e)) {
-    return answer('refuted', { error: 'the served params differ from the pinned ones' })
-  }
+  if (call.expectedParamsHex !== undefined && call.expectedParamsHex !== paramsHexOf(e)) return receiptMismatch()
   const steps = Math.min(batchCount(e), 12)
   const bytes = steps * 26_400
   if (e.verifierOutcome === 'trap') throw new Trap()
@@ -183,6 +191,18 @@ const respond = (call: MockVerifierCall) => {
 
 class Trap extends Error {}
 
+class ReceiptRefused extends Error {}
+
+// `receipt_check`: the params must "decode" (be one of the mock's) and name the election.
+const receiptCheck = (json: string) => {
+  const { electionId, paramsHex } = JSON.parse(json) as { electionId: string; paramsHex: string }
+  const e = MOCK_HUBS.flatMap((h) => h.elections).find((x) => x.electionId === electionId)
+  if (e && paramsHex !== paramsHexOf(e) && paramsHex !== otherParamsHexOf(e)) {
+    throw new ReceiptRefused('params: they do not decode')
+  }
+  return json
+}
+
 // The runtime's protocol (the SDK's src/runtime/protocol.ts): an `init`, then calls by id.
 type ToInstance = { type: 'init' } | { type: 'call'; id: number; op: string; args: unknown[] }
 
@@ -192,6 +212,7 @@ const post = (message: unknown) => self.postMessage(message)
 const some = (value: unknown) => (typeof value === 'string' ? value : undefined)
 
 const run = async (id: number, op: string, args: unknown[]): Promise<unknown> => {
+  if (op === 'receipt_check') return receiptCheck(args[0] as string)
   if (op === 'trusted_describe') {
     const text = args[0] as string
     return JSON.stringify({ count: parseTrustedWardens(text).length, sha256: sha256Hex(text) })
@@ -236,7 +257,9 @@ self.onmessage = ({ data }: MessageEvent<ToInstance>) => {
           ? { type: 'trap', message: 'unreachable executed' }
           : err instanceof TrustAnchorError
             ? { type: 'wasm', value: { kind: 'trustAnchor', reason: err.reason, detail: message } }
-            : { type: 'fault', message }
+            : err instanceof ReceiptRefused
+              ? { type: 'wasm', value: { kind: 'invalidInput', reason: 'receipt', detail: message } }
+              : { type: 'fault', message }
       post({ type: 'error', id: data.id, error })
     }
   )

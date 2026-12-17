@@ -132,7 +132,9 @@ test.describe('browsing', () => {
     await page.goto('/search')
     await page.getByLabel('Search query').fill(`${id}/${pkgDigest}`)
     await page.getByRole('button', { name: 'Search' }).click()
-    // The hub lists the election before the ballot; the mock lists the ballot alone.
+    // The hub, and the mock with it, lists the election before the ballot.
+    await expect(page.getByTestId('search-hit')).toHaveCount(2)
+    await expect(page.getByTestId('search-hit').first()).toHaveAttribute('data-type', 'election')
     const ballotHit = page.locator('[data-testid="search-hit"][data-type="ballot"]')
     await expect(ballotHit).toHaveCount(1)
     await ballotHit.getByRole('link').first().click()

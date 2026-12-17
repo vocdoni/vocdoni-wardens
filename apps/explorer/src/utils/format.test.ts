@@ -56,6 +56,8 @@ describe('error wording', () => {
     expect(view).toMatchObject({ notFound: true, hubProblem: false, detail: 'election not found (code 4040)' })
     const busy = new ExplorerApiError({ apiCode: 5030, status: 503, detail: 'busy', retryAfter: 1 })
     expect(describeError(busy, HUB, 'http:').title).toBe('The hub is busy')
+    const over = new ExplorerApiError({ apiCode: 5031, status: 503, detail: 'over budget' })
+    expect(describeError(over, HUB, 'http:').title).toBe('Too much work for the hub')
   })
 
   it('says the hub did not answer on a timeout, and treats a non-API answer as not a hub', () => {

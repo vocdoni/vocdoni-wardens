@@ -11,7 +11,7 @@ The theme, layout and generic components derive from [explorer-ng](https://githu
 Two kinds of information are on screen, and the UI keeps them apart:
 
 - **Reported by the hub.** Every list, figure and status comes from the hub's JSON API as it is. A hub can show anything. These sections carry a "Reported by the hub" label.
-- **Checked by the verifier.** "Verify this election" and "Check a receipt" download the election's data and check it in a Web Worker: the log chain, the wardens' custody certificates, each ballot's eligibility, the exclusions and the tally. The verdict is `verified`, `refuted`, `incomplete`, `not closed yet` or `cancelled`, and it belongs to that one run: changing the hub, the election, the trusted list or the proof option removes it.
+- **Checked by the verifier.** "Verify this election" and "Check a receipt" download the election's data and check it in a Web Worker: the log chain, the wardens' custody certificates, each ballot's eligibility, the exclusions and the tally. The verdict is `verified`, `refuted`, `incomplete`, `not closed yet` or `cancelled`, and it belongs to that one run. A receipt whose election parameters are not the ones the trusted wardens and the organizer signed is shown as "This receipt does not match the election's signed parameters", in the warning colour: receipts are unsigned, so it says nothing against the hub: changing the hub, the election, the trusted list or the proof option removes it.
 
 ### The trust anchor
 
@@ -21,27 +21,29 @@ A check needs to know which wardens are genuine. That is the **trusted-wardens l
 |---|---|---|
 | Your list | Paste or upload it in the hub menu (header), per hub | An independent check, as independent as the place you got the list from |
 | The operator's list | The explorer's operator configured a list URL for this hub | You trust whoever runs this explorer; the UI says "supplied by this explorer's operator" |
-| None | You run a "self-consistency check" | Only that the hub agrees with the warden list it serves itself. The UI never says "verified" for it; it says "Consistent with this hub's own warden list (not an independent check)" |
+| None | You run a "self-consistency check" | Only that the hub agrees with the warden list it serves itself. The UI never says "verified" for it; it says "Consistent with this hub's own warden list (not an independent check)", and a receipt's fate reads "Counted according to this hub's own warden list", never a green "Counted" |
 
-The UI shows the list's source and SHA-256 before a run. Lists are stored per hub in this browser; switching hub never carries a list over, and a missing or malformed list is an error, never a reason to use another one. Get the list from the election's organizer or from the wardens, not from the hub you are checking.
+The UI shows the list's source and SHA-256 before a run, wherever a check can be started; the SHA-256 comes from the WASM, which is loaded only on pages that show the trust anchor (an election, the receipt page, the wardens page or the hub menu). Lists are stored per hub in this browser; switching hub never carries a list over, and a missing or malformed list is an error, never a reason to use another one. Get the list from the election's organizer or from the wardens, not from the hub you are checking.
 
-A verdict is also only as honest as the site that served you this code. If you need independence, host the explorer yourself or run `wardens-cli verify election` and `wardens-cli verify receipt` ([CLI](../../README.md#cli)); they exit 0 for `verified`, 1 for `refuted` and 2 for anything else.
+A verdict is also only as honest as the site that served you this code. If you need independence, host the explorer yourself or run `wardens-cli verify election` and `wardens-cli verify receipt` ([CLI](../../README.md#cli)); they exit 0 for `verified` (for a receipt: verified and counted), 1 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything else.
 
 ### Limits
 
-- The browser refuses elections above 100,000 ballots, or 2,000 when every ballot proof is checked, and shows the equivalent `wardens-cli` command.
+- The browser refuses elections above 100,000 ballots, or 2,000 when every ballot proof is checked, and shows the equivalent `wardens-cli` command. The limit is a browser tab's memory: the SDK in Node and `wardens-cli` have none.
 - A pass covers the counted set the hub served and authenticated. It does not show that every election is listed, or that every submitted ballot was admitted.
 - Stock (unverified) elections have weaker guarantees for ballot validity and exclusions; the report says so (SPEC §15.2).
 - The hub sees which receipt you check and from which address. The receipt page keeps the ids in the URL fragment (`/verify#<electionId>/<pkgDigest>`), so the site hosting the explorer does not.
 
 ## Development
 
-Node 22 and pnpm (through corepack). Install once at the repository root; the workspace links the SDK.
+Node 22 and pnpm (through corepack). Install once at the repository root; the workspace links the SDK. The explorer imports the SDK's build (`dist/`), so build it once, and again after changing the SDK; that needs Rust and `wasm-bindgen-cli` (the script names the version).
 
 ```bash
-pnpm install                              # repository root
+pnpm install                                  # repository root
+scripts/sdk-wasm-build.sh production          # repository root: the verifier's .wasm
+pnpm --filter @vocdoni/wardens-sdk build      # repository root: the SDK's dist/
 cd apps/explorer
-pnpm dev:mock        # http://localhost:3000 with mock hubs and a scripted verifier, no Rust needed
+pnpm dev:mock        # http://localhost:3000 with mock hubs and a scripted verifier, no hub needed
 pnpm dev             # against a real hub (VITE_HUB_URL, default http://localhost:8700)
 pnpm lint            # tsc --noEmit + eslint, zero warnings
 pnpm test            # vitest unit tests
@@ -51,7 +53,7 @@ pnpm e2e             # Playwright against a deployed explorer and real hubs
 pnpm screenshots     # page gallery, light/dark, desktop/phone, into SCREENSHOT_DIR
 ```
 
-`pnpm e2e` reads `EXPLORER_URL`, `STOCK_HUB_URL`, `VERIFIED_HUB_URL`, `STOCK_TRUSTED_URL`, `VERIFIED_TRUSTED_URL`, and optionally `VERIFIED_RECEIPT_FILE`, `STOCK_TALLY`, `VERIFIED_TALLY` and `E2E_DEMO_FILE` (the SDK e2e's `demo.json`) (see `e2e/env.ts`). The hub URLs must be the ones the browser can reach. `docker/e2e.sh` runs it on the test network with `E2E_STRICT=1`, which requires all of them and fails the run on any skipped test.
+`pnpm e2e` reads `EXPLORER_URL`, `STOCK_HUB_URL`, `VERIFIED_HUB_URL`, `STOCK_TRUSTED_URL`, `VERIFIED_TRUSTED_URL`, and optionally `VERIFIED_RECEIPT_FILE`, `STOCK_TALLY`, `VERIFIED_TALLY` and `E2E_DEMO_FILE` (the SDK e2e's `demo.json`) (see `e2e/env.ts`). The hub URLs must be the ones the browser can reach. `docker/e2e.sh` runs it on the test network with `E2E_STRICT=1`, which requires all of them and fails the run on any skipped test; its Playwright container uses host networking, which Docker Desktop must have enabled ([Docker test network](../../README.md#docker-test-network)).
 
 The mock hubs (`src/mocks`) are a stock hub at `http://localhost:8700` and a verified hub at `http://localhost:8701` with elections in every state, a failed inconsistent election, revotes, exclusions, complaints, quarantined and rejected ballots, an election too large to verify, and elections whose scripted verifier answers `refuted` and `incomplete`. They are left out of normal builds.
 

@@ -1,4 +1,4 @@
-import { Box, Flex, Stack, Tag, Text } from '@chakra-ui/react'
+import { Box, Flex, Stack, Text } from '@chakra-ui/react'
 import { TallyList } from '~components/election/TallyList'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { HashDisplay } from '~components/shared/HashDisplay'
@@ -21,42 +21,71 @@ const CONSISTENCY: Record<NonNullable<VerificationReport['consistency']>, string
 const sameTally = (a: string[] | null | undefined, b: string[] | null | undefined) =>
   Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
 
+interface FateProps {
+  receipt: NonNullable<VerificationReport['receipt']>
+  light: boolean
+  /** Anchored on the hub's own warden list: the fate is the hub's word, so never green or red. */
+  selfConsistency: boolean
+}
+
 /** What a check found out about one package. */
-export const ReceiptFate = ({ receipt, light }: { receipt: NonNullable<VerificationReport['receipt']>; light: boolean }) => {
+export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
   const reasons: string[] = []
+  // A package the log does not hold has no voter or exclusion to speak of.
   if (receipt.logged === false) reasons.push('it is not in the election’s log')
-  if (receipt.finalForVoter === false) reasons.push('the same voter cast a later ballot, which replaces it')
-  if (receipt.excluded === true) reasons.push('it was excluded from the count')
-  const palette = receipt.counted ? 'green' : 'red'
-  const label = receipt.counted ? 'Counted' : 'Not counted'
+  else {
+    if (receipt.finalForVoter === false) reasons.push('the same voter cast a later ballot, which replaces it')
+    if (receipt.excluded === true) reasons.push('it was excluded from the count')
+  }
+  const palette = selfConsistency ? 'orange' : receipt.counted ? 'green' : 'red'
+  const fate = receipt.counted ? 'Counted' : 'Not counted'
+  const label = selfConsistency ? `${fate} according to this hub's own warden list` : fate
+  const finding = receipt.counted
+    ? 'it is in the counted set that the tally was computed from.'
+    : reasons.length > 0
+      ? `it is not in the counted set: ${reasons.join(', and ')}.`
+      : light
+        ? 'it is not in the counted set. The light check cannot tell why; run the full check to find out.'
+        : 'it is not in the counted set.'
+  const sentence = selfConsistency
+    ? `By the hub's own warden list, ${finding} This is not an independent check.`
+    : finding.charAt(0).toUpperCase() + finding.slice(1)
 
   return (
-    <Box border='1px solid' borderColor='border' borderRadius='md' p={3} data-testid='receipt-fate' data-counted={String(receipt.counted)}>
+    <Box
+      border='1px solid'
+      borderColor='border'
+      borderRadius='md'
+      p={3}
+      data-testid='receipt-fate'
+      data-counted={String(receipt.counted)}
+      data-tone={palette}
+    >
       <Flex align='center' gap={2} wrap='wrap'>
         <Text fontSize='sm' fontWeight='bold'>
           This ballot
         </Text>
-        <Tag.Root colorPalette={palette} size='lg'>
-          <Tag.Label>{label}</Tag.Label>
-        </Tag.Root>
+        {/* A box, not a Tag: tags clamp to one line, and the self-consistency label is long. */}
+        <Box
+          colorPalette={palette}
+          bg='colorPalette.subtle'
+          color='colorPalette.fg'
+          borderRadius='sm'
+          px={2}
+          py={0.5}
+          fontSize='sm'
+          fontWeight='medium'
+          maxW='full'
+        >
+          {label}
+        </Box>
       </Flex>
       <Box mt={1}>
         <HashDisplay value={receipt.pkgDigest} full copyLabel='Package digest' />
       </Box>
-      {receipt.counted && (
-        <Text fontSize='sm' mt={1}>
-          It is in the counted set that the tally was computed from.
-        </Text>
-      )}
-      {!receipt.counted && (
-        <Text fontSize='sm' mt={1}>
-          {reasons.length > 0
-            ? `It is not in the counted set: ${reasons.join(', and ')}.`
-            : light
-              ? 'It is not in the counted set. The light check cannot tell why; run the full check to find out.'
-              : 'It is not in the counted set.'}
-        </Text>
-      )}
+      <Text fontSize='sm' mt={1}>
+        {sentence}
+      </Text>
     </Box>
   )
 }
@@ -115,7 +144,7 @@ export const ReportView = ({ report, hubTally }: Props) => {
 
       {/* A receipt's fields are answers only in a verified report; otherwise they are defaults. */}
       {report.verdict === 'verified' && report.receipt && (
-        <ReceiptFate receipt={report.receipt} light={report.checkKind === 'light'} />
+        <ReceiptFate receipt={report.receipt} light={report.checkKind === 'light'} selfConsistency={view.selfConsistency} />
       )}
 
       {view.showTally && report.tally && (

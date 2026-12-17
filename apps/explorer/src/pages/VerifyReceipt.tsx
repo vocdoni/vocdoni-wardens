@@ -17,6 +17,7 @@ import { PlanNote, RunProgress, TrustBlock } from '~components/verify/RunParts'
 import { hubHost } from '~config/hubs'
 import { useHub } from '~contexts/HubContext'
 import type { RunKey } from '~verify/run'
+import { verifierRuntime } from '~verify/runtime'
 import { useVerification } from '~verify/useVerification'
 
 /** The receipt being checked. `paramsHex` is present only when it came from a receipt file. */
@@ -66,9 +67,10 @@ const VerifyReceiptPage = () => {
     navigate({ hash: `#${next.electionId}/${next.pkgDigest}` }, { replace: true })
   }
 
-  const loadReceiptText = (text: string) => {
+  // Parsed as strictly as wardens-cli: the params are decoded in WASM, which this loads.
+  const loadReceiptText = async (text: string) => {
     try {
-      choose(parseReceipt(text))
+      choose(await parseReceipt(text, { runtime: verifierRuntime() }))
     } catch (err) {
       setError(err instanceof ReceiptError ? `${err.message}.` : 'The receipt could not be read.')
     }
@@ -79,7 +81,7 @@ const VerifyReceiptPage = () => {
     if (picked.size > MAX_RECEIPT_BYTES) return setError('That file is too large to be a receipt.')
     const text = await picked.text()
     setDraft(text)
-    loadReceiptText(text)
+    await loadReceiptText(text)
   }
 
   const lookUp = () => {
@@ -190,7 +192,7 @@ const VerifyReceiptPage = () => {
                 onChange={(e) => setDraft(e.target.value)}
               />
               <Flex gap={2} wrap='wrap'>
-                <Button size='sm' onClick={() => loadReceiptText(draft)} disabled={!draft.trim()}>
+                <Button size='sm' onClick={() => void loadReceiptText(draft)} disabled={!draft.trim()}>
                   Use this receipt
                 </Button>
                 <Button size='sm' variant='outline' onClick={() => file.current?.click()}>

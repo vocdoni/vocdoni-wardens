@@ -33,6 +33,7 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   trustListSha256: 'aa',
   bytesReceived: 1,
   error: null,
+  errorCode: null,
   ...over,
 })
 

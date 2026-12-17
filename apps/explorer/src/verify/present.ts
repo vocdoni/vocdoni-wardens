@@ -1,3 +1,4 @@
+import { isReceiptParamsMismatch } from '@vocdoni/wardens-sdk'
 import type { VerificationReport } from '~types/api'
 
 export type Tone = 'green' | 'orange' | 'red' | 'gray' | 'blue'
@@ -28,6 +29,8 @@ const FAILURES: Record<string, string> = {
 }
 
 export const NOT_COUNTED_LABEL = 'Checked: not in the counted set'
+
+export const RECEIPT_MISMATCH_LABEL = "This receipt does not match the election's signed parameters"
 
 export const trustSourceLabel = (source: VerificationReport['trustSource']): string =>
   source === 'user'
@@ -146,6 +149,18 @@ export const presentReport = (report: VerificationReport): VerdictView => {
     case 'cancelled':
       return { ...base, tone: 'gray', label: 'Cancelled', summary: 'The check was stopped before it finished.' }
     default:
+      // Receipts are unsigned, so a mismatch says nothing against the hub: a warning, never red.
+      if (isReceiptParamsMismatch(report)) {
+        return {
+          ...base,
+          tone: 'orange',
+          label: RECEIPT_MISMATCH_LABEL,
+          summary:
+            'The election parameters in this receipt are not the ones the trusted wardens and the organizer signed ' +
+            'for this election. The receipt may be of another election or hub, or altered. This says nothing about ' +
+            'the election itself.',
+        }
+      }
       return {
         ...base,
         tone: 'gray',

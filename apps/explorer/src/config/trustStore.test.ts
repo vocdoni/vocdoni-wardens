@@ -1,4 +1,5 @@
-import { TrustAnchorError, sha256Hex } from '@vocdoni/wardens-sdk'
+import { TrustAnchorError } from '@vocdoni/wardens-sdk'
+import { sha256Hex } from '~mocks/sha256'
 import { describe, expect, it } from 'vitest'
 import {
   TRUST_STORAGE_KEY,
