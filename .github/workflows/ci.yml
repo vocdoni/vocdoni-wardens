@@ -152,7 +152,7 @@ jobs:
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified
+      - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified -p wardens-cli
       - name: release binaries contain no test hooks
         run: scripts/no-test-hooks.sh
       - name: simulator smoke (separate processes, 200 voters)
@@ -230,13 +230,21 @@ jobs:
       # buildx's type=gha cache needs the runtime token inside run steps.
       - uses: crazy-max/ghaction-github-runtime@v3
       # The Dockerfiles' cache mounts (cargo registry, git and target; pnpm store) live in the
-      # builder: carried across runs through actions/cache.
-      - uses: actions/cache@v4
-        id: mounts
+      # builder, carried across runs per lockfile pair. Only main pushes save them: actions/cache's
+      # post step runs after the dance's, which extracts them. Pull requests only restore.
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache@v4
+        id: mounts-save
         with:
           path: buildkit-mounts
-          key: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}-${{ github.sha }}
-          restore-keys: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}-
+          key: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
+          restore-keys: buildkit-mounts-
+      - if: steps.mounts-save.outcome == 'skipped'
+        uses: actions/cache/restore@v4
+        with:
+          path: buildkit-mounts
+          key: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
+          restore-keys: buildkit-mounts-
       - uses: reproducible-containers/buildkit-cache-dance@v3
         with:
           cache-map: |
@@ -246,11 +254,16 @@ jobs:
               "buildkit-mounts/target": "/src/target",
               "buildkit-mounts/pnpm-store": "/root/.local/share/pnpm/store"
             }
-          skip-extraction: ${{ steps.mounts.outputs.cache-hit }}
+          skip-extraction: ${{ steps.mounts-save.outcome == 'skipped' || steps.mounts-save.outputs.cache-hit == 'true' }}
+      - name: disk before the e2e
+        run: df -h
       - run: docker/e2e.sh
         env:
           E2E_CACHE: gha
           E2E_OUT_DIR: ${{ runner.temp }}/e2e-out
+      - name: disk after the e2e
+        if: always()
+        run: df -h
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
