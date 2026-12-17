@@ -146,6 +146,16 @@ export function extend_request(
   organizer_pk: Uint8Array
 ): Uint8Array;
 export function extend_response(bytes: Uint8Array): string;
+// ---- Voter and CSP exports (crates/wardens-sdk-wasm/src/{voter,csp}.rs) ----
+
+export class PendingBallot {
+  free(): void;
+  destroy(): void;
+  signing(): string;
+  public_package(): Uint8Array;
+  finish(sig: Uint8Array): Uint8Array;
+}
+
 export function keyset_open(
   election_info: Uint8Array,
   election_id_hex: string,
@@ -156,3 +166,61 @@ export function keyset_open(
   expected_organizer?: Uint8Array | null
 ): KeySet;
 export function policy_open(bytes: Uint8Array, keys: KeySet): Policy;
+export function census_weight(
+  census_response: Uint8Array,
+  keys: KeySet,
+  voter_id_hex: string
+): bigint;
+export function credential_open(credential: Uint8Array, keys: KeySet, voter_pk: Uint8Array): bigint;
+export function cast_at(keys: KeySet, now: bigint, min?: bigint | null): bigint;
+export function ballot_prepare(
+  keys: KeySet,
+  voter_pk: Uint8Array,
+  votes: BigUint64Array,
+  weight: bigint,
+  castAt: bigint,
+  credential?: Uint8Array | null
+): PendingBallot;
+export function ballot_prepare_verified(
+  keys: KeySet,
+  policy: Policy,
+  voter_pk: Uint8Array,
+  votes: BigUint64Array,
+  weight: bigint,
+  castAt: bigint,
+  credential?: Uint8Array | null
+): PendingBallot;
+export function envelope_describe(envelope: Uint8Array, keys: KeySet): string;
+export function submit_request(election_id_hex: string, envelope: Uint8Array): Uint8Array;
+export function submit_response(
+  keys: KeySet,
+  envelope: Uint8Array,
+  response: Uint8Array,
+  trusted: TrustedSet
+): string;
+export function batch_certified(
+  keys: KeySet,
+  batch_packages_response: Uint8Array,
+  pkg_digest_hex: string,
+  trusted: TrustedSet
+): string;
+export function credential_signing(
+  election_id_hex: string,
+  voter_id_hex: string,
+  weight: bigint
+): string;
+export function credential_assemble(
+  election_id_hex: string,
+  voter_id_hex: string,
+  weight: bigint,
+  sig: Uint8Array,
+  csp_pk: Uint8Array
+): Uint8Array;
+export function credential_verify(
+  credential: Uint8Array,
+  csp_pk: Uint8Array,
+  election_id_hex: string,
+  voter_id_hex: string
+): bigint;
+
+// ---- end of the voter and CSP exports ----

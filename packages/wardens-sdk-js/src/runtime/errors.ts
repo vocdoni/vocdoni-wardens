@@ -1,4 +1,6 @@
 import {
+  BallotError,
+  BallotRuleError,
   ElectionNotReadyError,
   HubDecodeError,
   InvalidInputError,
@@ -23,6 +25,13 @@ const SIGNER_REASONS: readonly SignerErrorReason[] = [
   'rejected',
 ];
 
+// ---- Voter: a recast's `min`, a u64 in decimal, kept only when a number holds it exactly ----
+const minOf = (min: string | undefined): number | undefined =>
+  min !== undefined && /^(0|[1-9]\d{0,15})$/.test(min) && Number.isSafeInteger(Number(min))
+    ? Number(min)
+    : undefined;
+// ---- end of voter ----
+
 const oneOf = <T extends string>(value: string, allowed: readonly T[], fallback: T): T =>
   (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
 
@@ -41,10 +50,16 @@ export const fromWasmErrorObject = (error: WasmErrorObject, route = 'wasm'): War
       return new SignerError(oneOf(error.reason, SIGNER_REASONS, 'rejected'), detail);
     case 'hubDecode':
       return new HubDecodeError(route, detail);
+    // ---- Voter (SDK spec §5): the kinds of the key set, policy, ballot and certificate checks ----
     case 'verification':
       return new VerificationError(error.reason, detail);
     case 'electionNotReady':
       return new ElectionNotReadyError(error.reason === 'policy' ? 'policy' : 'key_set');
+    case 'ballotRule':
+      return new BallotRuleError(error.reason, `the votes break the ballot rule ${error.reason}`);
+    case 'ballot':
+      return new BallotError('cast_at_bound', { min: minOf(error.min) });
+    // ---- end of voter ----
     default:
       return new WasmError('worker', `the WASM module failed: ${error.kind} ${error.reason}`);
   }
