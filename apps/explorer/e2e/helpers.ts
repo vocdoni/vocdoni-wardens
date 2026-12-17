@@ -6,10 +6,36 @@ const ID = /[0-9a-f]{64}/
 /** The hub menu's popover. It stays mounted once opened, so everything in it is looked up here. */
 export const hubMenu = (page: Page) => page.getByRole('dialog').filter({ has: page.getByLabel('Hub URL') })
 
+/**
+ * Waits until the menu has stopped moving. A click on an element that still moves is retried by
+ * Playwright with a forced page scroll, which displaces the popover under the pointer mid-click.
+ */
+const menuAtRest = async (page: Page) => {
+  const menu = hubMenu(page)
+  await expect(menu).toHaveAttribute('data-state', 'open')
+  await menu.evaluate((el) =>
+    Promise.all(
+      el
+        .getAnimations({ subtree: true })
+        .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+        .map((a) => a.finished.catch(() => undefined))
+    )
+  )
+}
+
+/** The trust summary once the current hub's anchor is resolved; its buttons move until then. */
+const settledTrust = async (page: Page) => {
+  const summary = hubMenu(page).getByTestId('trust-summary')
+  await expect(summary).not.toHaveAttribute('data-trust-status', 'loading')
+  await menuAtRest(page)
+  return summary
+}
+
 export const openHubMenu = async (page: Page) => {
   const menu = hubMenu(page)
   if (!(await menu.isVisible())) await page.getByRole('button', { name: /Hub settings/ }).click()
   await expect(menu.getByLabel('Hub URL')).toBeVisible()
+  await menuAtRest(page)
   return menu
 }
 
@@ -26,6 +52,8 @@ export const switchHub = async (page: Page, hub: HubUnderTest) => {
     await menu.getByRole('button', { name: 'Connect' }).click()
   }
   await expect(menu.getByTestId('current-hub')).toHaveText(hub.url)
+  // The new hub's anchor, not one still loading: what follows reads or changes it.
+  await settledTrust(page)
   await closeHubMenu(page)
 }
 
@@ -42,8 +70,7 @@ export const trustedListText = async (page: Page, request: APIRequestContext, hu
 /** Pastes a trusted list for the current hub in the hub menu. */
 export const pasteTrustedList = async (page: Page, text: string) => {
   const menu = await openHubMenu(page)
-  // The buttons move when the operator's list arrives; wait for it before aiming at one.
-  await expect(menu.getByTestId('trust-summary')).not.toHaveAttribute('data-trust-status', 'loading')
+  await settledTrust(page)
   const field = menu.getByLabel('Trusted wardens list', { exact: true })
   // Retried: the menu's content can still shift under the pointer while hub data arrives.
   await expect(async () => {
@@ -58,13 +85,15 @@ export const pasteTrustedList = async (page: Page, text: string) => {
 
 /** Selects "no list" for the current hub, the precondition of a self-consistency check. */
 export const useNoList = async (page: Page) => {
-  const menu = await openHubMenu(page)
-  const summary = menu.getByTestId('trust-summary')
-  await expect(summary).not.toHaveAttribute('data-trust-status', 'loading')
-  if ((await summary.getAttribute('data-trust-source')) !== 'none') {
-    await menu.getByRole('button', { name: 'Use no list' }).click()
-  }
-  await expect(summary).toHaveAttribute('data-trust-source', 'none')
+  // Retried: a click lost to a moving menu leaves the selection as it was, or closes the menu.
+  await expect(async () => {
+    const menu = await openHubMenu(page)
+    const summary = await settledTrust(page)
+    if ((await summary.getAttribute('data-trust-source')) !== 'none') {
+      await menu.getByRole('button', { name: 'Use no list' }).click({ timeout: 2_000 })
+    }
+    await expect(summary).toHaveAttribute('data-trust-source', 'none', { timeout: 1_000 })
+  }).toPass({ timeout: MOCK ? 15_000 : 60_000 })
   await closeHubMenu(page)
 }
 
