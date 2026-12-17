@@ -18,6 +18,12 @@ pub enum Kind {
     HubDecode,
     /// `VerificationError`: hub data that fails a check against a signature or the trust anchor.
     Verification,
+    /// `BallotError`: `cast_at_bound`, with `min` when a recast asked for it.
+    Ballot,
+    /// `BallotRuleError`: votes or weight outside the election's ballot rules; names the rule.
+    BallotRule,
+    /// `ElectionNotReadyError`: `key_set`, the election has no key set yet.
+    ElectionNotReady,
     /// Cannot happen: a DTO that does not serialize.
     Internal,
 }

@@ -11,6 +11,11 @@ publish.workspace = true
 name = "wardens_sdk_wasm"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Adds `envelope_ciphertexts` for the e2e's privacy scan; never in the shipped `.wasm`.
+test-hooks = []
+
 [dependencies]
 wardens-sdk.workspace = true
 wardens-protocol.workspace = true
@@ -24,6 +29,9 @@ hex.workspace = true
 sha2 = "0.11"
 # Already in the graph through wardens-crypto: a kept seed is zeroized on drop (SDK spec §9).
 zeroize.workspace = true
+# Already in the graph through wardens-crypto: the ballot builder takes the caller's RNG, so
+# native tests run the export's path under a seeded stream.
+rand_core.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true

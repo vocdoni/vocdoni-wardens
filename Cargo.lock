@@ -2763,6 +2763,7 @@ dependencies = [
  "hex",
  "js-sys",
  "rand 0.10.4",
+ "rand_core 0.10.1",
  "serde",
  "serde_json",
  "sha2",

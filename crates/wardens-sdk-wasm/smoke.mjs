@@ -1,6 +1,6 @@
 // Node smoke run of the wasm package on the recorded verified election: node smoke.mjs <pkg .js>
-// Checks the pinned full check, the policy binding up to the missing proofs, and what only the
-// wasm glue does: plain-object errors, a seed zeroed in place, the self test, an exported seed.
+// Checks the pinned full check, the policy binding up to the missing proofs, the self test, no
+// test hook, and what only the glue does: plain-object errors, a seed zeroed, an exported seed.
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -44,6 +44,8 @@ const locked = sdk.key_generate(false);
 const notExtractable = thrown(() => locked.export_seed());
 locked.free();
 const versions = JSON.parse(sdk.versions());
+const credReq = JSON.parse(sdk.credential_signing(meta.electionId, '11'.repeat(32), 1n));
+const zeroWeight = thrown(() => sdk.credential_signing(meta.electionId, '11'.repeat(32), 0n));
 
 const checks = [
   full.verdict === 'verified',
@@ -63,6 +65,10 @@ const checks = [
   destroyed?.kind === 'signer' && destroyed?.reason === 'destroyed',
   notExtractable?.reason === 'not_extractable',
   versions.errorCodes.includes('ProtocolVersion') && versions.admissionErrors.at(-1) === 'CastAtBehind',
+  // The shipped build has the voter exports and no test hook (AC2).
+  typeof sdk.ballot_prepare_verified === 'function' && !('envelope_ciphertexts' in sdk),
+  credReq.purpose === 'csp-credential' && credReq.body.length === 144,
+  zeroWeight?.kind === 'invalidInput' && zeroWeight?.reason === 'weight',
 ];
 if (!checks.every(Boolean)) {
   console.error('smoke checks failed:', checks);
