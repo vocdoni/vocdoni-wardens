@@ -92,6 +92,52 @@ jobs:
           cargo test --release --locked -p wardens-sdk-wasm --test voter
           -- --ignored only_the_test_hooks_build_exports_the_ciphertext_hook
 
+  sdk-js:
+    name: typescript sdk (wasm build, checks, size, conformance with the rust vectors)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SDK: "@vocdoni/wardens-sdk"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.15.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+      # Production and test-hooks artifacts; the unit tests, the bundle and the conformance run use them.
+      - run: scripts/sdk-wasm-build.sh all
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter "$SDK" run lint
+      - run: pnpm --filter "$SDK" run format:check
+      - run: pnpm --filter "$SDK" exec tsc --noEmit
+      - run: pnpm --filter "$SDK" run test:unit
+      - run: pnpm --filter "$SDK" run build
+      # Generated files: the API types from openapi.json and src/protocol from the wasm.
+      - run: pnpm --filter "$SDK" run gen:api:check
+      - run: pnpm --filter "$SDK" run gen:protocol:check
+      - run: pnpm --filter "$SDK" run size
+      - run: pnpm --filter "$SDK" run docs:check
+      # The vector test, the TypeScript suite on the shipped wasm, then check-js over its outputs.
+      - run: scripts/sdk-conformance.sh
+        env:
+          SKIP_WASM_BUILD: "1"
+      # The test-hooks voter test and the ignored export check of the shipped build.
+      - run: >-
+          cargo test --release --locked -p wardens-sdk-wasm --features test-hooks --test voter
+          the_hook_lists_every_delivery_ciphertext
+      - run: >-
+          cargo test --release --locked -p wardens-sdk-wasm --test voter
+          -- --ignored only_the_test_hooks_build_exports_the_ciphertext_hook
+
   release:
     name: release build and simulator smoke
     runs-on: ubuntu-latest
