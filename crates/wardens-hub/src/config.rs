@@ -169,7 +169,8 @@ pub struct HubConfig {
     /// Slowest write, in bytes per second, a heavy response is given time for (default 1 MiB/s).
     pub heavy_write_rate: u64,
     /// Census, log and batch responses served at once (default 4); half of them, rounded down,
-    /// only to requests without an `Origin` header, so browsers cannot take every seat.
+    /// only to requests without browser headers (`Origin`, `Sec-Fetch-*`), so browsers cannot
+    /// take every seat.
     pub heavy_reads: usize,
     /// Origins allowed to read the GET routes cross-origin (`*`: any); empty, no CORS headers.
     pub cors_origins: Vec<String>,

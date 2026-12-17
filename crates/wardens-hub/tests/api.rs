@@ -715,8 +715,9 @@ async fn heavy_responses_hold_their_seat_until_written() {
     }
 }
 
-/// SPEC.md "CORS": half the heavy seats serve only requests without an `Origin` header, so
-/// browsers stalling every seat they can take leave wardens and native clients theirs.
+/// SPEC.md "CORS": half the heavy seats serve only requests without an `Origin`,
+/// `Sec-Fetch-Site` or `Sec-Fetch-Mode` header, so browsers stalling every seat they can take
+/// leave wardens and native clients theirs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn browsers_cannot_take_the_reserved_heavy_seats() {
     let c = Cluster::start("api_heavy_origin", 3, |cfg| {
@@ -729,12 +730,12 @@ async fn browsers_cannot_take_the_reserved_heavy_seats() {
     let mut org = large_census_org(18, 600_000);
     c.ready(&mut org).await;
     let path = routes::census(&org.eid());
-    let get = |origin: Option<&'static str>| {
+    let get = |header: Option<(&'static str, &'static str)>| {
         let url = format!("http://{}{path}", c.addr());
         async move {
             let mut req = reqwest::Client::new().get(url);
-            if let Some(o) = origin {
-                req = req.header("origin", o);
+            if let Some((k, v)) = header {
+                req = req.header(k, v);
             }
             let r = req.send().await.unwrap();
             let s = r.status().as_u16();
@@ -744,7 +745,18 @@ async fn browsers_cannot_take_the_reserved_heavy_seats() {
     };
     let browser = Some("http://explorer.test");
     let _held = stalled_gets(c.addr(), &path, 1, browser).await;
-    assert_eq!(get(browser).await, 503, "the one open seat is held");
+    for h in [
+        ("origin", "http://explorer.test"),
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "no-cors"),
+    ] {
+        assert_eq!(
+            get(Some(h)).await,
+            503,
+            "{}: the one open seat is held",
+            h.0
+        );
+    }
     assert_eq!(
         get(None).await,
         200,

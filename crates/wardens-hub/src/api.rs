@@ -193,7 +193,7 @@ pub(crate) const CONTROL_BUDGET_KIB: usize = 16 * SMALL_BODY_BYTES / 1024;
 const SMALL_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Seats for the reads that build large responses (census, log, batches): `reserved` serve only
-/// requests without an `Origin` header (wardens, native clients), `open` serve any.
+/// requests that do not look like a browser's ([`heavy_read`]), `open` serve any.
 pub struct HeavySeats {
     open: Arc<tokio::sync::Semaphore>,
     reserved: Arc<tokio::sync::Semaphore>,
@@ -370,10 +370,13 @@ where
 }
 
 /// A seat for a large response; `Busy` if none frees within `batch_queue_wait`. A request with
-/// an `Origin` header (a browser) waits for an open seat only.
+/// an `Origin`, `Sec-Fetch-Site` or `Sec-Fetch-Mode` header (a browser) waits for an open seat
+/// only; best effort, since no-cors requests to a plain-http hub carry none of them.
 async fn heavy_read(app: &AppState, headers: &HeaderMap) -> Result<OwnedSemaphorePermit, ApiErr> {
     let seats = &app.heavy_reads;
-    let browser = headers.contains_key(header::ORIGIN);
+    let browser = [header::ORIGIN.as_str(), "sec-fetch-site", "sec-fetch-mode"]
+        .into_iter()
+        .any(|h| headers.contains_key(h));
     let seat = async {
         if browser {
             return seats.open.clone().acquire_owned().await;
