@@ -12,7 +12,7 @@ interface ImportMeta {
 }
 
 interface Window {
-  /** Written at container start by docker/entrypoint.sh, as JSON. */
+  /** Written at container start by docker/webapp/runtime-config.sh, as JSON. */
   __RUNTIME_CONFIG__?: {
     HUB_URL?: string
     HUBS?: string

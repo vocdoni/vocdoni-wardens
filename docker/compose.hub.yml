@@ -30,7 +30,7 @@ services:
 
   explorer:
     image: ${EXPLORER_IMAGE:-wardens-explorer}
-    build: { context: .., dockerfile: docker/explorer.Dockerfile }
+    build: { context: .., dockerfile: docker/webapp.Dockerfile, args: { APP: explorer } }
     environment:
       EXPLORER_HUB_URL: ${EXPLORER_HUB_URL:-http://localhost:8700}
       EXPLORER_HUBS: ${EXPLORER_HUBS:-}

@@ -29,9 +29,11 @@ jobs:
           - image: wardens
             dockerfile: docker/wardens.Dockerfile
           - image: wardens-explorer
-            dockerfile: docker/explorer.Dockerfile
+            dockerfile: docker/webapp.Dockerfile
+            app: explorer
           - image: wardens-votingapp
-            dockerfile: docker/votingapp.Dockerfile
+            dockerfile: docker/webapp.Dockerfile
+            app: votingapp
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v3
@@ -44,6 +46,7 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile }}
+          build-args: ${{ matrix.app && format('APP={0}', matrix.app) || '' }}
           push: true
           tags: |
             ghcr.io/vocdoni/${{ matrix.image }}:sha-${{ github.sha }}

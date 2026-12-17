@@ -30,12 +30,13 @@ step() { # name command...
   return "$status"
 }
 
-build() { # dockerfile-name image
-  local cache=()
+build() { # dockerfile-name image [app, for webapp]
+  local scope=${3:-$1} args=() cache=()
+  [ -z "${3:-}" ] || args=(--build-arg "APP=$3")
   if [ "${E2E_CACHE:-}" = gha ]; then
-    cache=(--cache-from "type=gha,scope=$1" --cache-to "type=gha,mode=max,scope=$1")
+    cache=(--cache-from "type=gha,scope=$scope" --cache-to "type=gha,mode=max,scope=$scope")
   fi
-  docker buildx build --load "${cache[@]}" -f "docker/$1.Dockerfile" -t "$2" .
+  docker buildx build --load "${cache[@]}" "${args[@]}" -f "docker/$1.Dockerfile" -t "$2" .
 }
 
 finish() {
@@ -61,8 +62,8 @@ finish() {
 trap finish EXIT
 
 step "build $WARDENS_IMAGE" build wardens "$WARDENS_IMAGE"
-step "build $EXPLORER_IMAGE" build explorer "$EXPLORER_IMAGE"
-step "build $VOTINGAPP_IMAGE" build votingapp "$VOTINGAPP_IMAGE"
+step "build $EXPLORER_IMAGE" build webapp "$EXPLORER_IMAGE" explorer
+step "build $VOTINGAPP_IMAGE" build webapp "$VOTINGAPP_IMAGE" votingapp
 step "build $E2E_IMAGE" build e2e "$E2E_IMAGE"
 step "test network up" "${compose[@]}" up -d --wait --no-build
 step "sdk e2e" "${e2e[@]}" run --rm -T e2e-check

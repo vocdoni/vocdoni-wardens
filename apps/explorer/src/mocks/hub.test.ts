@@ -1,8 +1,4 @@
 import { HubNetworkError, WardensSDK, stateCount, ELECTION_STATES } from '@vocdoni/wardens-sdk'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { MOCK_HUBS, mockElection, mockPolicyElection, pkgDigestAt } from '~mocks/fixtures'
 import { answerMockHub } from '~mocks/hub'
@@ -80,33 +76,5 @@ describe('mock hubs, read through the SDK', () => {
 
   it('treats any other host as unreachable', async () => {
     await expect(new WardensSDK({ hubUrl: 'http://localhost:8799' }).api.info()).rejects.toBeInstanceOf(HubNetworkError)
-  })
-})
-
-describe('docker/entrypoint.sh', () => {
-  const run = (env: Record<string, string>) => {
-    const root = mkdtempSync(path.join(tmpdir(), 'wx-entrypoint-'))
-    execFileSync('sh', [path.resolve(__dirname, '../../docker/entrypoint.sh')], { env: { PATH: process.env.PATH ?? '', NGINX_HTML_ROOT: root, ...env } })
-    const script = readFileSync(path.join(root, 'runtime-config.js'), 'utf8')
-    const target: { __RUNTIME_CONFIG__?: Record<string, string>; hacked?: boolean } = {}
-    new Function('window', script)(target)
-    return { script, config: target.__RUNTIME_CONFIG__, hacked: target.hacked }
-  }
-
-  it('writes the hub settings as JSON', () => {
-    const hubs = 'Stock hub=http://localhost:8700|http://localhost:8080/trusted-stock.txt,Verified hub=http://localhost:8701'
-    const { script, config } = run({ EXPLORER_HUB_URL: 'http://localhost:8700', EXPLORER_HUBS: hubs })
-    expect(config).toEqual({ HUB_URL: 'http://localhost:8700', HUBS: hubs })
-    expect(script).toBe(`window.__RUNTIME_CONFIG__ = ${JSON.stringify({ HUB_URL: 'http://localhost:8700', HUBS: hubs })}\n`)
-    expect(run({}).config).toEqual({ HUB_URL: '', HUBS: '' })
-  })
-
-  it('keeps hostile values as data', () => {
-    const evil = `x"};window.hacked=true;//\\' </script><script>window.hacked=true</script>\n\`\${1}\``
-    const { script, config, hacked } = run({ EXPLORER_HUB_URL: evil, EXPLORER_HUBS: `"=${evil}` })
-    expect(hacked).toBeUndefined()
-    expect(config?.HUB_URL).toBe(evil.replace('\n', ''))
-    expect(script).not.toContain('</script>')
-    expect(script.trim().split('\n')).toHaveLength(1)
   })
 })

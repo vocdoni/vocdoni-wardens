@@ -119,7 +119,7 @@ services:
 
   explorer:
     image: ${EXPLORER_IMAGE:-wardens-explorer}
-    build: { context: .., dockerfile: docker/explorer.Dockerfile }
+    build: { context: .., dockerfile: docker/webapp.Dockerfile, args: { APP: explorer } }
     environment:
       # URLs the browser follows, not the containers: PUBLIC_HOST is the address the browser reaches
       # this machine by (an IP or a name) when it is not the one running the network.
@@ -136,7 +136,7 @@ services:
   # It serves the same trusted lists as the explorer, from the same volume.
   votingapp:
     image: ${VOTINGAPP_IMAGE:-wardens-votingapp}
-    build: { context: .., dockerfile: docker/votingapp.Dockerfile }
+    build: { context: .., dockerfile: docker/webapp.Dockerfile, args: { APP: votingapp } }
     environment:
       VOTINGAPP_HUB_URL: http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}
       VOTINGAPP_HUBS: "Stock hub=http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/stock.txt,Verified hub=http://${PUBLIC_HOST:-localhost}:${VERIFIED_HUB_PORT:-8701}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/verified.txt"
