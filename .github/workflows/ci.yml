@@ -186,3 +186,70 @@ jobs:
       - run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
       - run: scripts/wasm-kat.sh
       - run: scripts/wasm-verify-smoke.sh
+
+  explorer:
+    name: explorer and sdk lint, tests, build and api document
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+      # Every package's lint and tests, and the explorer's mock suite, run on the built SDK: the
+      # wasm first, then the SDK's dist.
+      - run: scripts/sdk-wasm-build.sh production
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @vocdoni/wardens-sdk build
+      - run: pnpm -r lint
+      - run: pnpm -r test
+      - run: pnpm -r build
+      - run: pnpm gen:api:check
+      - run: pnpm --package=@redocly/cli@2.93.0 dlx redocly lint apps/explorer/openapi.json
+      - run: pnpm --filter wardens-explorer exec playwright install --with-deps chromium
+      - run: pnpm --filter wardens-explorer e2e:mock
+
+  docker-e2e:
+    name: docker test network, sdk e2e and explorer playwright suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      # buildx's type=gha cache needs the runtime token inside run steps.
+      - uses: crazy-max/ghaction-github-runtime@v3
+      # The Dockerfiles' cache mounts (cargo registry, git and target; pnpm store) live in the
+      # builder: carried across runs through actions/cache.
+      - uses: actions/cache@v4
+        id: mounts
+        with:
+          path: buildkit-mounts
+          key: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}-
+      - uses: reproducible-containers/buildkit-cache-dance@v3
+        with:
+          cache-map: |
+            {
+              "buildkit-mounts/cargo-registry": "/usr/local/cargo/registry",
+              "buildkit-mounts/cargo-git": "/usr/local/cargo/git",
+              "buildkit-mounts/target": "/src/target",
+              "buildkit-mounts/pnpm-store": "/root/.local/share/pnpm/store"
+            }
+          skip-extraction: ${{ steps.mounts.outputs.cache-hit }}
+      - run: docker/e2e.sh
+        env:
+          E2E_CACHE: gha
+          E2E_OUT_DIR: ${{ runner.temp }}/e2e-out
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: docker-e2e
+          path: ${{ runner.temp }}/e2e-out
+          if-no-files-found: ignore

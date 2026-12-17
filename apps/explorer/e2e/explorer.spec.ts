@@ -90,6 +90,8 @@ test.describe('browsing', () => {
     expect(found, 'the demo election has one revote, so one logged ballot is superseded').toBe(true)
 
     await expect(page).toHaveURL(/\/ballots\/[0-9a-f]{64}$/)
+    const replaced = VERIFIED.revote?.first
+    if (replaced) await expect(page).toHaveURL(new RegExp(`/elections/${id}/ballots/${replaced}$`))
     await expect(page.getByTestId('ballot-status')).toHaveAttribute('data-status', 'logged')
     await expect(page.getByTestId('ballot-status')).toContainText('Superseded')
     await expect(page.getByTestId('ballot-fate')).toContainText('the same voter cast a later ballot')
@@ -100,7 +102,8 @@ test.describe('browsing', () => {
     test(`result of the ${hub.name} hub's finished election`, async ({ page }) => {
       await page.goto('/')
       await switchHub(page, hub)
-      await openElection(page)
+      const id = await openElection(page)
+      if (hub.electionId) expect(id).toBe(hub.electionId)
       const tally = await tallyIn(page, 'Tally reported by the hub')
       expect(tally.length).toBeGreaterThan(0)
       for (const value of tally) expect(value).toMatch(/^(0|[1-9][0-9]*)$/)
@@ -129,8 +132,10 @@ test.describe('browsing', () => {
     await page.goto('/search')
     await page.getByLabel('Search query').fill(`${id}/${pkgDigest}`)
     await page.getByRole('button', { name: 'Search' }).click()
-    await expect(page.getByTestId('search-hit')).toHaveAttribute('data-type', 'ballot')
-    await page.getByTestId('search-hit').getByRole('link').first().click()
+    // The hub lists the election before the ballot; the mock lists the ballot alone.
+    const ballotHit = page.locator('[data-testid="search-hit"][data-type="ballot"]')
+    await expect(ballotHit).toHaveCount(1)
+    await ballotHit.getByRole('link').first().click()
     await expect(page).toHaveURL(new RegExp(`/ballots/${pkgDigest}$`))
 
     await page.goto(`/search?q=${'0'.repeat(64)}`)

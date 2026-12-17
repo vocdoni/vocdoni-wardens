@@ -195,7 +195,7 @@ pnpm --filter @vocdoni/wardens-sdk docs:check # type-checks every code block of 
 
 `pnpm build` needs `wasm/`; the unit tests skip their real-WASM cases without it. `docs:check` needs a build, since it compiles the documentation's code against `dist/`. After editing a guide, `pnpm docs:build` rewrites `llms.txt`.
 
-`pnpm test:e2e` runs against live hubs and is skipped without `HUB_URL`; see `test/e2e/hub.test.ts` for its variables.
+`pnpm test:e2e` runs against live hubs: `test/e2e/hub.test.ts` reads one hub and is skipped without `HUB_URL`; `test/e2e/network.test.ts` runs whole elections on the Docker test network and is skipped unless `WARDENS_E2E=1`. Both list their variables at the top; `docker/e2e.sh` at the repository root runs them.
 
 The API types are generated from the hub's `apps/explorer/openapi.json` into `src/api/openapi.ts` by `pnpm gen:api`; `pnpm gen:api:check` fails when the committed file is stale. `src/api/types.ts` only names them.
 

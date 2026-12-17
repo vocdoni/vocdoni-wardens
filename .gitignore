@@ -5,3 +5,6 @@
 
 # JavaScript workspace (apps/, packages/)
 node_modules
+
+# docker/e2e.sh results
+/e2e-out/

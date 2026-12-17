@@ -6,3 +6,6 @@ target
 **/dist
 packages/wardens-sdk-js/wasm
 packages/wardens-sdk-js/wasm-test-hooks
+e2e-out
+**/test-results
+**/playwright-report

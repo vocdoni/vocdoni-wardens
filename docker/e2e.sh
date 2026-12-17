@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# The dockerized end-to-end test: builds the three images, starts the test network, runs the SDK
+# e2e (packages/wardens-sdk-js/test/e2e) and then the explorer's Playwright suite in strict mode,
+# and removes the network and its volumes. Exits with the first failing step's status.
+#
+#   EXPLORER_PORT   host port of the explorer (default 8080); 8700 and 8701 must be free too
+#   E2E_OUT_DIR     where the results, the Playwright report and, on failure, the logs are copied
+#                   (default ./e2e-out)
+#   E2E_CACHE=gha   build with the GitHub Actions cache (CI)
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+export COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-wardens-e2e}
+export WARDENS_IMAGE=${WARDENS_IMAGE:-wardens}
+export EXPLORER_IMAGE=${EXPLORER_IMAGE:-wardens-explorer}
+export E2E_IMAGE=${E2E_IMAGE:-wardens-e2e}
+out=${E2E_OUT_DIR:-$root/e2e-out}
+compose=(docker compose -f docker/compose.testnet.yml)
+e2e=("${compose[@]}" --profile e2e)
+
+step() { # name command...
+  local name=$1 start=$SECONDS status=0
+  shift
+  echo "==> $name"
+  "$@" || status=$?
+  echo "<== $name: $((SECONDS - start)) s, exit $status"
+  return "$status"
+}
+
+build() { # dockerfile-name image
+  local cache=()
+  if [ "${E2E_CACHE:-}" = gha ]; then
+    cache=(--cache-from "type=gha,scope=$1" --cache-to "type=gha,mode=max,scope=$1")
+  fi
+  docker buildx build --load "${cache[@]}" -f "docker/$1.Dockerfile" -t "$2" .
+}
+
+finish() {
+  local status=$?
+  set +e
+  mkdir -p "$out"
+  # The results live in the e2e-out volume, which the e2e image (uid 10001) can read.
+  if docker volume inspect "${COMPOSE_PROJECT_NAME}_e2e-out" >/dev/null 2>&1; then
+    docker run --rm -v "${COMPOSE_PROJECT_NAME}_e2e-out:/e2e-out:ro" --entrypoint tar "$E2E_IMAGE" \
+      -C /e2e-out -cf - . | tar -xf - -C "$out"
+  fi
+  if [ "$status" -ne 0 ]; then
+    "${e2e[@]}" logs --no-color --timestamps >"$out/compose.log" 2>&1
+    echo "e2e failed (exit $status); last log lines (all in $out/compose.log):"
+    tail -n 150 "$out/compose.log"
+  fi
+  "${e2e[@]}" down -v --remove-orphans >/dev/null 2>&1
+  echo "e2e: exit $status after $SECONDS s; results in $out"
+  exit "$status"
+}
+
+"${e2e[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+trap finish EXIT
+
+step "build $WARDENS_IMAGE" build wardens "$WARDENS_IMAGE"
+step "build $EXPLORER_IMAGE" build explorer "$EXPLORER_IMAGE"
+step "build $E2E_IMAGE" build e2e "$E2E_IMAGE"
+step "test network up" "${compose[@]}" up -d --wait --no-build
+step "sdk e2e" "${e2e[@]}" run --rm -T e2e-check
+step "explorer playwright (strict)" "${e2e[@]}" run --rm -T e2e-explorer

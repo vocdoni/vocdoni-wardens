@@ -51,7 +51,7 @@ pnpm e2e             # Playwright against a deployed explorer and real hubs
 pnpm screenshots     # page gallery, light/dark, desktop/phone, into SCREENSHOT_DIR
 ```
 
-`pnpm e2e` reads `EXPLORER_URL`, `STOCK_HUB_URL`, `VERIFIED_HUB_URL`, `STOCK_TRUSTED_URL`, `VERIFIED_TRUSTED_URL`, and optionally `VERIFIED_RECEIPT_FILE`, `STOCK_TALLY` and `VERIFIED_TALLY` (see `e2e/env.ts`). The hub URLs must be the ones the browser can reach.
+`pnpm e2e` reads `EXPLORER_URL`, `STOCK_HUB_URL`, `VERIFIED_HUB_URL`, `STOCK_TRUSTED_URL`, `VERIFIED_TRUSTED_URL`, and optionally `VERIFIED_RECEIPT_FILE`, `STOCK_TALLY`, `VERIFIED_TALLY` and `E2E_DEMO_FILE` (the SDK e2e's `demo.json`) (see `e2e/env.ts`). The hub URLs must be the ones the browser can reach. `docker/e2e.sh` runs it on the test network with `E2E_STRICT=1`, which requires all of them and fails the run on any skipped test.
 
 The mock hubs (`src/mocks`) are a stock hub at `http://localhost:8700` and a verified hub at `http://localhost:8701` with elections in every state, a failed inconsistent election, revotes, exclusions, complaints, quarantined and rejected ballots, an election too large to verify, and elections whose scripted verifier answers `refuted` and `incomplete`. They are left out of normal builds.
 

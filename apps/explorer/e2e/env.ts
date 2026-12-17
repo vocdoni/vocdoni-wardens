@@ -10,15 +10,31 @@
  *   VERIFIED_RECEIPT_FILE   path of a receipt file of a counted ballot on the verified hub
  *   STOCK_TALLY             expected tally of the stock hub's newest finished election, "5,3"
  *   VERIFIED_TALLY          the same for the verified hub
+ *   E2E_DEMO_FILE           demo.json of the SDK e2e: per hub the election id, tally and revote
+ *   E2E_STRICT              1: every value above is required, and a skipped test fails the run
  */
 import { readFileSync } from 'node:fs'
 import { MOCK_HUBS, mockElection, mockReceipt, mockTrustedListUrl } from '../src/mocks/fixtures'
 
 export const MOCK = process.env.E2E_MOCK === '1'
+export const STRICT = process.env.E2E_STRICT === '1'
 
 const [mockStock, mockVerified] = MOCK_HUBS
 const env = (name: string) => process.env[name] || undefined
-const tally = (name: string, mock: string[] | null) => env(name)?.split(',') ?? (MOCK ? (mock ?? undefined) : undefined)
+
+/** What the SDK e2e ran on one hub (packages/wardens-sdk-js/test/e2e/network.test.ts). */
+interface DemoElection {
+  electionId: string
+  tally: string[]
+  revote: { first: string; final: string }
+}
+const demoFile = env('E2E_DEMO_FILE')
+const demo = demoFile
+  ? (JSON.parse(readFileSync(demoFile, 'utf8')) as Record<'stock' | 'verified', DemoElection>)
+  : undefined
+
+const tally = (name: string, mock: string[] | null, fromDemo?: DemoElection) =>
+  env(name)?.split(',') ?? fromDemo?.tally ?? (MOCK ? (mock ?? undefined) : undefined)
 
 export interface HubUnderTest {
   name: 'stock' | 'verified'
@@ -27,6 +43,9 @@ export interface HubUnderTest {
   trustedListUrl?: string
   /** Tally of the newest finished election, when known. */
   tally?: string[]
+  /** The newest finished election and its revote (first and final ballot), when known. */
+  electionId?: string
+  revote?: { first: string; final: string }
 }
 
 export const STOCK: HubUnderTest = {
@@ -34,7 +53,9 @@ export const STOCK: HubUnderTest = {
   url: env('STOCK_HUB_URL') ?? mockStock.url,
   verified: false,
   trustedListUrl: env('STOCK_TRUSTED_URL') ?? (MOCK ? mockTrustedListUrl(mockStock) : undefined),
-  tally: tally('STOCK_TALLY', mockElection(mockStock, 'main').tally),
+  tally: tally('STOCK_TALLY', mockElection(mockStock, 'main').tally, demo?.stock),
+  electionId: demo?.stock.electionId,
+  revote: demo?.stock.revote,
 }
 
 export const VERIFIED: HubUnderTest = {
@@ -42,10 +63,26 @@ export const VERIFIED: HubUnderTest = {
   url: env('VERIFIED_HUB_URL') ?? mockVerified.url,
   verified: true,
   trustedListUrl: env('VERIFIED_TRUSTED_URL') ?? (MOCK ? mockTrustedListUrl(mockVerified) : undefined),
-  tally: tally('VERIFIED_TALLY', mockElection(mockVerified, 'main').tally),
+  tally: tally('VERIFIED_TALLY', mockElection(mockVerified, 'main').tally, demo?.verified),
+  electionId: demo?.verified.electionId,
+  revote: demo?.verified.revote,
 }
 
 export const HUBS = [STOCK, VERIFIED]
+
+if (STRICT) {
+  const required = {
+    EXPLORER_URL: env('EXPLORER_URL'),
+    STOCK_HUB_URL: env('STOCK_HUB_URL'),
+    VERIFIED_HUB_URL: env('VERIFIED_HUB_URL'),
+    STOCK_TRUSTED_URL: STOCK.trustedListUrl,
+    VERIFIED_TRUSTED_URL: VERIFIED.trustedListUrl,
+    VERIFIED_RECEIPT_FILE: env('VERIFIED_RECEIPT_FILE'),
+    E2E_DEMO_FILE: demo,
+  }
+  const missing = Object.entries(required).filter(([, value]) => !value)
+  if (missing.length > 0) throw new Error(`E2E_STRICT=1 needs ${missing.map(([name]) => name).join(', ')}`)
+}
 
 /** A receipt of a counted ballot on the verified hub, as JSON text, or `undefined` when none is given. */
 export const verifiedReceipt = (): string | undefined => {
