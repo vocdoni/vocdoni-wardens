@@ -71,6 +71,20 @@ impl Pool {
     }
 }
 
+/// A reader out of the pool; dropping it gives it back, so a panicking query keeps its connection.
+struct Lease {
+    pool: Arc<Pool>,
+    reader: Option<Reader>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(r) = self.reader.take() {
+            self.pool.give(r);
+        }
+    }
+}
+
 /// The explorer's connections and admission: [`READERS`] run, [`WAITING`] wait at most
 /// [`WAIT`], the rest are busy.
 pub struct Readers {
@@ -131,16 +145,15 @@ impl Readers {
             if let Some(d) = delay {
                 std::thread::sleep(d);
             }
-            let reader = pool
-                .take()
+            let reader = pool.take();
+            let lease = Lease { pool, reader };
+            let reader = (lease.reader.as_ref())
                 .ok_or_else(|| ExplorerError::internal("explorer reader pool"))?;
             reader.steps.store(0, Ordering::Relaxed);
-            let out = match reader.conn.unchecked_transaction() {
+            match reader.conn.unchecked_transaction() {
                 Ok(tx) => f(&tx),
                 Err(e) => Err(e.into()),
-            };
-            pool.give(reader);
-            out
+            }
         })
         .await
         .map_err(ExplorerError::internal)?
@@ -252,5 +265,28 @@ mod tests {
             r.await.unwrap().unwrap();
         }
         readers.read(|_| Ok(())).await.unwrap();
+    }
+
+    /// A panicking query is answered internal and its connection goes back to the pool.
+    #[tokio::test]
+    async fn a_panicking_query_keeps_its_connection() {
+        let readers = Readers::open(&db("explorer-panic"), u64::MAX).unwrap();
+        for _ in 0..READERS + 1 {
+            let e = readers
+                .read(|_| -> Result<(), ExplorerError> { panic!("query panics") })
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, super::super::error::Code::Internal);
+        }
+        for _ in 0..2 * READERS {
+            let n = readers
+                .read(|c| {
+                    Ok(c.query_row("SELECT count(*) FROM elections", [], |r| r.get::<_, i64>(0))?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(n, 0);
+        }
+        assert_eq!(readers.pool.idle.lock().unwrap().len(), READERS);
     }
 }
