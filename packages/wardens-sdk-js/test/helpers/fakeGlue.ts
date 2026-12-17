@@ -175,6 +175,7 @@ export async function verify_election(
     trustListSha256: trustSource === 'hub' ? null : sha(trustedListText),
     bytesReceived: 1,
     error: null,
+    errorCode: null,
   };
 }
 export async function check_receipt(

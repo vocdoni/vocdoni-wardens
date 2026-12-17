@@ -77,7 +77,7 @@ describe.skipIf(!HUB_URL)('a live hub', () => {
 
   it.skipIf(!canVerify || !RECEIPT_FILE)('checks a receipt with the light check', async () => {
     const sdk = await newSdk();
-    const receipt = parseReceipt(await readFile(RECEIPT_FILE as string, 'utf8'));
+    const receipt = await parseReceipt(await readFile(RECEIPT_FILE as string, 'utf8'), { runtime });
     const report = await sdk.checkReceipt(receipt);
     expect(report).toMatchObject({ verdict: 'verified', checkKind: 'light' });
     expect(report.receipt?.counted).toBe(true);

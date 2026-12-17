@@ -56,7 +56,8 @@ const esm = name => [{ file: `dist/${name}.mjs`, format: 'es', sourcemap: true }
 
 const types = (input, name) => ({
   input,
-  plugins: [resolve('browser'), dts()],
+  // Members marked `@internal` stay out of the typings.
+  plugins: [resolve('browser'), dts({ compilerOptions: { stripInternal: true } })],
   external,
   output: [
     { file: `dist/${name}.d.ts`, format: 'es' },

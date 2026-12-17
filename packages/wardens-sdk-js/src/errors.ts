@@ -248,6 +248,8 @@ export const ExplorerErrorCode = {
   MethodNotAllowed: 4050,
   Internal: 5000,
   Busy: 5030,
+  /** The query will not fit the explorer's work budget on any attempt: not retried. */
+  OverBudget: 5031,
 } as const;
 
 /** The JSON explorer API (`/explorer/v1`) answered with its `{error, code}` body. */

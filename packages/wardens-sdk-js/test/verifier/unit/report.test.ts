@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { parseProgress, parseReport, type Report, type ReportContext } from '../../../src';
+import { RECEIPT_PARAMS_MISMATCH, isReceiptParamsMismatch, type Report } from '../../../src';
+import { parseProgress, parseReport, type ReportContext } from '../../../src/verifier/report';
 import type { Runtime } from '../../../src/runtime/runtime';
 import { realRuntime } from '../../helpers/organizerHub';
 import { REAL } from '../../helpers/runtimeEnv';
@@ -74,6 +75,7 @@ const specReport = {
   trustListSha256: hex('cc'),
   bytesReceived: 0,
   error: null,
+  errorCode: null,
 };
 
 describe('the report contract with the wasm crate', () => {
@@ -115,6 +117,34 @@ describe('the report contract with the wasm crate', () => {
     expect(parseProgress({ ...p, phase: 'log' })).toBeNull();
     expect(parseProgress({ batchesDone: 1, batchesTotal: null, bytesReceived: 10 })).toBeNull();
     expect(parseProgress({ ...p, batchesTotal: -1 })).toBeNull();
+  });
+
+  it('keeps a receipt that does not match the election incomplete, and bounds the error', () => {
+    const mismatch = parseReport(
+      {
+        ...specReport,
+        verdict: 'incomplete',
+        receipt: null,
+        error: "the receipt's params are not the params the trusted wardens signed",
+        errorCode: RECEIPT_PARAMS_MISMATCH,
+      },
+      context
+    );
+    expect(mismatch.verdict).toBe('incomplete');
+    expect(isReceiptParamsMismatch(mismatch)).toBe(true);
+    // Only an incomplete run is read this way; any other verdict stands as it is.
+    expect(isReceiptParamsMismatch({ ...mismatch, verdict: 'refuted' })).toBe(false);
+    expect(isReceiptParamsMismatch({ ...mismatch, errorCode: null })).toBe(false);
+    // Any other code is not this crate's report.
+    expect(parseReport({ ...specReport, errorCode: 'other' }, context).error).toContain(
+      'errorCode'
+    );
+
+    const long = parseReport(
+      { ...specReport, verdict: 'incomplete', error: 'é'.repeat(5000) },
+      context
+    );
+    expect(long.error).toBe('é'.repeat(2048));
   });
 });
 

@@ -17,16 +17,14 @@ A check is as independent as its list: take it from the election's organizer or 
 
 Requires Node.js 22 or newer, or a current browser through a bundler. The package ships ESM and CommonJS builds with their types.
 
-```bash
-pnpm add @vocdoni/wardens-sdk
-```
+The package is not on npm: use it from this pnpm workspace (`"@vocdoni/wardens-sdk": "workspace:*"`, as the [explorer](../../apps/explorer/package.json) does) after the build in [Development](#development).
 
 Read a hub:
 
 ```typescript
 import { WardensSDK, formatDecimal } from '@vocdoni/wardens-sdk';
 
-const sdk = new WardensSDK({ hubUrl: 'http://localhost:8700' });
+const sdk = new WardensSDK({ hubUrl: 'https://hub.example.org' });
 
 const info = await sdk.api.info();
 console.log(`${info.wardensConnected}/${info.wardens} wardens connected`);
@@ -45,7 +43,7 @@ import { readFile } from 'node:fs/promises';
 import { WardensSDK } from '@vocdoni/wardens-sdk';
 
 const sdk = new WardensSDK({
-  hubUrl: 'http://localhost:8700',
+  hubUrl: 'https://hub.example.org',
   trustedWardens: await readFile('trusted.txt', 'utf8'),
 });
 await sdk.init(); // checks the list's syntax and the hub's protocol versions; loads no WASM
@@ -61,7 +59,7 @@ if (report.verdict === 'verified' && report.state === 'finished') {
 Run an election from creation to a verified result. The organizer and the voter have a key each; `LocalSigner` keeps its seed inside the WASM runtime:
 
 ```typescript
-import { LocalSigner, WardensSDK } from '@vocdoni/wardens-sdk';
+import { LocalSigner, WardensSDK, serializeReceipt } from '@vocdoni/wardens-sdk';
 
 const organizerKey = await LocalSigner.generate();
 const voterKey = await LocalSigner.generate();
@@ -84,7 +82,7 @@ await voter.castBallot(
   { electionId, votes: [1, 0] },
   {
     onBuilt: ballot => {
-      saved = JSON.stringify(ballot.receipt);
+      saved = serializeReceipt(ballot.receipt);
     },
   }
 );
@@ -177,7 +175,7 @@ await shared.destroy(); // zeroizes the runtime's keys, then ends its workers
 - The page needs a content security policy that allows `script-src 'wasm-unsafe-eval'` and `worker-src 'self'`. Without `crypto.subtle` (plain http) the SDK falls back to its own SHA-256.
 - Vite needs `optimizeDeps: { exclude: ['@vocdoni/wardens-sdk'] }`, so the worker and `.wasm` URLs stay resolvable.
 - Reading needs the hub to run with `--cors-origin <your origin>`; casting, creating and closing from a page need `--cors-write-origin <your origin>` as well. A hub with neither sends no CORS headers, and a browser then reports a network error that looks like an outage (`HubNetworkError`).
-- A tab verifies at most 100,000 ballots, or 2,000 when it checks every ballot proof. Above that `verifyElection` throws `VerificationLimitError`, whose `plan.cliCommand` is the native check.
+- A browser verifies at most 100,000 ballots, or 2,000 when it checks every ballot proof, a bound on a tab's memory. Above that `verifyElection` throws `VerificationLimitError`, whose `plan.cliCommand` is the native check. Node runs any size.
 - A page that holds seeds should destroy its keys (`signer.destroy()`) when it is done; closing the tab ends the workers but gives no zeroization guarantee.
 
 The [explorer](../../apps/explorer/README.md) is an application built on this package.
@@ -187,9 +185,9 @@ The [explorer](../../apps/explorer/README.md) is an application built on this pa
 ```bash
 pnpm install                                  # at the repository root
 scripts/sdk-wasm-build.sh production          # at the repository root: wasm/ with the .wasm, its glue and manifest.json
+pnpm --filter @vocdoni/wardens-sdk build      # dist/, which the explorer and docs:check use
 pnpm --filter @vocdoni/wardens-sdk lint
 pnpm --filter @vocdoni/wardens-sdk test
-pnpm --filter @vocdoni/wardens-sdk build
 pnpm --filter @vocdoni/wardens-sdk docs:check # type-checks every code block of the README and the guides, checks links
 ```
 

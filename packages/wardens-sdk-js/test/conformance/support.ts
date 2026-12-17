@@ -5,11 +5,11 @@ import { Worker } from 'node:worker_threads';
 import {
   createRuntime,
   ExplorerApi,
-  HubTransport,
   silentLogger,
   type SignRequest,
   type WardensSigner,
 } from '../../src';
+import { HubTransport } from '../../src/hub/transport';
 import type { ElectionConfig } from '../../src/organizer';
 import type { PreparedJson } from '../../src/organizer/convert';
 import { wasmApiErrorDecoder } from '../../src/runtime/decoders';

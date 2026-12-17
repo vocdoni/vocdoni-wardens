@@ -8,13 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
   HUB_ERROR_CODES,
-  HubTransport,
   LocalSigner,
   createRuntime,
   type HubErrorCode,
   type SignRequest,
   type WardensSigner,
 } from '../../src';
+import { HubTransport } from '../../src/hub/transport';
 import {
   Organizer,
   type ElectionConfig,

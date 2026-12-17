@@ -80,7 +80,7 @@ const config = (fx: Fixtures) => electionConfig('stock census', undefined, fx.cs
 const CALLS: Record<string, Call> = {
   'api.info': sdk => sdk.api.info(),
   'api.elections.get': sdk => sdk.api.elections.get(ID),
-  parseReceipt: () => Promise.resolve(parseReceipt(RECEIPT)),
+  parseReceipt: sdk => parseReceipt(JSON.stringify(RECEIPT), { runtime: sdk.runtime() }),
   'organizer.prepareElection': (sdk, fx) => sdk.organizer.prepareElection(config(fx)),
   'organizer.submitElection': (sdk, fx) => sdk.organizer.submitElection(fx.prepared),
   'organizer.createElection': (sdk, fx) => sdk.organizer.createElection(config(fx)),

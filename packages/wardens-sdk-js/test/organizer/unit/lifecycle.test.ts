@@ -64,6 +64,7 @@ const report = (over: Partial<Report>): Report => ({
   trustListSha256: null,
   bytesReceived: 0,
   error: null,
+  errorCode: null,
   ...over,
 });
 

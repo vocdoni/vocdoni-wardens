@@ -35,7 +35,7 @@ console.log(cast.status, cast.batchNo, cast.receipt);
 Once a ballot is signed, a failure may leave it delivered or not. `onBuilt` is awaited once per signed ballot, before its first POST, and is the place to store it:
 
 ```typescript
-import { BallotSubmissionError, WardensSDK } from '@vocdoni/wardens-sdk';
+import { BallotSubmissionError, WardensSDK, serializeReceipt } from '@vocdoni/wardens-sdk';
 
 const sdk = new WardensSDK({ hubUrl, trustedWardens, signer });
 await sdk.init();
@@ -46,7 +46,7 @@ try {
     { electionId, votes: [1, 0] },
     {
       onBuilt: ballot => {
-        receiptJson = JSON.stringify(ballot.receipt); // write it to durable storage here
+        receiptJson = serializeReceipt(ballot.receipt); // write it to durable storage here
       },
     }
   );

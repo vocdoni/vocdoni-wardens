@@ -4,10 +4,9 @@ import {
   DEFAULT_TIMEOUTS,
   InvalidInputError,
   WardensSDK,
-  readClock,
-  resolveConfig,
   type WardensSDKConfig,
 } from '../../../src';
+import { readClock, resolveConfig } from '../../../src/config';
 import { fakeFetch, info } from '../../helpers/fakeHub';
 
 const HUB = 'http://hub.test:8700';
