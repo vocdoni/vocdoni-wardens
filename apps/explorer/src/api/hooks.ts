@@ -1,32 +1,12 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import {
-  ExplorerApiError,
-  InvalidInputError,
-  VerificationError,
-  parseSearchQuery,
-  planVerification,
-} from '@vocdoni/wardens-sdk'
-import { useHub } from '~contexts/HubContext'
+import { InvalidInputError, VerificationError, parseSearchQuery, planVerification } from '@vocdoni/wardens-sdk'
+import { retryQuery as retry, useHub } from '@vocdoni/wardens-ui'
 import type { BallotPolicy, ElectionState, VerificationReport } from '~types/api'
 
 /** The explorer polls: the hub pushes nothing. Final elections are not polled. */
 export const POLL_MS = 10_000
 
 const isFinal = (state?: ElectionState) => state === 'finished' || state === 'failed'
-
-// A 4xx is the hub's answer, not a transient failure; the SDK already retried busy answers.
-const retry = (count: number, err: unknown) =>
-  !(err instanceof ExplorerApiError || err instanceof InvalidInputError || err instanceof VerificationError) && count < 1
-
-export const useInfo = () => {
-  const { hubUrl, sdk } = useHub()
-  return useQuery({
-    queryKey: [hubUrl, 'info'],
-    queryFn: ({ signal }) => sdk.api.info({ signal }),
-    refetchInterval: POLL_MS,
-    retry,
-  })
-}
 
 export const useElections = (page: number, limit: number, state?: ElectionState) => {
   const { hubUrl, sdk } = useHub()

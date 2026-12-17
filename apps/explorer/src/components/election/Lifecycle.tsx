@@ -1,6 +1,6 @@
 import { Box, Flex, Text } from '@chakra-ui/react'
 import { LuCheck, LuX } from 'react-icons/lu'
-import { failureLabel } from '~components/shared/Tags'
+import { failureLabel } from '@vocdoni/wardens-ui'
 import type { ElectionState } from '~types/api'
 
 const STEPS: { state: ElectionState; label: string; hint: string }[] = [

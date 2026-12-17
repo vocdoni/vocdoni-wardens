@@ -1,6 +1,6 @@
 import { Box, Flex, Text } from '@chakra-ui/react'
 import { parseDecimal } from '@vocdoni/wardens-sdk'
-import { decimal } from '~utils/format'
+import { decimal } from '@vocdoni/wardens-ui'
 
 /** Share of the largest field, as a percentage, computed on exact integers. */
 const share = (value: string, max: bigint): number => {

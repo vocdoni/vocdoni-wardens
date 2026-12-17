@@ -4,11 +4,7 @@ import { useEffect, useState } from 'react'
 import { LuSearch } from 'react-icons/lu'
 import { Link as RouterLink, useSearchParams } from 'react-router'
 import { useSearch } from '~api/hooks'
-import { EmptyState } from '~components/shared/EmptyState'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { HubReported, QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
+import { EmptyState, HashDisplay, HubReported, PageHeader, PageSection, QueryError } from '@vocdoni/wardens-ui'
 
 const SearchPage = () => {
   const [params, setParams] = useSearchParams()

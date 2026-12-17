@@ -1,17 +1,21 @@
 import { Box, Button, Flex, Grid, Heading, SimpleGrid, Stack, Text } from '@chakra-ui/react'
 import { LuArrowRight, LuFileCheck, LuListChecks, LuShieldCheck } from 'react-icons/lu'
 import { Link as RouterLink } from 'react-router'
-import { useElections, useInfo, useWardens } from '~api/hooks'
+import { useElections, useWardens } from '~api/hooks'
 import { ElectionsTable } from '~components/election/ElectionsTable'
-import { EmptyState } from '~components/shared/EmptyState'
-import { HubReported, QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
-import { StatTile } from '~components/shared/StatTile'
-import { ModeTag } from '~components/shared/Tags'
-import { hubHost } from '~config/hubs'
-import { useHub } from '~contexts/HubContext'
-import { count } from '~utils/format'
+import {
+  count,
+  EmptyState,
+  hubHost,
+  HubReported,
+  ModeTag,
+  PageHeader,
+  PageSection,
+  QueryError,
+  StatTile,
+  useHub,
+  useInfo,
+} from '@vocdoni/wardens-ui'
 
 const HowTo = ({ icon, title, children }: { icon: React.ReactNode; title: string; children: React.ReactNode }) => (
   <Box>

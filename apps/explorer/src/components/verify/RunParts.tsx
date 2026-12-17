@@ -1,9 +1,7 @@
 import { Box, Button, Clipboard, Collapsible, Flex, IconButton, Progress, Text } from '@chakra-ui/react'
 import { useState } from 'react'
-import { TrustListEditor, TrustSummary } from '~components/hub/TrustListEditor'
-import { Notice } from '~components/shared/Notice'
+import { bytes, count, Notice, TrustListEditor, TrustSummary } from '@vocdoni/wardens-ui'
 import type { VerificationPlan, VerificationProgress } from '~types/api'
-import { bytes, count } from '~utils/format'
 
 /** The trust anchor of the next run, shown before it starts, with the editor one click away. */
 export const TrustBlock = () => {

@@ -3,7 +3,7 @@ import { cleanup, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { FieldTally } from '~api/hooks'
 import { ReportView } from '~components/verify/ReportView'
-import { system } from '~theme'
+import { system } from '@vocdoni/wardens-ui'
 import type { BallotPolicy, VerificationReport } from '~types/api'
 import { NOT_COUNTED_LABEL, RECEIPT_MISMATCH_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
 

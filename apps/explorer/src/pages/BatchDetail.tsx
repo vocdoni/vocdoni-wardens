@@ -2,21 +2,25 @@ import { Button, Flex, Grid, Skeleton, Table, Text } from '@chakra-ui/react'
 import { isId } from '@vocdoni/wardens-sdk'
 import { useState } from 'react'
 import { Link as RouterLink, useParams } from 'react-router'
-import { describeError } from '~api/errors'
+import {
+  bytes,
+  describeError,
+  EmptyState,
+  HashDisplay,
+  HubReported,
+  PageHeader,
+  PageSection,
+  QueryError,
+  useHub,
+  utc,
+} from '@vocdoni/wardens-ui'
+import { BallotFlags } from '~components/shared/BallotFlags'
 import { useBatch, useBatchBallots, useElection } from '~api/hooks'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { EmptyState } from '~components/shared/EmptyState'
-import { HashDisplay } from '~components/shared/HashDisplay'
 import { TableRowsSkeleton } from '~components/shared/LoadingSkeleton'
-import { HubReported, QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
 import { PaginationControls } from '~components/shared/PaginationControls'
-import { BallotFlags } from '~components/shared/Tags'
-import { useHub } from '~contexts/HubContext'
 import { ElectionBreadcrumb, ElectionMissing } from '~components/election/ElectionChrome'
 import { memberName } from '~components/election/committee'
-import { bytes, utc } from '~utils/format'
 
 /** A link to a neighbouring batch, or a disabled button at either end of the log. */
 const StepLink = ({ to, children }: { to?: string; children: string }) =>
@@ -32,7 +36,7 @@ const StepLink = ({ to, children }: { to?: string; children: string }) =>
 
 const BatchDetailPage = () => {
   const { electionId = '', batchNo: rawBatch = '' } = useParams()
-  const { hubUrl } = useHub()
+  const { app, hubUrl } = useHub()
   const [page, setPage] = useState(0)
   const valid = isId(electionId) && /^(0|[1-9][0-9]{0,9})$/.test(rawBatch)
   const batchNo = valid ? Number(rawBatch) : -1
@@ -42,8 +46,8 @@ const BatchDetailPage = () => {
 
   if (!valid) return <ElectionMissing reason='This address does not name a batch of an election.' />
   if (batch.isError) {
-    return describeError(batch.error, hubUrl).notFound ? (
-      <EmptyState title='No such batch' hint={`${describeError(batch.error, hubUrl).detail}. The log may be shorter than this number.`}>
+    return describeError(batch.error, hubUrl, app.noun).notFound ? (
+      <EmptyState title='No such batch' hint={`${describeError(batch.error, hubUrl, app.noun).detail}. The log may be shorter than this number.`}>
         <Button asChild size='sm' variant='outline'>
           <RouterLink to={`/elections/${electionId}`}>Back to the election</RouterLink>
         </Button>

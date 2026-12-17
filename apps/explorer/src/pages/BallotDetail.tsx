@@ -2,24 +2,29 @@ import { Box, Button, Flex, Grid, Link, Skeleton, Stack, Tag, Text } from '@chak
 import { isId } from '@vocdoni/wardens-sdk'
 import { LuFileCheck } from 'react-icons/lu'
 import { Link as RouterLink, useParams } from 'react-router'
-import { describeError } from '~api/errors'
+import {
+  bytes,
+  decimal,
+  describeError,
+  HashDisplay,
+  HubReported,
+  PageHeader,
+  PageSection,
+  QueryError,
+  useHub,
+  utc,
+} from '@vocdoni/wardens-ui'
+import { BallotFlags } from '~components/shared/BallotFlags'
 import { useBallot, useElection } from '~api/hooks'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { HubReported, QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
-import { BallotFlags } from '~components/shared/Tags'
 import { TechnicalDetails, TechnicalField } from '~components/shared/TechnicalDetails'
-import { useHub } from '~contexts/HubContext'
 import { BALLOT_STATUS, fateText } from '~components/election/ballotFate'
 import { memberName } from '~components/election/committee'
 import { ElectionBreadcrumb, ElectionMissing } from '~components/election/ElectionChrome'
-import { bytes, decimal, utc } from '~utils/format'
 
 const BallotDetailPage = () => {
   const { electionId = '', pkgDigest = '' } = useParams()
-  const { hubUrl } = useHub()
+  const { app, hubUrl } = useHub()
   const valid = isId(electionId) && isId(pkgDigest)
   const election = useElection(valid ? electionId : undefined)
   const q = useBallot(valid ? electionId : undefined, valid ? pkgDigest : undefined)
@@ -27,7 +32,7 @@ const BallotDetailPage = () => {
 
   if (!valid) return <ElectionMissing reason='This address does not name a ballot: ids are 64 hexadecimal characters.' />
   if (q.isError) {
-    return describeError(q.error, hubUrl).notFound ? (
+    return describeError(q.error, hubUrl, app.noun).notFound ? (
       <ElectionMissing reason='The hub does not know this election, so it cannot say anything about the ballot.' />
     ) : (
       <QueryError error={q.error} onRetry={() => void q.refetch()} />

@@ -1,6 +1,6 @@
 import { Box, Button, Collapsible, Flex, Text } from '@chakra-ui/react'
 import { useState } from 'react'
-import { TrustListEditor, TrustSummary } from '~components/hub/TrustListEditor'
+import { TrustListEditor, TrustSummary } from '@vocdoni/wardens-ui'
 
 /** The trust anchor every signed call is checked against, with the editor one click away. */
 export const TrustBlock = () => {

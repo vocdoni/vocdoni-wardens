@@ -3,13 +3,17 @@ import { useFieldTally, useResult } from '~api/hooks'
 import { TallyView } from '~components/election/TallyView'
 import { memberName } from '~components/election/committee'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { EmptyState } from '~components/shared/EmptyState'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { HubReported, QueryError } from '~components/shared/Notice'
-import { PageSection } from '~components/shared/PageSection'
-import { failureLabel } from '~components/shared/Tags'
+import {
+  count,
+  decimal,
+  EmptyState,
+  failureLabel,
+  HashDisplay,
+  HubReported,
+  PageSection,
+  QueryError,
+} from '@vocdoni/wardens-ui'
 import type { ElectionDetail } from '~types/api'
-import { count, decimal } from '~utils/format'
 
 const CONSISTENCY: Record<string, { label: string; palette: 'green' | 'yellow'; hint: string }> = {
   consistent: {

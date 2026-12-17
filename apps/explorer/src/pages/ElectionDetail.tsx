@@ -1,33 +1,37 @@
 import { Box, Grid, SimpleGrid, Skeleton, Stack, Table, Tabs } from '@chakra-ui/react'
 import { isId } from '@vocdoni/wardens-sdk'
 import { useParams } from 'react-router'
-import { describeError } from '~api/errors'
+import {
+  count,
+  describeError,
+  ElectionStateTag,
+  HashDisplay,
+  HubReported,
+  ModeTag,
+  PageHeader,
+  PageSection,
+  QueryError,
+  StatTile,
+  useHub,
+} from '@vocdoni/wardens-ui'
 import { useElection } from '~api/hooks'
 import { Lifecycle } from '~components/election/Lifecycle'
 import { BatchesTable, ComplaintsTable, ExclusionsTable } from '~components/election/LogTables'
 import { ParamsPanel } from '~components/election/ParamsPanel'
 import { ResultPanel } from '~components/election/ResultPanel'
 import { ElectionBreadcrumb, ElectionMissing } from '~components/election/ElectionChrome'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { HubReported, QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
-import { StatTile } from '~components/shared/StatTile'
-import { ElectionStateTag, ModeTag } from '~components/shared/Tags'
 import { VerifyPanel } from '~components/verify/VerifyPanel'
-import { useHub } from '~contexts/HubContext'
-import { count } from '~utils/format'
 
 const ElectionDetailPage = () => {
   const { electionId = '' } = useParams()
-  const { hubUrl } = useHub()
+  const { app, hubUrl } = useHub()
   const valid = isId(electionId)
   const q = useElection(valid ? electionId : undefined)
   const election = q.data
 
   if (!valid) return <ElectionMissing reason='An election id is 64 hexadecimal characters.' />
   if (q.isError) {
-    return describeError(q.error, hubUrl).notFound ? (
+    return describeError(q.error, hubUrl, app.noun).notFound ? (
       <ElectionMissing reason='The hub does not know this id. It may belong to another hub: check the hub menu in the header.' />
     ) : (
       <QueryError error={q.error} onRetry={() => void q.refetch()} />

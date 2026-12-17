@@ -2,8 +2,8 @@ import { Suspense, lazy, type ReactNode } from 'react'
 import { createBrowserRouter } from 'react-router'
 import { RouterProvider } from 'react-router/dom'
 import { Skeleton, Stack } from '@chakra-ui/react'
+import { RouteError } from '@vocdoni/wardens-ui'
 import { AppLayout } from '~components/layout/AppLayout'
-import RouteError from '~pages/RouteError'
 
 const Home = lazy(() => import('~pages/Home'))
 const NewElection = lazy(() => import('~pages/NewElection'))
@@ -27,7 +27,7 @@ const router = createBrowserRouter([
     // A page that throws is replaced inside the layout (pathless route), keeping the hub menu.
     children: [
       {
-        errorElement: <RouteError />,
+        errorElement: <RouteError homeLabel='My elections' />,
         children: [
           { index: true, element: page(<Home />) },
           { path: 'new', element: page(<NewElection />) },

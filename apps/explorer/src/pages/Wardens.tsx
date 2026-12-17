@@ -2,14 +2,18 @@ import { Box, Flex, Grid, Table, Tag, Text } from '@chakra-ui/react'
 import { parseTrustedWardens } from '@vocdoni/wardens-sdk'
 import { useMemo } from 'react'
 import { useWardens } from '~api/hooks'
-import { TrustListEditor } from '~components/hub/TrustListEditor'
-import { EmptyState } from '~components/shared/EmptyState'
-import { HashDisplay } from '~components/shared/HashDisplay'
+import {
+  EmptyState,
+  HashDisplay,
+  HubReported,
+  Notice,
+  PageHeader,
+  PageSection,
+  QueryError,
+  TrustListEditor,
+  useHub,
+} from '@vocdoni/wardens-ui'
 import { TableRowsSkeleton } from '~components/shared/LoadingSkeleton'
-import { HubReported, Notice, QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
-import { useHub } from '~contexts/HubContext'
 
 const WardensPage = () => {
   const q = useWardens()

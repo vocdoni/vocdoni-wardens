@@ -1,5 +1,5 @@
 import type { BallotPolicy } from '~types/api'
-import { decimal } from '~utils/format'
+import { decimal } from '@vocdoni/wardens-ui'
 
 const n = (value: bigint | number) => decimal(String(value))
 

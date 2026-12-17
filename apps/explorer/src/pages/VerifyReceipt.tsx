@@ -3,19 +3,24 @@ import { ReceiptError, isId, normalizeId, parseReceipt } from '@vocdoni/wardens-
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { LuUpload } from 'react-icons/lu'
 import { Link as RouterLink, useLocation, useNavigate } from 'react-router'
-import { describeError } from '~api/errors'
+import {
+  describeError,
+  HashDisplay,
+  hubHost,
+  HubReported,
+  ModeTag,
+  Notice,
+  PageHeader,
+  PageSection,
+  QueryError,
+  useHub,
+} from '@vocdoni/wardens-ui'
+import { BallotFlags } from '~components/shared/BallotFlags'
 import { useBallot, useElection, useReportFields, useVerificationPlan } from '~api/hooks'
 import { BALLOT_STATUS, fateText } from '~components/election/ballotFate'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { HubReported, Notice, QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
-import { BallotFlags, ModeTag } from '~components/shared/Tags'
 import { ReportView } from '~components/verify/ReportView'
 import { PlanNote, RunProgress, TrustBlock } from '~components/verify/RunParts'
-import { hubHost } from '~config/hubs'
-import { useHub } from '~contexts/HubContext'
 import type { RunKey } from '~verify/run'
 import { verifierRuntime } from '~verify/runtime'
 import { useVerification } from '~verify/useVerification'
@@ -37,7 +42,7 @@ export const parseReceiptFragment = (hash: string): Target | undefined => {
 const MAX_RECEIPT_BYTES = 64 * 1024
 
 const VerifyReceiptPage = () => {
-  const { hubUrl, sdk, trust } = useHub()
+  const { app, hubUrl, sdk, trust } = useHub()
   const { resolved } = trust
   const { hash } = useLocation()
   const navigate = useNavigate()
@@ -252,7 +257,7 @@ const VerifyReceiptPage = () => {
         <>
           <PageSection title='What the hub reports' subtitle='The hub’s own account of this receipt. Not a check.' right={<HubReported />}>
             {election.isError || ballot.isError ? (
-              describeError(election.error ?? ballot.error, hubUrl).notFound ? (
+              describeError(election.error ?? ballot.error, hubUrl, app.noun).notFound ? (
                 <Notice status='warning' title='This hub does not know the election'>
                   The receipt may belong to another hub. Switch hub in the header and try again.
                 </Notice>

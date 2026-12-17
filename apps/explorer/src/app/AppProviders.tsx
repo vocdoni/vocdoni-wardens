@@ -1,14 +1,8 @@
-import { ChakraProvider } from '@chakra-ui/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { Toaster } from '~components/ui/toaster'
-import { HubProvider } from '~contexts/HubContext'
+import { QueryClient } from '@tanstack/react-query'
+import { UiProviders } from '@vocdoni/wardens-ui'
+import { APP } from '~config/app'
 import { Router } from '~router'
-import { ColorModeProvider, system } from '~theme'
-
-// `full` carries Fraunces' SOFT/WONK axes, which the heading recipe uses.
-import '@fontsource-variable/fraunces/full.css'
-import '@fontsource-variable/hanken-grotesk/index.css'
-import '@fontsource-variable/jetbrains-mono/index.css'
+import { verifierRuntime } from '~verify/runtime'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -21,14 +15,7 @@ const queryClient = new QueryClient({
 })
 
 export const AppProviders = () => (
-  <QueryClientProvider client={queryClient}>
-    <HubProvider>
-      <ColorModeProvider>
-        <ChakraProvider value={system}>
-          <Router />
-          <Toaster />
-        </ChakraProvider>
-      </ColorModeProvider>
-    </HubProvider>
-  </QueryClientProvider>
+  <UiProviders app={APP} queryClient={queryClient} runtime={verifierRuntime()}>
+    <Router />
+  </UiProviders>
 )

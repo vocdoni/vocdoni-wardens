@@ -1,13 +1,10 @@
 import { Box, Skeleton, Text } from '@chakra-ui/react'
 import { usePolicy } from '~api/hooks'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { PageSection } from '~components/shared/PageSection'
-import { HubReported, Notice } from '~components/shared/Notice'
+import { count, decimal, HashDisplay, HubReported, Notice, PageSection, utc } from '@vocdoni/wardens-ui'
 import { TechnicalDetails, TechnicalField } from '~components/shared/TechnicalDetails'
 import type { ElectionDetail } from '~types/api'
 import { ballotRules, valueRange } from '~utils/ballotMode'
-import { count, decimal, utc } from '~utils/format'
 
 /** The organizer-signed parameters: who may vote, when, and how many wardens it takes. */
 export const ParamsPanel = ({ election }: { election: ElectionDetail }) => {

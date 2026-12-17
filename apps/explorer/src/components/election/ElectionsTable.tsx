@@ -1,9 +1,7 @@
 import { Table, Text } from '@chakra-ui/react'
-import { HashDisplay } from '~components/shared/HashDisplay'
+import { count, ElectionStateTag, HashDisplay, ModeTag, utc } from '@vocdoni/wardens-ui'
 import { TableRowsSkeleton } from '~components/shared/LoadingSkeleton'
-import { ElectionStateTag, ModeTag } from '~components/shared/Tags'
 import type { ElectionSummary } from '~types/api'
-import { count, utc } from '~utils/format'
 
 interface Props {
   elections?: ElectionSummary[]

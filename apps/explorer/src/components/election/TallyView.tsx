@@ -1,7 +1,7 @@
 import { Box, Skeleton, Stack, Text } from '@chakra-ui/react'
 import type { FieldTally } from '~api/hooks'
 import { TallyList } from '~components/election/TallyList'
-import { Notice } from '~components/shared/Notice'
+import { Notice } from '@vocdoni/wardens-ui'
 import { TechnicalDetails } from '~components/shared/TechnicalDetails'
 
 interface Props {

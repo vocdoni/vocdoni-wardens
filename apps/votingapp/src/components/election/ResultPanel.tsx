@@ -1,11 +1,9 @@
 import { Box, Button, Flex, Progress, Stack, Text } from '@chakra-ui/react'
 import { LuExternalLink } from 'react-icons/lu'
 import { useResult } from '~api/hooks'
-import { HubReported, QueryError } from '~components/shared/Notice'
-import { PageSection } from '~components/shared/PageSection'
+import { decimal, HubReported, PageSection, QueryError } from '@vocdoni/wardens-ui'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
 import type { StoredElection } from '~store/elections'
-import { decimal } from '~utils/format'
 
 /** The published tally per field, as the hub reports it. The explorer's verifier is the check. */
 export const ResultPanel = ({ stored }: { stored: StoredElection }) => {

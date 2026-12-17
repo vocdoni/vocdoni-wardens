@@ -1,6 +1,6 @@
 import { Link, Text } from '@chakra-ui/react'
 import { Link as RouterLink } from 'react-router'
-import { EmptyState } from '~components/shared/EmptyState'
+import { EmptyState } from '@vocdoni/wardens-ui'
 
 export const ElectionBreadcrumb = ({ electionId, tail }: { electionId?: string; tail?: string }) => (
   <Text fontSize='sm' color='fg.muted' as='nav' aria-label='Breadcrumb'>

@@ -124,7 +124,7 @@ test('an unreachable hub says so, and a bad hub URL is refused', async ({ page }
   await expect(menu.getByTestId('current-hub')).toHaveText('http://localhost:8799')
   await closeHubMenu(page)
   await expect(page.getByRole('main')).toContainText(
-    'http://localhost:8799 is unreachable, or not a hub that serves the explorer (CORS).'
+    'http://localhost:8799 is unreachable, or not a hub that serves this explorer (CORS).'
   )
   menu = await openHubMenu(page)
   await menu.getByRole('button', { name: 'Reset to default' }).click()

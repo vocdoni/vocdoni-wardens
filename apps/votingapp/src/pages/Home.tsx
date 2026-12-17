@@ -1,20 +1,24 @@
 import { Box, Button, Flex, Grid, Heading, SimpleGrid, Table, Text } from '@chakra-ui/react'
 import { LuExternalLink, LuPlus, LuSearch, LuUsers, LuVote } from 'react-icons/lu'
 import { Link as RouterLink } from 'react-router'
-import { useInfo } from '~api/hooks'
-import { EmptyState } from '~components/shared/EmptyState'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
-import { StatTile } from '~components/shared/StatTile'
-import { ModeTag } from '~components/shared/Tags'
+import {
+  count,
+  EmptyState,
+  HashDisplay,
+  hubHost,
+  ModeTag,
+  PageHeader,
+  PageSection,
+  plural,
+  QueryError,
+  StatTile,
+  useHub,
+  useInfo,
+  utc,
+} from '@vocdoni/wardens-ui'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
-import { hubHost } from '~config/hubs'
-import { useHub } from '~contexts/HubContext'
 import { electionsOfHub } from '~store/elections'
 import { useStoredElections } from '~store/ElectionsContext'
-import { count, plural, utc } from '~utils/format'
 
 const Step = ({ icon, title, children }: { icon: React.ReactNode; title: string; children: React.ReactNode }) => (
   <Box>

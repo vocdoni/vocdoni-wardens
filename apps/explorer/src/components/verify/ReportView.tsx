@@ -2,10 +2,8 @@ import { Box, Flex, Stack, Text } from '@chakra-ui/react'
 import type { FieldTally } from '~api/hooks'
 import { TallyView } from '~components/election/TallyView'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { Notice } from '~components/shared/Notice'
+import { bytes, HashDisplay, Notice } from '@vocdoni/wardens-ui'
 import type { VerificationReport } from '~types/api'
-import { bytes } from '~utils/format'
 import { presentReport, trustSourceLabel } from '~verify/present'
 
 const CHECKS: Record<VerificationReport['checkKind'], string> = {

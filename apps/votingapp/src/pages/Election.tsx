@@ -5,24 +5,32 @@ import { useState } from 'react'
 import { LuExternalLink, LuLock, LuTrash2 } from 'react-icons/lu'
 import { Link as RouterLink, useNavigate, useParams } from 'react-router'
 import { actionErrorText } from '~api/actionErrors'
-import { describeError } from '~api/errors'
+import {
+  count,
+  describeError,
+  ElectionStateTag,
+  EmptyState,
+  HashDisplay,
+  HubReported,
+  ModeTag,
+  Notice,
+  PageHeader,
+  PageSection,
+  plural,
+  QueryError,
+  stateLabel,
+  StatTile,
+  useHub,
+  utc,
+} from '@vocdoni/wardens-ui'
 import { useElection } from '~api/hooks'
 import { ResultPanel } from '~components/election/ResultPanel'
 import { VotersPanel } from '~components/election/VotersPanel'
 import { TrustBlock } from '~components/hub/TrustBlock'
-import { EmptyState } from '~components/shared/EmptyState'
-import { HashDisplay } from '~components/shared/HashDisplay'
-import { HubReported, Notice, QueryError } from '~components/shared/Notice'
-import { PageHeader } from '~components/shared/PageHeader'
-import { PageSection } from '~components/shared/PageSection'
-import { StatTile } from '~components/shared/StatTile'
-import { ElectionStateTag, ModeTag, stateLabel } from '~components/shared/Tags'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
-import { useHub } from '~contexts/HubContext'
 import { withSigningSdk } from '~sdk/signers'
 import { findElection } from '~store/elections'
 import { useStoredElections } from '~store/ElectionsContext'
-import { count, plural, utc } from '~utils/format'
 
 const Missing = ({ reason }: { reason: string }) => (
   <EmptyState title='Not one of this browser’s elections' hint={reason}>
@@ -35,7 +43,7 @@ const Missing = ({ reason }: { reason: string }) => (
 const ElectionPage = () => {
   // Stored ids and query keys are bare lowercase hex; a URL may carry 0x or uppercase.
   const electionId = (useParams().electionId ?? '').trim().toLowerCase().replace(/^0x/, '')
-  const { hubUrl, trust } = useHub()
+  const { app, hubUrl, trust } = useHub()
   const { elections, forget } = useStoredElections()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
@@ -110,7 +118,7 @@ const ElectionPage = () => {
       />
 
       {q.isError ? (
-        describeError(q.error, hubUrl).notFound ? (
+        describeError(q.error, hubUrl, app.noun).notFound ? (
           <Notice status='warning' title='The hub does not know this election'>
             It was created from this browser, but the hub at {hubUrl} does not list it. The hub may have been reset.
           </Notice>

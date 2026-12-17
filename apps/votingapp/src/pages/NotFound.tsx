@@ -1,7 +1,7 @@
 import { Button, Flex } from '@chakra-ui/react'
 import { LuCompass } from 'react-icons/lu'
 import { Link as RouterLink } from 'react-router'
-import { EmptyState } from '~components/shared/EmptyState'
+import { EmptyState } from '@vocdoni/wardens-ui'
 
 const NotFoundPage = () => (
   <EmptyState icon={LuCompass} title='Page not found' hint='The address you followed does not match anything in this app.'>
