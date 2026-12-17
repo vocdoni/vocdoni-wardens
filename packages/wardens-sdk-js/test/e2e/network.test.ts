@@ -687,6 +687,13 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
   it('5. the explorer serves the shipped verifier and both hubs; the hubs answer CORS', async () => {
     const page = await fetch(`${explorerUrl}/`);
     expect(page.status).toBe(200);
+    // The page itself carries the security headers, not only the assets (nginx add_header).
+    for (const path of ['/', '/elections/abc', '/runtime-config.js']) {
+      const { headers } = await fetch(`${explorerUrl}${path}`, { method: 'HEAD' });
+      expect(headers.get('x-frame-options'), path).toBe('SAMEORIGIN');
+      expect(headers.get('x-content-type-options'), path).toBe('nosniff');
+      expect(headers.get('referrer-policy'), path).toBe('no-referrer');
+    }
     const html = await page.text();
     const config = await (await fetch(`${explorerUrl}/runtime-config.js`)).text();
     for (const hub of [
@@ -782,7 +789,8 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
         '--receipt',
         file,
       ]);
-      expect(native.code, name).toBe(0);
+      // A receipt proven not in the counted set exits 3, so `&& echo counted` cannot pass.
+      expect(native.code, name).toBe(name === 'counted' ? 0 : 3);
       expect(comparable(native.report)).toEqual(comparable(await sdk.checkReceipt(receipt)));
       expect(native.report.receipt?.counted).toBe(name === 'counted');
     }
