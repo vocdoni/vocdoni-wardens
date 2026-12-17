@@ -35,8 +35,8 @@ use crate::worker::{ElectionCmd, WorkerHandle, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
 
 /// The read router (every `GET` but the session, the explorer API included, under `cors`) merged
-/// with the write router (the `POST`s and the warden WebSocket), which never carries CORS headers.
-pub fn router(app: AppState, cors: Option<CorsLayer>) -> Router {
+/// with the `POST`s (under `write_cors`) and the warden WebSocket, which never carries CORS headers.
+pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLayer>) -> Router {
     let read = Router::new()
         .route(routes::HEALTH, get(health))
         .route(routes::ELECTION, get(get_election))
@@ -63,13 +63,20 @@ pub fn router(app: AppState, cors: Option<CorsLayer>) -> Router {
         Some(cors) => read.layer(cors),
         None => read,
     };
-    Router::new()
+    let posts = Router::new()
         .route(routes::ELECTIONS, post(create_election))
         .route(routes::BATCHES, post(submit_batch))
         .route(routes::CLOSE, post(close_election))
         .route(routes::EXTEND, post(extend_tally_deadline))
+        .layer(DefaultBodyLimit::disable());
+    // Handler errors and body-limit refusals come out through the layer, so they carry the headers.
+    let posts = match write_cors {
+        Some(cors) => posts.layer(cors),
+        None => posts,
+    };
+    Router::new()
         .route(routes::SESSION, get(sessions::ws_handler))
-        .layer(DefaultBodyLimit::disable())
+        .merge(posts)
         .merge(read)
         .with_state(app)
 }
@@ -82,6 +89,25 @@ async fn no_route(uri: axum::http::Uri) -> Response {
 /// The CORS layer of the read router for `origins` (`--cors-origin`), `None` when empty: `*`
 /// alone allows any origin, otherwise each must be a bare `http(s)://host[:port]`.
 pub fn cors_layer(origins: &[String]) -> Result<Option<CorsLayer>, String> {
+    let methods = [Method::GET, Method::HEAD, Method::OPTIONS];
+    cors_for(origins, &methods, &[])
+}
+
+/// The CORS layer of the `POST` routes for `origins` (`--cors-write-origin`), validated as for
+/// [`cors_layer`]; browsers may send `content-type`.
+pub fn cors_write_layer(origins: &[String]) -> Result<Option<CorsLayer>, String> {
+    cors_for(
+        origins,
+        &[Method::POST, Method::OPTIONS],
+        &[header::CONTENT_TYPE],
+    )
+}
+
+fn cors_for(
+    origins: &[String],
+    methods: &[Method],
+    allow_headers: &[header::HeaderName],
+) -> Result<Option<CorsLayer>, String> {
     if origins.is_empty() {
         return Ok(None);
     }
@@ -100,7 +126,8 @@ pub fn cors_layer(origins: &[String]) -> Result<Option<CorsLayer>, String> {
     Ok(Some(
         CorsLayer::new()
             .allow_origin(allow)
-            .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
+            .allow_methods(methods.to_vec())
+            .allow_headers(allow_headers.to_vec())
             .expose_headers([header::RETRY_AFTER])
             .max_age(std::time::Duration::from_secs(600)),
     ))

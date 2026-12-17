@@ -120,6 +120,10 @@ pub struct HubArgs {
     /// hub sends no CORS headers.
     #[arg(long = "cors-origin", value_name = "ORIGIN")]
     pub cors_origins: Vec<String>,
+    /// An origin whose pages may call the POST routes (repeatable; `*` for any). Without it the
+    /// POST routes send no CORS headers.
+    #[arg(long = "cors-write-origin", value_name = "ORIGIN")]
+    pub cors_write_origins: Vec<String>,
     /// Census, log and batch responses served at once, half of them kept for requests without
     /// an `Origin` header (default 4).
     #[arg(long)]
@@ -193,6 +197,7 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
         cfg.max_rejected_per_voter = n;
     }
     cfg.cors_origins = args.cors_origins.clone();
+    cfg.cors_write_origins = args.cors_write_origins.clone();
     if let Some(n) = args.heavy_reads {
         cfg.heavy_reads = n;
     }

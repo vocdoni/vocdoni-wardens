@@ -292,6 +292,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         return Err(HubError::Config("heavy_reads must be at least 1".into()));
     }
     let cors = api::cors_layer(&config.cors_origins).map_err(HubError::Config)?;
+    let write_cors = api::cors_write_layer(&config.cors_write_origins).map_err(HubError::Config)?;
     let organizers = organizers(&config)?;
     create_data_dir(&config.data_dir).map_err(|e| {
         HubError::Config(format!(
@@ -382,7 +383,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         let h = spawn_worker(app.clone(), eid);
         let _ = h.cmds.try_send(ElectionCmd::Tick);
     }
-    let router = api::router(app.clone(), cors);
+    let router = api::router(app.clone(), cors, write_cors);
     let signal_app = app.clone();
     let serve = tokio::spawn(async move {
         let r = axum::serve(listener, router)
