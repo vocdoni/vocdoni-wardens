@@ -70,6 +70,8 @@ pub struct ReceiptReport {
     pub final_for_voter: Option<bool>,
     pub excluded: Option<bool>,
     pub counted: bool,
+    /// The run compared the served params with the receipt's before anything else.
+    pub pinned: bool,
     /// Light check: the receipt's index among the certified counted digests, sorted.
     pub counted_index: Option<u64>,
     /// Light check: how many packages the certified counted set holds.
@@ -84,6 +86,8 @@ pub struct Report {
     pub hub_url: Option<String>,
     pub election_id: String,
     pub params_digest: Option<String>,
+    /// From the authenticated params: a verified election; `null` until they are authenticated.
+    pub verified_election: Option<bool>,
     pub manifest_head: Option<String>,
     /// The state the check proved: `finished` or `failed_inconsistent`.
     pub state: Option<String>,
@@ -99,8 +103,8 @@ pub struct Report {
     pub receipt: Option<ReceiptReport>,
     /// `null` when the caller passed none of `user`, `config`, `hub`.
     pub trust_source: Option<TrustSource>,
-    /// Lowercase hex SHA-256 of the trusted list text as passed.
-    pub trust_list_sha256: String,
+    /// Lowercase hex SHA-256 of the trusted list text as passed; `null` for `hub`.
+    pub trust_list_sha256: Option<String>,
     pub bytes_received: u64,
     pub error: Option<String>,
 }
@@ -119,6 +123,7 @@ impl Report {
             hub_url: hub_url.map(str::to_string),
             election_id: election_id_hex.to_string(),
             params_digest: None,
+            verified_election: None,
             manifest_head: None,
             state: None,
             tally: None,
@@ -129,7 +134,8 @@ impl Report {
             ballot_proofs_checked: false,
             receipt: None,
             trust_source: TrustSource::parse(trust_source),
-            trust_list_sha256: hex::encode(Sha256::digest(trusted_list_text.as_bytes())),
+            trust_list_sha256: (TrustSource::parse(trust_source) != Some(TrustSource::Hub))
+                .then(|| hex::encode(Sha256::digest(trusted_list_text.as_bytes()))),
             bytes_received: 0,
             error: None,
         }

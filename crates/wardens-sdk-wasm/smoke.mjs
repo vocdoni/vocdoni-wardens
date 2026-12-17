@@ -1,7 +1,6 @@
-// Node smoke run of the verifier's wasm package on the recorded verified election:
-//   node smoke.mjs <wasm-bindgen nodejs pkg .js>
-// Exits non-zero unless the full check verifies with the recorded tally and receipt, and the
-// proof check binds the policy, then stops on the ballot proofs the fixture does not hold.
+// Node smoke run of the wasm package on the recorded verified election: node smoke.mjs <pkg .js>
+// Checks the pinned full check, the policy binding up to the missing proofs, and what only the
+// wasm glue does: plain-object errors, a seed zeroed in place, the self test, an exported seed.
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -12,22 +11,58 @@ if (!pkgPath) {
   console.error('usage: node smoke.mjs <wasm-bindgen nodejs pkg .js>');
   process.exit(2);
 }
-const { verify_election_bytes } = createRequire(import.meta.url)(pkgPath);
+const sdk = createRequire(import.meta.url)(pkgPath);
+const { verify_election_bytes } = sdk;
 const dir = join(dirname(fileURLToPath(import.meta.url)), 'tests', 'fixtures');
 const transcript = readFileSync(join(dir, 'verified.transcript'));
 const meta = JSON.parse(readFileSync(join(dir, 'verified.json'), 'utf8'));
 
-const full = await verify_election_bytes(transcript, meta.electionId, meta.trusted, 'user', false, meta.counted);
-const proofs = await verify_election_bytes(transcript, meta.electionId, meta.trusted, 'user', true, null);
-const noList = await verify_election_bytes(transcript, meta.electionId, '', 'user', false, null);
-console.log(JSON.stringify({ full, proofs: proofs.verdict, noList: noList.verdict }));
+const full = await verify_election_bytes(transcript, meta.electionId, meta.trusted, 'user', false, meta.counted, meta.paramsHex);
+const proofs = await verify_election_bytes(transcript, meta.electionId, meta.trusted, 'user', true, null, null);
+const noList = await verify_election_bytes(transcript, meta.electionId, '', 'user', false, null, null);
+const hubWithList = await verify_election_bytes(transcript, meta.electionId, meta.trusted, 'hub', false, null, null);
+console.log(JSON.stringify({ full, proofs: proofs.verdict, noList: noList.verdict, hubWithList: hubWithList.verdict }));
+
+const thrown = (f) => {
+  try {
+    f();
+  } catch (e) {
+    return e;
+  }
+  return null;
+};
+const empty = thrown(() => sdk.trusted_parse(''));
+const set = sdk.trusted_parse(meta.trusted);
+const described = JSON.parse(set.describe());
+const seed = new Uint8Array(32).fill(0x10);
+const key = sdk.key_from_seed(seed, true);
+const exported = key.export_seed();
+const pk = key.public_key();
+key.destroy();
+const destroyed = thrown(() => key.public_key());
+const locked = sdk.key_generate(false);
+const notExtractable = thrown(() => locked.export_seed());
+locked.free();
+const versions = JSON.parse(sdk.versions());
+
 const checks = [
   full.verdict === 'verified',
   JSON.stringify(full.tally) === JSON.stringify(meta.tally),
-  full.receipt?.counted === true,
+  full.receipt?.counted === true && full.receipt?.pinned === true,
+  full.verifiedElection === true && typeof full.trustListSha256 === 'string',
   proofs.verdict === 'incomplete' && proofs.checkKind === 'fullWithProofs',
   (proofs.error ?? '').includes('not in transcript'),
   noList.verdict === 'incomplete',
+  hubWithList.verdict === 'incomplete' && hubWithList.trustListSha256 === null,
+  sdk.self_test() === 'ok',
+  empty?.kind === 'trustAnchor' && empty?.reason === 'empty' && !(empty instanceof Error),
+  described.count === 3 && /^[0-9a-f]{64}$/.test(described.sha256),
+  seed.every((b) => b === 0),
+  exported.length === 32 && exported.every((b) => b === 0x10),
+  pk.length === 1952,
+  destroyed?.kind === 'signer' && destroyed?.reason === 'destroyed',
+  notExtractable?.reason === 'not_extractable',
+  versions.errorCodes.includes('ProtocolVersion') && versions.admissionErrors.at(-1) === 'CastAtBehind',
 ];
 if (!checks.every(Boolean)) {
   console.error('smoke checks failed:', checks);

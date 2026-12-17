@@ -1,6 +1,6 @@
 [package]
 name = "wardens-sdk-wasm"
-description = "wasm-bindgen exports of the SDK for browsers and Node: the whole-election verifier and the light receipt check"
+description = "wasm-bindgen exports of the SDK for browsers and Node: keys, decoders, the whole-election verifier and the light receipt check"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -22,6 +22,8 @@ serde_json.workspace = true
 hex.workspace = true
 # Already in the graph through slh-dsa: the trusted list's SHA-256 in the report.
 sha2 = "0.11"
+# Already in the graph through wardens-crypto: a kept seed is zeroized on drop (SDK spec §9).
+zeroize.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true

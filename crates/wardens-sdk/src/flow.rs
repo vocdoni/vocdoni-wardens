@@ -6,7 +6,7 @@ use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{CryptoError, UserPublicKey, UserSigningKey};
 use wardens_protocol::batch::{log_head_next, package_digests};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::credential::Credential;
+use wardens_protocol::credential::{Credential, credential_tuple};
 use wardens_protocol::package::{BallotEnvelope, build_package, full_pkg_digest, public_form};
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
@@ -337,13 +337,26 @@ pub struct PendingBallot {
     pub csp_sig: Option<Vec<u8>>,
 }
 
+/// Tag `ballot` over a package's `pkgDigest` (the digest of its public form).
+pub fn ballot_signing(pkg_digest: &Digest) -> Signing {
+    Signing {
+        tag: st::BALLOT,
+        body: pkg_digest.to_vec(),
+    }
+}
+
+/// Tag `csp-credential` over `eid || voter_id || weight`, what a CSP key signs.
+pub fn credential_signing(id: &ElectionId, voter_id: &VoterId, weight: u64) -> Signing {
+    Signing {
+        tag: st::CSP_CREDENTIAL,
+        body: credential_tuple(id, voter_id, weight).to_vec(),
+    }
+}
+
 impl PendingBallot {
     /// Tag `ballot` over the `pkgDigest` of the package's public form.
     pub fn signing(&self, params: &ElectionParams) -> Result<Signing, SdkError> {
-        Ok(Signing {
-            tag: st::BALLOT,
-            body: full_pkg_digest(params, &self.package)?.to_vec(),
-        })
+        Ok(ballot_signing(&full_pkg_digest(params, &self.package)?))
     }
 
     /// The envelope, once `voter_sig` is `voter_pk`'s signature of [`Self::signing`].

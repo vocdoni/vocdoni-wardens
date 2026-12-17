@@ -88,7 +88,17 @@ async fn run(command: Command) -> Report {
             proofs,
         } => match read(&trusted) {
             Ok(list) => {
-                verify_election(&hub, &election, &list, TRUST_SOURCE, proofs, None, None).await
+                verify_election(
+                    &hub,
+                    &election,
+                    &list,
+                    TRUST_SOURCE,
+                    proofs,
+                    None,
+                    None,
+                    None,
+                )
+                .await
             }
             Err(e) => input_error(&hub, &election, "", CheckKind::Full, e),
         },
