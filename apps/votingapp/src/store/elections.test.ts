@@ -2,115 +2,115 @@ import { describe, expect, it } from 'vitest'
 import {
   ELECTIONS_STORAGE_KEY,
   electionsOfHub,
-  fieldLabels,
+  findElection,
+  linksCsv,
   loadElections,
-  parseVotes,
-  randomVotes,
   removeElection,
   saveElections,
   upsertElection,
-  withCast,
+  votersToInvite,
+  voteLink,
+  withMailResults,
+  withMetadataStored,
   type StoredElection,
+  type StoredVoter,
 } from './elections'
 
-const election = (over: Partial<StoredElection> = {}): StoredElection => ({
+const voter = (n: number, extra: Partial<StoredVoter> = {}): StoredVoter => ({
+  seed: String(n).repeat(64),
+  publicKey: `pk${n}`,
+  voterId: `id${n}`,
+  ...extra,
+})
+
+const election = (id: string, extra: Partial<StoredElection> = {}): StoredElection => ({
   hubUrl: 'http://localhost:8700',
-  electionId: 'ab'.repeat(32),
-  paramsHex: 'cd'.repeat(10),
-  title: 'Lunch',
-  createdAt: '2026-01-01T00:00:00.000Z',
-  end: '2026-01-01T01:00:00.000Z',
-  numFields: 2,
-  maxValue: '1',
-  fieldNames: ['Pizza', 'Sushi'],
-  nu: 3,
-  theta: 2,
-  quorumQ: 2,
-  organizer: { seed: '00'.repeat(32), publicKey: '11'.repeat(4) },
-  voters: [{ name: 'Voter 1', seed: '22'.repeat(32), publicKey: '33'.repeat(4), voterId: '44'.repeat(32), weight: 1 }],
-  externalVoterIds: [],
-  ...over,
+  electionId: id,
+  paramsHex: '00',
+  title: 'Assembly',
+  access: 'links',
+  createdAt: '2026-12-18T10:00:00.000Z',
+  end: '2026-12-19T10:00:00.000Z',
+  organizer: { seed: 'aa', publicKey: 'bb' },
+  voters: [voter(1), voter(2)],
+  ...extra,
 })
 
 const memory = () => {
-  const map = new Map<string, string>()
-  return { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) }
+  const data = new Map<string, string>()
+  return { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => void data.set(k, v) }
 }
 
-describe('the election store', () => {
-  it('round-trips through storage and drops what does not parse', () => {
+describe('stored elections', () => {
+  it('round-trips through storage and drops what it cannot read', () => {
     const storage = memory()
-    saveElections(storage, [election()])
-    expect(loadElections(storage)).toEqual([election()])
-    storage.setItem(ELECTIONS_STORAGE_KEY, '{"not":"a list"}')
-    expect(loadElections(storage)).toEqual([])
-    storage.setItem(ELECTIONS_STORAGE_KEY, JSON.stringify([election(), { electionId: 'x' }, 5]))
-    expect(loadElections(storage)).toEqual([election()])
-    storage.setItem(ELECTIONS_STORAGE_KEY, 'garbage')
+    saveElections(storage, [election('e1'), election('e2', { access: 'open', voters: [], maxVoters: 10 })])
+    expect(loadElections(storage).map((e) => e.electionId)).toEqual(['e1', 'e2'])
+    storage.setItem(ELECTIONS_STORAGE_KEY, JSON.stringify([election('e1'), { electionId: 'broken' }, { ...election('e3'), access: 'post' }]))
+    expect(loadElections(storage).map((e) => e.electionId)).toEqual(['e1'])
+    storage.setItem(ELECTIONS_STORAGE_KEY, 'not json')
     expect(loadElections(storage)).toEqual([])
     expect(loadElections(undefined)).toEqual([])
   })
 
-  it('drops a record missing a field the pages read', () => {
-    const storage = memory()
-    const noExternal: Partial<StoredElection> = election()
-    delete noExternal.externalVoterIds
-    const badVoter = election({ voters: [{ ...election().voters[0], seed: undefined as never }] })
-    const badCast = election({ voters: [{ ...election().voters[0], lastCast: { pkgDigest: 'aa' } as never }] })
-    storage.setItem(ELECTIONS_STORAGE_KEY, JSON.stringify([noExternal, badVoter, badCast, election()]))
-    expect(loadElections(storage)).toEqual([election()])
+  it('keeps elections per hub, newest first', () => {
+    const other = election('e1', { hubUrl: 'http://other:8700' })
+    const all = upsertElection(upsertElection([election('e1')], other), election('e2'))
+    expect(all.map((e) => e.electionId)).toEqual(['e2', 'e1', 'e1'])
+    expect(electionsOfHub(all, 'http://other:8700')).toEqual([other])
+    expect(findElection(all, 'http://localhost:8700', 'e2')?.electionId).toBe('e2')
+    expect(removeElection(all, 'http://localhost:8700', 'e1')).toHaveLength(2)
   })
 
-  it('upserts newest first, scoped by hub and id', () => {
-    const a = election()
-    const b = election({ electionId: 'ef'.repeat(32) })
-    const aOther = election({ hubUrl: 'http://other:8700' })
-    let list = upsertElection([], a)
-    list = upsertElection(list, b)
-    list = upsertElection(list, aOther)
-    expect(list.map((e) => [e.hubUrl, e.electionId])).toEqual([
-      [aOther.hubUrl, aOther.electionId],
-      [b.hubUrl, b.electionId],
-      [a.hubUrl, a.electionId],
+  it('forgets the description’s bytes once they are stored', () => {
+    const next = withMetadataStored(election('e1', { pendingMetadata: '7b7d' }))
+    expect(next).not.toHaveProperty('pendingMetadata')
+    expect(next.title).toBe('Assembly')
+  })
+})
+
+describe('invitations', () => {
+  const mailed = election('e1', {
+    access: 'email',
+    voters: [voter(1, { email: 'a@example.org' }), voter(2, { email: 'b@example.org' }), voter(3, { email: 'c@example.org' })],
+  })
+
+  it('records the gate’s answer per address', () => {
+    const next = withMailResults(mailed, [
+      { email: 'A@example.org', status: 'sent' },
+      { email: 'b@example.org', status: 'failed', error: 'provider said no' },
     ])
-    list = upsertElection(list, { ...a, title: 'Renamed' })
-    expect(list).toHaveLength(3)
-    expect(list[0].title).toBe('Renamed')
-    expect(electionsOfHub(list, a.hubUrl).map((e) => e.electionId)).toEqual([a.electionId, b.electionId])
-    expect(removeElection(list, a.hubUrl, a.electionId)).toHaveLength(2)
+    expect(next.voters.map((v) => v.mail)).toEqual(['sent', 'failed', undefined])
+    expect(next.voters[1].mailError).toBe('provider said no')
   })
 
-  it('records a voter cast without touching the others', () => {
-    const e = election({ voters: [election().voters[0], { ...election().voters[0], name: 'Voter 2' }] })
-    const cast = {
-      pkgDigest: '55'.repeat(32),
-      castAt: 1,
-      status: 'logged' as const,
-      batchNo: 0,
-      votes: ['1', '0'],
-      receipt: '{}',
-      recast: false,
-    }
-    const next = withCast(e, 1, cast)
-    expect(next.voters[0].lastCast).toBeUndefined()
-    expect(next.voters[1].lastCast).toEqual(cast)
-    expect(e.voters[1].lastCast).toBeUndefined()
+  it('asks again only for addresses never sent or failed', () => {
+    const next = withMailResults(mailed, [
+      { email: 'a@example.org', status: 'sent' },
+      { email: 'b@example.org', status: 'failed' },
+      { email: 'c@example.org', status: 'limit' },
+    ])
+    expect(votersToInvite(mailed).map((v) => v.email)).toEqual(['a@example.org', 'b@example.org', 'c@example.org'])
+    expect(votersToInvite(next).map((v) => v.email)).toEqual(['b@example.org'])
+    // A resend that works clears the earlier error.
+    const again = withMailResults(next, [{ email: 'b@example.org', status: 'sent' }])
+    expect(again.voters[1]).toMatchObject({ mail: 'sent', mailError: undefined })
+    expect(votersToInvite(again)).toEqual([])
+  })
+})
+
+describe('links', () => {
+  it('puts the key after the fragment and the hub before it', () => {
+    expect(voteLink('https://vote.example.org', 'e1', '', 'ab')).toBe('https://vote.example.org/vote/e1#ab')
+    expect(voteLink('https://vote.example.org', 'e1', '?hub=h', 'ab')).toBe('https://vote.example.org/vote/e1?hub=h#ab')
+    expect(voteLink('https://vote.example.org', 'e1', '')).toBe('https://vote.example.org/vote/e1')
   })
 
-  it('labels fields and checks ballots against the rules', () => {
-    expect(fieldLabels(3, ['A', ' '])).toEqual(['A', 'Field 2', 'Field 3'])
-    expect(parseVotes(['1', '0'], 2, '1')).toEqual({ votes: [1n, 0n] })
-    expect(parseVotes(['1'], 2, '1')).toEqual({ error: 'a ballot has 2 fields' })
-    expect(parseVotes(['2', '0'], 2, '1')).toEqual({ error: 'field 1 is above the maximum of 1' })
-    expect(parseVotes(['1', '-1'], 2, '1')).toEqual({ error: 'field 2 must be a whole number' })
-    expect(parseVotes(['1', '1.5'], 2, '1')).toEqual({ error: 'field 2 must be a whole number' })
-    expect(parseVotes(['18446744073709551615'], 1, '18446744073709551615')).toEqual({ votes: [18446744073709551615n] })
-  })
-
-  it('draws random ballots within the rules', () => {
-    const votes = randomVotes(4, '3', () => 0.999)
-    expect(votes).toEqual(['3', '3', '3', '3'])
-    expect(randomVotes(2, '3', () => 0)).toEqual(['0', '0'])
-    expect(parseVotes(randomVotes(3, '18446744073709551615'), 3, '18446744073709551615')).toHaveProperty('votes')
+  it('exports one row per voter, quoting what a spreadsheet would split', () => {
+    expect(linksCsv(election('e1'), 'https://v.example.org', '')).toBe(
+      `voter,link\n1,https://v.example.org/vote/e1#${'1'.repeat(64)}\n2,https://v.example.org/vote/e1#${'2'.repeat(64)}\n`
+    )
+    const mailed = election('e1', { access: 'email', voters: [voter(1, { email: 'a,"b"@example.org' })] })
+    expect(linksCsv(mailed, 'https://v.example.org', '').split('\n')[1]).toBe(`1,"a,""b""@example.org",https://v.example.org/vote/e1#${'1'.repeat(64)}`)
   })
 })

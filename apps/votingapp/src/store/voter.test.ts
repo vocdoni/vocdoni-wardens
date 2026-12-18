@@ -1,0 +1,51 @@
+import { describe, expect, it } from 'vitest'
+import { loadLastVote, loadOpenKey, saveLastVote, saveOpenKey, seedFromFragment, VOTER_STORAGE_KEY } from './voter'
+
+const memory = () => {
+  const data = new Map<string, string>()
+  return { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => void data.set(k, v) }
+}
+
+const HUB = 'http://localhost:8700'
+
+describe('voter storage', () => {
+  it('keeps one open-mode key per election and hub, so a revote reuses it', () => {
+    const storage = memory()
+    const key = { seed: 'aa', publicKey: 'pk', voterId: 'v1', credential: 'cc' }
+    saveOpenKey(storage, HUB, 'e1', key)
+    expect(loadOpenKey(storage, HUB, 'e1')).toEqual(key)
+    expect(loadOpenKey(storage, HUB, 'e2')).toBeUndefined()
+    expect(loadOpenKey(storage, 'http://other:8700', 'e1')).toBeUndefined()
+  })
+
+  it('keeps the last code per voter: two people may use one browser', () => {
+    const storage = memory()
+    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'CODE1', at: 1 })
+    saveLastVote(storage, HUB, 'e1', 'v2', { code: 'CODE2', at: 2 })
+    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'CODE3', at: 3 })
+    expect(loadLastVote(storage, HUB, 'e1', 'v1')).toEqual({ code: 'CODE3', at: 3 })
+    expect(loadLastVote(storage, HUB, 'e1', 'v2')).toEqual({ code: 'CODE2', at: 2 })
+    expect(loadLastVote(storage, HUB, 'e1', 'v3')).toBeUndefined()
+  })
+
+  it('reads damaged state as empty', () => {
+    const storage = memory()
+    storage.setItem(VOTER_STORAGE_KEY, '[1,2]')
+    expect(loadOpenKey(storage, HUB, 'e1')).toBeUndefined()
+    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'C', at: 1 })
+    expect(loadLastVote(storage, HUB, 'e1', 'v1')?.code).toBe('C')
+    expect(loadLastVote(undefined, HUB, 'e1', 'v1')).toBeUndefined()
+  })
+})
+
+describe('seedFromFragment', () => {
+  it('takes exactly a 32-byte hex key', () => {
+    const seed = 'ab'.repeat(32)
+    expect(seedFromFragment(`#${seed}`)).toBe(seed)
+    expect(seedFromFragment(`#${seed.toUpperCase()}`)).toBe(seed)
+    expect(seedFromFragment('')).toBeUndefined()
+    expect(seedFromFragment('#abc')).toBeUndefined()
+    expect(seedFromFragment(`#${seed}00`)).toBeUndefined()
+    expect(seedFromFragment(`#${'zz'.repeat(32)}`)).toBeUndefined()
+  })
+})

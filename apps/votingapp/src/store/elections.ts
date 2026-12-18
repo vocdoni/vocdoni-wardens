@@ -1,26 +1,20 @@
-export const ELECTIONS_STORAGE_KEY = 'wardens-votingapp.elections.v1'
+import type { AccessMode } from '@vocdoni/wardens-sdk'
 
-/** A voter this app made up for an election: a throwaway key and what it cast last. */
+export const ELECTIONS_STORAGE_KEY = 'wardens-votingapp.elections.v2'
+
+/** How the gate answered for a voter's invitation mail. */
+export type MailStatus = 'sent' | 'limit' | 'failed'
+
+/** A voter the organizer's browser made a key for: one personal link, by hand or by mail. */
 export interface StoredVoter {
-  name: string
-  /** The ML-DSA-65 seed, hex. A demo key for a test network: it lives in this browser's storage. */
+  /** The ML-DSA-65 seed, hex: the link's fragment. Kept unencrypted, for a test network. */
   seed: string
   publicKey: string
   voterId: string
-  weight: number
-  lastCast?: StoredCast
-}
-
-export interface StoredCast {
-  pkgDigest: string
-  castAt: number
-  status: 'logged' | 'quarantined'
-  batchNo: number | null
-  /** One decimal string per field. */
-  votes: string[]
-  /** `serializeReceipt` output: what the voter keeps. */
-  receipt: string
-  recast: boolean
+  /** E-mail access: where the link is sent. */
+  email?: string
+  mail?: MailStatus
+  mailError?: string
 }
 
 /** An election created from this browser, with the keys that can act on it. */
@@ -28,21 +22,17 @@ export interface StoredElection {
   hubUrl: string
   electionId: string
   paramsHex: string
-  /** A local label only: the protocol has no election title. */
   title: string
+  access: AccessMode
   createdAt: string
   end: string
-  numFields: number
-  /** Decimal string. */
-  maxValue: string
-  fieldNames: string[]
-  nu: number
-  theta: number
-  quorumQ: number
   organizer: { seed: string; publicKey: string }
+  /** Links and e-mail access; empty for open access. */
   voters: StoredVoter[]
-  /** Voter ids added to the census by hand; this app holds no key for them. */
-  externalVoterIds: string[]
+  /** Open access: how many people may take part. */
+  maxVoters?: number
+  /** The description's bytes, hex, kept until the hub has stored them. */
+  pendingMetadata?: string
 }
 
 export type StoredElections = StoredElection[]
@@ -50,25 +40,15 @@ export type StoredElections = StoredElection[]
 type StorageLike = Pick<Storage, 'getItem' | 'setItem'>
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object'
-const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string')
 
 const isVoter = (value: unknown): value is StoredVoter =>
-  isRecord(value) &&
-  typeof value.name === 'string' &&
-  typeof value.seed === 'string' &&
-  typeof value.publicKey === 'string' &&
-  typeof value.voterId === 'string' &&
-  typeof value.weight === 'number' &&
-  (value.lastCast === undefined ||
-    (isRecord(value.lastCast) && typeof value.lastCast.pkgDigest === 'string' && isStrings(value.lastCast.votes)))
+  isRecord(value) && ['seed', 'publicKey', 'voterId'].every((k) => typeof value[k] === 'string')
 
 // Every field the pages read: a record that passes here must not throw when shown.
 const isElection = (value: unknown): value is StoredElection =>
   isRecord(value) &&
-  ['hubUrl', 'electionId', 'paramsHex', 'title', 'createdAt', 'end', 'maxValue'].every((k) => typeof value[k] === 'string') &&
-  ['numFields', 'nu', 'theta', 'quorumQ'].every((k) => typeof value[k] === 'number') &&
-  isStrings(value.fieldNames) &&
-  isStrings(value.externalVoterIds) &&
+  ['hubUrl', 'electionId', 'paramsHex', 'title', 'createdAt', 'end'].every((k) => typeof value[k] === 'string') &&
+  ['links', 'email', 'open'].includes(value.access as string) &&
   isRecord(value.organizer) &&
   typeof value.organizer.seed === 'string' &&
   typeof value.organizer.publicKey === 'string' &&
@@ -109,40 +89,45 @@ export const findElection = (elections: StoredElections, hubUrl: string, electio
 export const electionsOfHub = (elections: StoredElections, hubUrl: string): StoredElections =>
   elections.filter((e) => e.hubUrl === hubUrl)
 
-/** Records a voter's latest cast. */
-export const withCast = (election: StoredElection, voterIndex: number, cast: StoredCast): StoredElection => ({
+/** The description is on the hub: nothing is left to retry. */
+export const withMetadataStored = (election: StoredElection): StoredElection => {
+  const next = { ...election }
+  delete next.pendingMetadata
+  return next
+}
+
+/** Records the gate's answer per address. Addresses the answer does not name keep their status. */
+export const withMailResults = (
+  election: StoredElection,
+  results: readonly { email: string; status: MailStatus; error?: string }[]
+): StoredElection => ({
   ...election,
-  voters: election.voters.map((v, i) => (i === voterIndex ? { ...v, lastCast: cast } : v)),
+  voters: election.voters.map((v) => {
+    const result = results.find((r) => r.email.toLowerCase() === v.email?.toLowerCase())
+    if (!result) return v
+    return { ...v, mail: result.status, mailError: result.error }
+  }),
 })
 
-/** Field labels for display: the given names, padded with "Field n". */
-export const fieldLabels = (numFields: number, names: readonly string[] = []): string[] =>
-  Array.from({ length: numFields }, (_, i) => names[i]?.trim() || `Field ${i + 1}`)
+/** The voters an invitation request should carry: never sent, or failed. `limit` cannot be retried. */
+export const votersToInvite = (election: StoredElection): StoredVoter[] =>
+  election.voters.filter((v) => v.email && (v.mail === undefined || v.mail === 'failed'))
 
-/**
- * A ballot's values as integers in range, or the reason they are not. The SDK checks the same
- * rules in WASM (`BallotRuleError`); this keeps a wrong value from reaching it at all.
- */
-export const parseVotes = (
-  raw: readonly string[],
-  numFields: number,
-  maxValue: string
-): { votes: bigint[] } | { error: string } => {
-  if (raw.length !== numFields) return { error: `a ballot has ${numFields} fields` }
-  const max = BigInt(maxValue)
-  const votes: bigint[] = []
-  for (const [i, text] of raw.entries()) {
-    const t = text.trim()
-    if (!/^\d+$/.test(t)) return { error: `field ${i + 1} must be a whole number` }
-    const v = BigInt(t)
-    if (v > max) return { error: `field ${i + 1} is above the maximum of ${maxValue}` }
-    votes.push(v)
-  }
-  return { votes }
-}
+/** The voter page's address: the key travels after `#`, which browsers never send to a server. */
+export const voteLink = (origin: string, electionId: string, query: string, seed?: string) =>
+  `${origin}/vote/${electionId}${query}${seed ? `#${seed}` : ''}`
 
-/** A random ballot within the rules, for filling the log quickly. */
-export const randomVotes = (numFields: number, maxValue: string, random: () => number = Math.random): string[] => {
-  const max = Number(BigInt(maxValue) > 1_000_000n ? 1_000_000n : BigInt(maxValue))
-  return Array.from({ length: numFields }, () => String(Math.floor(random() * (max + 1))))
-}
+const csvCell = (text: string) => (/[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text)
+
+/** The personal links as a CSV file: one row per voter. */
+export const linksCsv = (election: StoredElection, origin: string, query: string): string =>
+  [
+    ['voter', ...(election.access === 'email' ? ['email'] : []), 'link'],
+    ...election.voters.map((v, i) => [
+      String(i + 1),
+      ...(election.access === 'email' ? [v.email ?? ''] : []),
+      voteLink(origin, election.electionId, query, v.seed),
+    ]),
+  ]
+    .map((row) => row.map(csvCell).join(','))
+    .join('\n') + '\n'

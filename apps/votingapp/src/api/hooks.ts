@@ -1,5 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
+import { decodeTally, GateClient, type MetadataDocument } from '@vocdoni/wardens-sdk'
 import { retryQuery as retry, useHub } from '@vocdoni/wardens-ui'
+import { loadDescription } from '~api/description'
 import type { ElectionState } from '~types/api'
 
 /** The app polls: the hub pushes nothing. Final elections are not polled. */
@@ -27,4 +29,44 @@ export const useResult = (electionId: string | undefined, enabled = true) => {
     refetchInterval: (query) => (isFinal(query.state.data?.state) || query.state.error ? false : POLL_MS),
     retry,
   })
+}
+
+/** The checked description. It is written once, so it is refetched only while there is none. */
+export const useDescription = (electionId: string | undefined) => {
+  const { hubUrl, sdk } = useHub()
+  return useQuery({
+    queryKey: [hubUrl, 'description', electionId],
+    queryFn: ({ signal }) => loadDescription(sdk.api.elections, electionId as string, signal),
+    enabled: Boolean(electionId),
+    staleTime: Infinity,
+    refetchInterval: (query) => (query.state.data?.status === 'none' ? POLL_MS * 2 : false),
+    retry,
+  })
+}
+
+/** The tally read by question. `counted` is the number of ballots the result is made of. */
+export const useDecodedTally = (
+  doc: MetadataDocument | undefined,
+  paramsHex: string | undefined,
+  tally: readonly string[] | null | undefined,
+  counted: number | undefined
+) =>
+  useQuery({
+    queryKey: ['decoded', paramsHex, tally, counted],
+    queryFn: () => decodeTally(doc as MetadataDocument, paramsHex as string, tally as string[], counted as number),
+    enabled: Boolean(doc && paramsHex && tally && counted !== undefined),
+    staleTime: Infinity,
+    retry: false,
+  })
+
+/** The gate's `/config`: `null` when it did not answer, `undefined` while loading or without a gate. */
+export const useGateConfig = (gateUrl: string | undefined, enabled = true) => {
+  const q = useQuery({
+    queryKey: ['gate-config', gateUrl],
+    queryFn: ({ signal }) => new GateClient({ url: gateUrl as string }).config(signal),
+    enabled: Boolean(gateUrl) && enabled,
+    staleTime: 60_000,
+    retry: 1,
+  })
+  return q.isError ? null : q.data
 }

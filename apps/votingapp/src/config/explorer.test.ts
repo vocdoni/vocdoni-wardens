@@ -16,7 +16,13 @@ describe('resolveExplorerUrl', () => {
 describe('explorerLinks', () => {
   it('follows the explorer routes', () => {
     const links = explorerLinks('http://x.test')
-    expect(links.ballot('e1', 'd1')).toBe('http://x.test/elections/e1/ballots/d1')
-    expect(links.receipt('e1', 'd1')).toBe('http://x.test/verify#e1/d1')
+    expect(links.election('e1')).toBe('http://x.test/elections/e1')
+    expect(links.verify('CODE')).toBe('http://x.test/verify#CODE')
+  })
+
+  it('names the hub before the fragment when the election is on another hub', () => {
+    const links = explorerLinks('http://x.test', '?hub=http%3A%2F%2Fh.test')
+    expect(links.election('e1')).toBe('http://x.test/elections/e1?hub=http%3A%2F%2Fh.test')
+    expect(links.verify('CODE')).toBe('http://x.test/verify?hub=http%3A%2F%2Fh.test#CODE')
   })
 })
