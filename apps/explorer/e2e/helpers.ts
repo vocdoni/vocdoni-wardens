@@ -104,10 +104,16 @@ export const openElection = async (page: Page, state = 'finished'): Promise<stri
   await expect(first).toBeVisible()
   await first.click()
   await expect(page).toHaveURL(/\/elections\/[0-9a-f]{64}$/)
-  await expect(page.getByRole('heading', { name: /^Election/ }).first()).toBeVisible()
+  await expect(page.getByTestId('election-title')).toBeVisible()
   return ID.exec(page.url())![0]
 }
 
+/** Opens one of the election page's tabs. */
+export const openTab = async (page: Page, name: 'Results' | 'Participation' | 'Committee' | 'Log' | 'Technical') => {
+  const tab = page.getByTestId('election-tabs').getByRole('tab', { name, exact: true })
+  await tab.click()
+  await expect(tab).toHaveAttribute('aria-selected', 'true')
+}
 /** Runs the whole-election check on the election page and waits for its report. */
 export const runVerification = async (page: Page, button: RegExp = /Verify this election|Verify again/) => {
   await page.getByRole('button', { name: button }).click()
@@ -139,6 +145,7 @@ export const decodedTallyIn = async (page: Page, label: string, lanesLabel: stri
 
 /** The links to the batches listed on an election page, once the table has loaded. */
 export const batchLinks = async (page: Page) => {
+  await openTab(page, 'Log')
   const links = page.getByRole('table', { name: 'Batches' }).getByRole('link')
   await expect(links.first()).toBeVisible()
   return links
