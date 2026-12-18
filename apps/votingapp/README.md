@@ -19,7 +19,7 @@ It is for development and tests. It keeps keys unencrypted in the browser's stor
 | E-mail invitations | The same links, sent by the gate to up to 50 addresses. The organizer page shows each address as sent, failed or over the limit, and sends again to the failed ones | The organizer's browser, the gate (in memory) and the mail provider all see every voter's key: any of them can cast or replace that voter's ballot, and none can read a ballot |
 | Open link | One link, `/vote/<id>`. The voter's browser makes its own key, solves the gate's challenge ("Checking you are not a robot") and gets a credential | The challenge identifies nobody: one person can vote many times and a script can take every place. For informal polls only |
 
-The key of a link travels after `#`, which browsers do not send to servers; the voter page reads it and drops it from the address bar, keeping it for the tab so a reload still works. In open mode the key stays in the browser's storage, so a revote reuses it, and the page offers a private link to change the vote from another device.
+The key of a link travels after `#`, which browsers do not send to servers; the voter page reads it and drops it from the address bar, keeping it for the tab so a reload still works. Another voter's link opened in the same tab replaces that key, so the page then shows that voter's ballot. In open mode the key stays in the browser's storage, so a revote reuses it, and the page offers a private link to change the vote from another device.
 
 The two gate modes need a gate (`GATE_URL`). Before offering them the app asks the gate for its configuration and refuses both when the gate serves another hub, and e-mail when the gate cannot send mail. A voter page uses the gate named in an election's description only if it is the configured one. A page served over https refuses a gate served over http.
 
@@ -36,7 +36,7 @@ Every signed call (create, close, cast, invite) is checked by the SDK against a 
 
 ## Keys in this browser
 
-The votes the app created, with their organizer and voter seeds, are kept in `localStorage` under `wardens-votingapp.elections.v2`, per hub URL. A voter's browser keeps, under `wardens-votingapp.voter.v1`, the key and credential of each open vote and the last verification code per voter with the choices of that ballot, which show the voter's current vote and pre-fill a change of vote; they are never sent anywhere. "Forget" on the organizer page removes a vote and its keys from the browser; the election stays on the hub.
+The votes the app created, with their organizer and voter seeds, are kept in `localStorage` under `wardens-votingapp.elections.v2`, per hub URL. A voter's browser keeps, under `wardens-votingapp.voter.v1`, the key and credential of each open vote and the last verification code per voter with the choices of that ballot, which show the voter's current vote and pre-fill a change of vote; they are never sent anywhere. "Forget my choices on this device" on the voter page removes the choices and keeps the code. "Forget" on the organizer page removes a vote and its keys from the browser; the election stays on the hub.
 
 ## Development
 

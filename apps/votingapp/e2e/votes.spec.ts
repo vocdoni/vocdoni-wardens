@@ -67,6 +67,12 @@ for (const mode of ['links', 'email', 'open'] as Mode[]) {
     const secondPage = await voterPage(browser)
     await vote(secondPage, links[1], SECOND)
     if (mode === 'links') {
+      // Voter 2's link opened in voter 1's page: voter 2's empty ballot, and no key left in the address.
+      await first.goto(links[1])
+      await expect(first.getByTestId('ballot')).toBeVisible()
+      await expect(first.getByTestId('voted')).toHaveCount(0)
+      await expect(first.getByTestId('change-note')).toHaveCount(0)
+      expect(first.url()).not.toContain('#')
       await first.goto(links[0])
       await expect(first.getByTestId('voted')).toBeVisible()
       await expect(first.getByTestId('verification-code')).toHaveText(firstCode)

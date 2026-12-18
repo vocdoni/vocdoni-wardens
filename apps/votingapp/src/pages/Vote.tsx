@@ -2,7 +2,7 @@ import { Box, Button, Flex, Heading, Skeleton, Stack, Text } from '@chakra-ui/re
 import { useQuery } from '@tanstack/react-query'
 import { isId, type ElectionDetail } from '@vocdoni/wardens-sdk'
 import { describeError, Notice, QueryError, RelativeTime, useHub } from '@vocdoni/wardens-ui'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { LuExternalLink } from 'react-icons/lu'
 import { useLocation, useParams } from 'react-router'
 import { useDescription, useElection } from '~api/hooks'
@@ -18,29 +18,8 @@ import { DESCRIPTION_MISMATCH, shortName } from '~lib/results'
 import { defaultHub } from '~sdk/defaultHub'
 import { keyOfSeed } from '~sdk/signers'
 import { useAnchor } from '~sdk/useAnchor'
-import { loadOpenKey, saveOpenKey, seedFromFragment } from '~store/voter'
-
-const linkKey = (electionId: string) => `wardens-votingapp.link.${electionId}`
-
-/**
- * The key of a personal link. It is read once from the fragment, which is then dropped from the
- * address bar; the tab's session storage keeps it so a reload does not lose it.
- */
-const takeLinkSeed = (electionId: string): { seed?: string; malformed: boolean } => {
-  const hash = window.location.hash
-  const fromLink = seedFromFragment(hash)
-  let seed = fromLink
-  try {
-    if (fromLink) window.sessionStorage.setItem(linkKey(electionId), fromLink)
-    else seed = seedFromFragment(window.sessionStorage.getItem(linkKey(electionId)) ?? '')
-  } catch {
-    // Without session storage the key lives for this page view only.
-  }
-  if (hash.length > 1) {
-    window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
-  }
-  return { seed, malformed: hash.length > 1 && !fromLink }
-}
+import { useLinkSeed } from '~sdk/useLinkSeed'
+import { loadOpenKey, saveOpenKey } from '~store/voter'
 
 const Message = ({ title, children }: { title: string; children?: ReactNode }) => (
   <Box py={{ base: 6, md: 10 }} data-testid='voter-message'>
@@ -84,8 +63,8 @@ const VotePage = () => {
   const electionId = (useParams().electionId ?? '').trim().toLowerCase().replace(/^0x/, '')
   const valid = isId(electionId)
   const { app, hubUrl, hubs, setHubUrl } = useHub()
-  const { search } = useLocation()
-  const [link] = useState(() => takeLinkSeed(electionId))
+  const { search, hash } = useLocation()
+  const link = useLinkSeed(electionId, hash)
   const hubParam = readHubParam(search, [...hubs.map((h) => h.url), defaultHub()], hubUrl)
   const switchTo = hubParam.status === 'switch' ? hubParam.url : undefined
   useEffect(() => {
