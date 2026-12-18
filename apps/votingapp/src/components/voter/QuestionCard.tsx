@@ -1,7 +1,7 @@
 import { Box, Button, Flex, Heading, Stack, Text } from '@chakra-ui/react'
 import type { MetadataQuestion } from '@vocdoni/wardens-sdk'
 import { LuCheck, LuRotateCcw } from 'react-icons/lu'
-import { answerProblem, blankIndex, optionLocked, ruleText, tapOption, type Answer } from '~lib/answers'
+import { answerProblem, blankIndex, fullText, optionLocked, ruleText, tapOption, type Answer } from '~lib/answers'
 import { ChoiceCard, RankCard } from './OptionCard'
 
 interface Props {
@@ -90,7 +90,7 @@ export const QuestionCard = ({ index, total, question: q, answer, disabled, onCh
           answer.length > 0 && problem
         ) : (
           <>
-            <LuCheck aria-hidden /> Ready
+            <LuCheck aria-hidden /> Ready{fullText(q, answer) ? `. ${fullText(q, answer)}` : ''}
           </>
         )}
       </Flex>

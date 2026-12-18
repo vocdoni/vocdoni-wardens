@@ -1,4 +1,4 @@
-/** What a voter's browser keeps: open-mode keys and the code of the last ballot it sent. */
+/** What a voter's browser keeps: open-mode keys, and the code and choices of the last ballot it sent. */
 export const VOTER_STORAGE_KEY = 'wardens-votingapp.voter.v1'
 
 /** The key this browser made for an open election, and the gate's pass for it. */
@@ -13,6 +13,10 @@ export interface OpenKey {
 export interface LastVote {
   code: string
   at: number
+  /** The choices of that ballot, by question. They stay on this device, to show and pre-fill a change of vote. */
+  answers?: number[][]
+  /** This ballot replaced an earlier one, whose code now reads as replaced. */
+  replaced?: boolean
 }
 
 interface VoterState {
@@ -65,7 +69,10 @@ export const loadLastVote = (
   voterId: string
 ): LastVote | undefined => {
   const vote = load(storage).votes[voteKey(hubUrl, electionId, voterId)]
-  return isRecord(vote) && typeof vote.code === 'string' && typeof vote.at === 'number' ? vote : undefined
+  if (!isRecord(vote) || typeof vote.code !== 'string' || typeof vote.at !== 'number') return undefined
+  const { answers } = vote
+  const listed = Array.isArray(answers) && answers.every((a) => Array.isArray(a) && a.every((i) => Number.isInteger(i)))
+  return { code: vote.code, at: vote.at, ...(listed ? { answers: answers as number[][] } : {}), ...(vote.replaced === true ? { replaced: true } : {}) }
 }
 
 export const saveLastVote = (

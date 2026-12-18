@@ -1,11 +1,12 @@
 import { Box, Button, Flex, Heading, Skeleton, Stack, Text } from '@chakra-ui/react'
 import { useQuery } from '@tanstack/react-query'
 import { isId, type ElectionDetail } from '@vocdoni/wardens-sdk'
-import { describeError, Notice, QueryError, RelativeTime, Term, useHub } from '@vocdoni/wardens-ui'
+import { describeError, Notice, QueryError, RelativeTime, useHub } from '@vocdoni/wardens-ui'
 import { useEffect, useState, type ReactNode } from 'react'
 import { LuExternalLink } from 'react-icons/lu'
 import { useLocation, useParams } from 'react-router'
 import { useDescription, useElection } from '~api/hooks'
+import { Plain } from '~components/help/Plain'
 import { ResultsBlock } from '~components/results/ResultsBlock'
 import { Ballot, type VoterKey } from '~components/voter/Ballot'
 import { VoterShell } from '~components/voter/VoterShell'
@@ -188,8 +189,8 @@ const VotePage = () => {
     if (election.state === 'key_ceremony') {
       return (
         <Notice status='info' title='Voting has not opened yet'>
-          The <Term id='warden'>wardens</Term> are creating the keys of this vote. It usually takes less than a minute. This page
-          opens the ballot as soon as they finish.
+          This vote is <Plain id='setup'>getting ready</Plain>. It usually takes less than a minute. This page opens the ballot
+          as soon as it is done.
         </Notice>
       )
     }
@@ -197,8 +198,7 @@ const VotePage = () => {
     if (!anchor) {
       return (
         <Notice status='warning' title='This site cannot check this vote'>
-          It has no <Term id='trusted-wardens'>trusted wardens list</Term> for its hub, so it will not send a ballot. Ask the
-          organizer.
+          It has no <Plain id='trusted-list'>list of trusted guardians</Plain>, so it will not send a ballot. Ask the organizer.
         </Notice>
       )
     }
@@ -243,7 +243,8 @@ const VotePage = () => {
         )}
         {access === 'open' && election.state === 'ready' && (
           <Text mt={4} fontSize='sm' color='fg.muted'>
-            This is an <Term id='open-mode'>open vote</Term>: anyone with the link can take part after a short robot check.
+            This is an open vote: anyone with the link can take part. Your device passes a short{' '}
+            <Plain id='robot-check'>robot check</Plain> by itself when you vote; you have nothing to do.
           </Text>
         )}
       </Box>

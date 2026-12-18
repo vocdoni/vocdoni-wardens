@@ -1,13 +1,14 @@
 import { Box, Button, Heading, Stack, Text } from '@chakra-ui/react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { ElectionDetail, MetadataDocument } from '@vocdoni/wardens-sdk'
-import { Notice, Term, useHub } from '@vocdoni/wardens-ui'
+import { Notice, useHub } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
 import { LuCheck, LuSend } from 'react-icons/lu'
 import { actionErrorText } from '~api/actionErrors'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
 import { hubQuery } from '~config/hubParam'
-import { answerLabels, ballotProblem, emptyAnswers, type Answer } from '~lib/answers'
+import { Plain } from '~components/help/Plain'
+import { answerLabels, ballotProblem, emptyAnswers, rememberedAnswers, type Answer } from '~lib/answers'
 import { localTime } from '~lib/format'
 import { defaultHub } from '~sdk/defaultHub'
 import type { Anchor } from '~sdk/signers'
@@ -69,6 +70,8 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
   // A returning voter sees what they hold first, and opens the ballot to change it.
   const [stage, setStage] = useState<'edit' | 'sending' | 'done'>(() => (last ? 'done' : 'edit'))
   const [phase, setPhase] = useState<VotePhase>('sealing')
+  const [phases, setPhases] = useState<VotePhase[]>(() => phasesFor(false))
+  const [prefilled, setPrefilled] = useState(false)
   const [error, setError] = useState<string>()
   const [sent, setSent] = useState<Answer[]>()
 
@@ -80,8 +83,11 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
   const vote = async () => {
     if (problem) return
     setError(undefined)
+    // A browser that already holds its pass skips the robot check, so the list does not promise one.
+    const needsPass = open && !loadOpenKey(storage(), hubUrl, electionId)?.credential
+    setPhases(phasesFor(needsPass))
+    setPhase(needsPass ? 'robot' : 'sealing')
     setStage('sending')
-    setPhase(open ? 'robot' : 'sealing')
     try {
       let seed: string
       let id: string
@@ -103,7 +109,8 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
         if (stored) saveOpenKey(storage(), hubUrl, electionId, { ...stored, credential: undefined })
         throw err
       }
-      const vote = { code, at: Date.now() }
+      // The choices stay in this browser's storage only: they show and pre-fill a later change of vote.
+      const vote: LastVote = { code, at: Date.now(), answers, ...(last ? { replaced: true } : {}) }
       saveLastVote(storage(), hubUrl, electionId, id, vote)
       setLast(vote)
       setSent(answers)
@@ -125,13 +132,15 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
         <Text color='fg.muted' mb={4}>
           Keep this page open. It takes a few seconds.
         </Text>
-        <PhaseList phases={phasesFor(open)} current={phase} />
+        <PhaseList phases={phases} current={phase} />
       </Box>
     )
   }
 
   if (stage === 'done' && last) {
     const openKey = open ? loadOpenKey(storage(), hubUrl, electionId) : undefined
+    const kept = rememberedAnswers(questions, last.answers)
+    const shown = sent ?? kept
     return (
       <Stack gap={6} data-testid='voted'>
         <Stack direction='row' gap={4} align='center'>
@@ -141,16 +150,21 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
               {sent ? 'Your vote was sent' : 'You have voted'}
             </Heading>
             <Text color='fg.muted'>
-              {sent ? 'The wardens confirmed they stored your sealed ballot.' : `Sent from this browser on ${localTime(last.at)}.`}
+              {sent ? (
+                <>
+                  The <Plain id='guardians'>independent guardians</Plain> confirmed they stored your sealed ballot.
+                </>
+              ) : (
+                `Sent from this browser on ${localTime(last.at)}.`
+              )}
             </Text>
           </Box>
         </Stack>
 
-        {sent && (
-          // Shown once, from memory: the choices are never stored, so nobody can read them here later.
+        {shown && (
           <Box className='ph-no-capture' border='1px solid' borderColor='border' borderRadius='lg' p={4} data-testid='sent-summary'>
             <Text fontSize='xs' color='fg.subtle' textTransform='uppercase' letterSpacing='wide' mb={2}>
-              What you sent
+              {sent ? 'What you sent' : 'Your vote now'}
             </Text>
             <Stack gap={3}>
               {questions.map((q, i) => (
@@ -160,29 +174,30 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
                   </Text>
                   <Text fontWeight='bold' overflowWrap='anywhere'>
                     {q.type === 'ranked'
-                      ? answerLabels(q, sent[i] ?? []).map((label, n) => `${n + 1}. ${label}`).join(', ')
-                      : answerLabels(q, sent[i] ?? []).join(', ')}
+                      ? answerLabels(q, shown[i] ?? []).map((label, n) => `${n + 1}. ${label}`).join(', ')
+                      : answerLabels(q, shown[i] ?? []).join(', ')}
                   </Text>
                 </Box>
               ))}
             </Stack>
             <Text fontSize='xs' color='fg.subtle' mt={3}>
-              This summary is not saved. It disappears when you leave the page.
+              Remembered on this device only, so you can see it or change it later. Your ballot itself travelled sealed.
             </Text>
           </Box>
         )}
 
-        <CodeCard code={last.code} href={explorer.verify(last.code)} />
+        <CodeCard code={last.code} href={explorer.verify(last.code)} replaced={last.replaced} />
 
         <Box>
           <Text data-testid='revote-note'>
-            You can change your vote until {until} {open ? 'from this browser' : 'with this same link'}. Only your last ballot{' '}
-            <Term id='revote'>counts</Term>.
+            You can change your vote until {until} {open ? 'from this browser' : 'with this same link'}. Only your last vote{' '}
+            <Plain id='counts'>counts</Plain>.
           </Text>
           {openKey && (
             <Box mt={4}>
               <Text fontSize='sm' color='fg.muted' mb={2}>
-                To change it from another device, keep this private link. Anyone who has it can replace your vote, so do not share it.
+                To change it from another device, keep this private link. Anyone who has it can replace your vote, so do not share
+                it. It is shortened on screen; the button copies all of it.
               </Text>
               <CopyField
                 label='Your private link'
@@ -199,7 +214,8 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
             variant='outline'
             onClick={() => {
               setSent(undefined)
-              setAnswers(emptyAnswers(questions))
+              setAnswers(kept ?? emptyAnswers(questions))
+              setPrefilled(Boolean(kept))
               setStage('edit')
             }}
             data-testid='change-vote'
@@ -216,7 +232,10 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
       {last && (
         <Box mb={6}>
           <Notice status='info' title='You are changing your vote'>
-            The ballot you send now replaces the one you sent before.
+            <span data-testid='change-note'>
+              {prefilled ? 'Your last vote is filled in; change what you want and vote again.' : 'Answer the questions again.'}
+            </span>{' '}
+            The vote you send now replaces the one you sent before.
           </Notice>
         </Box>
       )}
@@ -257,7 +276,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
         </Button>
         {last && (
           <Button size='lg' variant='ghost' onClick={() => setStage('done')} w={{ base: 'full', md: 'auto' }}>
-            Keep my earlier vote
+            Cancel and keep the vote I sent
           </Button>
         )}
       </ActionBar>

@@ -150,7 +150,7 @@ export const checkDraft = (d: Draft, now = Date.now()): string | undefined => {
   const theta = int(d.theta)
   const q = int(d.quorumQ)
   if (!(nu >= 1 && nu <= 16 && theta >= 2 && theta <= nu && q >= theta && q <= nu)) {
-    return 'Advanced: the committee needs at least 2 wardens to open the result, and no more than its size.'
+    return 'Advanced: “Needed to count” must be at least 2 and no more than the number of guardians, and “Needed to store” between the two.'
   }
   return undefined
 }

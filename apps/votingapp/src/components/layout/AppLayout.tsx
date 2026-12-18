@@ -23,9 +23,9 @@ export const AppLayout = () => (
     links={links}
     navExtra={<ExplorerLink />}
     about={
-      'A voting app for a wardens test network: write a vote, share it by link or e-mail, and let the explorer ' +
+      'A demo voting app on a test network: write a vote, share it by link or e-mail, and let the explorer ' +
       'show how it was counted.'
     }
-    note='Keys are kept in this browser’s storage. Never use this app for a real election.'
+    note='A demo: fine for trying it out and for informal choices like a meeting date. Never use this app for a real election, one that is binding or could be disputed: its keys are kept unencrypted in this browser’s storage.'
   />
 )

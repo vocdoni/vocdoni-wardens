@@ -11,7 +11,7 @@ export const TrustBlock = () => {
         <Flex justify='space-between' align='flex-start' gap={3}>
           <Box minW={0}>
             <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
-              Trusted wardens
+              Guardians this site trusts (wardens)
             </Text>
             {!open && <TrustSummary />}
           </Box>

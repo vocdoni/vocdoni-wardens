@@ -5,6 +5,7 @@ import { Notice, PageSection, toaster, useHub } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
 import { LuCopy, LuDices, LuDownload, LuExternalLink, LuSend } from 'react-icons/lu'
 import { actionErrorText } from '~api/actionErrors'
+import { Plain } from '~components/help/Plain'
 import { CopyField } from '~components/voter/CopyField'
 import { GATE_DOWN, gateOffer, readGateUrl } from '~config/gate'
 import { hubQuery } from '~config/hubParam'
@@ -125,7 +126,7 @@ export const SharePanel = ({ stored, share, anchor, doc }: Props) => {
   const title = stored.access === 'links' ? 'Voter links' : stored.access === 'email' ? 'Invitations' : 'Open link'
   const subtitle =
     stored.access === 'links'
-      ? 'One private link per voter. Send each to one person: whoever holds a link can vote with it.'
+      ? 'One private link per voter. Send each to one person: whoever holds a link can vote with it. Links are shortened on screen; the copy buttons give you all of each.'
       : stored.access === 'email'
         ? 'Each voter gets a private link by e-mail.'
         : 'One link for everyone. Share it wherever your voters are.'
@@ -146,7 +147,7 @@ export const SharePanel = ({ stored, share, anchor, doc }: Props) => {
       <Stack gap={4}>
         {share === 'preparing' && (
           <Notice status='info'>
-            Voting has not opened yet: the wardens are creating the keys, which takes under a minute.
+            Voting has not opened yet: the vote is <Plain id='setup'>getting ready</Plain>, which takes under a minute.
             {stored.access === 'email' ? ' Invitations can be sent as soon as it opens.' : ' You can already share the link.'}
           </Notice>
         )}
@@ -232,8 +233,8 @@ export const SharePanel = ({ stored, share, anchor, doc }: Props) => {
 
         {stored.access === 'email' && stored.voters.some((v) => v.mail === 'limit') && (
           <Text fontSize='xs' color='fg.muted'>
-            “Limit reached”: the gate sends each address at most two mails per vote, and caps the mails of a day. Copy the link
-            and send it yourself.
+            “Limit reached”: the invitation service sends each address at most two mails per vote, and caps the mails of a day.
+            Copy the link and send it yourself.
           </Text>
         )}
 

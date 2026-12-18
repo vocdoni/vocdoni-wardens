@@ -57,6 +57,19 @@ export const optionLocked = (q: MetadataQuestion, answer: Answer, index: number)
 
 export const emptyAnswers = (questions: readonly MetadataQuestion[]): Answer[] => questions.map(() => [])
 
+/** Choices kept from an earlier ballot, if they still fit the questions; they are never trusted as stored. */
+export const rememberedAnswers = (questions: readonly MetadataQuestion[], kept: readonly Answer[] | undefined): Answer[] | undefined =>
+  kept && kept.length === questions.length && questions.every((q, i) => answerProblem(q, kept[i]) === null)
+    ? kept.map((answer) => [...answer])
+    : undefined
+
+/** Why no more options can be ticked, once a multiple choice question is full. */
+export const fullText = (q: MetadataQuestion, answer: Answer): string | null => {
+  const { max } = limits(q)
+  const full = q.type === 'multiple' && max < q.options.length && answer.filter((i) => i !== blankIndex(q)).length >= max
+  return full ? `You chose ${max}, the most allowed. Untick one to choose another.` : null
+}
+
 /** The first problem of a whole ballot, or `null` when it can be sent. */
 export const ballotProblem = (questions: readonly MetadataQuestion[], answers: readonly Answer[]): string | null => {
   for (const [i, q] of questions.entries()) {
