@@ -9,6 +9,7 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 |---|---|
 | Largest end-to-end election | 1,000,000 voters, 1,100,073 ballots (10 % revotes), ν = 5, unverified: 35.5 min of submission (517 ballots/s on average), result 300 s after the close, full audit of the 131 GB log in 126 s, tally correct |
 | What limited it | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
+| Distributed test network | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); the hub caps ingest at about 200 ballots/s whatever the CPU, and with the ingest queue a client waits 2 s instead of 16 s but the rate drops to about 100/s |
 | Largest at ν = 16 | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
 | Ballot proof, native, one thread | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
 | Ballot proof, WASM (Node) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
@@ -761,6 +762,158 @@ threads, 5 minutes at 10^6. Each warden spends 1.44 ms of CPU per counted ballot
 over the cores: during the close the machine ran 25 of 32 threads busy, so the close is CPU-bound
 here. A warden on its own 16-core machine would need about 1.44 ms × 10^6 / 16 ≈ 90 s at 10^6 if
 its tally used every core, an estimate.
+
+## End to end on a distributed test network
+
+The same election code, run the way it is deployed: one hub and five wardens, each in its own
+container (24 vCPU, network-attached SSD volume, private network between them), and two client
+machines (8 and 32 cores) submitting over the internet. Stock census election, 100,000 voters,
+ν = 5, θ = 3, 4 candidates in two questions (one single choice, one multiple choice, at most 2).
+Unverified (no ballot proofs), as in the single-machine runs above.
+
+Method:
+
+- A throwaway streaming driver (not in the repository) derives the census from a seed, builds
+  ballots on both clients (one shard each, two submitters per shard) and records every batch.
+- Revotes are 10 %: 110,074 ballots in total (100,000 first ballots, 9,098 plain revotes, 490
+  bad revotes, 486 bad first ballots).
+- Invalid ballots are deterministic: 1,519 packages carry one warden's ciphertext corrupted, so
+  the hub admits them (it cannot open ciphertexts) and the wardens exclude them. The tally must
+  then equal the plan exactly: 98,967 voters counted, 1,033 whose final ballot was excluded.
+- Admission refusals are probed on purpose (bad signature, not in census, wrong election, stale
+  `cast_at`, malformed, duplicate package and others): each returns its specific code in 44 to
+  140 ms.
+
+### Per-step costs, protocol 10 baseline
+
+Before submission the hub's per-batch query was fixed (see "A regression the large run found").
+
+| Step | Result |
+|---|---|
+| Census (100,000 ML-DSA keys) + create + key ceremony | 5 s |
+| Submission, 218 batches of 512 | 871 s, 126 ballots/s on average |
+| Hub batch interval | 3.4 s at batch 32, 4.25 s at batch 217; 8 to 10 s when a warden catches up |
+| Client latency per 512-envelope batch (4 submitters, queue wait included) | p50 16.0 s, p95 19.3 s, max 27.0 s; 0 failed |
+| Close to the five exclusion reports | 2.5 s |
+| Close to 4 / 5 partials | 89.9 s / 92.1 s |
+| Close to `Finished` | 111.7 s, `Consistent` with 5 partials |
+| Full audit from the 32-core client | 135.7 s, 12.0 GB (88 MB/s), 79 s of CPU, 0.84 GB RSS |
+| Ballot build on the client, per thread | 5.5 ms (8 cores) and 8.1 ms (32 cores): package 4.7 to 7.0, signature 0.6 to 0.85, key 0.16 to 0.25 |
+| Envelope | 62,344 bytes (full package 57,073, public form 51,793) |
+
+The full audit is 109 KB per ballot, in line with the 119 KB measured on one machine. The upload
+from the client is 62 KB per ballot plus TLS.
+
+### Batch size, ν and parallel elections
+
+12,000-voter elections, one submitter per client, rounds read from the hub's `batch committed`
+log.
+
+| Run | Median round | Per ballot | Rate |
+|---|---|---|---|
+| ν = 5, batch 128 | 0.98 s | 7.6 ms | about 120/s |
+| ν = 5, batch 256 | 1.77 s | 6.9 ms | about 140/s |
+| ν = 5, batch 512 | 3.10 s | 6.0 ms | about 158/s |
+| ν = 3, batch 512 | 2.19 s | 4.3 ms | 233/s |
+| 3 elections at once, ν = 5, batch 512 | 7.8 s each | - | 67/s each, about 202/s total |
+
+The fit is round ≈ 0.27 s + k × (1.75 ms + ν × 0.85 ms) for a batch of k ballots. The fixed part
+per batch is small, so larger batches add little (about 170/s at 800). Three elections in parallel
+share the same cap of about 200 ballots/s, so the limit belongs to the hub, not to one election's
+serial chain. CPU stays low throughout (hub at most 0.8 vCPU, wardens at most 1.3 of 24).
+
+```mermaid
+xychart-beta
+    title "Median round vs batch size, nu = 5 (s)"
+    x-axis "batch (ballots)" [128, 256, 512]
+    y-axis "round (s)" 0 --> 4
+    line [0.98, 1.77, 3.10]
+```
+
+### A regression the large run found
+
+The first 100k attempt showed the hub's batch interval growing with the election: a per-package
+lookup (`max(cast_at)` for one voter) used a newer `(election_id, cast_at)` index and visited
+every logged package, so ingest was quadratic. Wardens were unaffected. It showed up as under
+one vCPU, not as load. After the fix the interval is flat:
+
+| Batch number | 1 | 8 | 16 | 25 | 32 | 68 | 103 | 136 | 217 |
+|---|---|---|---|---|---|---|---|---|---|
+| Interval before the fix (s) | 2.9 | 5.1 | 8.0 | 11.7 | - | - | - | - | - |
+| Interval after the fix (s) | - | - | - | - | 3.4 | 3.7 | 4.0 | 4.1 | 4.25 |
+
+```mermaid
+xychart-beta
+    title "Hub batch interval before the fix (s)"
+    x-axis "batch number" [1, 8, 16, 25]
+    y-axis "interval (s)" 0 --> 14
+    line [2.9, 5.1, 8.0, 11.7]
+```
+
+The run was stopped at 57 batches. Behind a proxy with a 100 s limit, batches submitted by eight
+submitters also failed with a gateway timeout; with 512-envelope bodies of about 32 MB a client
+batch has to commit well inside that limit.
+
+### Protocol 11: ingest queue
+
+The hub accepts small requests (8 envelopes), answers `202` once the group is durable in a queue,
+and forms 512-ballot batches from the queue. Same testnet and clients, 16 requests in flight per
+machine, `MALLOC_ARENA_MAX=2`.
+
+| | Queue run (protocol 11) | Baseline (protocol 10) |
+|---|---|---|
+| Ballots | 110,009 (1,531 unopenable) | 110,074 (1,519) |
+| Submit window, first request to empty queue | 18.3 min, about 100 ballots/s | 14.5 min, about 126 ballots/s |
+| Logged rate while clients submit / after | 85 to 100/s / about 125/s | about 126/s |
+| Hub batch | 512 every 5.1 s while enqueueing, 4 s after | 512 every 3.4 to 4.25 s |
+| Client request latency | p50 2.0 s, p95 2.9 s, p99 3.4 s, max 4.0 s (202) | p50 16 s, p95 19 s |
+| Failures | 0 ballots, one 502 retried, no timeout | 0 |
+| Queue | peak 34,361 queued, oldest 285 s | none |
+| Enqueue writer | 83 to 93 group commits/min, writer wait p95 about 1 s (max 1.7 s) | none |
+| Close to `Finished` | 51 s, θ = 3 partials at +14 s, `NoCrossCheck` | 112 s, `Consistent` |
+| Full audit | 136 s, 12.07 GB, 79 s CPU, 0.76 GB RSS | 136 s, 12.0 GB |
+
+The tally matches the plan (98,995 counted, 1,531 excluded as expected) and nothing is lost. The
+request latency is the point of the queue: a client waits seconds instead of 16 s, and the
+platform's gateway limit is out of reach. Throughput is lower, not higher: enqueue and commit
+share the hub's one SQLite writer and every ballot is written twice. A 30k run with `--max-batch
+1024` (881-envelope batches every 7.0 s) logged 117 ballots/s while enqueueing, 17 % more, but
+the writer wait (p95 1.8 s) and the 202 latency (p95 3.2 s) got worse, as bigger commits hold the
+writer longer.
+
+`NoCrossCheck`: the partials arrived at +10, +11, +14, +28 and +51 s; the hub finished at +51 s
+holding three, so the optional cross-check was lost although all five wardens were healthy. The
+tally is still correct (θ valid partials); the grace after θ is shorter than the wardens' spread.
+
+### Resources, 100k voters
+
+| | CPU, average / peak | Memory, peak | Disk, per 110k ballots |
+|---|---|---|---|
+| Hub | 0.31 to 0.34 / 0.56 to 0.61 vCPU | 8.4 to 8.8 GB | 7.2 to 10.6 GB |
+| Each warden | about 0.34 to 0.39 / 2.0 to 5.3 vCPU | 6.1 to 7.4 GB | 6.1 to 6.2 GB |
+
+Memory is the container's figure, which includes the page cache of the database files, so it
+overstates what the processes hold: on one machine the hub stayed at 0.95 GB and a warden at
+0.3 GB at 10^5 voters. Setting `MALLOC_ARENA_MAX=2` is advised for the long-lived processes. Disk
+is about 96 KB per ballot at the hub and 56 KB at each warden, close to the 63 and 58 KB of the
+one-machine run. The 24 vCPU limit is never close to being used.
+
+### What limits it
+
+- Fan-out per hub: every envelope goes to all ν wardens, so the round grows by about 0.85 ms per
+  warden per ballot and several elections share one cap of about 200 ballots/s. The figures fit
+  the hub's outbound network on the private network being the bottleneck; this is a hypothesis
+  still to confirm by timing the push per warden.
+- One SQLite writer and a double write: with the queue, enqueue and commit share one writer on a
+  network volume and each ballot is written twice.
+- One batch in custody at a time: a second batch in flight does not help while the fan-out is
+  the cap.
+- Periodic catch-ups: a warden that missed a batch catches up while the hub waits, which shows as
+  8 to 10 s intervals; and the grace after θ partials can be shorter than the wardens' spread.
+
+Planned stages: store each package once (written to segment files at enqueue, referenced by the
+queue and the log), and shard elections across hubs so that the cap applies to a shard instead of
+the whole deployment. Neither is scheduled.
 
 ## Conclusions
 
