@@ -127,7 +127,7 @@ impl Store {
     }
 
     /// Consumes a solution: true the first time its challenge is inserted, false after. Expired
-    /// rows are pruned on the way.
+    /// challenges and old windowed counters are pruned on the way.
     pub fn consume(
         &self,
         challenge: &str,
@@ -138,6 +138,11 @@ impl Store {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "DELETE FROM used_challenges WHERE expires <= ?1",
+                [now as i64],
+            )?;
+            // Windowed counters of a finished day; the per-election ones (window 0) stay.
+            tx.execute(
+                "DELETE FROM counters WHERE window > 0 AND window + 86400 <= ?1",
                 [now as i64],
             )?;
             let n = tx.execute(
@@ -236,5 +241,37 @@ impl IssuanceStore for RequestStore {
             tx.commit().map_err(err)?;
             Ok(Bound::Stored(*voter_id, weight))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consume_prunes_old_windowed_counters_and_keeps_per_election_ones() {
+        let dir = std::env::temp_dir().join(format!("gate-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("gate.db")).unwrap();
+        let lim = |key: &str, window| Limit {
+            key: key.into(),
+            max: 5,
+            window,
+        };
+        let limits = [lim("mail/day", 86_400), lim("mail/election/e", 0)];
+        assert_eq!(store.take(&limits, 100_000).unwrap(), Ok(()));
+        let keys = |s: &Store| -> Vec<String> {
+            s.with(|c| {
+                let mut st = c.prepare("SELECT key FROM counters ORDER BY key").unwrap();
+                st.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            })
+        };
+        assert_eq!(keys(&store), ["mail/day", "mail/election/e"]);
+        assert!(store.consume("c", 500_000, 100_000 + 86_400).unwrap());
+        assert_eq!(keys(&store), ["mail/election/e"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

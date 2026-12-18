@@ -646,7 +646,7 @@ async fn a_store_failure_refuses_and_sends_nothing() {
 }
 
 #[tokio::test]
-async fn every_route_is_rate_limited_per_client_and_bodies_are_capped() {
+async fn every_route_but_health_is_rate_limited_per_client_and_bodies_are_capped() {
     let (url, _) = fake_hub().await;
     let g = gate("bucket", &url, |c| {
         c.limits.burst = 2;
@@ -670,6 +670,8 @@ async fn every_route_is_rate_limited_per_client_and_bodies_are_capped() {
             .unwrap()
             >= 1
     );
+    // /health is outside admission: it answers with the bucket empty.
+    assert_eq!(g.get("/health").await.0, 200);
     g.h.shutdown().await;
 }
 
@@ -683,7 +685,7 @@ async fn behind_a_proxy_the_client_is_the_headers_last_value() {
     })
     .await;
     let get = |xff: Option<&'static str>| {
-        let mut r = g.http.get(format!("{}/health", g.url));
+        let mut r = g.http.get(format!("{}/config", g.url));
         if let Some(v) = xff {
             r = r.header("x-forwarded-for", v);
         }
@@ -697,6 +699,14 @@ async fn behind_a_proxy_the_client_is_the_headers_last_value() {
     // An IPv6 /64 is one client.
     assert_eq!(get(Some("2001:db8:1:2::1")).await, 200);
     assert_eq!(get(Some("2001:db8:1:2:ffff::9")).await, 429);
+    // /health is outside admission: no header needed, an empty bucket does not matter.
+    let health = g
+        .http
+        .get(format!("{}/health", g.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status().as_u16(), 200);
     g.h.shutdown().await;
 }
 
@@ -710,6 +720,7 @@ async fn resend_gets_a_text_part_only_with_the_key() {
             let s = s.clone();
             async move {
                 let auth = headers["authorization"].to_str().unwrap().to_string();
+                assert!(!headers["user-agent"].is_empty());
                 s.lock()
                     .unwrap()
                     .push((auth, serde_json::from_str(&body).unwrap()));
