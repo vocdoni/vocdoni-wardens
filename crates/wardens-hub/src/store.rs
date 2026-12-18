@@ -24,6 +24,9 @@ use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 use crate::custody::InFlight;
 use crate::error::HubError;
 
+mod queue;
+pub use queue::*;
+
 pub const HUB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS wardens (
     warden_id    BLOB PRIMARY KEY CHECK (length(warden_id) = 32),
@@ -501,16 +504,14 @@ pub fn package_cts(
     Ok(out)
 }
 
-/// Schema version kept in `PRAGMA user_version`. Version 16 is migrated on open; any other
-/// is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 17;
-
-/// The one version [`open`] migrates from.
-const MIGRATES_FROM: i64 = 16;
+/// Schema version kept in `PRAGMA user_version`. Versions 16 and 17 are migrated on open; any
+/// other is refused.
+pub const HUB_SCHEMA_VERSION: i64 = 18;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
-/// [`HUB_SCHEMA`] and [`HUB_SCHEMA_17`]; a version 16 file is migrated in the same transaction
-/// that reads its version, so a failure leaves it at 16; any other version is refused.
+/// [`HUB_SCHEMA`], [`HUB_SCHEMA_17`] and [`HUB_SCHEMA_18`]; a version 16 or 17 file is migrated
+/// in the same transaction that reads its version, so a failure leaves it as it was; any other
+/// version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let mut conn = Connection::open(path)?;
     // Takes effect only on a new file, before WAL: 16 KiB pages suit the large package rows.
@@ -521,6 +522,8 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     // for its own transaction (SPEC.md "Secrets and backups").
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // The queue writes each ballot twice; a checkpointed WAL is truncated back to this size.
+    conn.pragma_update(None, "journal_size_limit", 256 * 1024 * 1024)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
@@ -529,10 +532,16 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
         0 if empty => {
             tx.execute_batch(HUB_SCHEMA)?;
             tx.execute_batch(HUB_SCHEMA_17)?;
+            tx.execute_batch(HUB_SCHEMA_18)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
-        MIGRATES_FROM => {
+        16 => {
             migrate_16_to_17(&tx)?;
+            migrate_17_to_18(&tx)?;
+            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+        }
+        17 => {
+            migrate_17_to_18(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -1084,7 +1093,8 @@ pub fn bit(index: u8) -> i64 {
     1i64 << (index.saturating_sub(1) & 15)
 }
 
-/// Holds a package a warden could not open, in one transaction.
+/// Holds a package a warden could not open, in one transaction. A queued package leaves the
+/// queue for the quarantine, or with `QuarantineFull` when there is no room.
 pub fn hold(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1132,6 +1142,7 @@ pub fn hold(
             &[&eid.as_slice()],
         )? >= max =>
         {
+            refuse_digest_in(&tx, eid, &q.digest, AdmissionError::QuarantineFull, now)?;
             Hold::Full
         }
         None => Hold::Held {
@@ -1213,6 +1224,9 @@ fn insert_held(
     if !later {
         insert_cts(tx, eid.as_slice(), &q.digest, q.cts)?;
     }
+    // SPEC.md "Ingest queue": it leaves the queue for the quarantine, which owns its ciphertexts.
+    tx.prepare_cached("DELETE FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .execute(params![eid.as_slice(), q.digest.as_slice()])?;
     let held: i64 = tx
         .prepare_cached(
             "SELECT COUNT(*) FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'",
@@ -1524,7 +1538,8 @@ pub fn held_package(
         .optional()?)
 }
 
-/// `GET /packages/{digest}`.
+/// `GET /packages/{digest}`: logged, then quarantined or rejected, then queued, then refused out
+/// of the queue, else unknown. `Queued` leaves `retry_after_ms` and `blocked` to the caller.
 pub fn package_status(
     conn: &Connection,
     eid: &ElectionId,
@@ -1558,7 +1573,7 @@ pub fn package_status(
                 .filter(|i| nacked & (1 << (i - 1)) != 0)
                 .collect(),
         },
-        _ => PackageStatus::Unknown,
+        _ => queue_status_of(conn, eid, digest)?.unwrap_or(PackageStatus::Unknown),
     })
 }
 
@@ -2241,7 +2256,8 @@ pub fn cap_refusals(
     Ok(out)
 }
 
-/// Appends the batch in flight to the log in one IMMEDIATE transaction; `InvalidState` and no
+/// Appends the batch in flight to the log in one IMMEDIATE transaction, its packages leaving the
+/// ingest queue; `InvalidState` and no
 /// insert unless the state is `ready`, no manifest exists and `batch_no` is next (D7.0), and
 /// `VoterCap` unless the logged voters stay within `cap`. `running_sums` (the encoded sums of the
 /// log with this batch) is stored in the same transaction. Returns the held packages its voters
@@ -2304,6 +2320,9 @@ pub fn commit_batch(
         let mut proof = tx.prepare(
             "INSERT INTO log_proofs (election_id, batch_no, position, proof) VALUES (?1, ?2, ?3, ?4)",
         )?;
+        // A logged package leaves the ingest queue in the same transaction.
+        let mut dequeue =
+            tx.prepare("DELETE FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2")?;
         let rows = b
             .envelopes
             .iter()
@@ -2354,6 +2373,7 @@ pub fn commit_batch(
                 proof.execute(params![eid, n, pos, p])?;
             }
             insert_cts(&tx, eid, d, cts)?;
+            dequeue.execute(params![eid, d.as_slice()])?;
         }
         let counted = tx.execute(
             "UPDATE elections SET voter_count = voter_count + ?2

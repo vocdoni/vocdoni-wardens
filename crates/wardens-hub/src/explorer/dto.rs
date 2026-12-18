@@ -211,7 +211,7 @@ pub struct Info {
     /// The ballot envelope format version.
     #[schema(example = 2)]
     pub envelope_version: u8,
-    #[schema(example = 17)]
+    #[schema(example = 18)]
     pub hub_schema_version: u32,
     /// This hub has a ballot validator, so it serves verified elections only.
     pub verified: bool,

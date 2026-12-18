@@ -2111,7 +2111,7 @@
           "hubSchemaVersion": {
             "type": "integer",
             "format": "int32",
-            "example": 17,
+            "example": 18,
             "minimum": 0
           },
           "protocolVersion": {

@@ -37,6 +37,7 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [6.2 What if wardens are down?](#62-what-if-wardens-are-down)
   - [6.3 What the hub can and cannot do](#63-what-the-hub-can-and-cannot-do)
   - [6.4 Ballot order](#64-ballot-order)
+  - [6.5 Ingest queue](#65-ingest-queue)
 - [7. Verified mode](#7-verified-mode)
   - [7.1 Admission rules](#71-admission-rules)
   - [7.2 Verified tally](#72-verified-tally)
@@ -545,11 +546,11 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
-| `HUB_SCHEMA_VERSION` | 17 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times |
+| `HUB_SCHEMA_VERSION` | 18 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`) |
 | `NODE_SCHEMA_VERSION` | 14 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`) |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
-directory, except that the hub migrates a version 16 file to 17
+directory, except that the hub migrates a version 16 or 17 file to 18
 ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
 
 ### 4.2 Hashing and domain separation
@@ -941,6 +942,21 @@ same way from the log: the hub, every warden and every verifier.
   voter's later one. Whoever holds a signed ballot that was never logged (the hub, or a sequencer)
   can still submit it until the window closes, and it counts if no later ballot of that voter is
   in the log. The voter overrides it by casting again.
+
+### 6.5 Ingest queue
+
+The hub keeps every ballot it accepted and has not logged yet in a durable queue, in its own
+database: table `ingest_queue`, one row per envelope, in arrival order per election (`seq`, from
+`elections.next_seq`). A row holds the public form of the package, the voter key and signature,
+the CSP signature and the ballot proof; its ciphertexts go to `cts` in the same transaction, like
+a logged or held package's, and no other table holds one ([Custody](#25-custody)). A row leaves the
+queue in the transaction that logs it (`commit_batch`), holds it in quarantine, or refuses it; a
+refused row's ciphertexts go with it and `ingest_refused` records why (an `AdmissionError`), for
+the status route. The triggers keep the invariants: a row is inserted only while its election is
+`ready` with no organizer close accepted (`ingest_queue_open_only`), the transaction that records
+`Finished` or any `Failed` state deletes the election's rows, and `elections.queued_rows`,
+`queued_bytes` and `queue_head` (the lowest `seq` still queued, `next_seq` when none) follow every
+insert and delete.
 
 ## 7. Verified mode
 
@@ -2229,15 +2245,19 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 17 for the hub, 14 for a warden),
-and a binary refuses any other version: a new release starts from a new data directory. The one
-exception is the hub's version 16, which both hub binaries migrate on open, in the transaction
-that reads the version: they add the tables `election_metadata`, `election_events`,
-`election_wardens` and `warden_seen` and the index `log_packages(election_id, cast_at)`, fill
-`election_wardens` from each stored election's params, and set version 17; no existing table
-changes, and a failure leaves the file at 16. A version 16 binary refuses a version 17 file, so
-going back to it needs a copy of the database taken before the upgrade. A new hub database uses
-16 KiB pages. The protocol version (11), the params version (5), the package version
+Both databases carry a schema version (`PRAGMA user_version`: 18 for the hub, 14 for a warden),
+and a binary refuses any other version: a new release starts from a new data directory. The
+exceptions are the hub's versions 16 and 17, which both hub binaries migrate on open, in the
+transaction that reads the version. From 16 they add the tables `election_metadata`,
+`election_events`, `election_wardens` and `warden_seen` and the index `log_packages(election_id,
+cast_at)` and fill `election_wardens` from each stored election's params (version 17); from 17
+they add the tables `ingest_queue` and `ingest_refused` with their indexes and triggers and the
+`elections` columns `next_seq`, `queue_head`, `queued_rows` and `queued_bytes` (version 18). No
+other table changes, and a failure leaves the file as it was. An older binary refuses a version 18
+file; `wardens-hub --data-dir <dir> --downgrade-schema 17` takes it back to 17 in one transaction,
+and is refused while any envelope is queued ([Ingest queue](#65-ingest-queue)). No backup is
+restored for it ([Secrets and backups](#154-secrets-and-backups)). A new hub database uses 16 KiB
+pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (11), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.

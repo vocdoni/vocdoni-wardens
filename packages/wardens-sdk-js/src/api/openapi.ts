@@ -570,7 +570,7 @@ export interface components {
       envelopeVersion: number;
       /**
        * Format: int32
-       * @example 17
+       * @example 18
        */
       hubSchemaVersion: number;
       /**

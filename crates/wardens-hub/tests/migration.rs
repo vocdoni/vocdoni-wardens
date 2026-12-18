@@ -1,6 +1,7 @@
-//! Schema 17 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`, one
-//! election per state, written by the schema 16 store) migrates in one transaction with every
-//! committee backfilled; other versions are refused untouched; the new tables keep their rules.
+//! Schemas 17 and 18 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
+//! one election per state, written by the schema 16 store) migrates in one transaction with every
+//! committee backfilled; 17 migrates to 18 and an empty queue goes back to 17; other versions are
+//! refused untouched; the new tables keep their rules.
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -46,11 +47,11 @@ fn has_table(c: &Connection, name: &str) -> bool {
 }
 
 #[test]
-fn a_schema_16_file_opens_as_17_with_every_committee_backfilled() {
+fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
     let path = v16_copy("migrate_v16").join("hub.db");
     assert_eq!(version(&path), 16);
     let conn = hub_store::open(&path).unwrap();
-    assert_eq!(version(&path), 17);
+    assert_eq!(version(&path), 18);
     let rows: Vec<(Vec<u8>, String)> = conn
         .prepare("SELECT params, state FROM elections ORDER BY created_at")
         .unwrap()
@@ -77,6 +78,9 @@ fn a_schema_16_file_opens_as_17_with_every_committee_backfilled() {
         "election_events",
         "warden_seen",
         "log_packages_by_cast_at",
+        "ingest_queue",
+        "ingest_refused",
+        "ingest_queue_open_only",
     ] {
         assert!(has_table(&conn, t), "{t}");
     }
@@ -85,9 +89,80 @@ fn a_schema_16_file_opens_as_17_with_every_committee_backfilled() {
         .unwrap();
     assert_eq!(events, 0, "no step is invented for changes made before 17");
     drop(conn);
-    // Reopening a 17 file changes nothing.
+    // Reopening an 18 file changes nothing.
     drop(hub_store::open(&path).unwrap());
+    assert_eq!(version(&path), 18);
+}
+
+/// The columns of `elections`, by name.
+fn election_columns(c: &Connection) -> Vec<String> {
+    c.prepare("SELECT name FROM pragma_table_info('elections') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Every schema object's type and name, sorted.
+fn objects(c: &Connection) -> Vec<(String, String)> {
+    c.prepare("SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// F11: `--downgrade-schema 17` is refused while a row is queued; on an empty queue it leaves
+/// exactly the schema 17 objects and columns, keeps every election, and the next open migrates
+/// 17 to 18 again.
+#[test]
+fn an_empty_queue_goes_back_to_17_and_migrates_again() {
+    let path = v16_copy("downgrade").join("hub.db");
+    let mut conn = hub_store::open(&path).unwrap();
+    let eid: Vec<u8> = conn
+        .query_row(
+            "SELECT election_id FROM elections WHERE state = 'ready'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+             received_at, bytes, state, package, voter_pk, voter_sig)
+         VALUES (?1, 0, ?2, x'01', x'01', 0, 0, 1, 'queued', x'00', x'00', x'00')",
+        params![eid, [1u8; 32].as_slice()],
+    )
+    .unwrap();
+    drop(conn);
+    let e = hub_store::downgrade_to_17(&path).expect_err("a queued row");
+    assert!(matches!(e, HubStoreError::Schema(_)), "{e}");
+    assert_eq!(version(&path), 18);
+    conn = Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM ingest_queue", []).unwrap();
+    drop(conn);
+    hub_store::downgrade_to_17(&path).unwrap();
     assert_eq!(version(&path), 17);
+    // The schema 17 a new file gets, built from the schema texts.
+    let fresh = Connection::open_in_memory().unwrap();
+    fresh.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+    fresh.execute_batch(hub_store::HUB_SCHEMA_17).unwrap();
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(election_columns(&c), election_columns(&fresh));
+    assert_eq!(objects(&c), objects(&fresh));
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 8);
+    drop(c);
+    assert!(matches!(
+        hub_store::downgrade_to_17(&path),
+        Err(HubStoreError::Schema(_))
+    ));
+    drop(hub_store::open(&path).unwrap());
+    assert_eq!(version(&path), 18);
+    assert!(has_table(&Connection::open(&path).unwrap(), "ingest_queue"));
 }
 
 #[test]
@@ -110,8 +185,8 @@ fn a_failed_migration_leaves_the_file_at_16() {
 }
 
 #[test]
-fn versions_15_and_18_are_refused_untouched() {
-    for v in [15i64, 18] {
+fn versions_15_and_19_are_refused_untouched() {
+    for v in [15i64, 19] {
         let path = v16_copy(&format!("migrate_v{v}")).join("hub.db");
         Connection::open(&path)
             .unwrap()

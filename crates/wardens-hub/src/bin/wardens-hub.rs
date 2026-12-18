@@ -21,8 +21,12 @@ struct Args {
     #[arg(long)]
     data_dir: PathBuf,
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
-    #[arg(long)]
-    registry: PathBuf,
+    #[arg(long, required_unless_present = "downgrade_schema")]
+    registry: Option<PathBuf>,
+    /// Takes the database in `--data-dir` back to this schema version and exits: 17, from 18,
+    /// with an empty ingest queue only (SPEC.md "Signals, timeouts and versions").
+    #[arg(long, value_name = "VERSION")]
+    downgrade_schema: Option<i64>,
     /// Organizer allowlist: one hex ML-DSA-65 public key per line, `#` comments. Without it
     /// (and without --allow-any-organizer) the hub creates no election.
     #[arg(long, conflicts_with = "allow_any_organizer")]
@@ -113,10 +117,23 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
-    let text = std::fs::read_to_string(&args.registry)
-        .with_context(|| format!("reading registry {}", args.registry.display()))?;
+    if let Some(v) = args.downgrade_schema {
+        if v != 17 {
+            return Err(anyhow!("only --downgrade-schema 17 is supported"));
+        }
+        let db = args.data_dir.join("hub.db");
+        wardens_hub::store::downgrade_to_17(&db)
+            .with_context(|| format!("downgrading {}", db.display()))?;
+        tracing::info!(db = %db.display(), "hub database is at schema 17");
+        return Ok(());
+    }
+    let registry = args
+        .registry
+        .ok_or_else(|| anyhow!("--registry is required"))?;
+    let text = std::fs::read_to_string(&registry)
+        .with_context(|| format!("reading registry {}", registry.display()))?;
     let wardens: Vec<RegisteredWarden> = parse_warden_list(&text)
-        .map_err(|e| anyhow!("registry {}: {e}", args.registry.display()))?
+        .map_err(|e| anyhow!("registry {}: {e}", registry.display()))?
         .into_iter()
         .map(|(slh_pk, display_name)| RegisteredWarden {
             slh_pk,
@@ -124,10 +141,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .collect();
     if wardens.is_empty() {
-        return Err(anyhow!(
-            "registry {} lists no warden",
-            args.registry.display()
-        ));
+        return Err(anyhow!("registry {} lists no warden", registry.display()));
     }
     let mut cfg = HubConfig::with_defaults(args.listen, args.data_dir, wardens);
     if let Some(n) = args.max_batch {

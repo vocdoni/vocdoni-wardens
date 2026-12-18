@@ -395,9 +395,9 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
         Some(ElectionState::Ready)
     );
     drop(conn);
-    // 16, the one version migrated, is `tests/migration.rs`'s.
+    // 16 and 17, the versions migrated, are `tests/migration.rs`'s.
     for (name, v) in [
-        ("older", hub_store::HUB_SCHEMA_VERSION - 2),
+        ("older", hub_store::HUB_SCHEMA_VERSION - 3),
         ("newer", hub_store::HUB_SCHEMA_VERSION + 1),
     ] {
         let p = dir.join(format!("{name}.db"));
@@ -427,8 +427,8 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 #[test]
 fn schema_8_to_15_are_refused() {
     // Versions of earlier hub schemas: none opens, and the file is left as it was. 16 logs the
-    // public form of each package and keeps its ciphertexts apart (`cts`); 17 migrates it.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 17);
+    // public form of each package and keeps its ciphertexts apart (`cts`); 17 and 18 migrate it.
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 18);
     let dir = tmpdir("schema_8_to_15");
     for v in [8i64, 9, 10, 11, 12, 13, 14, 15] {
         let p = dir.join(format!("v{v}.db"));

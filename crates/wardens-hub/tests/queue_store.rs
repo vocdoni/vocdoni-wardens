@@ -1,0 +1,557 @@
+//! The ingest queue's store (SPEC.md "Ingest queue"): the enqueue transaction decides every
+//! outcome, rows leave the queue with the transaction that logs, holds or refuses them, the
+//! ciphertexts stay in `cts` only, and the triggers keep the counters and the lifecycle.
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rusqlite::{Connection, params};
+use wardens_hub::admission::AdmittedBatch;
+use wardens_hub::custody::InFlight;
+use wardens_hub::store as hub_store;
+use wardens_hub::store::{EnqueueJob, Enqueued, QueueIn, QueueLimits};
+use wardens_protocol::batch::CustodyCertificate;
+use wardens_protocol::package::{BallotEnvelope, CAST_AT_RANGE, ENVELOPE_VERSION, HEADER_LEN};
+use wardens_protocol::wire::{AdmissionError as A, PackageStatus, SubmitOutcome as O};
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("wardens-hub-queue-store")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+const EID: [u8; 32] = [9; 32];
+const NOW: i64 = 1_000_000;
+
+fn store(name: &str) -> Connection {
+    let conn = hub_store::open(&tmpdir(name).join("hub.db")).unwrap();
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis)
+         VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
+        params![EID.as_slice(), [1u8; 32].as_slice()],
+    )
+    .unwrap();
+    conn
+}
+
+/// Package `d` of voter `v` with nonce `n`, cast at `at`, and two ciphertexts `[d; 1088]`,
+/// `[d + 1; 1088]`.
+fn row(d: u8, v: u8, n: u8, at: u64) -> QueueIn {
+    let mut package = vec![d; HEADER_LEN];
+    package[CAST_AT_RANGE].copy_from_slice(&at.to_le_bytes());
+    QueueIn {
+        digest: [d; 32],
+        voter_id: [v; 32],
+        nonce: [n; 32],
+        cast_at: at,
+        envelope: BallotEnvelope {
+            version: ENVELOPE_VERSION,
+            package,
+            voter_pk: vec![v; 4],
+            voter_sig: vec![v; 8],
+            validity_proof: None,
+            csp_sig: None,
+        },
+        cts: vec![vec![d; 1088], vec![d.wrapping_add(1); 1088]],
+    }
+}
+
+fn job(rows: Vec<QueueIn>) -> EnqueueJob {
+    EnqueueJob {
+        eid: EID,
+        start: 0,
+        end: u64::MAX,
+        voter_cap: 1000,
+        max_rejected: None,
+        rows,
+    }
+}
+
+const ROOMY: QueueLimits = QueueLimits {
+    rows: 1000,
+    bytes: 1 << 30,
+    total_bytes: 1 << 30,
+    per_voter: 2,
+};
+
+fn enqueue(conn: &mut Connection, rows: Vec<QueueIn>) -> Vec<O> {
+    match hub_store::enqueue(conn, &[job(rows)], NOW, ROOMY)
+        .unwrap()
+        .remove(0)
+    {
+        Enqueued::Done(o) => o,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn status(conn: &Connection, d: u8) -> PackageStatus {
+    hub_store::package_status(conn, &EID, &[d; 32]).unwrap()
+}
+
+fn inflight(batch_no: u32, rows: &[QueueIn]) -> InFlight {
+    InFlight {
+        batch_no,
+        prev_head: [1; 32],
+        d_b: [7; 32],
+        k: rows.len() as u32,
+        batch: Arc::new(AdmittedBatch {
+            envelopes: rows.iter().map(|r| r.envelope.clone()).collect(),
+            digests: rows.iter().map(|r| r.digest).collect(),
+            voter_ids: rows.iter().map(|r| r.voter_id).collect(),
+            nonces: rows.iter().map(|r| r.nonce).collect(),
+            cts: rows.iter().map(|r| r.cts.clone()).collect(),
+        }),
+        acks: Default::default(),
+        nacked: Default::default(),
+        spent: Default::default(),
+        readmission: false,
+        parked: Default::default(),
+        deadline: tokio::time::Instant::now(),
+        offer: None,
+    }
+}
+
+fn commit(conn: &mut Connection, inf: &InFlight) {
+    let cert = CustodyCertificate {
+        election_id: EID,
+        batch_no: inf.batch_no,
+        prev_head: inf.prev_head,
+        d_b: inf.d_b,
+        k: inf.k,
+        acks: vec![],
+    };
+    hub_store::commit_batch(conn, &EID, inf, &cert, &[2; 32], NOW, 1000, &[]).unwrap();
+}
+
+/// AC14 (store): each envelope is queued once in arrival order; a resend is `AlreadyQueued`
+/// with the first seq, and the counters follow the rows.
+#[test]
+fn envelopes_queue_in_order_and_a_resend_is_already_queued() {
+    let mut conn = store("order");
+    let out = enqueue(&mut conn, vec![row(1, 1, 1, 10), row(2, 2, 2, 10)]);
+    assert_eq!(out, [O::Queued { seq: 0 }, O::Queued { seq: 1 }]);
+    let again = enqueue(&mut conn, vec![row(3, 3, 3, 10), row(1, 1, 1, 10)]);
+    assert_eq!(again, [O::Queued { seq: 2 }, O::AlreadyQueued { seq: 0 }]);
+    let (rows, next, head): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT queued_rows, next_seq, queue_head FROM elections",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((rows, next, head), (3, 3, 0));
+    assert_eq!(
+        status(&conn, 3),
+        PackageStatus::Queued {
+            seq: 2,
+            ahead: 2,
+            since_ms: NOW as u64,
+            retry_after_ms: 0,
+            blocked: None
+        }
+    );
+}
+
+/// SPEC.md "Ingest queue": the queue holds the public form; the ciphertexts are in `cts` only,
+/// and no column of `ingest_queue` or `ingest_refused` holds one.
+#[test]
+fn no_queue_column_holds_a_ciphertext() {
+    let mut conn = store("custody");
+    enqueue(&mut conn, vec![row(1, 1, 1, 10), row(2, 2, 2, 10)]);
+    hub_store::refuse(&mut conn, &EID, &[1], A::CustodyRefused, NOW).unwrap();
+    assert_eq!(count(&conn, "SELECT count(*) FROM cts"), 2);
+    let ct = vec![1u8; 1088];
+    for table in ["ingest_queue", "ingest_refused"] {
+        let cols: Vec<String> = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for c in cols {
+            let mut stmt = conn
+                .prepare(&format!("SELECT CAST({c} AS BLOB) FROM {table}"))
+                .unwrap();
+            let values: Vec<Option<Vec<u8>>> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                !values
+                    .iter()
+                    .flatten()
+                    .any(|v| v.windows(1088).any(|w| w == ct)),
+                "{table}.{c}"
+            );
+        }
+    }
+}
+
+/// F3: the same digest logged is `AlreadyLogged` at its position, quarantined is
+/// `DuplicatePackage`; the voter's nonce under another digest in the log, the queue or the
+/// quarantine is `ReusedNonce`; a commit takes its rows out of the queue.
+#[test]
+fn replays_get_the_outcome_of_the_stored_package() {
+    let mut conn = store("replays");
+    enqueue(&mut conn, vec![row(1, 1, 1, 10), row(2, 2, 2, 10)]);
+    commit(&mut conn, &inflight(0, &[row(1, 1, 1, 10)]));
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM ingest_queue"),
+        1,
+        "the logged row left"
+    );
+    assert_eq!(
+        count(&conn, "SELECT queue_head FROM elections"),
+        1,
+        "the head moved"
+    );
+    let e = row(5, 5, 5, 10);
+    let q = hub_store::QuarantineIn {
+        digest: e.digest,
+        voter_id: e.voter_id,
+        nonce: e.nonce,
+        envelope: &e.envelope,
+        cts: &e.cts,
+    };
+    hub_store::hold(&mut conn, &EID, &q, 1, NOW, 10, 10).unwrap();
+    let out = enqueue(
+        &mut conn,
+        vec![
+            row(1, 1, 1, 10),
+            row(5, 5, 5, 10),
+            row(6, 1, 1, 10),
+            row(7, 2, 2, 10),
+            row(8, 5, 5, 10),
+        ],
+    );
+    assert_eq!(
+        out,
+        [
+            O::AlreadyLogged {
+                batch_no: 0,
+                position: 0
+            },
+            O::Refused {
+                error: A::DuplicatePackage
+            },
+            O::Refused {
+                error: A::ReusedNonce
+            },
+            O::Refused {
+                error: A::ReusedNonce
+            },
+            O::Refused {
+                error: A::ReusedNonce
+            },
+        ]
+    );
+    assert_eq!(count(&conn, "SELECT queued_rows FROM elections"), 1);
+}
+
+/// SPEC.md "Ballot order" and the per-voter cap: a `cast_at` behind the voter's latest logged,
+/// held or queued one is refused with that `min`; a third queued envelope of a voter is
+/// `VoterQueueFull`.
+#[test]
+fn cast_at_order_and_the_per_voter_cap_hold_in_the_queue() {
+    let mut conn = store("voter");
+    enqueue(&mut conn, vec![row(1, 1, 1, 20)]);
+    let out = enqueue(
+        &mut conn,
+        vec![row(2, 1, 2, 19), row(3, 1, 3, 20), row(4, 1, 4, 30)],
+    );
+    assert_eq!(
+        out,
+        [
+            O::Refused {
+                error: A::CastAtBehind { min: 20 }
+            },
+            O::Queued { seq: 1 },
+            O::Refused {
+                error: A::VoterQueueFull
+            },
+        ]
+    );
+}
+
+/// AC6 (store) and F9: over a row or byte cap, per election or hub-wide, the job stores nothing.
+#[test]
+fn a_full_queue_stores_nothing_of_the_job() {
+    let mut conn = store("caps");
+    enqueue(&mut conn, vec![row(1, 1, 1, 10)]);
+    let one = wardens_protocol::wire::envelope_bytes(&row(1, 1, 1, 10).envelope) as u64;
+    for limits in [
+        QueueLimits { rows: 2, ..ROOMY },
+        QueueLimits {
+            bytes: 2 * one,
+            ..ROOMY
+        },
+        QueueLimits {
+            total_bytes: 2 * one,
+            ..ROOMY
+        },
+    ] {
+        let r = hub_store::enqueue(
+            &mut conn,
+            &[job(vec![row(2, 2, 2, 10), row(3, 3, 3, 10)])],
+            NOW,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(r, [Enqueued::Full], "{limits:?}");
+        assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM cts"), 2);
+    }
+    // One under each cap passes.
+    let r = hub_store::enqueue(
+        &mut conn,
+        &[job(vec![row(2, 2, 2, 10)])],
+        NOW,
+        QueueLimits {
+            rows: 2,
+            bytes: 2 * one,
+            total_bytes: 2 * one,
+            ..ROOMY
+        },
+    )
+    .unwrap();
+    assert_eq!(r, [Enqueued::Done(vec![O::Queued { seq: 1 }])]);
+}
+
+/// F5: after an organizer close or from `end` on, the transaction queues nothing; the trigger
+/// refuses a row of an election that does not take ballots, and the kill test shows the
+/// refusal is the trigger's.
+#[test]
+fn a_closed_election_queues_nothing() {
+    let mut conn = store("closed");
+    let late = EnqueueJob {
+        end: (NOW / 1000) as u64,
+        ..job(vec![row(1, 1, 1, 10)])
+    };
+    assert_eq!(
+        hub_store::enqueue(&mut conn, &[late], NOW, ROOMY).unwrap(),
+        [Enqueued::NotOpen]
+    );
+    conn.execute("UPDATE elections SET close_requested_at = 1", [])
+        .unwrap();
+    assert_eq!(
+        hub_store::enqueue(&mut conn, &[job(vec![row(1, 1, 1, 10)])], NOW, ROOMY).unwrap(),
+        [Enqueued::NotOpen]
+    );
+    let raw = |c: &Connection| {
+        c.execute(
+            "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+                 received_at, bytes, state, package, voter_pk, voter_sig)
+             VALUES (?1, 0, ?2, x'01', x'01', 0, 0, 1, 'queued', x'00', x'00', x'00')",
+            params![EID.as_slice(), [1u8; 32].as_slice()],
+        )
+    };
+    assert!(raw(&conn).is_err());
+    conn.execute_batch("DROP TRIGGER ingest_queue_open_only")
+        .unwrap();
+    raw(&conn).unwrap();
+}
+
+/// D1: the terminal state empties the queue and, with `cts_gone_when_terminal`, its ciphertexts.
+#[test]
+fn the_terminal_state_empties_the_queue() {
+    let mut conn = store("terminal");
+    enqueue(&mut conn, vec![row(1, 1, 1, 10), row(2, 2, 2, 10)]);
+    hub_store::fail(
+        &mut conn,
+        &EID,
+        wardens_protocol::state::FailReason::TallyTimeout,
+    )
+    .unwrap();
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 0);
+    assert_eq!(count(&conn, "SELECT count(*) FROM cts"), 0);
+    assert_eq!(count(&conn, "SELECT queued_rows FROM elections"), 0);
+}
+
+/// F7: an offer marks its rows at their positions and sends any other offered row back; a
+/// refusal takes the row and its ciphertexts out and is recorded; the sweep refuses the rest.
+#[test]
+fn offers_refusals_and_the_sweep_move_rows_as_stated() {
+    let mut conn = store("offer");
+    enqueue(
+        &mut conn,
+        vec![row(1, 1, 1, 10), row(2, 2, 2, 10), row(3, 3, 3, 10)],
+    );
+    let window = hub_store::queue_window(&conn, &EID, 2, usize::MAX).unwrap();
+    assert_eq!(window, [(0, NOW), (1, NOW)]);
+    let marked = hub_store::offer(&mut conn, &EID, &[1, 0], &[], &[], NOW).unwrap();
+    assert_eq!(marked, [1, 0]);
+    assert_eq!(hub_store::offered_seqs(&conn, &EID).unwrap(), [1, 0]);
+    assert_eq!(
+        hub_store::queue_window(&conn, &EID, 9, usize::MAX).unwrap(),
+        [(2, NOW)]
+    );
+    // Halved: the second row goes back to `queued`; seq 2 is refused before the offer.
+    let marked = hub_store::offer(
+        &mut conn,
+        &EID,
+        &[1],
+        &[],
+        &[(2, A::CastAtBehind { min: 3 })],
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(marked, [1]);
+    assert_eq!(
+        hub_store::queue_window(&conn, &EID, 9, usize::MAX).unwrap(),
+        [(0, NOW)]
+    );
+    assert_eq!(
+        status(&conn, 3),
+        PackageStatus::Refused {
+            error: A::CastAtBehind { min: 3 },
+            at_ms: NOW as u64
+        }
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM cts"), 4);
+    let loaded = hub_store::load_queued(&conn, &EID, &[1, 2, 0], 2).unwrap();
+    assert_eq!(loaded.iter().map(|q| q.seq).collect::<Vec<_>>(), [1, 0]);
+    assert_eq!(loaded[0].cts, row(2, 2, 2, 10).cts);
+    assert_eq!(loaded[0].envelope, row(2, 2, 2, 10).envelope);
+    // A refused digest may be queued again; its record goes.
+    assert_eq!(
+        enqueue(&mut conn, vec![row(3, 3, 3, 10)]),
+        [O::Queued { seq: 3 }]
+    );
+    assert!(matches!(status(&conn, 3), PackageStatus::Queued { .. }));
+    assert_eq!(
+        hub_store::sweep(&mut conn, &EID, A::ElectionClosed, NOW + 1).unwrap(),
+        3
+    );
+    for d in [1, 2, 3] {
+        assert_eq!(
+            status(&conn, d),
+            PackageStatus::Refused {
+                error: A::ElectionClosed,
+                at_ms: NOW as u64 + 1
+            }
+        );
+    }
+    assert_eq!(count(&conn, "SELECT count(*) FROM cts"), 0);
+    let (rows, bytes, head, next): (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT queued_rows, queued_bytes, queue_head, next_seq FROM elections",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((rows, bytes, head, next), (0, 0, 4, 4));
+}
+
+/// F10: a hold takes the row out of the queue and keeps its ciphertexts for the quarantine; a
+/// full quarantine refuses it as `QuarantineFull`, ciphertexts gone. Status precedence: the
+/// quarantine before the queue's records.
+#[test]
+fn a_hold_moves_the_row_to_the_quarantine_or_refuses_it_when_full() {
+    let mut conn = store("hold");
+    enqueue(&mut conn, vec![row(1, 1, 1, 10), row(2, 2, 2, 10)]);
+    let hold = |conn: &mut Connection, d: u8, max: usize| {
+        let r = row(d, d, d, 10);
+        let q = hub_store::QuarantineIn {
+            digest: r.digest,
+            voter_id: r.voter_id,
+            nonce: r.nonce,
+            envelope: &r.envelope,
+            cts: &r.cts,
+        };
+        hub_store::hold(conn, &EID, &q, 1, NOW, max, 10).unwrap()
+    };
+    assert!(matches!(
+        hold(&mut conn, 1, 1),
+        hub_store::Hold::Held { .. }
+    ));
+    assert_eq!(hold(&mut conn, 2, 1), hub_store::Hold::Full);
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 0);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM cts"),
+        2,
+        "the held one's"
+    );
+    assert_eq!(
+        status(&conn, 1),
+        PackageStatus::Quarantined { nacked_by: vec![1] }
+    );
+    assert_eq!(
+        status(&conn, 2),
+        PackageStatus::Refused {
+            error: A::QuarantineFull,
+            at_ms: NOW as u64
+        }
+    );
+}
+
+/// SPEC.md "Voter cap": near the cap a new voter beyond it is refused at enqueue; a voter
+/// already queued may queue its revote.
+#[test]
+fn the_voter_cap_is_checked_softly_at_enqueue() {
+    let mut conn = store("cap");
+    let capped = |rows| EnqueueJob {
+        voter_cap: 2,
+        ..job(rows)
+    };
+    let r = hub_store::enqueue(
+        &mut conn,
+        &[capped(vec![row(1, 1, 1, 10), row(2, 2, 2, 10)])],
+        NOW,
+        ROOMY,
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        [Enqueued::Done(vec![
+            O::Queued { seq: 0 },
+            O::Queued { seq: 1 }
+        ])]
+    );
+    let r = hub_store::enqueue(
+        &mut conn,
+        &[capped(vec![row(3, 3, 3, 10), row(4, 1, 4, 11)])],
+        NOW,
+        ROOMY,
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        [Enqueued::Done(vec![
+            O::Refused {
+                error: A::VoterCapReached
+            },
+            O::Queued { seq: 2 }
+        ])]
+    );
+}
+
+/// F8: a status lookup and a queue position read one row each, by index, whatever the queue
+/// holds.
+#[test]
+fn status_lookups_do_not_scan_the_queue() {
+    let conn = store("plans");
+    for sql in [
+        "SELECT q.seq, q.received_at, e.queue_head FROM ingest_queue q
+         JOIN elections e ON e.election_id = q.election_id
+         WHERE q.election_id = ?1 AND q.pkg_digest = ?2",
+        "SELECT code, at FROM ingest_refused WHERE election_id = ?1 AND pkg_digest = ?2",
+    ] {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params![EID.as_slice(), [1u8; 32].as_slice()], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(plan.iter().all(|p| !p.starts_with("SCAN")), "{plan:?}");
+        assert!(plan.iter().any(|p| p.contains("pkg_digest=?")), "{plan:?}");
+    }
+}
