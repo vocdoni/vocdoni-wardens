@@ -190,9 +190,11 @@ jobs:
           # Incremental artifacts only grow; start over past 20 GB.
           if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+      # A job-local install: its default ~/setup-pnpm is shared by every runner instance of the host.
       - uses: pnpm/action-setup@v4
         with:
           version: 11.15.1
+          dest: ${{ runner.temp }}/setup-pnpm
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -287,9 +289,11 @@ jobs:
           # Incremental artifacts only grow; start over past 20 GB.
           if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+      # A job-local install: its default ~/setup-pnpm is shared by every runner instance of the host.
       - uses: pnpm/action-setup@v4
         with:
           version: 11.15.1
+          dest: ${{ runner.temp }}/setup-pnpm
       - uses: actions/setup-node@v5
         with:
           node-version: 22
