@@ -16,6 +16,16 @@ export const BALLOT_STATUS: Record<BallotDetail['status'], { label: string; pale
     palette: 'red',
     text: 'A warden proved the package cannot be opened, so it never entered the log.',
   },
+  queued: {
+    label: 'Queued',
+    palette: 'yellow',
+    text: 'The hub accepted the package and keeps it in its queue; the wardens have not stored it yet.',
+  },
+  refused: {
+    label: 'Refused',
+    palette: 'red',
+    text: 'The hub took the package out of its queue without logging it, for the reason shown.',
+  },
   unknown: {
     label: 'Unknown to this hub',
     palette: 'gray',

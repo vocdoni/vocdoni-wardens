@@ -52,6 +52,30 @@ export const journeySteps = (ballot: BallotDetail, electionId: string, pkgDigest
       { id: 'counted', title: 'Counted', status: 'pending' },
     ]
   }
+  if (ballot.status === 'queued') {
+    return [
+      sent,
+      {
+        id: 'logged',
+        title: 'Waiting for the wardens to store it',
+        status: 'current',
+        description: `The hub keeps your ballot in its queue, at most ${ballot.position} ahead of it. It is not stored yet.`,
+      },
+      { id: 'counted', title: 'Counted', status: 'pending' },
+    ]
+  }
+  if (ballot.status === 'refused') {
+    return [
+      sent,
+      {
+        id: 'logged',
+        title: 'Not stored',
+        status: 'failed',
+        description: `The hub took your ballot out of its queue without storing it (${ballot.reason}). If voting is still open, vote again.`,
+      },
+      { id: 'counted', title: 'Counted', status: 'pending' },
+    ]
+  }
   if (ballot.status === 'rejected') {
     return [
       sent,

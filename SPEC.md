@@ -1044,6 +1044,19 @@ refused in between are counted) read from two rows, so no status query scans the
 than q members are connected and `HeldCaps` as above. Only the worker writes `ingest_refused`, and
 only for rows that were queued.
 
+`GET /v1/elections/{id}/batches/{n}/digests` answers `BatchDigestsResponse { entry, digests }`: a
+log entry with its certificate and the package digests in position order, about 32 bytes a
+package, served with `Cache-Control: public, max-age=31536000, immutable` and outside the heavy-read
+seats. A client certifies a logged ballot with it (`wardens_sdk::flow::check_logged`): the
+certificate's fields equal the entry's, `log_head` follows from `prev_head`, `batch_no` and `D_b`,
+`CustodyCertificate::verify_with_digests` holds against the local trusted list (`K` and `D_b` from
+the digests, then q acks), and the ballot's digest is in the list. A 512-package batch costs about
+16 KiB to certify instead of its packages.
+
+`GET /v1/elections/{id}/queue` answers `QueueStatus` in counts only: rows `queued` and `offered`,
+`queued_bytes`, `oldest_age_ms`, the batch `in_custody`, packages logged in the last minute, the
+failed offers of the batch being offered, the wardens' last refusal of an offer, and `blocked`.
+
 **Limits.** An election queues at most `--max-queued-ballots` (1,000,000) envelopes and
 `--max-queued-bytes` (64 GiB of `bytes`; the ciphertexts add ν × 1,088 bytes per envelope); all
 elections together at most `--max-queue-bytes-total`, by default 80 % of the free bytes of the
@@ -2456,13 +2469,13 @@ a hub test fails when the two differ and when a route is missing from it.
 |---|---|
 | `/info` | Protocol, envelope and hub schema versions, whether this hub runs verified elections, the warden count and how many are connected, the election count per state |
 | `/elections?page&limit&state&organizer&warden` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts, and `title`. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed`; `warden` keeps the elections whose committee holds that warden id |
-| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, and the `timeline` |
+| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, the ingest queue's row count (`queuedCount`) and the age of its oldest row (`oldestQueuedAgeMs`), and the `timeline` |
 | `/elections/{electionId}/metadata` | The stored description document byte for byte, `application/json` ([Election metadata](#45-election-metadata)); 4046 without one |
 | `/elections/{electionId}/activity?buckets` | `{from, to, bucketSeconds, counts}`: logged packages, revotes included, per equal bucket of `[start, min(now, end + CLOCK_SKEW)]` by the `cast_at` each voter signed; `buckets` is 1 to 96 (default 48), `from` and `to` unix seconds, bucket `i` starts at `from + i·bucketSeconds` |
 | `/elections/{electionId}/batches?page&limit` | Log entries: number, previous head, `dB`, `k`, head, signer count |
 | `/elections/{electionId}/batches/{batchNo}` | One entry with the indices of the wardens that signed its certificate |
 | `/elections/{electionId}/batches/{batchNo}/ballots?page&limit` | The batch's packages by position: digest, voter id, `castAt`, stored size, `superseded`, `excluded`, `counted` |
-| `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected` or `unknown` (an unknown digest in a known election is a 200). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof |
+| `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected`, `queued`, `refused` or `unknown` (an unknown digest in a known election is a 200). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof; a queued one adds `position` (at most this many queued before it) and `since`, a refused one its `reason` and `at`, nothing of the queued row ([Ingest queue](#65-ingest-queue)) |
 | `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, `countedCount` (distinct voters minus those whose final package is excluded, once the exclusion set exists), and for a verified election the freeze data |
 | `/elections/{electionId}/exclusions?page&limit` | The excluded package digests |
 | `/elections/{electionId}/complaints?page&limit` | Complaints about logged packages: index, package and proof digests, kind (`seed` or `malformed`) and whether the package is `excluded` |

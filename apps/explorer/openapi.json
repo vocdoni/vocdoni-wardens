@@ -1363,8 +1363,50 @@
             ]
           },
           {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/QueuedBallot"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "queued"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RefusedBallot"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "refused"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
             "type": "object",
-            "description": "Not a package this election logged, holds or rejected.",
+            "description": "Not a package this election logged, holds, rejected, queues or refused.",
             "required": [
               "status"
             ],
@@ -1696,6 +1738,8 @@
               "logHead",
               "manifestHead",
               "quarantinedCount",
+              "queuedCount",
+              "oldestQueuedAgeMs",
               "excludedCount",
               "complaintCount",
               "timeline"
@@ -1765,6 +1809,15 @@
                   }
                 ]
               },
+              "oldestQueuedAgeMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Age of the oldest of them, in milliseconds; `null` when none is queued.",
+                "minimum": 0
+              },
               "params": {
                 "$ref": "#/components/schemas/Params"
               },
@@ -1776,6 +1829,12 @@
                 "type": "integer",
                 "format": "int64",
                 "description": "Packages held in quarantine now (verified elections).",
+                "minimum": 0
+              },
+              "queuedCount": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Packages in the ingest queue now, offered ones included.",
                 "minimum": 0
               },
               "timeline": {
@@ -2372,6 +2431,44 @@
               "$ref": "#/components/schemas/Decimal"
             },
             "description": "Its share of each field's sum."
+          }
+        }
+      },
+      "QueuedBallot": {
+        "type": "object",
+        "description": "A package in the election's ingest queue, not logged yet.",
+        "required": [
+          "position",
+          "since"
+        ],
+        "properties": {
+          "position": {
+            "type": "integer",
+            "format": "int64",
+            "description": "At most this many packages of the election are queued before it.",
+            "minimum": 0
+          },
+          "since": {
+            "$ref": "#/components/schemas/Time",
+            "description": "When the hub queued it."
+          }
+        }
+      },
+      "RefusedBallot": {
+        "type": "object",
+        "description": "A package taken out of the ingest queue without being logged.",
+        "required": [
+          "reason",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "reason": {
+            "type": "string",
+            "description": "The `AdmissionError` name, `ElectionClosed` or `CustodyRefused` say.",
+            "example": "ElectionClosed"
           }
         }
       },

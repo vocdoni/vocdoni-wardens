@@ -1035,14 +1035,17 @@ impl ComplaintVerifier for AnyComplaint {
     }
 }
 
-/// AC3: a live verified election with logged, quarantined and rejected packages and stored
-/// complaints: no explorer answer holds any of their ciphertexts, hex in either case or raw,
-/// while the hub still stores them. Complaints of quarantine-only packages are not listed.
+/// AC3: a live verified election with logged, quarantined, rejected, queued and refused
+/// packages and stored complaints: no explorer answer holds any of their ciphertexts, hex in
+/// either case or raw, while the hub still stores them. Complaints of quarantine-only packages
+/// are not listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_explorer_answer_holds_a_ciphertext() {
     let c = Cluster::start("explorer_private", 4, |cfg| {
         cfg.validator = Some(Arc::new(AnyProof));
         cfg.complaint_verifier = Some(Arc::new(AnyComplaint));
+        // Room for the two held packages and, later, one more: the next is refused.
+        cfg.max_quarantine = 2;
         cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
         cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
     })
@@ -1059,6 +1062,7 @@ async fn no_explorer_answer_holds_a_ciphertext() {
         e
     };
     let b: Vec<BallotEnvelope> = (0..4).map(&mut ballot).collect();
+    let later: Vec<BallotEnvelope> = (4..7).map(&mut ballot).collect();
     c.http
         .submit_logged(&org.params, &org.batch(b[..2].to_vec()))
         .await;
@@ -1206,5 +1210,88 @@ async fn no_explorer_answer_holds_a_ciphertext() {
     }
     let result = get(&format!("{e}/result"));
     assert!(result["tally"].is_null() && result["excludedCount"].is_null());
+
+    // SPEC.md "Ingest queue": one package refused out of the queue (the quarantine has room for
+    // one more held package, the second NACKed one is refused) and one queued (every warden is
+    // silent on it), its ciphertexts live in `cts`.
+    let ds: Vec<Digest> = later.iter().map(|x| org.digest(x)).collect();
+    for w in &c.wardens[..2] {
+        let nack = ds[1..].to_vec();
+        w.set_behavior(|x| x.nack = nack);
+    }
+    let r = c
+        .http
+        .submit_settled(&org.params, &org.batch(later[1..].to_vec()))
+        .await;
+    // Which NACKed package takes the last quarantine slot depends on the order the NACKs arrive.
+    use wardens_protocol::wire::{AdmissionError, PackageStatus};
+    let full = |s: &PackageStatus| {
+        matches!(
+            s,
+            PackageStatus::Refused {
+                error: AdmissionError::QuarantineFull,
+                ..
+            }
+        )
+    };
+    let at = |f: &dyn Fn(&PackageStatus) -> bool| r.statuses.iter().position(f).map(|i| i + 1);
+    let (Some(ri), Some(hi)) = (
+        at(&full),
+        at(&|s| matches!(s, PackageStatus::Quarantined { .. })),
+    ) else {
+        panic!("{:?}", r.statuses)
+    };
+    for w in &c.wardens {
+        let silent = vec![ds[0]];
+        w.set_behavior(|x| x.silent_for = silent);
+    }
+    c.http.submit(&org.batch(later[..1].to_vec())).await;
+    let ex = Explorer::new(c.addr()).await;
+    let mut seen = Vec::new();
+    for (i, x) in ds.iter().enumerate() {
+        let path = format!("{e}/ballots/{}", hex32(x));
+        let a = ex.get(ROUTES[6], &path).await;
+        assert_eq!(a.status, 200, "{path}: {}", a.body);
+        seen.push((i, a.body["status"].clone()));
+        let text = String::from_utf8_lossy(&a.raw).into_owned();
+        let d = ex.get(ROUTES[2], &e).await;
+        let detail_text = String::from_utf8_lossy(&d.raw).into_owned();
+        for v in &later {
+            for ct in (1..=4u8).map(|i| org.ct(v, i).as_bytes().to_vec()) {
+                let lower: String = ct.iter().map(|x| format!("{x:02x}")).collect();
+                for t in [&text, &detail_text] {
+                    assert!(!t.contains(&lower) && !t.contains(&lower.to_uppercase()));
+                }
+                assert!(!a.raw.windows(ct.len()).any(|w| w == ct.as_slice()));
+                assert!(!d.raw.windows(ct.len()).any(|w| w == ct.as_slice()));
+            }
+        }
+    }
+    let mut want = vec![
+        (0, serde_json::json!("queued")),
+        (hi, serde_json::json!("quarantined")),
+        (ri, serde_json::json!("refused")),
+    ];
+    want.sort_by_key(|w| w.0);
+    assert_eq!(seen, want);
+    let queued = ex
+        .get(ROUTES[6], &format!("{e}/ballots/{}", hex32(&ds[0])))
+        .await;
+    assert!(queued.body["position"].is_u64() && queued.body["since"].is_string());
+    let refused = ex
+        .get(ROUTES[6], &format!("{e}/ballots/{}", hex32(&ds[ri])))
+        .await;
+    assert_eq!(refused.body["reason"], "QuarantineFull");
+    let detail = ex.get(ROUTES[2], &e).await.body;
+    assert_eq!(detail["queuedCount"].as_u64(), Some(1));
+    assert!(detail["oldestQueuedAgeMs"].is_u64());
+    let live: i64 = db
+        .query_row(
+            "SELECT count(*) FROM cts WHERE election_id = ?1 AND pkg_digest = ?2",
+            rusqlite::params![org.eid().as_slice(), ds[0].as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(live, 4, "the queued package's ciphertexts are live");
     c.kill().await;
 }

@@ -14,8 +14,8 @@ use super::dto::{
     AbstainEntry, Activity, BallotStatus, BallotsPage, Batch, BatchBallot, BatchDetail,
     BatchesPage, Complaint, ComplaintKind, ComplaintPackageStatus, ComplaintsPage, ConsistencyName,
     Decimal, ElectionSummary, ElectionsPage, Exclusion, ExclusionsPage, Failure, FreezeView, Hex32,
-    HitKind, LoggedBallot, Partial, RejectedBallot, ResultView, SearchHit, StateCounts, StateName,
-    Time, TimelineStep, TimelineStepName,
+    HitKind, LoggedBallot, Partial, QueuedBallot, RefusedBallot, RejectedBallot, ResultView,
+    SearchHit, StateCounts, StateName, Time, TimelineStep, TimelineStepName,
 };
 use super::error::{Code, ExplorerError};
 use super::input::Page;
@@ -709,8 +709,69 @@ pub fn ballot(c: &Connection, eid: &ElectionId, d: &Digest) -> Result<BallotStat
                 complaint_proof_digest: opt_digest(proof)?.as_ref().map(Hex32::of),
             })
         }
-        _ => BallotStatus::Unknown,
+        _ => queue_status(c, eid, d)?,
     })
+}
+
+/// A package's place in the ingest queue, or its refusal out of it, else `Unknown`: counts and
+/// times only, never the queued row's bytes.
+fn queue_status(
+    c: &Connection,
+    eid: &ElectionId,
+    d: &Digest,
+) -> Result<BallotStatus, ExplorerError> {
+    let queued: Option<(i64, i64, i64)> = c
+        .prepare_cached(
+            "SELECT q.seq, q.received_at, e.queue_head FROM ingest_queue q
+             JOIN elections e ON e.election_id = q.election_id
+             WHERE q.election_id = ?1 AND q.pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), d.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    if let Some((seq, at, head)) = queued {
+        return Ok(BallotStatus::Queued(QueuedBallot {
+            position: u64::try_from(seq.saturating_sub(head)).unwrap_or(0),
+            since: Time::of(u64::try_from(at / 1000).unwrap_or(0)),
+        }));
+    }
+    let refused: Option<(Vec<u8>, i64)> = c
+        .prepare_cached(
+            "SELECT code, at FROM ingest_refused WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), d.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((code, at)) = refused else {
+        return Ok(BallotStatus::Unknown);
+    };
+    let error: wardens_protocol::wire::AdmissionError = wardens_protocol::wire::decode(&code)
+        .map_err(|_| ExplorerError::internal("refusal code"))?;
+    let reason = match serde_json::to_value(error) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(serde_json::Value::Object(m)) => m.keys().next().cloned().unwrap_or_default(),
+        _ => return Err(ExplorerError::internal("refusal name")),
+    };
+    Ok(BallotStatus::Refused(RefusedBallot {
+        reason,
+        at: Time::of(u64::try_from(at / 1000).unwrap_or(0)),
+    }))
+}
+
+/// Rows in the election's ingest queue and the `received_at` (unix ms) of the oldest.
+pub fn queue_counts(c: &Connection, eid: &ElectionId) -> Result<(u64, Option<i64>), ExplorerError> {
+    let rows: i64 = c
+        .prepare_cached("SELECT queued_rows FROM elections WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
+    let oldest: Option<i64> = c
+        .prepare_cached(
+            "SELECT received_at FROM ingest_queue WHERE election_id = ?1 ORDER BY seq LIMIT 1",
+        )?
+        .query_row(params![eid.as_slice()], |r| r.get(0))
+        .optional()?;
+    Ok((u64::try_from(rows).unwrap_or(0), oldest))
 }
 
 /// Indices of a per-warden table, in order.

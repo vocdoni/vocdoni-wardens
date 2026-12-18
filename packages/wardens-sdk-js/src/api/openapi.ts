@@ -308,6 +308,14 @@ export interface components {
           /** @enum {string} */
           status: 'rejected';
         })
+      | (components['schemas']['QueuedBallot'] & {
+          /** @enum {string} */
+          status: 'queued';
+        })
+      | (components['schemas']['RefusedBallot'] & {
+          /** @enum {string} */
+          status: 'refused';
+        })
       | {
           /** @enum {string} */
           status: 'unknown';
@@ -433,6 +441,11 @@ export interface components {
       keySetDigest: null | components['schemas']['Hex32'];
       logHead: null | components['schemas']['Hex32'];
       manifestHead: null | components['schemas']['Hex32'];
+      /**
+       * Format: int64
+       * @description Age of the oldest of them, in milliseconds; `null` when none is queued.
+       */
+      oldestQueuedAgeMs: number | null;
       params: components['schemas']['Params'];
       /** @description The canonical params bytes the organizer signed. */
       paramsHex: components['schemas']['HexBytes'];
@@ -441,6 +454,11 @@ export interface components {
        * @description Packages held in quarantine now (verified elections).
        */
       quarantinedCount: number;
+      /**
+       * Format: int64
+       * @description Packages in the ingest queue now, offered ones included.
+       */
+      queuedCount: number;
       /**
        * @description The steps the hub recorded, in order; `ready` and the end are missing for changes made
        *     before this hub kept them.
@@ -676,6 +694,25 @@ export interface components {
       index: number;
       /** @description Its share of each field's sum. */
       sums: components['schemas']['Decimal'][];
+    };
+    /** @description A package in the election's ingest queue, not logged yet. */
+    QueuedBallot: {
+      /**
+       * Format: int64
+       * @description At most this many packages of the election are queued before it.
+       */
+      position: number;
+      /** @description When the hub queued it. */
+      since: components['schemas']['Time'];
+    };
+    /** @description A package taken out of the ingest queue without being logged. */
+    RefusedBallot: {
+      at: components['schemas']['Time'];
+      /**
+       * @description The `AdmissionError` name, `ElectionClosed` or `CustodyRefused` say.
+       * @example ElectionClosed
+       */
+      reason: string;
     };
     /** @description A held package rejected for good by a warden's valid complaint (the proof is not served). */
     RejectedBallot: {

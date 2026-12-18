@@ -208,6 +208,8 @@ async fn election(
                 })
                 .collect();
             let timeline = sql::timeline(c, &eid, e.times)?;
+            let (queued_count, oldest) = sql::queue_counts(c, &eid)?;
+            let now = crate::now_ms();
             Ok(ElectionDetail {
                 summary: ElectionSummary::new(
                     &e.params,
@@ -223,6 +225,9 @@ async fn election(
                 log_head: sql::log_head(c, &eid, e.genesis)?.as_ref().map(Hex32::of),
                 manifest_head: sql::manifest_head(c, &eid)?.as_ref().map(Hex32::of),
                 quarantined_count: sql::quarantined_count(c, &eid)?,
+                queued_count,
+                oldest_queued_age_ms: oldest
+                    .map(|at| u64::try_from(now.saturating_sub(at)).unwrap_or(0)),
                 excluded_count: sql::excluded(c, &eid)?.map(|x| x.len() as u64),
                 complaint_count: sql::complaint_count(c, &eid)?,
                 timeline,

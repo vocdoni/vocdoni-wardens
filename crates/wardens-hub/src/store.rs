@@ -2536,6 +2536,41 @@ pub fn batch(
     Ok(Some((entry, envelopes)))
 }
 
+/// One log entry with its package digests in position order (`GET /batches/{n}/digests`).
+pub fn batch_digests(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<(LogEntryInfo, Vec<Digest>)>, HubStoreError> {
+    let row = conn
+        .prepare_cached(
+            "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries
+             WHERE election_id = ?1 AND batch_no = ?2",
+        )?
+        .query_row(params![eid.as_slice(), n], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, Vec<u8>>(5)?,
+            ))
+        })
+        .optional()?;
+    let Some((n, p, d, k, c, h)) = row else {
+        return Ok(None);
+    };
+    let entry = entry_from_row(n, p, d, k, c, h)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT pkg_digest FROM log_packages WHERE election_id = ?1 AND batch_no = ?2
+         ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
+    let digests = rows.map(|r| d32(r?)).collect::<Result<_, _>>()?;
+    Ok(Some((entry, digests)))
+}
+
 /// What a catch-up fetch of one member's own ciphertexts finds (SPEC.md "Custody").
 #[derive(Debug, PartialEq, Eq)]
 pub enum OwnCts {

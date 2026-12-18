@@ -21,14 +21,14 @@ use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, full_pkg_digest
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
-    CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse, CreateElection,
-    CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse,
-    ExtendTallyDeadline, FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES,
-    ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus, RETRY_AFTER_SECS,
-    ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, SubmitOutcome, SubmitResponse,
-    SumsResponse, WardenInfo, WardensResponse, batch_bytes, parse_hex32, peek_envelope_count,
-    routes,
+    self, ApiError, BUSY_RETRY_AFTER_SECS, BatchDigestsResponse, BatchPackagesResponse,
+    BatchResponse, CensusResponse, CloseElection, CloseResponse, ComplaintResponse,
+    CountedProofResponse, CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode,
+    ExclusionsResponse, ExtendResponse, ExtendTallyDeadline, FreezeResponse, HubToWarden,
+    LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES, ManifestResponse, PROTOCOL_HEADER,
+    PROTOCOL_VERSION, PackageStatus, QueueStatus, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus,
+    ResultResponse, SubmitBatch, SubmitOutcome, SubmitResponse, SumsResponse, WardenInfo,
+    WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
 };
 use wardens_protocol::{ElectionId, VoterId};
 
@@ -46,6 +46,8 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
         .route(routes::CENSUS, get(get_census))
         .route(routes::BATCH, get(get_batch))
         .route(routes::BATCH_PACKAGES, get(get_batch_packages))
+        .route(routes::BATCH_DIGESTS, get(get_batch_digests))
+        .route(routes::QUEUE, get(get_queue))
         .route(routes::LOG, get(get_log))
         .route(routes::MANIFEST, get(get_manifest))
         .route(routes::EXCLUSIONS, get(get_exclusions))
@@ -1006,6 +1008,54 @@ async fn get_batch_packages(
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
     ok_heavy(&app, &BatchPackagesResponse { entry, envelopes }, seat)
+}
+
+/// A logged batch's entry and package digests: enough to check that a ballot is in it
+/// (SPEC.md "Ingest queue"). Small (32 bytes a package) and never changes, so not a heavy read.
+async fn get_batch_digests(
+    State(app): State<AppState>,
+    Path((id, n)): Path<(String, String)>,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let n: u32 = n
+        .parse()
+        .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
+    let (entry, digests) = app
+        .db
+        .query(move |c| store::batch_digests(c, &eid, n))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
+    let mut resp = ok(&BatchDigestsResponse { entry, digests })?;
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    Ok(resp)
+}
+
+/// The election's queue in counts, for operators and benchmarks (SPEC.md "Ingest queue").
+async fn get_queue(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let now = now_ms();
+    let counts = app
+        .db
+        .query(move |c| store::queue_counts(c, &eid, now))
+        .await?
+        .ok_or_else(not_found)?;
+    let stats = app.worker(&eid).map(|h| h.stats()).unwrap_or_default();
+    ok(&QueueStatus {
+        queued: counts.queued,
+        offered: counts.offered,
+        queued_bytes: counts.bytes,
+        oldest_age_ms: counts
+            .oldest_ms
+            .map(|at| u64::try_from(now.saturating_sub(at)).unwrap_or(0)),
+        in_custody: stats.in_custody,
+        logged_last_minute: counts.logged_last_minute,
+        failed_offers: stats.failed_offers,
+        last_refusal: stats.last_refusal,
+        blocked: stats.blocked,
+    })
 }
 
 async fn get_manifest(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {

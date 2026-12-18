@@ -31,7 +31,7 @@
         "crates::wardens-hub::tests::explorer::no_explorer_answer_holds_a_ciphertext": {
           "file": "crates/wardens-hub/tests/explorer.rs",
           "signature_hash": "3df31db3538564a1defaaa17c1e7f6d45fe2918b23f42717e3b51df7a649e752",
-          "body_hash": "c8f87e980a37fe9056f07ec6005ba0976a2b03fb2eb5a7550e5d4484e78b63d9"
+          "body_hash": "52bdd070c9ae84a779b9005c21d67413d459c30cf40d2b952bb7ed31fa0f7173"
         }
       }
     },
@@ -74,7 +74,7 @@
         "crates::wardens-hub::tests::explorer::no_explorer_answer_holds_a_ciphertext": {
           "file": "crates/wardens-hub/tests/explorer.rs",
           "signature_hash": "3df31db3538564a1defaaa17c1e7f6d45fe2918b23f42717e3b51df7a649e752",
-          "body_hash": "c8f87e980a37fe9056f07ec6005ba0976a2b03fb2eb5a7550e5d4484e78b63d9"
+          "body_hash": "52bdd070c9ae84a779b9005c21d67413d459c30cf40d2b952bb7ed31fa0f7173"
         }
       }
     },

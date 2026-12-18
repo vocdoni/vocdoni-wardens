@@ -482,3 +482,129 @@ async fn the_replaced_queue_flags_start_the_hub_with_a_warning_each() {
         assert_eq!(n, 1, "{flag}: {seen:?}");
     }
 }
+
+/// AC16, F7: `GET /queue` matches the store through an enqueue, an offer that cannot finish, the
+/// commit and a refusal, and shows the failed offers and the wardens' refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_route_follows_the_queue() {
+    use wardens_protocol::wire::QueueStatus;
+    let mut c = Cluster::start("ingest_queue_route", 3, |cfg| {
+        cfg.timeouts.ack_timeout = Duration::from_secs(2);
+    })
+    .await;
+    let mut org = Org::new(209, &ElectionSpec::new(3, 2, 2, 1, 6));
+    let vks = c.ready(&mut org).await;
+    let eid = org.eid();
+    let queue = |c: &Cluster| {
+        let http = c.http.clone();
+        async move { http.get_ok::<QueueStatus>(&routes::queue(&eid)).await }
+    };
+    let empty = queue(&c).await;
+    assert_eq!(
+        (
+            empty.queued,
+            empty.offered,
+            empty.queued_bytes,
+            empty.oldest_age_ms
+        ),
+        (0, 0, 0, None)
+    );
+    for w in &mut c.wardens {
+        w.disconnect();
+    }
+    let envs: Vec<_> = (0..3).map(|v| org.ballot(&vks, v, &[1])).collect();
+    assert!(queued(&c.http.submit(&org.batch(envs.clone())).await));
+    let q = queue(&c).await;
+    assert_eq!((q.queued, q.offered, q.in_custody), (3, 0, None));
+    assert!(q.queued_bytes > 0 && q.oldest_age_ms.is_some());
+    // The committee connects but refuses: the batch is offered, then fails.
+    let bad = org.digest(&envs[0]);
+    let addr = c.addr();
+    for w in &mut c.wardens {
+        w.reconnect(addr).await;
+        w.set_behavior(|b| b.refuse_for = vec![bad]);
+    }
+    let http = c.http.clone();
+    let failed = wait_for(T, || {
+        let http = http.clone();
+        async move {
+            let q: QueueStatus = http.get_ok(&routes::queue(&eid)).await;
+            (q.failed_offers > 0).then_some(q)
+        }
+    })
+    .await
+    .expect("a failed offer");
+    assert_eq!(failed.queued + failed.offered, 3);
+    assert!(
+        failed
+            .last_refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("fails its checks")),
+        "{failed:?}"
+    );
+    // The refused one ends `CustodyRefused`; the other two are logged.
+    let digests: Vec<_> = envs.iter().map(|e| org.digest(e)).collect();
+    let s = c.http.settle(&eid, &digests, T).await;
+    assert!(matches!(
+        s[0],
+        PackageStatus::Refused {
+            error: AdmissionError::CustodyRefused,
+            ..
+        }
+    ));
+    let q = queue(&c).await;
+    assert_eq!(
+        (
+            q.queued,
+            q.offered,
+            q.queued_bytes,
+            q.oldest_age_ms,
+            q.in_custody
+        ),
+        (0, 0, 0, None, None)
+    );
+    assert_eq!(q.logged_last_minute, 2);
+    c.kill().await;
+}
+
+/// AC5b, F1: a ballot logged in a 512-package batch is certified from the batch's digests,
+/// well under 64 KiB, cacheable and immutable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ballot_is_certified_from_its_batch_digests() {
+    use wardens_protocol::wire::BatchDigestsResponse;
+    let mut c = Cluster::start("ingest_digests", 3, |_| {}).await;
+    let mut org = Org::new(210, &ElectionSpec::new(3, 2, 2, 1, 512));
+    let vks = c.ready(&mut org).await;
+    for w in &mut c.wardens {
+        w.disconnect();
+    }
+    let envs: Vec<_> = (0..512).map(|v| org.ballot(&vks, v, &[1])).collect();
+    let digests: Vec<_> = envs.iter().map(|e| org.digest(e)).collect();
+    for chunk in envs.chunks(128) {
+        assert!(queued(&c.http.submit(&org.batch(chunk.to_vec())).await));
+    }
+    let addr = c.addr();
+    for w in &mut c.wardens {
+        w.reconnect(addr).await;
+    }
+    let s = c.http.settle(&org.eid(), &digests[511..], T).await;
+    let PackageStatus::Logged { batch_no, position } = s[0] else {
+        panic!("{s:?}")
+    };
+    assert_eq!((batch_no, position), (0, 511));
+    let path = routes::batch_digests(&org.eid(), batch_no);
+    let r = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+    assert_eq!(
+        r.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    let bytes = r.bytes().await.unwrap();
+    assert!(bytes.len() < 64 * 1024, "{} bytes", bytes.len());
+    let got: BatchDigestsResponse = decode(&bytes).unwrap();
+    assert_eq!(got.digests, digests);
+    got.entry
+        .cert
+        .verify_with_digests(&org.params, &trusted(3), &got.digests)
+        .unwrap();
+    c.kill().await;
+}

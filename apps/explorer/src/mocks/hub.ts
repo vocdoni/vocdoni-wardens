@@ -183,6 +183,8 @@ const detailOf = (hub: MockHub, e: MockElection): ElectionDetail => {
     logHead: batchCount(e) > 0 ? logHeadAt(e, batchCount(e) - 1) : null,
     manifestHead: e.state === 'finished' || e.failure === 'inconsistent' ? mockHex(`${e.key}/manifest`) : null,
     quarantinedCount: e.quarantined.length,
+    queuedCount: 0,
+    oldestQueuedAgeMs: null,
     excludedCount: exclusionsKnown(e) ? e.excluded.length : null,
     complaintCount: e.complaints.length,
     ...(hub.schema === 17 ? { timeline: timelineOf(e) } : {}),
