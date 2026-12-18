@@ -27,10 +27,13 @@ export const readExplorerUrl = (): string =>
     build: import.meta.env.VITE_EXPLORER_URL,
   })
 
-/** The explorer's routes (apps/explorer/src/router). The receipt page takes its ids in the fragment. */
-export const explorerLinks = (explorerUrl: string) => ({
+/**
+ * The explorer's routes (apps/explorer/src/router). `query` is `hubQuery`'s: the explorer opens
+ * on its own default hub unless a link names another one. The code travels in the fragment.
+ */
+export const explorerLinks = (explorerUrl: string, query = '') => ({
   home: explorerUrl,
-  election: (electionId: string) => `${explorerUrl}/elections/${electionId}`,
-  ballot: (electionId: string, pkgDigest: string) => `${explorerUrl}/elections/${electionId}/ballots/${pkgDigest}`,
-  receipt: (electionId: string, pkgDigest: string) => `${explorerUrl}/verify#${electionId}/${pkgDigest}`,
+  howItWorks: `${explorerUrl}/how-it-works`,
+  election: (electionId: string) => `${explorerUrl}/elections/${electionId}${query}`,
+  verify: (code: string) => `${explorerUrl}/verify${query}#${code}`,
 })

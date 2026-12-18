@@ -2,7 +2,7 @@
   "name": "wardens-votingapp",
   "private": true,
   "version": "0.1.0",
-  "description": "Demo voting app for a vocdoni-wardens test network: create a stock election and cast ballots from the browser",
+  "description": "Voting app for a vocdoni-wardens test network: write a vote, share it by link or e-mail, vote and read the result",
   "license": "BUSL-1.1",
   "engines": {
     "node": ">=22.12"

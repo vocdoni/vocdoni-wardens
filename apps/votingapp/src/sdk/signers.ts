@@ -18,6 +18,17 @@ export const newDemoKey = async (): Promise<DemoKey> => {
   }
 }
 
+/** The public key and voter id of a seed, as a personal link carries it. */
+export const keyOfSeed = async (seed: string): Promise<DemoKey & { voterId: string }> => {
+  const signer = await LocalSigner.fromSeed(seed)
+  try {
+    const publicKey = publicKeyToHex(await signer.getPublicKey())
+    return { seed, publicKey, voterId: await publicKeyToVoterId(publicKey) }
+  } finally {
+    await signer.destroy()
+  }
+}
+
 export const voterIdOf = (publicKey: string) => publicKeyToVoterId(publicKey)
 
 /** The anchor a signing SDK is built with: the list text and whose it is. Never the hub's own. */

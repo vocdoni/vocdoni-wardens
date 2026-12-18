@@ -1,30 +1,25 @@
-import { Box, Button, Flex, Grid, Heading, SimpleGrid, Table, Text } from '@chakra-ui/react'
-import { LuExternalLink, LuPlus, LuSearch, LuUsers, LuVote } from 'react-icons/lu'
+import { Box, Button, Flex, Grid, Heading, SimpleGrid, Stack, Tag, Text } from '@chakra-ui/react'
+import { useQuery } from '@tanstack/react-query'
+import { ElectionStateTag, EmptyState, PageHeader, QueryError, useHub, useInfo } from '@vocdoni/wardens-ui'
+import type { ReactNode } from 'react'
+import { LuChevronRight, LuGlobe, LuLink, LuMail, LuPencilLine, LuPlus, LuSend, LuShieldCheck, LuVote } from 'react-icons/lu'
 import { Link as RouterLink } from 'react-router'
-import {
-  count,
-  EmptyState,
-  HashDisplay,
-  hubHost,
-  ModeTag,
-  PageHeader,
-  PageSection,
-  plural,
-  QueryError,
-  StatTile,
-  useHub,
-  useInfo,
-  utc,
-} from '@vocdoni/wardens-ui'
-import { explorerLinks, readExplorerUrl } from '~config/explorer'
-import { electionsOfHub } from '~store/elections'
+import { POLL_MS } from '~api/hooks'
+import { localTime } from '~lib/format'
+import { electionsOfHub, type StoredElection } from '~store/elections'
 import { useStoredElections } from '~store/ElectionsContext'
 
-const Step = ({ icon, title, children }: { icon: React.ReactNode; title: string; children: React.ReactNode }) => (
+const ACCESS: Record<StoredElection['access'], { label: string; icon: ReactNode }> = {
+  links: { label: 'Personal links', icon: <LuLink /> },
+  email: { label: 'E-mail invitations', icon: <LuMail /> },
+  open: { label: 'Open link', icon: <LuGlobe /> },
+}
+
+const Step = ({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) => (
   <Box>
-    <Flex align='center' gap={2} mb={1} color='primary'>
+    <Flex align='center' gap={2} mb={1} color='primary' fontSize='20px'>
       {icon}
-      <Text fontWeight='bold' color='fg'>
+      <Text fontWeight='bold' color='fg' fontSize='md'>
         {title}
       </Text>
     </Flex>
@@ -34,132 +29,118 @@ const Step = ({ icon, title, children }: { icon: React.ReactNode; title: string;
   </Box>
 )
 
-const medium = { base: 'none', md: 'table-cell' } as const
+/** One of this browser's votes: its title, how voters get in, and where it stands on the hub. */
+const VoteCard = ({ election }: { election: StoredElection }) => {
+  const { hubUrl, sdk } = useHub()
+  // The state is the hub's; a hub that does not answer leaves the card without a tag.
+  const q = useQuery({
+    queryKey: [hubUrl, 'election', election.electionId],
+    queryFn: ({ signal }) => sdk.api.elections.get(election.electionId, { signal }),
+    refetchInterval: (query) => (query.state.data?.state === 'finished' || query.state.data?.state === 'failed' || query.state.error ? false : POLL_MS * 2),
+    retry: false,
+  })
+  const access = ACCESS[election.access]
+  const over = q.data !== undefined && q.data.state !== 'ready' && q.data.state !== 'key_ceremony'
+  return (
+    <RouterLink to={`/manage/${election.electionId}`} data-testid='vote-card'>
+      <Flex
+        align='center'
+        gap={4}
+        bg='bg.panel'
+        border='1px solid'
+        borderColor='border'
+        borderRadius='lg'
+        p={4}
+        transition='border-color 0.15s ease'
+        _hover={{ borderColor: 'border.emphasized' }}
+      >
+        <Box minW={0} flex='1'>
+          <Flex align='center' gap={2} wrap='wrap' mb={1}>
+            <Text fontWeight='bold' overflowWrap='anywhere'>
+              {election.title || 'Untitled vote'}
+            </Text>
+            {q.data && <ElectionStateTag state={q.data.state} failure={q.data.failure} />}
+            {election.pendingMetadata && (
+              <Tag.Root colorPalette='orange' size='sm'>
+                <Tag.Label>Description not stored</Tag.Label>
+              </Tag.Root>
+            )}
+          </Flex>
+          <Flex align='flex-start' gap={1.5} fontSize='sm' color='fg.muted'>
+            <Box mt='3px' flexShrink={0} aria-hidden>
+              {access.icon}
+            </Box>
+            <Text>
+              {access.label}
+              {q.data ? ` · ${q.data.voterCount} voted` : ''}
+              {over ? '' : ` · ends ${localTime(election.end)}`}
+            </Text>
+          </Flex>
+        </Box>
+        <Box color='fg.subtle' aria-hidden>
+          <LuChevronRight />
+        </Box>
+      </Flex>
+    </RouterLink>
+  )
+}
 
 const HomePage = () => {
-  const { hubUrl, preset } = useHub()
+  const { hubUrl } = useHub()
   const info = useInfo()
   const { elections } = useStoredElections()
   const mine = electionsOfHub(elections, hubUrl)
-  const explorer = explorerLinks(readExplorerUrl())
-  const byState = info.data?.elections
-  const total = byState ? Object.values(byState).reduce((a, b) => a + b, 0) : undefined
 
   return (
-    <Grid gap={6} templateColumns='minmax(0, 1fr)'>
+    <Grid gap={8} templateColumns='minmax(0, 1fr)' maxW='960px' mx='auto'>
       <PageHeader
-        title={preset?.name ?? hubHost(hubUrl)}
-        badges={info.data && <ModeTag verified={info.data.verified} />}
-        subtitle={<>Elections this browser created on the hub at {hubUrl}.</>}
+        title='My votes'
+        subtitle='The votes this browser created. It holds their keys, so only this browser can share and close them.'
         actions={
-          <Button asChild size='sm'>
+          <Button asChild>
             <RouterLink to='/new'>
-              <LuPlus /> New election
+              <LuPlus /> New vote
             </RouterLink>
           </Button>
         }
       />
 
-      {info.isError ? (
-        <QueryError error={info.error} onRetry={() => void info.refetch()} />
-      ) : (
-        <SimpleGrid columns={{ base: 2, md: 4 }} gap={3} aria-label='Hub figures'>
-          <StatTile label='Elections on the hub' value={count(total)} />
-          <StatTile label='Voting open' value={count(byState?.ready)} />
-          <StatTile label='Finished' value={count(byState?.finished)} />
-          <StatTile
-            label='Wardens connected'
-            value={info.data ? `${info.data.wardensConnected} of ${info.data.wardens}` : '—'}
-            help='A committee needs this many trusted wardens online'
-          />
-        </SimpleGrid>
-      )}
+      {info.isError && <QueryError error={info.error} onRetry={() => void info.refetch()} />}
 
-      <PageSection
-        title='My elections'
-        subtitle='Created from this browser, which holds their organizer and voter keys.'
-        right={
-          <Button asChild size='xs' variant='outline'>
-            <a href={explorer.home} target='_blank' rel='noreferrer'>
-              Open the explorer <LuExternalLink />
-            </a>
-          </Button>
-        }
-      >
-        {mine.length === 0 ? (
-          <EmptyState
-            icon={LuVote}
-            title='No elections yet on this hub'
-            hint='Create one, cast a few ballots, and watch them arrive in the explorer.'
-          >
-            <Button asChild size='sm' mt={2}>
+      {mine.length === 0 ? (
+        <Box bg='bg.panel' border='1px solid' borderColor='border' borderRadius='lg'>
+          <EmptyState icon={LuVote} title='No votes yet' hint='Create one in a minute: write a question, add the options, and share the link.'>
+            <Button asChild mt={2}>
               <RouterLink to='/new'>
-                <LuPlus /> New election
+                <LuPlus /> Create your first vote
               </RouterLink>
             </Button>
           </EmptyState>
-        ) : (
-          <Table.ScrollArea>
-            <Table.Root size='md' variant='outline' aria-label='My elections'>
-              <Table.Header>
-                <Table.Row>
-                  <Table.ColumnHeader>Title</Table.ColumnHeader>
-                  <Table.ColumnHeader>Election</Table.ColumnHeader>
-                  <Table.ColumnHeader display={medium}>Ballot</Table.ColumnHeader>
-                  <Table.ColumnHeader textAlign='end'>Voters</Table.ColumnHeader>
-                  <Table.ColumnHeader display={medium}>Voting ends</Table.ColumnHeader>
-                  <Table.ColumnHeader />
-                </Table.Row>
-              </Table.Header>
-              <Table.Body>
-                {mine.map((e) => (
-                  <Table.Row key={e.electionId}>
-                    <Table.Cell fontWeight='bold'>{e.title || 'Untitled'}</Table.Cell>
-                    <Table.Cell>
-                      <HashDisplay value={e.electionId} to={`/elections/${e.electionId}`} copyLabel='Election id' fontSize='sm' />
-                    </Table.Cell>
-                    <Table.Cell display={medium}>
-                      <Text fontSize='sm'>
-                        {plural(e.numFields, 'field')}, 0 to {e.maxValue}
-                      </Text>
-                    </Table.Cell>
-                    <Table.Cell textAlign='end' fontVariantNumeric='tabular-nums'>
-                      {count(e.voters.length + e.externalVoterIds.length)}
-                    </Table.Cell>
-                    <Table.Cell display={medium}>
-                      <Text fontSize='sm' color='fg.muted' whiteSpace='nowrap'>
-                        {utc(e.end)}
-                      </Text>
-                    </Table.Cell>
-                    <Table.Cell textAlign='end'>
-                      <Button asChild size='xs'>
-                        <RouterLink to={`/elections/${e.electionId}`}>Open</RouterLink>
-                      </Button>
-                    </Table.Cell>
-                  </Table.Row>
-                ))}
-              </Table.Body>
-            </Table.Root>
-          </Table.ScrollArea>
-        )}
-      </PageSection>
+        </Box>
+      ) : (
+        <Stack gap={3} data-testid='vote-list'>
+          {mine.map((e) => (
+            <VoteCard key={e.electionId} election={e} />
+          ))}
+        </Stack>
+      )}
 
       <Box bg='bg.subtle' border='1px solid' borderColor='border' borderRadius='lg' p={{ base: 4, md: 6 }}>
         <Heading size='lg' mb={4}>
           How it works
         </Heading>
         <SimpleGrid columns={{ base: 1, md: 3 }} gap={6}>
-          <Step icon={<LuPlus />} title='Create'>
-            This app makes an organizer key and a few voter keys, puts the voters in a census and asks the hub to
-            run the election. The wardens then hold a key ceremony.
+          <Step icon={<LuPencilLine />} title='Write'>
+            Give the vote a title and up to eight questions: single choice, multiple choice or a ranking, each option with its own
+            description.
           </Step>
-          <Step icon={<LuUsers />} title='Vote'>
-            Once voting is open, cast a ballot for each voter. The ballot is Shamir-shared and sealed in the
-            browser; the hub logs it under the wardens’ custody certificate.
+          <Step icon={<LuSend />} title='Share'>
+            Hand out a private link per voter, send the links by e-mail, or post one open link for an informal poll. Voters can
+            change their vote until it closes.
           </Step>
-          <Step icon={<LuSearch />} title='Watch'>
-            Every election and ballot links to the explorer, where the log fills up live and the result is
-            re-checked in your browser once voting closes.
+          <Step icon={<LuShieldCheck />} title='Count'>
+            Each ballot is sealed on the voter’s device. Independent wardens add them up without opening any, and every voter
+            gets a code to check theirs was counted.
           </Step>
         </SimpleGrid>
       </Box>

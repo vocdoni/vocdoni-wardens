@@ -4,8 +4,8 @@ import { LuExternalLink, LuVote } from 'react-icons/lu'
 import { readExplorerUrl } from '~config/explorer'
 
 const links: NavEntry[] = [
-  { to: '/', label: 'My elections', end: true },
-  { to: '/new', label: 'New election' },
+  { to: '/', label: 'My votes', end: true },
+  { to: '/new', label: 'New vote' },
 ]
 
 const ExplorerLink = () => (
@@ -23,8 +23,8 @@ export const AppLayout = () => (
     links={links}
     navExtra={<ExplorerLink />}
     about={
-      'A demo for a wardens test network. It creates stock elections with throwaway keys and casts ballots ' +
-      'from this browser, so the explorer has something to show.'
+      'A voting app for a wardens test network: write a vote, share it by link or e-mail, and let the explorer ' +
+      'show how it was counted.'
     }
     note='Keys are kept in this browser’s storage. Never use this app for a real election.'
   />

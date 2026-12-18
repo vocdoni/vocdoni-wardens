@@ -1,26 +1,42 @@
 # Wardens voting app
 
-A demo web app for a [vocdoni-wardens](../../README.md) test network. It creates a stock election on a hub, with voters it makes up, and casts their ballots from the browser, so that the [explorer](../explorer/README.md) has an election, batches, ballots and a result to show. Everything that touches the protocol goes through [`@vocdoni/wardens-sdk`](../../packages/wardens-sdk-js/README.md): keys, the election's parameters and census, the ballots and the hub calls. The app adds forms, a list of the elections it created and links into the explorer.
+A web app to run a vote on a [vocdoni-wardens](../../README.md) test network: an organizer writes the questions and shares the vote, each voter opens a page of their own, votes and can change the vote until it closes, and everyone reads the result. Everything that touches the protocol goes through [`@vocdoni/wardens-sdk`](../../packages/wardens-sdk-js/README.md): keys, the election's parameters, description and census, the ballots, verification codes and the hub and gate calls.
 
-It is a demo for development and tests. It holds throwaway keys in the browser's storage, labels nothing it shows as verified and must not be used for a real election.
+It is for development and tests. It keeps keys unencrypted in the browser's storage, creates stock elections only and must not be used for a real election.
 
-## What it does
+## Pages
 
-- **Create an election.** The app makes an ML-DSA-65 organizer key and one voter key per voter, builds a census of those voters (plus any voter ids you paste), and asks the hub to create a stock election with the fields, maximum value, committee (ν, θ, q) and duration you give. The wardens then run the key ceremony; the page polls until voting opens.
-- **Vote.** Each voter is a row with one number input per field and a Cast button. The ballot is checked against the rules, Shamir-shared, sealed and signed in the browser's WASM runtime, and sent to the hub, which has the wardens acknowledge it in a batch. The row then shows the batch, the package digest, a link to the ballot in the explorer and a link to check its receipt. A voter may vote again; the latest cast counts. "Cast random ballots for everyone" fills the log quickly.
-- **Close and read.** The organizer key closes voting from the election page. Once the hub publishes the tally the page shows it per field, marked as reported by the hub, with a link to verify it in the explorer.
+- **`/new`, the editor.** One page: title, description, up to 8 questions and when voting ends. A question is single choice, multiple choice (with "at least" and "at most") or a ranking, has 2 to 12 options with a description each, and may add a blank vote (not on a ranking). All text is plain text. The editor also asks who can vote (below) and, under "Advanced", the committee.
+- **`/manage/:id`, the organizer's page.** The vote's state, how many voted and how many changed their vote, the share panel of its access mode, "Close voting now" behind a confirmation, and the results. Only the browser that created a vote can open this page: it holds the organizer key.
+- **`/vote/:id`, the voter's page.** Its own frame, without navigation. Title, status line and description, the questions as option cards (radio, checkbox with the rule in words, tap to rank), and one Vote action that stays disabled until every question follows its rule. While the ballot is sent the page lists the steps; then it shows the verification code, with a copy button and a link that opens `/verify#<code>` on the explorer. A voter who comes back sees the code again and can change the vote. Once voting is over the page shows the results.
+- **`/`, my votes.** The votes this browser created on the hub in use.
 
-The app creates stock elections only. A verified election needs a policy file installed on the hub and every committee warden before it is created, which a browser cannot do; the form says so on a verified hub.
+## Who can vote
+
+| Mode | How voters get in | What to know |
+|---|---|---|
+| Personal links | The organizer's browser makes one key per voter (up to 50) and shows a link per voter, `/vote/<id>#<key>`, to copy one by one, all at once or as a CSV file | Whoever holds a link can vote with it, and the organizer's browser keeps every key |
+| E-mail invitations | The same links, sent by the gate to up to 50 addresses. The organizer page shows each address as sent, failed or over the limit, and sends again to the failed ones | The organizer's browser, the gate (in memory) and the mail provider all see every voter's key: any of them can cast or replace that voter's ballot, and none can read a ballot |
+| Open link | One link, `/vote/<id>`. The voter's browser makes its own key, solves the gate's challenge ("Checking you are not a robot") and gets a credential | The challenge identifies nobody: one person can vote many times and a script can take every place. For informal polls only |
+
+The key of a link travels after `#`, which browsers do not send to servers; the voter page reads it and drops it from the address bar, keeping it for the tab so a reload still works. In open mode the key stays in the browser's storage, so a revote reuses it, and the page offers a private link to change the vote from another device.
+
+The two gate modes need a gate (`GATE_URL`). Before offering them the app asks the gate for its configuration and refuses both when the gate serves another hub, and e-mail when the gate cannot send mail. A voter page uses the gate named in an election's description only if it is the configured one. A page served over https refuses a gate served over http.
+
+## What the pages can and cannot say
+
+- An election's title, questions and options are shown only after the SDK has checked that they are the description the election id is bound to. If the check fails the pages say "This election's description does not match its settings" and show "Election <short id>" and "Field i", never a label of the document.
+- If the hub did not take the description when the vote was created, the organizer page says "The description is not stored yet" and offers to try again; links and invitations wait for it.
+- Results are the hub's published totals, read by question. In a stock election the result always carries "Ballots are not proven valid in this election: a dishonest voter could have changed these totals." A question whose totals break the rules is shown as exact numbers, without bars or percentages, under "These totals do not add up: at least one ballot broke the voting rules."
+- A link may name its hub with `?hub=<url>`; it is accepted only for a hub of the configured list. The organizer page adds it when the vote is not on the default hub.
 
 ## Trust
 
-Every signed call (create, close, cast) is checked by the SDK against a trusted-wardens list: the committee and the key set must carry the signatures of listed wardens. The list comes from the same sources and the same hub menu as the explorer's: one you paste or upload, or one this app's operator configured for a preset hub. Without a list the create and cast buttons are disabled. The test network presets both hubs with their lists.
-
-What the pages show about an election (state, counts, result) is the hub's word, as in the explorer. The verdict belongs to the explorer's verifier or `wardens-cli`.
+Every signed call (create, close, cast, invite) is checked by the SDK against a trusted-wardens list: the committee and the key set must carry the signatures of listed wardens. The list comes from the same sources and the same hub menu as the explorer's: one you paste or upload, or one this app's operator configured for a preset hub. A voter page has no hub menu, so voters depend on the operator's list.
 
 ## Keys in this browser
 
-The elections the app created, with their organizer and voter seeds, are kept in `localStorage` under `wardens-votingapp.elections.v1`, per hub URL, so a page reload or a later visit can still vote or close. Signing restores a key into the SDK's keys worker for one call and destroys it afterwards. "Forget" on an election page removes it and its keys from the browser; the election stays on the hub. Clearing site data does the same for every election.
+The votes the app created, with their organizer and voter seeds, are kept in `localStorage` under `wardens-votingapp.elections.v2`, per hub URL. A voter's browser keeps, under `wardens-votingapp.voter.v1`, the key and credential of each open vote and the last verification code per voter; the choices themselves are never stored. "Forget" on the organizer page removes a vote and its keys from the browser; the election stays on the hub.
 
 ## Development
 
@@ -43,14 +59,14 @@ The theme, the layout, the shared components and the hub and trust handling come
 
 ## Configuration
 
-The hub URL is taken, in this order, from: the reader's choice in the hub menu (localStorage), the runtime config, the build-time `VITE_HUB_URL`, then `http://localhost:8700`. The explorer URL comes from the runtime config, then `VITE_EXPLORER_URL`, then `http://localhost:8080`.
+The hub URL is taken, in this order, from: the reader's choice in the hub menu (localStorage), the runtime config, the build-time `VITE_HUB_URL`, then `http://localhost:8700`. A link with `?hub=<url>` switches to that hub when it is a preset one. The explorer URL comes from the runtime config, then `VITE_EXPLORER_URL`, then `http://localhost:8080`.
 
 | Runtime (container env) | Build time | Meaning |
 |---|---|---|
 | `VOTINGAPP_HUB_URL` | `VITE_HUB_URL` | The hub the app opens on |
 | `VOTINGAPP_HUBS` | `VITE_HUBS` | Preset hubs: `Name=hubUrl\|trustedListUrl,...`. The list URL is optional and makes that list the operator's trust anchor for the hub. It must be readable from the browser |
 | `VOTINGAPP_EXPLORER_URL` | `VITE_EXPLORER_URL` | The explorer the election and ballot links open, as the browser reaches it |
-| `VOTINGAPP_GATE_URL` | | The `wardens-gate` of the default hub (invitation mail and open-mode credentials), as the browser reaches it; written to the runtime config as `GATE_URL` |
+| `VOTINGAPP_GATE_URL` | `VITE_GATE_URL` | The `wardens-gate` of the default hub (invitation mail and open-mode credentials), as the browser reaches it; written to the runtime config as `GATE_URL` |
 
 `docker/webapp/runtime-config.sh` (repository root) writes `runtime-config.js` from the runtime variables at container start, JSON-encoded, so one image serves any network. `docker/webapp/default.conf` is shared with the explorer: history fallback and `.wasm` as `application/wasm`.
 

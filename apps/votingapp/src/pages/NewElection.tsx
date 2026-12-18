@@ -1,83 +1,106 @@
-import { Box, Button, Flex, Grid, Input, SimpleGrid, Stack, Text, Textarea } from '@chakra-ui/react'
-import { ElectionSubmissionError } from '@vocdoni/wardens-sdk'
+import { Box, Button, Collapsible, Flex, Grid, Input, SimpleGrid, Stack, Text, Textarea } from '@chakra-ui/react'
+import { bytesToHex, ElectionSubmissionError, type ElectionConfig } from '@vocdoni/wardens-sdk'
+import { Notice, PageHeader, Term, useHub, useInfo } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
-import { LuPlus } from 'react-icons/lu'
+import { LuChevronDown, LuPlus } from 'react-icons/lu'
 import { useNavigate } from 'react-router'
 import { actionErrorText } from '~api/actionErrors'
+import { useGateConfig } from '~api/hooks'
+import { AccessCards } from '~components/editor/AccessCards'
+import { Field } from '~components/editor/Field'
+import { QuestionEditor } from '~components/editor/QuestionEditor'
 import { TrustBlock } from '~components/hub/TrustBlock'
-import { Notice, PageHeader, PageSection, useHub, useInfo } from '@vocdoni/wardens-ui'
-import { checkDraft, initialDraft, int, lines, MAX_VOTERS, type Draft } from '~pages/draft'
+import { gateOffer, readGateUrl } from '~config/gate'
+import {
+  checkDraft,
+  draftToMetadata,
+  initialDraft,
+  int,
+  MAX_EMAILS,
+  MAX_LINK_VOTERS,
+  MAX_QUESTIONS,
+  newQuestion,
+  parseEmails,
+  toLocalInput,
+  type Draft,
+} from '~pages/draft'
 import { newDemoKey, voterIdOf, withSigningSdk } from '~sdk/signers'
-import { fieldLabels, type StoredElection, type StoredVoter } from '~store/elections'
+import { useAnchor } from '~sdk/useAnchor'
+import type { StoredElection, StoredVoter } from '~store/elections'
 import { useStoredElections } from '~store/ElectionsContext'
 
-const Field = ({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) => (
-  <Box>
-    <Text as='label' fontSize='xs' color='texts.subtle' textTransform='uppercase' letterSpacing='wide' display='block' mb={1}>
-      {label}
-    </Text>
-    {children}
-    {hint && (
-      <Text fontSize='xs' color='fg.muted' mt={1}>
-        {hint}
-      </Text>
-    )}
-  </Box>
-)
+const DURATIONS: [string, number][] = [
+  ['1 hour', 3600_000],
+  ['1 day', 86_400_000],
+  ['1 week', 7 * 86_400_000],
+]
+
+const panel = { bg: 'bg.panel', border: '1px solid', borderColor: 'border', borderRadius: 'lg', p: { base: 4, md: 5 } } as const
 
 const NewElectionPage = () => {
-  const { hubUrl, trust } = useHub()
+  const { hubUrl } = useHub()
   const info = useInfo()
   const { save } = useStoredElections()
   const navigate = useNavigate()
-  const [draft, setDraft] = useState(initialDraft)
+  const { anchor, status: anchorStatus } = useAnchor()
+  const [draft, setDraft] = useState(() => initialDraft())
   const [stage, setStage] = useState<string>()
   const [error, setError] = useState<string>()
+  // Problems are shown once the organizer tried to create: an empty form is not a list of errors.
+  const [tried, setTried] = useState(false)
 
-  const set = (key: keyof Draft) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-    setDraft((d) => ({ ...d, [key]: e.target.value }))
+  const gateUrl = readGateUrl()
+  const gateConfig = useGateConfig(gateUrl)
+  const offer = gateOffer({ gateUrl, config: gateConfig, hubUrl, pageProtocol: window.location.protocol })
 
-  const anchor = trust.resolved.status === 'ready' ? trust.resolved : undefined
+  const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((d) => ({ ...d, [key]: value }))
+  const text = (key: 'title' | 'description' | 'voterCount' | 'emails' | 'maxVoters' | 'nu' | 'theta' | 'quorumQ' | 'end') =>
+    (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => set(key, e.target.value)
+
   const verifiedHub = info.data?.verified === true
   const problem = checkDraft(draft)
   const busy = stage !== undefined
-  const connected = info.data?.wardensConnected
+  const emails = parseEmails(draft.emails)
 
   const create = async () => {
+    setTried(true)
     if (problem || !anchor) return
+    // The gate may have changed since the card was picked: a refused mode is never created.
+    if ((draft.access === 'email' && offer.email) || (draft.access === 'open' && offer.open)) return
     setError(undefined)
     try {
-      const options = lines(draft.options)
-      const n = int(draft.voters)
-      setStage('Making the organizer and voter keys…')
+      setStage('Making the keys')
       const organizer = await newDemoKey()
       const voters: StoredVoter[] = []
-      for (let i = 0; i < n; i++) {
-        const key = await newDemoKey()
-        voters.push({ name: `Voter ${i + 1}`, ...key, voterId: await voterIdOf(key.publicKey), weight: 1 })
+      if (draft.access !== 'open') {
+        const addresses = draft.access === 'email' ? emails : Array.from({ length: int(draft.voterCount) }, () => undefined)
+        for (const email of addresses) {
+          const key = await newDemoKey()
+          voters.push({ ...key, voterId: await voterIdOf(key.publicKey), ...(email ? { email } : {}) })
+        }
       }
-      const externalVoterIds = lines(draft.externalIds).map((id) => id.toLowerCase().replace(/^0x/, ''))
-      const end = new Date(Date.now() + int(draft.minutes) * 60_000)
+      const end = new Date(draft.end)
+      const maxVoters = int(draft.maxVoters)
+      const eligibility: ElectionConfig['eligibility'] =
+        draft.access === 'open'
+          ? { type: 'csp', cspPublicKey: gateConfig?.cspPublicKey ?? '', maxVoters }
+          : { type: 'census', voters: voters.map((v) => ({ publicKey: v.publicKey })) }
 
-      const record = (electionId: string, paramsHex: string): StoredElection => ({
+      const record = (electionId: string, paramsHex: string, pending?: Uint8Array): StoredElection => ({
         hubUrl,
         electionId,
         paramsHex,
         title: draft.title.trim(),
+        access: draft.access,
         createdAt: new Date().toISOString(),
         end: end.toISOString(),
-        numFields: options.length,
-        maxValue: BigInt(draft.maxValue).toString(),
-        fieldNames: fieldLabels(options.length, options),
-        nu: int(draft.nu),
-        theta: int(draft.theta),
-        quorumQ: int(draft.quorumQ),
         organizer,
         voters,
-        externalVoterIds,
+        ...(draft.access === 'open' ? { maxVoters } : {}),
+        ...(pending ? { pendingMetadata: bytesToHex(pending) } : {}),
       })
 
-      setStage('Asking the hub to create the election…')
+      setStage('Creating the vote on the hub')
       let created
       try {
         created = await withSigningSdk(hubUrl, anchor, organizer.seed, (sdk) =>
@@ -86,23 +109,18 @@ const NewElectionPage = () => {
             theta: int(draft.theta),
             quorumQ: int(draft.quorumQ),
             end,
-            eligibility: {
-              type: 'census',
-              voters: [
-                ...voters.map((v) => ({ publicKey: v.publicKey, weight: v.weight })),
-                ...externalVoterIds.map((voterId) => ({ voterId, weight: 1 })),
-              ],
-            },
-            ballot: { type: 'stock', numFields: options.length, maxValue: BigInt(draft.maxValue) },
+            eligibility,
+            metadata: draftToMetadata(draft, gateUrl),
           })
         )
       } catch (err) {
-        // The election may exist: keep its keys, so it can still be voted in and closed from here.
+        // The election may exist: keep its keys, so it can still be shared and closed from here.
         if (err instanceof ElectionSubmissionError && err.outcome === 'unknown') save(record(err.electionId, err.paramsHex))
         throw err
       }
-      save(record(created.electionId, created.paramsHex))
-      navigate(`/elections/${created.electionId}`)
+      // The bytes are kept until the hub has them: the manage page retries the upload.
+      save(record(created.electionId, created.paramsHex, created.metadataUploaded ? undefined : created.metadata))
+      navigate(`/manage/${created.electionId}`)
     } catch (err) {
       setError(actionErrorText(err))
     } finally {
@@ -111,104 +129,172 @@ const NewElectionPage = () => {
   }
 
   return (
-    <Grid gap={6} templateColumns='minmax(0, 1fr)'>
-      <PageHeader
-        title='New election'
-        subtitle={<>A stock election on the hub at {hubUrl}, with voters this browser makes up.</>}
-      />
+    <Box maxW='1120px' mx='auto'>
+      <PageHeader title='New vote' subtitle='Write the questions, choose who can vote and share the link. Voters need no account.' />
 
       {verifiedHub && (
-        <Notice status='warning' title='This hub runs verified elections only'>
-          A verified election needs a policy file installed on the hub and its wardens, which a browser cannot do.
-          Switch to a stock hub in the hub menu.
-        </Notice>
+        <Box mb={6}>
+          <Notice status='warning' title='This hub only runs verified elections'>
+            This app cannot create them. Pick the stock hub in the hub menu at the top.
+          </Notice>
+        </Box>
       )}
 
-      <Grid gap={6} templateColumns={{ base: 'minmax(0, 1fr)', xl: 'minmax(0, 3fr) minmax(0, 2fr)' }} alignItems='start'>
+      <Grid gap={6} templateColumns={{ base: 'minmax(0, 1fr)', lg: 'minmax(0, 1fr) 380px' }} alignItems='start'>
         <Stack gap={6}>
-          <PageSection title='Ballot' subtitle='Each field takes a whole number from 0 to the maximum; the result is the sum per field.'>
-            <Stack gap={4}>
-              <Field label='Title' hint='A label for this browser only. The protocol has no election title.'>
-                <Input value={draft.title} onChange={set('title')} maxLength={80} aria-label='Title' />
-              </Field>
-              <Field label='Fields' hint='One per line. For a single choice, keep the maximum at 1 and vote 1 in one field.'>
-                <Textarea value={draft.options} onChange={set('options')} rows={4} aria-label='Fields, one per line' />
-              </Field>
-              <Field label='Maximum value per field'>
-                <Input value={draft.maxValue} onChange={set('maxValue')} inputMode='numeric' maxW='200px' aria-label='Maximum value' />
-              </Field>
-            </Stack>
-          </PageSection>
+          <Stack gap={4} {...panel}>
+            <Field label='Title' htmlFor='vote-title'>
+              <Input id='vote-title' size='lg' placeholder='For example: Annual assembly 2027' value={draft.title} maxLength={120} onChange={text('title')} />
+            </Field>
+            <Field label='Description' htmlFor='vote-description' hint='Optional. Plain text: links and formatting are shown as written.'>
+              <Textarea id='vote-description' rows={3} placeholder='What is this vote about?' value={draft.description} maxLength={4000} onChange={text('description')} />
+            </Field>
+          </Stack>
 
-          <PageSection title='Census' subtitle='Who may vote. The app holds a throwaway key for each voter it makes.'>
-            <Stack gap={4}>
-              <Field label='Voters to make' hint={`Up to ${MAX_VOTERS}. Each gets a key and weight 1.`}>
-                <Input value={draft.voters} onChange={set('voters')} inputMode='numeric' maxW='200px' aria-label='Voters to make' />
-              </Field>
-              <Field label='Extra voter ids (optional)' hint='One per line, 64 hex characters. Their keys are elsewhere: a voter id is H("voter-id", public key).'>
-                <Textarea value={draft.externalIds} onChange={set('externalIds')} rows={2} fontFamily='mono' fontSize='xs' aria-label='Extra voter ids' />
-              </Field>
-            </Stack>
-          </PageSection>
-        </Stack>
+          {draft.questions.map((q, i) => (
+            <QuestionEditor
+              key={i}
+              index={i}
+              total={draft.questions.length}
+              question={q}
+              onChange={(next) => set('questions', draft.questions.map((x, n) => (n === i ? next : x)))}
+              onRemove={draft.questions.length > 1 ? () => set('questions', draft.questions.filter((_, n) => n !== i)) : undefined}
+            />
+          ))}
 
-        <Stack gap={6}>
-          <PageSection title='Committee and timing'>
-            <Stack gap={4}>
-              <SimpleGrid columns={3} gap={3}>
-                <Field label='Wardens ν'>
-                  <Input value={draft.nu} onChange={set('nu')} inputMode='numeric' aria-label='Committee size' />
-                </Field>
-                <Field label='Threshold θ'>
-                  <Input value={draft.theta} onChange={set('theta')} inputMode='numeric' aria-label='Threshold' />
-                </Field>
-                <Field label='Quorum q'>
-                  <Input value={draft.quorumQ} onChange={set('quorumQ')} inputMode='numeric' aria-label='Custody quorum' />
-                </Field>
-              </SimpleGrid>
-              <Text fontSize='xs' color='fg.muted'>
-                {connected !== undefined
-                  ? `${connected} of the hub’s wardens are connected; the committee takes the first ν of them that are in your trusted list.`
-                  : 'The committee takes the first ν connected wardens that are in your trusted list.'}
-              </Text>
-              <Field label='Voting lasts (minutes)' hint='The organizer can close earlier from the election page.'>
-                <Input value={draft.minutes} onChange={set('minutes')} inputMode='numeric' maxW='200px' aria-label='Duration in minutes' />
-              </Field>
-            </Stack>
-          </PageSection>
-
-          <TrustBlock />
-
-          {!anchor && trust.resolved.status !== 'loading' && (
-            <Notice status='warning' title='A trusted-wardens list is needed'>
-              Creating an election checks the hub’s wardens against the list. Paste or upload one in the hub menu.
-            </Notice>
-          )}
-          {problem && !busy && <Notice status='neutral'>{problem}</Notice>}
-          {error && (
-            <Notice status='error' title='The election was not created'>
-              {error}
-            </Notice>
-          )}
-
-          <Notice status='warning' title='Demo keys'>
-            The organizer and voter keys this makes are kept unencrypted in this browser’s storage. Use them on a test
-            network only.
-          </Notice>
-
-          <Flex gap={3} align='center' wrap='wrap'>
-            <Button onClick={() => void create()} disabled={Boolean(problem) || !anchor || verifiedHub || busy} loading={busy}>
-              <LuPlus /> Create the election
+          <Flex align='center' gap={3} wrap='wrap'>
+            <Button
+              variant='outline'
+              disabled={draft.questions.length >= MAX_QUESTIONS}
+              onClick={() => set('questions', [...draft.questions, newQuestion()])}
+              data-testid='add-question'
+            >
+              <LuPlus /> Add a question
             </Button>
-            {stage && (
-              <Text fontSize='sm' color='fg.muted' role='status'>
-                {stage}
-              </Text>
-            )}
+            <Text fontSize='sm' color='fg.muted'>
+              {draft.questions.length >= MAX_QUESTIONS ? `A vote has at most ${MAX_QUESTIONS} questions.` : 'Voters answer all the questions in one ballot.'}
+            </Text>
           </Flex>
         </Stack>
+
+        {/* Sticky beside a long list of questions; it scrolls on its own when it is taller than the screen. */}
+        <Stack gap={6} position={{ lg: 'sticky' }} top={{ lg: '88px' }} maxH={{ lg: 'calc(100dvh - 104px)' }} overflowY={{ lg: 'auto' }} p={{ lg: '2px' }}>
+          <Stack gap={4} {...panel}>
+            <Field label='Voting ends' htmlFor='vote-end' hint='In your local time. You can also close voting earlier by hand.'>
+              <Input id='vote-end' type='datetime-local' value={draft.end} onChange={text('end')} />
+            </Field>
+            <Flex gap={2} wrap='wrap' mt={-2}>
+              {DURATIONS.map(([label, ms]) => (
+                <Button key={label} size='xs' variant='outline' onClick={() => set('end', toLocalInput(new Date(Date.now() + ms)))}>
+                  In {label}
+                </Button>
+              ))}
+            </Flex>
+          </Stack>
+
+          <Box {...panel}>
+            <Text fontSize='sm' fontWeight='medium' mb={3}>
+              Who can vote
+            </Text>
+            <AccessCards value={draft.access} offer={offer} onChange={(mode) => set('access', mode)}>
+              {draft.access === 'links' && (
+                <Field label='How many voters' htmlFor='voter-count' hint={`1 to ${MAX_LINK_VOTERS}. Each gets one link.`}>
+                  <Input id='voter-count' inputMode='numeric' maxW='120px' fontFamily='mono' bg='bg.panel' value={draft.voterCount} onChange={text('voterCount')} />
+                </Field>
+              )}
+              {draft.access === 'email' && (
+                <Field
+                  label='Voters’ e-mail addresses'
+                  htmlFor='voter-emails'
+                  hint={
+                    <>
+                      One per line, up to {MAX_EMAILS}.{' '}
+                      <Text as='span' fontFamily='mono'>
+                        {emails.length}
+                      </Text>{' '}
+                      so far. Invitations are sent from the next page, once voting is open.
+                    </>
+                  }
+                >
+                  <Textarea id='voter-emails' rows={4} bg='bg.panel' placeholder={'ana@example.org\nli@example.org'} value={draft.emails} onChange={text('emails')} />
+                </Field>
+              )}
+              {draft.access === 'open' && (
+                <Field label='Most people who may take part' htmlFor='max-voters' hint='Once this many have voted, nobody new can join.'>
+                  <Input id='max-voters' inputMode='numeric' maxW='140px' fontFamily='mono' bg='bg.panel' value={draft.maxVoters} onChange={text('maxVoters')} />
+                </Field>
+              )}
+            </AccessCards>
+          </Box>
+
+          <Collapsible.Root {...panel} lazyMount>
+            <Collapsible.Trigger asChild>
+              <Button variant='plain' size='sm' px={0} h='auto' w='full' justifyContent='space-between' data-testid='advanced'>
+                Advanced: the wardens of this vote <LuChevronDown />
+              </Button>
+            </Collapsible.Trigger>
+            <Collapsible.Content>
+              <Stack gap={4} pt={4}>
+                <Text fontSize='sm' color='fg.muted'>
+                  A <Term id='committee'>committee</Term> of <Term id='warden'>wardens</Term> guards the vote. The defaults suit a
+                  test network.
+                  {info.data && (
+                    <>
+                      {' '}
+                      <Text as='span' fontFamily='mono'>
+                        {info.data.wardensConnected}
+                      </Text>{' '}
+                      wardens are connected to this hub now.
+                    </>
+                  )}
+                </Text>
+                <SimpleGrid columns={3} gap={3} alignItems='end'>
+                  <Field label='Wardens' htmlFor='nu'>
+                    <Input id='nu' inputMode='numeric' fontFamily='mono' value={draft.nu} onChange={text('nu')} />
+                  </Field>
+                  <Field label='Needed to count' htmlFor='theta'>
+                    <Input id='theta' inputMode='numeric' fontFamily='mono' value={draft.theta} onChange={text('theta')} />
+                  </Field>
+                  <Field label='Needed to store' htmlFor='quorum'>
+                    <Input id='quorum' inputMode='numeric' fontFamily='mono' value={draft.quorumQ} onChange={text('quorumQ')} />
+                  </Field>
+                </SimpleGrid>
+                <Text fontSize='xs' color='fg.muted'>
+                  “Needed to count” is the <Term id='threshold'>threshold</Term>: fewer wardens than this can never open the result.
+                  “Needed to store” is the <Term id='quorum'>quorum</Term> that must confirm each ballot.
+                </Text>
+                <TrustBlock />
+              </Stack>
+            </Collapsible.Content>
+          </Collapsible.Root>
+
+          <Stack gap={3}>
+            {anchorStatus === 'missing' && (
+              <Notice status='warning' title='A trusted wardens list is needed'>
+                Creating a vote checks the hub’s wardens against the list. Set one under Advanced or in the hub menu.
+              </Notice>
+            )}
+            {tried && problem && !busy && (
+              <Notice status='warning'>
+                <span data-testid='draft-problem'>{problem}</span>
+              </Notice>
+            )}
+            {error && (
+              <Notice status='error' title='The vote was not created'>
+                {error}
+              </Notice>
+            )}
+            <Button size='lg' onClick={() => void create()} disabled={!anchor || verifiedHub || busy} loading={busy} loadingText={stage} data-testid='create'>
+              Create the vote
+            </Button>
+            <Text fontSize='xs' color='fg.muted'>
+              A vote cannot be edited after it is created. Votes made here are <Term id='stock'>stock elections</Term> on a test
+              network, and their keys stay unencrypted in this browser: do not use this app for a real election.
+            </Text>
+          </Stack>
+        </Stack>
       </Grid>
-    </Grid>
+    </Box>
   )
 }
 
