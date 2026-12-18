@@ -13,9 +13,9 @@ const share = (value: string, max: bigint): number => {
 }
 
 /**
- * One total per ballot field, or per packed lane of a verified election (`unit`). Fields have no
- * names in the protocol: what field 0 means is the organizer's convention. Values stay exact
- * decimal strings; only the bar length is approximate.
+ * One total per ballot field, or per packed lane of a verified election (`unit`). Without a
+ * description a field has no name: what field 0 means is the organizer's convention. Values stay
+ * exact decimal strings; only the bar length is approximate.
  */
 export const TallyList = ({ tally, label, unit = 'Field' }: { tally: string[]; label: string; unit?: 'Field' | 'Lane' }) => {
   let max = 0n

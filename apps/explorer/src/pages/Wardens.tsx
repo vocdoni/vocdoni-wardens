@@ -1,27 +1,16 @@
-import { Box, Flex, Grid, Table, Tag, Text } from '@chakra-ui/react'
+import { Grid, Link, Table, Tag, Text } from '@chakra-ui/react'
 import { parseTrustedWardens } from '@vocdoni/wardens-sdk'
+import { count, EmptyState, HashDisplay, HubReported, Notice, PageHeader, PageSection, QueryError, Term, TrustListEditor, useHub } from '@vocdoni/wardens-ui'
 import { useMemo } from 'react'
+import { Link as RouterLink } from 'react-router'
 import { useWardens } from '~api/hooks'
-import {
-  EmptyState,
-  HashDisplay,
-  HubReported,
-  Notice,
-  PageHeader,
-  PageSection,
-  QueryError,
-  TrustListEditor,
-  useHub,
-} from '@vocdoni/wardens-ui'
 import { TableRowsSkeleton } from '~components/shared/LoadingSkeleton'
+import { WardenConnection, wardenName, WardenSeen } from '~components/warden/wardenStatus'
 
-const WardensPage = () => {
-  const q = useWardens()
-  const { trust } = useHub()
-  const { resolved } = trust
-
-  // Display only: which registry rows the selected list names. The verifier does the real check.
-  const trusted = useMemo(() => {
+/** The public keys the selected trusted list names, for display only: the verifier does the real check. */
+export const useTrustedKeys = () => {
+  const { resolved } = useHub().trust
+  return useMemo(() => {
     if (resolved.status !== 'ready') return undefined
     try {
       return new Set(parseTrustedWardens(resolved.text).map((w) => w.slhPk))
@@ -29,21 +18,35 @@ const WardensPage = () => {
       return undefined
     }
   }, [resolved])
+}
 
+export const TrustedTag = ({ trusted, slhPk }: { trusted: Set<string> | undefined; slhPk: string }) =>
+  trusted === undefined ? (
+    <Text as='span' fontSize='sm' color='fg.muted'>
+      no list selected
+    </Text>
+  ) : (
+    <Tag.Root colorPalette={trusted.has(slhPk) ? 'green' : 'red'}>
+      <Tag.Label>{trusted.has(slhPk) ? 'Listed' : 'Not listed'}</Tag.Label>
+    </Tag.Root>
+  )
+
+const WardensPage = () => {
+  const q = useWardens()
+  const trusted = useTrustedKeys()
   return (
     <Grid gap={6} templateColumns='minmax(0, 1fr)'>
       <PageHeader
         title='Wardens'
-        subtitle='Wardens hold the keys that open ballots, and never more than a share each. This is the hub’s registry of them.'
+        subtitle={
+          <Text as='span'>
+            <Term id='warden'>Wardens</Term> are the independent parties that guard elections. Each holds one share of every
+            sealed ballot and none can open a ballot alone.
+          </Text>
+        }
       />
-
-      <Notice status='warning' title='This list is not a trust anchor'>
-        The hub decides what appears here. A verifier never takes its wardens from the hub it is checking: it uses the
-        trusted-wardens list you supply below.
-      </Notice>
-
       <Grid gap={6} templateColumns={{ base: 'minmax(0, 1fr)', xl: 'minmax(0, 2fr) minmax(0, 1fr)' }} alignItems='start'>
-        <PageSection title='Registry' right={<HubReported />}>
+        <PageSection title='Wardens known to this hub' subtitle='Select a warden to see the elections it guards.' right={<HubReported />}>
           {q.isError ? (
             <QueryError error={q.error} onRetry={() => void q.refetch()} />
           ) : q.data?.wardens.length === 0 ? (
@@ -55,37 +58,33 @@ const WardensPage = () => {
                   <Table.Row>
                     <Table.ColumnHeader>Warden</Table.ColumnHeader>
                     <Table.ColumnHeader>Connection</Table.ColumnHeader>
+                    <Table.ColumnHeader textAlign='end'>Elections served</Table.ColumnHeader>
                     <Table.ColumnHeader>In your trusted list</Table.ColumnHeader>
-                    <Table.ColumnHeader display={{ base: 'none', md: 'table-cell' }}>Public key</Table.ColumnHeader>
                     <Table.ColumnHeader display={{ base: 'none', lg: 'table-cell' }}>Warden id</Table.ColumnHeader>
                   </Table.Row>
                 </Table.Header>
                 <Table.Body>
                   {!q.data ? (
-                    <TableRowsSkeleton rows={3} columns={3} />
+                    <TableRowsSkeleton rows={3} columns={4} />
                   ) : (
                     q.data.wardens.map((w) => (
-                      <Table.Row key={w.wardenId}>
-                        <Table.Cell fontWeight='bold'>{w.displayName || 'unnamed warden'}</Table.Cell>
+                      <Table.Row key={w.wardenId} data-testid='warden-row'>
                         <Table.Cell>
-                          <Flex align='center' gap={2}>
-                            <Box boxSize='8px' borderRadius='full' bg={w.connected ? 'green.solid' : 'fg.subtle'} aria-hidden />
-                            <Text fontSize='sm'>{w.connected ? 'Connected' : 'Offline'}</Text>
-                          </Flex>
+                          <Link asChild variant='plain' fontWeight='bold'>
+                            <RouterLink to={`/wardens/${w.wardenId}`}>{wardenName(w)}</RouterLink>
+                          </Link>
                         </Table.Cell>
                         <Table.Cell>
-                          {trusted === undefined ? (
-                            <Text fontSize='sm' color='fg.muted'>
-                              no list selected
-                            </Text>
-                          ) : (
-                            <Tag.Root colorPalette={trusted.has(w.slhPk) ? 'green' : 'red'}>
-                              <Tag.Label>{trusted.has(w.slhPk) ? 'Listed' : 'Not listed'}</Tag.Label>
-                            </Tag.Root>
-                          )}
+                          <WardenConnection connected={w.connected} />
+                          <Text fontSize='xs' color='fg.muted'>
+                            <WardenSeen warden={w} />
+                          </Text>
                         </Table.Cell>
-                        <Table.Cell display={{ base: 'none', md: 'table-cell' }}>
-                          <HashDisplay value={w.slhPk} copyLabel='Public key' />
+                        <Table.Cell textAlign='end' fontFamily='mono' data-testid='warden-elections'>
+                          {w.electionCount === undefined ? 'not available' : count(w.electionCount)}
+                        </Table.Cell>
+                        <Table.Cell>
+                          <TrustedTag trusted={trusted} slhPk={w.slhPk} />
                         </Table.Cell>
                         <Table.Cell display={{ base: 'none', lg: 'table-cell' }}>
                           <HashDisplay value={w.wardenId} copyLabel='Warden id' />
@@ -98,9 +97,15 @@ const WardensPage = () => {
             </Table.ScrollArea>
           )}
         </PageSection>
-
         <PageSection title='Your trusted wardens' subtitle='The anchor of every check you run against this hub.'>
-          <TrustListEditor />
+          <Notice status='warning' title='The list on this page is not proof'>
+            The hub decides what appears in its own registry. A check never takes its wardens from the hub it is checking:
+            it uses the <Term id='trusted-wardens'>trusted wardens list</Term> you set here, which should come from the
+            organizer or the wardens themselves.
+          </Notice>
+          <Grid mt={4}>
+            <TrustListEditor />
+          </Grid>
         </PageSection>
       </Grid>
     </Grid>

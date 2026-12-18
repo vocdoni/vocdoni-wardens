@@ -12,6 +12,8 @@ const BatchDetail = lazy(() => import('~pages/BatchDetail'))
 const BallotDetail = lazy(() => import('~pages/BallotDetail'))
 const VerifyReceipt = lazy(() => import('~pages/VerifyReceipt'))
 const Wardens = lazy(() => import('~pages/Wardens'))
+const WardenDetail = lazy(() => import('~pages/WardenDetail'))
+const HowItWorks = lazy(() => import('~pages/HowItWorks'))
 const Search = lazy(() => import('~pages/Search'))
 const NotFound = lazy(() => import('~pages/NotFound'))
 
@@ -25,9 +27,9 @@ const PageFallback = () => (
 const page = (node: ReactNode) => <Suspense fallback={<PageFallback />}>{node}</Suspense>
 
 /**
- * Built once at module scope: a data router owns the history stack. The receipt page takes its
- * ids from the fragment (`/verify#<electionId>/<pkgDigest>`), which browsers do not send to the
- * server that hosts the explorer.
+ * Built once at module scope: a data router owns the history stack. The verify page takes its
+ * code from the fragment (`/verify#<code>`), which browsers do not send to the server that hosts
+ * the explorer.
  */
 const router = createBrowserRouter([
   {
@@ -45,6 +47,8 @@ const router = createBrowserRouter([
           { path: 'elections/:electionId/ballots/:pkgDigest', element: page(<BallotDetail />) },
           { path: 'verify', element: page(<VerifyReceipt />) },
           { path: 'wardens', element: page(<Wardens />) },
+          { path: 'wardens/:wardenId', element: page(<WardenDetail />) },
+          { path: 'how-it-works', element: page(<HowItWorks />) },
           { path: 'search', element: page(<Search />) },
           { path: '*', element: page(<NotFound />) },
         ],

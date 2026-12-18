@@ -8,6 +8,7 @@ import { MOCK } from './env'
 import {
   closeHubMenu,
   openHubMenu,
+  openTab,
   pasteTrustedList,
   runVerification,
   switchHub,
@@ -48,8 +49,8 @@ test('an incomplete check claims nothing', async ({ page }) => {
 
 test('a proven failure reads "verified: the election failed"', async ({ page }) => {
   await open(page, stock, 'inconsistent')
-  await expect(page.getByText('No tally: the election failed')).toBeVisible()
-  await expect(page.locator('ol > li[data-status="failed"]')).toContainText('Tallying failed: partial sums disagree')
+  await expect(page.getByText('No results: the election failed')).toBeVisible()
+  await expect(page.getByTestId('election-timeline').locator('[data-status="failed"]')).toContainText(/Election failed.*Partial sums disagree/)
   const badge = await runVerification(page)
   await expect(badge).toHaveText('Verified: the election failed')
   await expect(page.getByLabel('Tally computed by the check')).toHaveCount(0)
@@ -57,8 +58,10 @@ test('a proven failure reads "verified: the election failed"', async ({ page }) 
 
 test('an election that is still open is "not closed yet", and a wrong list is refuted', async ({ page }) => {
   await open(page, verified, 'open')
-  await expect(page.locator('ol > li[data-status="current"]')).toContainText('Voting')
-  await expect(page.getByText('No tally yet')).toBeVisible()
+  await expect(page.getByTestId('election-timeline').locator('[data-status="current"]')).toContainText('Voting open')
+  // A hub before schema 17 keeps no step times: the page says so instead of failing.
+  await expect(page.getByTestId('timeline-note')).toContainText('not available on this hub')
+  await expect(page.getByText('No results yet')).toBeVisible()
   await expect(await runVerification(page)).toHaveText('Not closed yet')
 
   // The stock hub's wardens are not the verified hub's: the key set does not check out.
@@ -92,13 +95,14 @@ test('a verified election whose policy the hub does not serve shows its tally as
   expect(await tallyIn(page, 'Packed lanes reported by the hub')).toEqual(e.tally)
   await expect(result.getByText('Lane 0')).toBeVisible()
   await expect(page.getByLabel('Tally reported by the hub')).toHaveCount(0)
-  await expect(page.getByTestId('ballot-mode')).toContainText('The ballot’s fields and rules are not shown')
-  await expect(page.getByTestId('ballot-mode').getByTestId('packed-lanes')).toHaveText(String(e.numFields))
 
   // The check's tally is lanes too: nothing is decoded with a policy that is not there.
   await expect(await runVerification(page)).toHaveText('Verified')
   expect(await tallyIn(page, 'Packed lanes computed by the check')).toEqual(e.tally)
   await expect(page.getByLabel('Tally computed by the check')).toHaveCount(0)
+  await openTab(page, 'Technical')
+  await expect(page.getByTestId('ballot-mode')).toContainText('The ballot’s fields and rules are not shown')
+  await expect(page.getByTestId('ballot-mode').getByTestId('packed-lanes')).toHaveText(String(e.numFields))
 })
 
 test('a running check shows progress and can be cancelled', async ({ page }) => {
@@ -173,8 +177,8 @@ test('ballot statuses and a superseded receipt', async ({ page }) => {
   await expect(page.getByTestId('ballot-status')).toContainText('Excluded')
 
   await page.goto('/verify')
-  await page.getByLabel('Receipt file contents').fill(JSON.stringify(mockReceipt(main, [0, 2])))
-  await page.getByRole('button', { name: 'Use this receipt' }).click()
+  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(main, [0, 2])))
+  await page.getByRole('button', { name: 'Check this code' }).click()
   // The light check proves the absence only; the full check tells why.
   await page.getByRole('button', { name: 'Run the light check' }).click()
   await expect(page.getByTestId('verdict-badge')).toHaveText('Checked: not in the counted set')
@@ -183,8 +187,8 @@ test('ballot statuses and a superseded receipt', async ({ page }) => {
   await page.getByRole('button', { name: 'Run the full check' }).click()
   await expect(page.getByTestId('receipt-fate')).toContainText('the same voter cast a later ballot', { timeout: 15_000 })
 
-  await page.getByLabel('Receipt file contents').fill('{"electionId": "abc"}')
-  await page.getByRole('button', { name: 'Use this receipt' }).click()
+  await page.getByLabel('Verification code or receipt').fill('{"electionId": "abc"}')
+  await page.getByRole('button', { name: 'Check this code' }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'the receipt' })).toBeVisible()
 })
 
@@ -194,8 +198,8 @@ test('a receipt of other params is a warning that it does not match, never refut
   await switchHub(page, hub(verified))
   await pasteTrustedList(page, mockTrustedList(verified))
   await page.goto('/verify')
-  await page.getByLabel('Receipt file contents').fill(JSON.stringify(mockReceipt(main, [0, 0], otherParamsHexOf(main))))
-  await page.getByRole('button', { name: 'Use this receipt' }).click()
+  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(main, [0, 0], otherParamsHexOf(main))))
+  await page.getByRole('button', { name: 'Check this code' }).click()
   for (const run of ['Run the light check', 'Run the full check']) {
     await page.getByRole('button', { name: run }).click()
     const badge = page.getByTestId('verdict-badge')
@@ -212,8 +216,8 @@ test('a self-consistency check of a receipt never shows a green "Counted"', asyn
   await switchHub(page, hub(verified))
   await useNoList(page)
   await page.goto('/verify')
-  await page.getByLabel('Receipt file contents').fill(JSON.stringify(mockReceipt(main, [1, 1])))
-  await page.getByRole('button', { name: 'Use this receipt' }).click()
+  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(main, [1, 1])))
+  await page.getByRole('button', { name: 'Check this code' }).click()
   await page.getByRole('button', { name: 'Run the full check against the hub’s list' }).click()
   const fate = page.getByTestId('receipt-fate')
   await expect(fate).toHaveAttribute('data-counted', 'true', { timeout: 15_000 })

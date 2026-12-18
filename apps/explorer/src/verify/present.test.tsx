@@ -1,10 +1,9 @@
 import { ChakraProvider } from '@chakra-ui/react'
 import { cleanup, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import type { FieldTally } from '~api/hooks'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '@vocdoni/wardens-ui'
-import type { BallotPolicy, VerificationReport } from '~types/api'
+import type { VerificationReport } from '~types/api'
 import { NOT_COUNTED_LABEL, RECEIPT_MISMATCH_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
 
 const BIG = '76861433640456465'
@@ -32,85 +31,41 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   ...over,
 })
 
-const POLICY: BallotPolicy = {
-  electionId: 'e1'.repeat(32),
-  paramsDigest: 'p1'.repeat(32),
-  sha256: 's1'.repeat(32),
-  policyDigest: 'd1'.repeat(32),
-  rulesDigest: 'r1'.repeat(32),
-  maxWeight: 4n,
-  mode: {
-    numFields: 3,
-    minValue: 0n,
-    maxValue: 3n,
-    uniqueValues: false,
-    costExponent: 1,
-    maxValueSum: 6n,
-    minValueSum: 0n,
-    costFromWeight: false,
-    weighted: true,
-  },
-  packing: { bits: 20, slots: 2, lanes: 2 },
-}
-
-const tallyOf = (label: string) =>
-  within(screen.getByLabelText(label))
-    .getAllByTestId('tally-value')
-    .map((v) => v.dataset.value)
-
-const show = (r: VerificationReport, hubTally?: string[] | null, fields: FieldTally = { status: 'plain' }) => {
+const show = (r: VerificationReport, matchesPublished?: boolean) => {
   render(
     <ChakraProvider value={system}>
-      <ReportView report={r} hubTally={hubTally} fields={fields} />
+      <ReportView report={r} matchesPublished={matchesPublished} />
     </ChakraProvider>
   )
   return screen.getByTestId('verdict-badge')
 }
 
 describe('report presentation', () => {
-  it('verified: green badge and the tally the check computed, exact', () => {
-    const badge = show(report(), [BIG, '3'])
+  it('verified: green badge, and never a tally of its own', () => {
+    const badge = show(report(), true)
     expect(badge.textContent).toBe('Verified')
     expect(badge.dataset.tone).toBe('green')
-    const values = screen.getAllByTestId('tally-value')
-    expect(values.map((v) => v.dataset.value)).toEqual([BIG, '3'])
-    expect(values[0].textContent).toBe('76,861,433,640,456,465')
-    expect(screen.queryByText(/differs from the tally the hub reports/)).toBeNull()
+    expect(screen.queryByTestId('tally-value')).toBeNull()
+    expect(screen.queryByText(BIG)).toBeNull()
+    expect(screen.getByTestId('check-match').dataset.match).toBe('true')
+    expect(screen.getByTestId('check-match').textContent).toContain('matches the published results')
   })
 
-  it('verified: flags a hub tally that differs from the check', () => {
-    show(report(), ['76861433640456464', '3'])
-    expect(screen.getByText(/differs from the tally the hub reports/)).toBeTruthy()
+  it('verified: says when the check differs from the published results', () => {
+    show(report(), false)
+    expect(screen.getByTestId('check-match').dataset.match).toBe('false')
+    expect(screen.getByTestId('check-match').textContent).toMatch(/differs from the published results/)
+    expect(screen.queryByText(/matches the published results/)).toBeNull()
   })
 
-  it('verified election: the decoded fields are the tally, the packed lanes a detail', () => {
-    const decoded: FieldTally = { status: 'decoded', fields: ['9', '7', '4'], policy: POLICY, authenticated: true }
-    show(report(), [BIG, '3'], decoded)
-    expect(tallyOf('Tally computed by the check')).toEqual(['9', '7', '4'])
-    expect(screen.getByLabelText('Tally computed by the check').dataset.tallyUnit).toBe('field')
-    // The lanes are still there, named as lanes, and still what is compared with the hub's.
-    expect(tallyOf('Packed lanes computed by the check')).toEqual([BIG, '3'])
-    expect(within(screen.getByLabelText('Packed lanes computed by the check')).getByText('Lane 0')).toBeTruthy()
-    expect(screen.getByTestId('tally-decoded').dataset.authenticated).toBe('true')
-    expect(screen.getByText(/policy bound to the parameters this check authenticated/)).toBeTruthy()
-    expect(screen.queryByText(/differs from the tally the hub reports/)).toBeNull()
+  it('a check that is not about published totals says nothing about a match', () => {
+    show(report())
+    expect(screen.queryByTestId('check-match')).toBeNull()
+    cleanup()
+    show(report({ verdict: 'refuted', error: 'x' }), true)
+    expect(screen.queryByTestId('check-match')).toBeNull()
   })
 
-  it('verified election: a tally that cannot be decoded is shown as lanes and says so', () => {
-    show(report(), [BIG, '3'], { status: 'unavailable', reason: 'this hub serves no ballot policy for the election' })
-    expect(screen.queryByLabelText('Tally computed by the check')).toBeNull()
-    expect(tallyOf('Packed lanes computed by the check')).toEqual([BIG, '3'])
-    expect(screen.getByText('Shown as packed lanes, not ballot fields')).toBeTruthy()
-    expect(screen.getByText(/this hub serves no ballot policy/)).toBeTruthy()
-    expect(screen.queryByText('Field 0')).toBeNull()
-  })
-
-  it('verified election: a self-consistency run does not call its decoded fields authenticated', () => {
-    const decoded: FieldTally = { status: 'decoded', fields: ['9', '7', '4'], policy: POLICY, authenticated: true }
-    show(report({ trustSource: 'hub', trustListSha256: null }), undefined, decoded)
-    expect(screen.getByText(/policy of the parameters this check read from the hub/)).toBeTruthy()
-    expect(screen.queryByText(/this check authenticated/)).toBeNull()
-  })
 
   it('verified with a proven failure reads "verified: the election failed" and shows no tally', () => {
     const badge = show(report({ state: 'failed_inconsistent', tally: null }))
@@ -128,7 +83,6 @@ describe('report presentation', () => {
     expect(badge.textContent?.toLowerCase()).not.toContain('verified')
     expect(badge.dataset.tone).toBe('orange')
     expect(badge.dataset.selfConsistency).toBe('true')
-    expect(screen.getByText(/not independently verified/)).toBeTruthy()
 
     const failed = presentReport(report({ trustSource: 'hub', state: 'failed_inconsistent', tally: null }))
     expect(failed.label).toBe(SELF_CONSISTENCY_LABEL)

@@ -65,6 +65,29 @@ export interface MockElection {
   abstains: number[]
   freeze: { ready: number[]; acks: number[] } | null
   verifierOutcome?: MockVerifierOutcome
+  /** The description the hub stores. `tampered`: it is not the one the election id binds. */
+  metadata?: { doc: MockMetadata; tampered?: boolean }
+  /** Census size, when the default (the voters, at least 8) does not suit. */
+  censusSize?: number
+}
+
+/** A description document, as `MetadataV1` (SPEC.md "Election metadata"). */
+export interface MockMetadata {
+  v: 1
+  salt: string
+  title: string
+  description: string
+  questions: {
+    title: string
+    description: string
+    type: 'single' | 'multiple' | 'ranked'
+    options: { title: string; description: string }[]
+    min?: number
+    max?: number
+    blank?: boolean
+  }[]
+  access: 'links' | 'email' | 'open'
+  gate?: string
 }
 
 export interface MockWarden {
@@ -78,6 +101,8 @@ export interface MockHub {
   url: string
   name: string
   verified: boolean
+  /** 16: a hub before titles, timelines, activity and warden pages. */
+  schema: 16 | 17
   wardens: MockWarden[]
   /** Newest first, as the API lists them. */
   elections: MockElection[]
@@ -145,10 +170,60 @@ const agree = (sums: string[], indexes = [1, 2, 3]) => indexes.map((index) => ({
 
 const BIG = '76861433640456465'
 
+const option = (title: string, description = '') => ({ title, description })
+const doc = (title: string, description: string, over: Partial<MockMetadata>): MockMetadata => ({
+  v: 1,
+  salt: '44c2a20e9a8d938e7145e9f111578d2c',
+  title,
+  description,
+  questions: [],
+  access: 'links',
+  ...over,
+})
+const BOARD = doc('Board election 2026', 'Pick the next board of the neighbourhood association.\nThree questions, one ballot.', {
+  questions: [
+    {
+      title: 'Who should chair the board?',
+      description: 'One name, or a blank vote.',
+      type: 'single',
+      options: [option('Ana Soler', 'Treasurer since 2023'), option('Ben Okafor')],
+      blank: true,
+    },
+    {
+      title: 'Which projects should we fund?',
+      description: 'Pick one or two.',
+      type: 'multiple',
+      options: [option('Playground'), option('Bike parking'), option('Street trees')],
+      min: 1,
+      max: 2,
+    },
+    {
+      title: 'Rank the meeting days',
+      description: '',
+      type: 'ranked',
+      options: [option('Monday'), option('Wednesday'), option('Saturday')],
+    },
+  ],
+})
+const GARDEN = doc('Community garden opening hours', 'An informal poll for everyone who uses the garden.', {
+  questions: [{ title: 'When should the garden open?', description: '', type: 'single', options: [option('Mornings'), option('Evenings')] }],
+  access: 'open',
+  gate: 'https://gate.example.org',
+})
+const SNACKS = doc('Snack poll', 'Which snack for the next assembly?', {
+  questions: [{ title: 'Pick one snack', description: '', type: 'single', options: [option('Fruit'), option('Biscuits')] }],
+})
+// A document the election id does not bind: its words must never reach the page.
+const FORGED = doc('Forged title', 'Forged description', {
+  questions: [{ title: 'Forged question', description: '', type: 'single', options: [option('Forged yes'), option('Forged no')] }],
+})
+/** Above 2^53 and above any count of ballots: a field one dishonest ballot pushed near the modulus. */
+export const BROKEN_TOTAL = '18446744069414584320'
+
 const stockElections = (): MockElection[] => {
   const e = (key: string, over: Partial<MockElection>) => election('stock', key, over)
   const named = [
-    e('open', { state: 'ready', batches: [4, 4, 4], start: at(30), end: at(-90) }),
+    e('open', { state: 'ready', batches: [4, 4, 4], start: at(30), end: at(-90), metadata: { doc: GARDEN } }),
     e('ceremony', { state: 'key_ceremony', start: at(-10), end: at(-130) }),
     e('closing', { state: 'closing', batches: [5, 2], start: at(200), end: at(5) }),
     e('tallying', { state: 'tallying', batches: [3, 3], start: at(260), end: at(20), partials: agree(['4', '2'], [1]) }),
@@ -161,6 +236,40 @@ const stockElections = (): MockElection[] => {
       partials: agree(['4', '3']),
       start: at(400),
       end: at(340),
+    }),
+    e('board', {
+      eligibility: 'census',
+      censusSize: 12,
+      numFields: 9,
+      maxValue: '2',
+      batches: [4, 3, 2],
+      revotes: [{ old: [0, 1], new: [2, 0] }],
+      excluded: [[1, 2]],
+      // 7 counted ballots: chair 4 + 2 + 1 blank, projects 5 + 4 + 2, ranking 21 points.
+      tally: ['4', '2', '1', '5', '4', '2', '9', '8', '4'],
+      consistency: 'consistent',
+      partials: agree(['4', '2', '1', '5', '4', '2', '9', '8', '4']),
+      metadata: { doc: BOARD },
+      start: at(460),
+      end: at(400),
+    }),
+    e('broken-totals', {
+      batches: [3],
+      tally: [BROKEN_TOTAL, '2'],
+      consistency: 'consistent',
+      partials: agree([BROKEN_TOTAL, '2']),
+      metadata: { doc: SNACKS },
+      start: at(520),
+      end: at(470),
+    }),
+    e('forged-description', {
+      batches: [3],
+      tally: ['2', '1'],
+      consistency: 'consistent',
+      partials: agree(['2', '1']),
+      metadata: { doc: FORGED, tampered: true },
+      start: at(580),
+      end: at(530),
     }),
     e('weights', {
       numFields: 3,
@@ -275,11 +384,12 @@ const verifiedElections = (): MockElection[] => {
 }
 
 export const MOCK_HUBS: MockHub[] = [
-  { url: STOCK_HUB, name: 'Stock hub', verified: false, wardens: wardensOf('stock'), elections: stockElections() },
+  { url: STOCK_HUB, name: 'Stock hub', verified: false, schema: 17, wardens: wardensOf('stock', [2]), elections: stockElections() },
   {
     url: VERIFIED_HUB,
     name: 'Verified hub',
     verified: true,
+    schema: 16,
     wardens: wardensOf('verified', [3]),
     elections: verifiedElections(),
   },
@@ -303,6 +413,10 @@ export const mockPolicyElection = (bytes: Uint8Array): MockElection | undefined 
   const id = text.slice(POLICY_PREFIX.length)
   return MOCK_HUBS.flatMap((h) => h.elections).find((e) => e.electionId === id && e.policy !== null)
 }
+export const mockMetadataBytes = (e: MockElection) => new TextEncoder().encode(JSON.stringify(e.metadata?.doc ?? null))
+/** The election a description's bytes are stored for, by its exact text. */
+export const mockMetadataElection = (electionId: string): MockElection | undefined =>
+  MOCK_HUBS.flatMap((h) => h.elections).find((e) => e.electionId === electionId && e.metadata)
 export const mockParamsDigest = (e: MockElection) => mockHex(`${e.key}/params-digest`)
 
 /** Where the mock serves each hub's trusted list, as an operator would. */
@@ -368,6 +482,21 @@ export const findBallot = (e: MockElection, pkgDigest: string): Coord | undefine
   return undefined
 }
 
+const fromHex = (hex: string) => hex.match(/../g)!.map((b) => parseInt(b, 16))
+/** A ballot's 130-character verification code: `0x01 || election id || package digest || params digest`. */
+export const mockReceiptCode = (e: MockElection, coord: Coord, paramsDigest = mockParamsDigest(e)) =>
+  btoa(String.fromCharCode(1, ...fromHex(e.electionId), ...fromHex(pkgDigestAt(e, coord)), ...fromHex(paramsDigest)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '')
+/** The parts of a mock code, or `undefined` when it is not one. */
+export const mockCodeParts = (code: string) => {
+  if (!/^[A-Za-z0-9_-]{130}$/.test(code)) return undefined
+  const bytes = Array.from(atob(code.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
+  if (bytes.length !== 97 || bytes[0] !== 1) return undefined
+  const hex = (from: number) => bytes.slice(from, from + 32).map((b) => b.toString(16).padStart(2, '0')).join('')
+  return { electionId: hex(1), pkgDigest: hex(33), paramsDigest: hex(65) }
+}
 /** A receipt file for a ballot, as `wardens-cli vote --receipt-out` writes it. */
 export const mockReceipt = (e: MockElection, coord: Coord, paramsHex = paramsHexOf(e)) => ({
   electionId: e.electionId,

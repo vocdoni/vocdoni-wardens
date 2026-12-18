@@ -42,7 +42,17 @@ A verdict is also only as honest as the site that served you this code. If you n
 - The browser refuses elections above 100,000 ballots, or 2,000 when every ballot proof is checked, and shows the equivalent `wardens-cli` command. The limit is a browser tab's memory: the SDK in Node and `wardens-cli` have none.
 - A pass covers the counted set the hub served and authenticated. It does not show that every election is listed, or that every submitted ballot was admitted.
 - Stock (unverified) elections have weaker guarantees for ballot validity and exclusions; the report says so (SPEC §15.2).
-- The hub sees which receipt you check and from which address. The receipt page keeps the ids in the URL fragment (`/verify#<electionId>/<pkgDigest>`), so the site hosting the explorer does not.
+- The hub sees which ballot you check and from which address. The "Check your vote" page keeps the verification code in the URL fragment (`/verify#<code>`; the older `/verify#<electionId>/<pkgDigest>` still works), so the site hosting the explorer does not.
+
+## Pages
+
+- **Dashboard** (`/`): hub figures, elections by state, the wardens and who is connected, the latest elections by title, and the way into "How it works".
+- **How it works** (`/how-it-works`): the path of a vote, one election step by step, what a check can and cannot prove, stock against verified elections, and the glossary. Every technical word on the site opens its definition where it is used.
+- **Election** (`/elections/<id>`, tab in `?tab=`): the title and description (shown only when they open against the election id), then Results, Participation, Committee, Log and Technical. The totals are drawn once, in the result block; a check marks that block and never adds a second tally.
+- **Check your vote** (`/verify`): takes a verification code, an old `id/digest` link or a receipt file, and shows the ballot's path: sent, logged in a batch, counted.
+- **Wardens** (`/wardens`, `/wardens/<id>`): the registry, and for each warden its connection, the elections it guards and its part in each.
+
+A link may carry `?hub=<url>` on the election and verify pages. It is followed only to a hub in the configured list; any other gets "This link names a hub this site does not use". On a hub older than schema 17 the missing data (titles, step times, activity, warden pages) reads "not available".
 
 ## Development
 

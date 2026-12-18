@@ -8,8 +8,10 @@ import {
   ballotAt,
   batchCount,
   findBallot,
+  mockCodeParts,
   mockHex,
   mockHub,
+  mockMetadataElection,
   mockParamsDigest,
   mockPolicyElection,
   MOCK_HUBS,
@@ -221,6 +223,70 @@ const policyView = (bytes: Uint8Array, lanes: BigUint64Array | null) => {
   })
 }
 
+class Refused extends Error {
+  constructor(
+    readonly kind: 'verification' | 'invalidInput',
+    readonly reason: string
+  ) {
+    super(reason)
+  }
+}
+type Doc = NonNullable<MockElection['metadata']>['doc']
+const layoutOf = (doc: Doc) => {
+  let first = 0
+  const questions = doc.questions.map((q) => {
+    const fields = q.options.length + (q.blank ? 1 : 0)
+    const multiple = q.type === 'multiple'
+    const at = { kind: q.type, first, fields, blank: Boolean(q.blank) }
+    first += fields
+    return { ...at, min: multiple ? (q.min ?? 1) : q.type === 'ranked' ? fields : 1, max: multiple ? (q.max ?? fields) : q.type === 'ranked' ? fields : 1 }
+  })
+  const maxValue = Math.max(...doc.questions.map((q) => (q.type === 'ranked' ? q.options.length - 1 : 1)))
+  return { numFields: first, maxValue, questions }
+}
+// `metadata_open`: the fixture's document for the election it is stored for, unless it is the forged one.
+const metadataOpen = (bytes: Uint8Array, electionId: string) => {
+  const e = mockMetadataElection(electionId)
+  const text = new TextDecoder().decode(bytes)
+  if (!e?.metadata || e.metadata.tampered || text !== JSON.stringify(e.metadata.doc)) {
+    throw new Refused('verification', 'metadata_mismatch')
+  }
+  return JSON.stringify({ metadata: e.metadata.doc, layout: layoutOf(e.metadata.doc) })
+}
+// `tally_decode`: the sum checks of SPEC.md "Election metadata", on exact integers.
+const tallyDecode = (bytes: Uint8Array, tally: BigUint64Array, counted: bigint) => {
+  const doc = JSON.parse(new TextDecoder().decode(bytes)) as Doc
+  return JSON.stringify(
+    layoutOf(doc).questions.map((q) => {
+      const values = Array.from(tally.slice(q.first, q.first + q.fields))
+      const sum = values.reduce((a, b) => a + b, 0n)
+      const n = BigInt(q.fields)
+      const cap = q.kind === 'ranked' ? counted * (n - 1n) : counted
+      const sums =
+        q.kind === 'single'
+          ? sum === counted
+          : q.kind === 'ranked'
+            ? sum === (counted * n * (n - 1n)) / 2n
+            : sum >= counted * BigInt(q.min) && sum <= counted * BigInt(q.max)
+      const consistent = sums && values.every((v) => v <= cap)
+      const whole = q.kind === 'single' ? sum : counted
+      const share = (v: bigint) => (!consistent || q.kind === 'ranked' || whole === 0n ? null : Number(v) / Number(whole))
+      return { kind: q.kind, blank: q.blank, consistent, options: values.map((v) => ({ value: v.toString(), share: share(v) })) }
+    })
+  )
+}
+const codeDecode = (code: string) => {
+  const parts = mockCodeParts(code.trim())
+  if (!parts) throw new Refused('invalidInput', 'receipt_code')
+  return parts
+}
+// `receipt_code_resolve`: the code's params digest must be the election's, as served.
+const codeResolve = (code: string) => {
+  const parts = codeDecode(code)
+  const e = MOCK_HUBS.flatMap((h) => h.elections).find((x) => x.electionId === parts.electionId)
+  if (!e || parts.paramsDigest !== mockParamsDigest(e)) throw new Refused('verification', 'receipt_params_mismatch')
+  return JSON.stringify({ electionId: parts.electionId, pkgDigest: parts.pkgDigest, paramsHex: paramsHexOf(e) })
+}
 // `receipt_check`: the params must "decode" (be one of the mock's) and name the election.
 const receiptCheck = (json: string) => {
   const { electionId, paramsHex } = JSON.parse(json) as { electionId: string; paramsHex: string }
@@ -242,6 +308,10 @@ const some = (value: unknown) => (typeof value === 'string' ? value : undefined)
 const run = async (id: number, op: string, args: unknown[]): Promise<unknown> => {
   if (op === 'receipt_check') return receiptCheck(args[0] as string)
   if (op === 'policy_view') return policyView(args[0] as Uint8Array, args[1] as BigUint64Array | null)
+  if (op === 'metadata_open') return metadataOpen(args[0] as Uint8Array, args[2] as string)
+  if (op === 'tally_decode') return tallyDecode(args[0] as Uint8Array, args[2] as BigUint64Array, args[3] as bigint)
+  if (op === 'receipt_code_decode') return JSON.stringify(codeDecode(args[0] as string))
+  if (op === 'receipt_code_resolve') return codeResolve(args[0] as string)
   if (op === 'trusted_describe') {
     const text = args[0] as string
     return JSON.stringify({ count: parseTrustedWardens(text).length, sha256: sha256Hex(text) })
@@ -288,7 +358,7 @@ self.onmessage = ({ data }: MessageEvent<ToInstance>) => {
             ? { type: 'wasm', value: { kind: 'trustAnchor', reason: err.reason, detail: message } }
             : err instanceof ReceiptRefused
               ? { type: 'wasm', value: { kind: 'invalidInput', reason: 'receipt', detail: message } }
-              : err instanceof PolicyRefused
+              : err instanceof PolicyRefused || err instanceof Refused
                 ? { type: 'wasm', value: { kind: err.kind, reason: err.reason, detail: message } }
               : { type: 'fault', message }
       post({ type: 'error', id: data.id, error })
