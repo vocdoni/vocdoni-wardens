@@ -5,12 +5,12 @@ import { Notice, PageSection, toaster, useHub } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
 import { LuCopy, LuDices, LuDownload, LuExternalLink, LuSend } from 'react-icons/lu'
 import { actionErrorText } from '~api/actionErrors'
-import { Plain } from '~components/help/Plain'
 import { CopyField } from '~components/voter/CopyField'
 import { GATE_DOWN, gateOffer, readGateUrl } from '~config/gate'
 import { hubQuery } from '~config/hubParam'
 import { useGateConfig } from '~api/hooks'
 import { randomAnswers } from '~lib/answers'
+import { GETTING_READY } from '~lib/format'
 import type { ShareState } from '~lib/sharing'
 import { defaultHub } from '~sdk/defaultHub'
 import { withSigningSdk, type Anchor } from '~sdk/signers'
@@ -147,7 +147,9 @@ export const SharePanel = ({ stored, share, anchor, doc }: Props) => {
       <Stack gap={4}>
         {share === 'preparing' && (
           <Notice status='info'>
-            Voting has not opened yet: the vote is <Plain id='setup'>getting ready</Plain>, which takes under a minute.
+            <Text as='span' data-testid='getting-ready'>
+              {GETTING_READY}
+            </Text>
             {stored.access === 'email' ? ' Invitations can be sent as soon as it opens.' : ' You can already share the link.'}
           </Notice>
         )}

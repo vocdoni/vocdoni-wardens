@@ -11,3 +11,13 @@ export const groupCode = (code: string, size = 5): string[] => code.match(new Re
 
 /** A committee's size in the words the explorer uses for it. */
 export const committeeText = (theta: number | string, nu: number | string): string => `${theta} of ${nu} wardens needed to open the totals`
+
+/** Why a new vote is not open yet, in one sentence for organizer and voter alike. */
+export const GETTING_READY = 'The wardens are preparing their keys; voting opens in about a minute.'
+
+/** What closing now leaves out: the listed voters without a ballot. `undefined` when all have voted. */
+export const notVotedText = (voted: number, size: number): string | undefined => {
+  const missing = size - voted
+  if (missing <= 0) return undefined
+  return `${missing} of ${size} ${size === 1 ? 'person' : 'people'} on the list ${missing === 1 ? 'has' : 'have'} not voted yet. Close anyway?`
+}

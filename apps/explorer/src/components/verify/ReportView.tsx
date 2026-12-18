@@ -4,7 +4,7 @@ import { LuCircleAlert, LuCircleCheck, LuTriangleAlert } from 'react-icons/lu'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { TechnicalDetails } from '~components/shared/TechnicalDetails'
 import { TEXT } from '~election/present'
-import { REPLACED_ADVICE, REPLACED_NEXT } from '~verify/journey'
+import { REPLACED_ADVICE, REPLACED_NEXT, REPLACED_ORGANIZER } from '~verify/journey'
 import type { VerificationReport } from '~types/api'
 import { presentReport, trustSourceLabel } from '~verify/present'
 
@@ -95,6 +95,11 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
           {REPLACED_NEXT}
         </Text>
       )}
+      {replaced && (
+        <Text fontSize='sm' mt={1} color='fg.muted' data-testid='replaced-organizer'>
+          {REPLACED_ORGANIZER}
+        </Text>
+      )}
       <Flex align='center' gap={2} mt={2} fontSize='xs' color='fg.muted' wrap='wrap'>
         <Text>Ballot fingerprint, for auditors</Text>
         <HashDisplay value={receipt.pkgDigest} copyLabel='Package digest' left={12} right={8} />
@@ -122,7 +127,7 @@ export const ReportView = ({ report, matchesPublished }: Props) => {
   const fate = report.verdict === 'verified' ? report.receipt : null
   return (
     <Stack gap={4} data-testid='verification-report' data-verdict={report.verdict} aria-live='polite'>
-      {/* First, and apart from the verdict: "Verified" below is about the election, not this ballot. */}
+      {/* First, and apart from the verdict: the verdict below is about the election, not this ballot. */}
       {fate && <ReceiptFate receipt={fate} light={report.checkKind === 'light'} selfConsistency={view.selfConsistency} />}
       <Box>
         {fate && (

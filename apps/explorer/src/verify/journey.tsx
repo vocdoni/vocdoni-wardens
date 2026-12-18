@@ -4,11 +4,13 @@ import { Link as RouterLink } from 'react-router'
 import type { BallotDetail, ElectionState } from '~types/api'
 
 /** What to do about a replaced ballot: the one sentence both the hub's account and a check give. */
-export const REPLACED_ADVICE =
-  'Nothing to do if you voted again: only the latest ballot counts. If you did not vote again, tell the organizer.'
+export const REPLACED_ADVICE = 'Nothing to do if you voted again: only the latest ballot counts.'
 
 /** Where a voter whose ballot was replaced finds the answer they came for. */
 export const REPLACED_NEXT = 'To see that your latest vote is counted, check the code you got when you voted last.'
+
+/** The one case that needs a person, said last and without alarm. */
+export const REPLACED_ORGANIZER = 'Only if you did not change your vote yourself, let the organizer know.'
 
 /** A timeline step, plus the one state a timeline lacks: replaced by the voter's own later ballot. */
 export type JourneyStep = Omit<TimelineStep, 'status'> & { status: TimelineStep['status'] | 'replaced' }
@@ -93,6 +95,9 @@ export const journeySteps = (ballot: BallotDetail, electionId: string, pkgDigest
             <Text as='span' display='block' fontSize='sm' mt={1}>
               The code on this page cannot be used to vote: to vote again, a voter uses the same link or sign-in they
               voted with the first time.
+            </Text>
+            <Text as='span' display='block' fontSize='sm' mt={1} data-testid='replaced-organizer'>
+              {REPLACED_ORGANIZER}
             </Text>
           </>
         ),

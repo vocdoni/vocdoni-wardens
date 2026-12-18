@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '@vocdoni/wardens-ui'
 import type { VerificationReport } from '~types/api'
-import { REPLACED_ADVICE, REPLACED_NEXT } from '~verify/journey'
+import { REPLACED_ADVICE, REPLACED_NEXT, REPLACED_ORGANIZER } from '~verify/journey'
 import { NOT_COUNTED_LABEL, RECEIPT_MISMATCH_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
 
 const BIG = '76861433640456465'
@@ -42,9 +42,9 @@ const show = (r: VerificationReport, matchesPublished?: boolean) => {
 }
 
 describe('report presentation', () => {
-  it('verified: green badge, and never a tally of its own', () => {
+  it('verified: a green badge that says what was verified, and never a tally of its own', () => {
     const badge = show(report(), true)
-    expect(badge.textContent).toBe('Verified')
+    expect(badge.textContent).toBe('The count is correct')
     expect(badge.dataset.tone).toBe('green')
     expect(screen.queryByTestId('tally-value')).toBeNull()
     expect(screen.queryByText(BIG)).toBeNull()
@@ -162,12 +162,14 @@ describe('report presentation', () => {
     expect(within(fate).getByTestId('replaced-advice').textContent).toBe(REPLACED_ADVICE)
   })
 
-  it('a replaced ballot is said before "Verified", which is labelled as the election’s', () => {
+  it('a replaced ballot is said before the verdict, which is labelled as the election’s', () => {
     const badge = show(report({ receipt: receipt(), verifiedElection: false }))
     const fate = screen.getByTestId('receipt-fate')
     expect(fate.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(screen.getByTestId('verdict-scope').textContent).toBe('The election as a whole')
     expect(within(fate).getByTestId('replaced-next').textContent).toBe(REPLACED_NEXT)
+    // The one thing to do comes last, and only for a voter who did not vote again.
+    expect(fate.lastElementChild?.previousElementSibling?.textContent).toBe(REPLACED_ORGANIZER)
     // The limit of a stock pass sits with the verdict, once, not in the small print under it.
     expect(screen.getByTestId('verdict-caveat').textContent).toMatch(/^Not covered: whether each ballot followed the ballot rules/)
     expect(screen.getByLabelText('What this check covers').textContent).not.toMatch(/Not covered/)
@@ -181,7 +183,7 @@ describe('report presentation', () => {
     expect(within(fate).queryByTestId('replaced-advice')).toBeNull()
   })
 
-  it('a light check that proves a receipt not counted is never a green "Verified"', () => {
+  it('a light check that proves a receipt not counted is never a green pass', () => {
     const light = receipt({ logged: null, finalForVoter: null, excluded: null })
     const badge = show(report({ checkKind: 'light', receipt: light }))
     expect(badge.textContent).toBe(NOT_COUNTED_LABEL)
@@ -189,7 +191,7 @@ describe('report presentation', () => {
     expect(badge.dataset.tone).toBe('orange')
     expect(screen.getByTestId('receipt-fate').textContent).toContain('The light check cannot tell why')
     const counted = presentReport(report({ checkKind: 'light', receipt: { ...light, counted: true } }))
-    expect([counted.label, counted.tone]).toEqual(['Verified', 'green'])
+    expect([counted.label, counted.tone]).toEqual(['The signed list of counted ballots is genuine', 'green'])
   })
 
   it('a receipt never logged is explained by its absence alone', () => {

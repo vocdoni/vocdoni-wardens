@@ -9,7 +9,7 @@ import { useGateConfig } from '~api/hooks'
 import { AccessCards } from '~components/editor/AccessCards'
 import { Field } from '~components/editor/Field'
 import { Plain } from '~components/help/Plain'
-import { committeeText } from '~lib/format'
+import { committeeText, localTime } from '~lib/format'
 import { QuestionEditor } from '~components/editor/QuestionEditor'
 import { TrustBlock } from '~components/hub/TrustBlock'
 import { gateOffer, readGateUrl } from '~config/gate'
@@ -46,6 +46,7 @@ const NewElectionPage = () => {
   const navigate = useNavigate()
   const { anchor, status: anchorStatus } = useAnchor()
   const [draft, setDraft] = useState(() => initialDraft())
+  const [defaultEnd] = useState(draft.end)
   const [stage, setStage] = useState<string>()
   const [error, setError] = useState<string>()
   // Problems are shown once the organizer tried to create: an empty form is not a list of errors.
@@ -182,8 +183,15 @@ const NewElectionPage = () => {
         {/* Sticky beside a long list of questions; it scrolls on its own when it is taller than the screen. */}
         <Stack gap={6} position={{ lg: 'sticky' }} top={{ lg: '88px' }} maxH={{ lg: 'calc(100dvh - 104px)' }} overflowY={{ lg: 'auto' }} p={{ lg: '2px' }}>
           <Stack gap={4} {...panel}>
-            <Field label='Voting ends' htmlFor='vote-end' hint='Set to this time tomorrow for now: change it to when voting should stop. You can also close voting earlier by hand.'>
+            <Field label='Voting ends' htmlFor='vote-end' hint='You can also close voting earlier by hand.'>
               <Input id='vote-end' type='datetime-local' value={draft.end} onChange={text('end')} />
+              {!Number.isNaN(Date.parse(draft.end)) && (
+                <Text fontSize='sm' fontWeight='medium' mt={1.5} data-testid='end-note'>
+                  {draft.end === defaultEnd
+                    ? `Voting ends tomorrow at this time, ${localTime(draft.end)}, unless you change it here.`
+                    : `Voting ends on ${localTime(draft.end)}.`}
+                </Text>
+              )}
             </Field>
             <Flex gap={2} wrap='wrap' mt={-2}>
               {DURATIONS.map(([label, ms]) => (

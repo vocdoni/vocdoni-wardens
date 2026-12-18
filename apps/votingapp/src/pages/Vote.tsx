@@ -13,7 +13,7 @@ import { VoterShell } from '~components/voter/VoterShell'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
 import { readGateUrl, voterGate } from '~config/gate'
 import { HUB_REFUSED, hubQuery, readHubParam } from '~config/hubParam'
-import { localTime } from '~lib/format'
+import { GETTING_READY, localTime } from '~lib/format'
 import { DESCRIPTION_MISMATCH, shortName } from '~lib/results'
 import { defaultHub } from '~sdk/defaultHub'
 import { keyOfSeed } from '~sdk/signers'
@@ -189,8 +189,7 @@ const VotePage = () => {
     if (election.state === 'key_ceremony') {
       return (
         <Notice status='info' title='Voting has not opened yet'>
-          This vote is <Plain id='setup'>getting ready</Plain>. It usually takes less than a minute. This page opens the ballot
-          as soon as it is done.
+          {GETTING_READY} This page opens the ballot as soon as it is done.
         </Notice>
       )
     }

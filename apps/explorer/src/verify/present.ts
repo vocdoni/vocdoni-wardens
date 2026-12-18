@@ -32,6 +32,10 @@ const FAILURES: Record<string, string> = {
   failed_tally_timeout: 'no result was produced before the tally deadline',
 }
 
+/** A pass names what it found, never a bare "Verified": a reader takes that word for the whole election. */
+export const COUNT_CORRECT_LABEL = 'The count is correct'
+export const LIST_GENUINE_LABEL = 'The signed list of counted ballots is genuine'
+
 export const NOT_COUNTED_LABEL = 'Checked: this ballot is not counted'
 
 export const RECEIPT_MISMATCH_LABEL = "This receipt does not match the election's signed parameters"
@@ -134,7 +138,7 @@ export const presentReport = (report: VerificationReport): VerdictView => {
       return {
         ...base,
         tone: 'green',
-        label: 'Verified',
+        label: report.checkKind === 'light' ? LIST_GENUINE_LABEL : COUNT_CORRECT_LABEL,
         summary:
           report.checkKind === 'light'
             ? 'The quick check passed: the list of counted ballots the wardens signed was checked against the trusted ' +

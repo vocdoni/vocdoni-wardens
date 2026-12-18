@@ -1,16 +1,16 @@
 import { Box, Flex, Text, VisuallyHidden } from '@chakra-ui/react'
 import { RelativeTime, toMs, utc, vizVar, type VizColor } from '@vocdoni/wardens-ui'
 import type { IconType } from 'react-icons'
-import { LuCircle, LuCircleCheck, LuCircleDot, LuCircleX, LuRepeat } from 'react-icons/lu'
+import { LuCircle, LuCircleCheck, LuCircleDot, LuCircleX } from 'react-icons/lu'
 import type { JourneyStep } from '~verify/journey'
 
-// "replaced" is the voter's own doing, so it is neither the red of a fault nor the green of a count.
+// "replaced" is the voter's own doing: a tick like any finished step, in grey, since it is neither a fault nor a count.
 const LOOK: Record<JourneyStep['status'], { icon: IconType; color: VizColor; word: string }> = {
   done: { icon: LuCircleCheck, color: 'good', word: 'Done' },
   current: { icon: LuCircleDot, color: 's1', word: 'In progress' },
   failed: { icon: LuCircleX, color: 'critical', word: 'Problem' },
   pending: { icon: LuCircle, color: 'neutral', word: 'Not yet' },
-  replaced: { icon: LuRepeat, color: 'neutral', word: 'Replaced' },
+  replaced: { icon: LuCircleCheck, color: 'neutral', word: 'Replaced' },
 }
 
 /** A ballot's steps in order. The titles say what happened, so no state word is printed beside them. */

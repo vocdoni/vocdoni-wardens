@@ -24,7 +24,7 @@ import { SharePanel } from '~components/manage/SharePanel'
 import { ResultsBlock } from '~components/results/ResultsBlock'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
 import { hubQuery } from '~config/hubParam'
-import { committeeText, localTime } from '~lib/format'
+import { committeeText, localTime, notVotedText } from '~lib/format'
 import { ruleText } from '~lib/answers'
 import { DESCRIPTION_MISMATCH, shortName } from '~lib/results'
 import { DESCRIPTION_NOT_STORED, retryDescription, shareState } from '~lib/sharing'
@@ -113,6 +113,7 @@ const ManagePage = () => {
 
   const revotes = election ? Math.max(0, election.ballotCount - election.voterCount) : 0
   const eligibility = election?.params.eligibility
+  const notVoted = election && eligibility?.type === 'census' ? notVotedText(election.voterCount, eligibility.size) : undefined
 
   return (
     <Grid gap={6} templateColumns='minmax(0, 1fr)'>
@@ -294,6 +295,11 @@ const ManagePage = () => {
                   Nobody will be able to vote or change their vote in “{stored.title}” after this. The result is then counted and
                   published. This cannot be undone.
                 </Text>
+                {notVoted && (
+                  <Text fontWeight='medium' mt={3} data-testid='close-not-voted'>
+                    {notVoted}
+                  </Text>
+                )}
               </Dialog.Body>
               <Dialog.Footer>
                 <Button variant='ghost' onClick={() => setConfirm(false)}>

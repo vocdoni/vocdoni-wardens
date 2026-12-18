@@ -13,7 +13,7 @@ import { MOCK_HUBS, mockCodeParts, mockElection, mockParamsDigest, mockReceiptCo
 import { installMockHubs } from '~mocks/install'
 import { partLabel } from '~pages/WardenDetail'
 import type { BallotDetail, WardenInfo } from '~types/api'
-import { journeySteps, REPLACED_ADVICE } from '~verify/journey'
+import { journeySteps, REPLACED_ADVICE, REPLACED_ORGANIZER } from '~verify/journey'
 
 const [stock, verified] = MOCK_HUBS
 
@@ -162,7 +162,9 @@ describe('a ballot’s journey', () => {
     const journey = screen.getByTestId('vote-journey')
     expect(journey.textContent).not.toMatch(/fail|reject/i)
     expect(screen.getByTestId('replaced-advice').textContent).toBe(REPLACED_ADVICE)
-    expect(REPLACED_ADVICE).toBe('Nothing to do if you voted again: only the latest ballot counts. If you did not vote again, tell the organizer.')
+    expect(REPLACED_ADVICE).toBe('Nothing to do if you voted again: only the latest ballot counts.')
+    expect(REPLACED_ORGANIZER).toBe('Only if you did not change your vote yourself, let the organizer know.')
+    expect(journey.textContent?.endsWith(REPLACED_ORGANIZER)).toBe(true)
     // The batch is named in the explanation, behind its glossary term, not in the step's title.
     expect(journey.textContent).toContain('in batch 2')
   })
