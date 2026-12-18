@@ -1071,7 +1071,9 @@ the digests, then q acks), and the ballot's digest is in the list. A 512-package
 instead of its packages. The Rust SDK's `Sequencer::wait_logged` and
 `wait_logged` poll each status from 1 s, doubling to 10 s and never sooner than `retry_after_ms`,
 until it leaves the queue, and certify every logged ballot this way (`Fate`); a package refused
-`DuplicatePackage` is one the hub held before, so its status is followed too.
+`DuplicatePackage` is one the hub held before, so its status is followed too. The caller's timeout
+ends only a queue that does not move: a poll that finds a ballot's `ahead` lower than the last one
+keeps the wait going at least 4 × `retry_after_ms` (at least 1 s) past it.
 
 `GET /v1/elections/{id}/queue` answers `QueueStatus` in counts only: rows `queued` and `offered`,
 `queued_bytes`, `oldest_age_ms`, the batch `in_custody`, packages logged in the last minute, the

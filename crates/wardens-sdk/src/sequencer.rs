@@ -200,7 +200,9 @@ impl Sequencer {
     /// Follows each of `digests` (package digests of envelopes the hub queued) until it leaves
     /// the queue, polling `GET /packages/{d}` from [`POLL_FIRST`] up to [`POLL_MAX`] apart, and
     /// certifies each logged one with `GET /batches/{n}/digests`, fetched once per batch
-    /// ([`flow::check_logged`]). `Timeout` once `timeout` passed with one still queued.
+    /// ([`flow::check_logged`]). `Timeout` once `timeout` passed with one still queued, unless
+    /// the queue moves: a poll that finds a ballot's `ahead` lower than the last one keeps the
+    /// wait going at least `4 × retry_after_ms` (at least 1 s) longer.
     pub async fn wait_logged(
         &self,
         params: &ElectionParams,
@@ -208,19 +210,31 @@ impl Sequencer {
         timeout: Duration,
     ) -> Result<Vec<Fate>, SdkError> {
         let id = params.election_id;
-        let deadline = tokio::time::Instant::now() + timeout;
+        let mut deadline = tokio::time::Instant::now() + timeout;
         let mut fates: Vec<Option<Fate>> = vec![None; digests.len()];
+        let mut aheads: Vec<Option<u64>> = vec![None; digests.len()];
         let mut batches: BTreeMap<u32, BatchDigestsResponse> = BTreeMap::new();
         let mut wait = POLL_FIRST;
         loop {
             let mut hint = Duration::ZERO;
-            for (d, fate) in digests.iter().zip(fates.iter_mut()) {
+            for ((d, fate), last) in digests.iter().zip(fates.iter_mut()).zip(aheads.iter_mut()) {
                 if fate.is_some() {
                     continue;
                 }
                 *fate = match self.client.package_status(&id, d).await? {
-                    PackageStatus::Queued { retry_after_ms, .. } => {
-                        hint = hint.max(Duration::from_millis(retry_after_ms).min(POLL_MAX));
+                    PackageStatus::Queued {
+                        ahead,
+                        retry_after_ms,
+                        ..
+                    } => {
+                        let after = Duration::from_millis(retry_after_ms);
+                        // A moving queue is waited for: only one that stalls times out.
+                        if last.is_some_and(|l| ahead < l) {
+                            let moving = tokio::time::Instant::now() + 4 * after.max(POLL_FIRST);
+                            deadline = deadline.max(moving);
+                        }
+                        *last = Some(ahead);
+                        hint = hint.max(after.min(POLL_MAX));
                         None
                     }
                     PackageStatus::Logged { batch_no, position } => {
@@ -254,11 +268,11 @@ impl Sequencer {
             if fates.iter().all(Option::is_some) {
                 return Ok(fates.into_iter().flatten().collect());
             }
-            let pause = wait.max(hint);
-            if tokio::time::Instant::now() + pause > deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Err(SdkError::Timeout("queued ballots to leave the queue"));
             }
-            tokio::time::sleep(pause).await;
+            tokio::time::sleep(wait.max(hint).min(deadline - now)).await;
             wait = (wait * 2).min(POLL_MAX);
         }
     }

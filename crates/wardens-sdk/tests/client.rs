@@ -576,3 +576,70 @@ async fn wait_logged_follows_each_status_until_it_leaves_the_queue() {
         .unwrap_err();
     assert!(matches!(err, SdkError::Timeout(_)), "{err:?}");
 }
+
+/// A hub that answers batch 0's first package `Queued` for `queued_polls` polls, `ahead` falling
+/// by one each poll when `moving`, then `Logged` at position 0, and serves batch 0's digests.
+fn moving_hub(queued_polls: usize, moving: bool) -> Handler {
+    let e = election();
+    let id = e.params.election_id;
+    let x = digests(0)[0];
+    let polls = Arc::new(AtomicUsize::new(0));
+    let served = encode(&batch_digests(0)).unwrap();
+    let logged = encode(&PackageStatus::Logged {
+        batch_no: 0,
+        position: 0,
+    })
+    .unwrap();
+    Arc::new(move |_, p, _| {
+        if p == routes::package(&id, &x) {
+            let n = polls.fetch_add(1, Ordering::SeqCst);
+            if n >= queued_polls {
+                return (200, logged.clone());
+            }
+            let queued = PackageStatus::Queued {
+                seq: 500,
+                ahead: if moving { 500 - n as u64 } else { 500 },
+                since_ms: 0,
+                retry_after_ms: 1000,
+                blocked: None,
+            };
+            return (200, encode(&queued).unwrap());
+        }
+        if p == routes::batch_digests(&id, 0) {
+            return (200, served.clone());
+        }
+        (404, b"not found".to_vec())
+    })
+}
+
+/// F6: while the queue moves (`ahead` falls between polls) `wait_logged` waits past its
+/// timeout; a queue that does not move times out on time.
+#[tokio::test]
+async fn wait_logged_waits_for_a_moving_queue_past_its_timeout() {
+    let e = election();
+    let x = digests(0)[0];
+    let wait = |hub: Handler, timeout: Duration| async move {
+        let c = HubClient::new(&serve(hub).await, WAIT).unwrap();
+        Sequencer::new(c, e.trusted.clone())
+            .wait_logged(&e.params, &[x], timeout)
+            .await
+    };
+    // Polls at 0 and 0.5 s find the queue moving, so the one at 2.5 s finds the ballot logged.
+    let fates = wait(moving_hub(2, true), Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert!(
+        matches!(fates[0], Fate::Logged { batch_no: 0, .. }),
+        "{fates:?}"
+    );
+    let start = std::time::Instant::now();
+    let err = wait(moving_hub(usize::MAX, false), Duration::from_millis(1500))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::Timeout(_)), "{err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
