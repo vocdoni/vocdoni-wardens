@@ -255,6 +255,22 @@ fn own_cts(nu: u8, batch_cts: &[Vec<Vec<u8>>]) -> Vec<Vec<Vec<u8>>> {
         .collect()
 }
 
+/// Queued rows as [`store::load_queued`] reads them, apart from the damaged ones.
+type Loaded = Result<(Vec<store::Queued>, Vec<u64>), HubError>;
+
+/// True if `rows` and `damaged`, loaded ahead, are exactly the rows of `seqs`.
+fn same_rows(rows: &[store::Queued], damaged: &[u64], seqs: &[u64]) -> bool {
+    let mut got: Vec<u64> = rows
+        .iter()
+        .map(|r| r.seq)
+        .chain(damaged.iter().copied())
+        .collect();
+    let mut want = seqs.to_vec();
+    got.sort_unstable();
+    want.sort_unstable();
+    got == want
+}
+
 /// Sleeps until `at`, or forever without one.
 async fn sleep_until(at: Option<Instant>) {
     match at {
@@ -299,7 +315,7 @@ struct Worker {
     /// A batch below `batch_fill` waits until then for more envelopes.
     linger_until: Option<Instant>,
     /// The next window of the queue, read while a batch is in custody.
-    prefetch: Option<tokio::task::JoinHandle<Result<Vec<store::Queued>, HubError>>>,
+    prefetch: Option<tokio::task::JoinHandle<Loaded>>,
     /// Per committee index, the frame of its push of the offer in flight, and the indices that
     /// answered it with an `Error` (a stock warden's refusal of the whole offer).
     offer_frames: BTreeMap<u8, u64>,
@@ -1107,13 +1123,15 @@ impl Worker {
         };
         let prefetched = match self.prefetch.take() {
             Some(h) => match h.await {
-                Ok(Ok(rows)) if rows.iter().map(|r| r.seq).eq(seqs.iter().copied()) => Some(rows),
+                Ok(Ok((rows, damaged))) if same_rows(&rows, &damaged, &seqs) => {
+                    Some((rows, damaged))
+                }
                 _ => None,
             },
             None => None,
         };
-        let rows = match prefetched {
-            Some(rows) => rows,
+        let (rows, damaged) = match prefetched {
+            Some(loaded) => loaded,
             None => {
                 let s2 = seqs.clone();
                 match self
@@ -1127,10 +1145,14 @@ impl Worker {
                 }
             }
         };
-        let (logged, refused, keep) = match self.check_rows(&rows).await {
+        let (logged, mut refused, keep) = match self.check_rows(&rows).await {
             Ok(r) => r,
             Err(e) => return self.db_failed("check queued packages", &e),
         };
+        if !damaged.is_empty() {
+            tracing::error!(election = %self.eid_hex(), seqs = ?damaged, "queued packages with damaged ciphertexts: CustodyRefused");
+            refused.extend(damaged.iter().map(|s| (*s, AdmissionError::CustodyRefused)));
+        }
         let (k2, now) = (keep.clone(), now_ms());
         let marked = match self
             .app

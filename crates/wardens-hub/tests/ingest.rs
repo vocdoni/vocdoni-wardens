@@ -261,6 +261,48 @@ async fn an_envelope_the_committee_refuses_is_isolated_and_refused() {
     c.kill().await;
 }
 
+/// F8: a queued ballot whose ciphertexts are damaged is refused `CustodyRefused` instead of
+/// staying at the head of the queue; the others are logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_ballot_with_damaged_ciphertexts_is_refused() {
+    let mut c = Cluster::start("ingest_damaged", 3, |_| {}).await;
+    let mut org = Org::new(212, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    for w in &mut c.wardens {
+        w.disconnect();
+    }
+    let envs = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1])];
+    let digests: Vec<_> = envs.iter().map(|e| org.digest(e)).collect();
+    assert!(queued(&c.http.submit(&org.batch(envs)).await));
+    let db = rusqlite::Connection::open(c.dir.join("hub.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let n = db
+        .execute(
+            "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 2",
+            [digests[0].as_slice()],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(db);
+    let addr = c.addr();
+    for w in c.wardens.iter_mut().take(2) {
+        w.reconnect(addr).await;
+    }
+    let s = c.http.settle(&org.eid(), &digests, T).await;
+    assert!(
+        matches!(
+            s[0],
+            PackageStatus::Refused {
+                error: AdmissionError::CustodyRefused,
+                ..
+            }
+        ),
+        "{s:?}"
+    );
+    assert!(matches!(s[1], PackageStatus::Logged { .. }), "{s:?}");
+    c.kill().await;
+}
+
 /// F7, AC13: after a restart the batch in custody is offered again with the same `D_b`, so the
 /// wardens that acked it need not sign again, and it is logged once they ack.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

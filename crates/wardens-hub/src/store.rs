@@ -1225,7 +1225,12 @@ fn insert_held(
             offered
         ],
     )?;
-    if !later {
+    if later {
+        // Dropped on arrival: the ciphertexts it had while queued go now (SPEC.md "Secrets and
+        // backups").
+        tx.prepare_cached("DELETE FROM cts WHERE election_id = ?1 AND pkg_digest = ?2")?
+            .execute(params![eid.as_slice(), q.digest.as_slice()])?;
+    } else {
         insert_cts(tx, eid.as_slice(), &q.digest, q.cts)?;
     }
     // SPEC.md "Ingest queue": it leaves the queue for the quarantine, which owns its ciphertexts.

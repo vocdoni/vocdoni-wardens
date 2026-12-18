@@ -987,9 +987,11 @@ the lookups above against the log, the quarantine and the queue, refuses a voter
 `max_rejected_per_voter` rejected packages (`TooManyRejected`, verified elections), a `cast_at`
 below the voter's latest held or queued one (`CastAtBehind`), a voter with
 `--max-queued-per-voter` (2) envelopes queued (`VoterQueueFull`), and near the voter cap a new
-voter once the voters logged or held plus the new voters queued reach `N` (`VoterCapReached`); it
-answers the whole request `NotOpen` once the election stopped taking ballots, and `Busy` if the
-request would pass a queue cap. An accepted envelope is inserted (`Queued {seq}`) with `ON
+voter once the voters logged or held plus the new voters queued reach `N` (`VoterCapReached`); once
+the election stopped taking ballots it stores nothing and answers the whole request `NotOpen`,
+unless an envelope of it is already logged or queued: then each envelope gets that outcome or
+`Refused { ElectionClosed }`, so a resend still learns where its ballot is. It answers `Busy` if
+the request would pass a queue cap. An accepted envelope is inserted (`Queued {seq}`) with `ON
 CONFLICT DO NOTHING`, its ciphertexts go to `cts`, and any refusal record of its digest is
 deleted. The hub answers 202 with `SubmitResponse { outcomes }`, one `SubmitOutcome` per envelope
 in request order, only after that transaction commits; a request whose every envelope is refused
@@ -1008,7 +1010,9 @@ checks of the old synchronous path per row against the log and the quarantine as
 already logged leaves the queue, and a row whose nonce is used or quarantined, whose digest was
 quarantined, whose voter has `max_rejected_per_voter` rejections, whose `cast_at` its voter's
 logged or held packages or an earlier row of the batch outrank, or whose new voter is over the cap
-leaves it with its ciphertexts and a refusal record (`ingest_refused`). While a batch is in custody
+leaves it with its ciphertexts and a refusal record (`ingest_refused`). A row whose ciphertexts in
+`cts` are damaged is refused `CustodyRefused` the same way and logged at `error`. A refusal never
+deletes the ciphertexts of a digest that the log or the quarantine holds. While a batch is in custody
 the worker reads the next window; it re-reads the rows' state before the offer, so a refusal or a
 terminal state in between wins. A commit (`commit_batch`) takes its rows out of the queue in its
 transaction. A verified NACK moves a row to the quarantine in the transaction that holds or parks
@@ -3071,14 +3075,15 @@ election's in the transaction that records `Finished` or any `Failed` state, a h
 it is dropped or rejected, a queued package's when it is refused ([Ingest queue](#65-ingest-queue)),
 and at start-up those of every election already terminal; a warden deletes its own in
 the transaction that records the seed destruction, and at start-up those of every election already
-destroyed. The terminal and the destruction transaction run with `PRAGMA secure_delete = ON`,
+destroyed. The terminal and the destruction transaction, the refusal of a queued package after
+failed offers (`CustodyRefused`) and the end of the close drain run with `PRAGMA secure_delete = ON`,
 followed by `PRAGMA wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off. A reader open
 at that moment keeps the checkpoint from truncating: the truncation is then skipped and logged,
 and the WAL MAY hold the deleted ciphertexts until a later checkpoint overwrites them. A failed
 checkpoint is logged the same way; neither undoes nor fails the committed transaction, and the
 warden goes on to erase the seed file. The deletion of a held package's ciphertexts when it is
-dropped or rejected, of a refused queued package, and of a pending batch that is replaced, run
-with `secure_delete` off.
+dropped or rejected, of a queued package refused before its offer or for lack of room in the
+quarantine, and of a pending batch that is replaced, run with `secure_delete` off.
 Erasure is logical: SQLite zeroes only what that one transaction frees.
 Ciphertext bytes MAY remain in the database file afterwards, in the unallocated space of pages
 still in use and in pages freed by earlier transactions, and nobody can verify that a party erased

@@ -884,6 +884,88 @@ async fn queue_full_returns_busy_before_admission() {
     c.kill().await;
 }
 
+/// Blocks every admission while `held` is set, and says when one waits.
+#[derive(Default)]
+struct GatedValidator {
+    held: AtomicBool,
+    waiting: AtomicBool,
+}
+
+impl wardens_protocol::validator::BallotValidator for GatedValidator {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        _package: &wardens_protocol::package::Package,
+        _weight: u64,
+        _proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        while self.held.load(Ordering::SeqCst) {
+            self.waiting.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+/// R10: a request that races the close still learns that its ballot already logged is logged;
+/// its new ballot is refused `ElectionClosed` and nothing is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ballot_logged_before_the_close_is_answered_by_a_request_that_races_it() {
+    let gate = Arc::new(GatedValidator::default());
+    let g = gate.clone();
+    let c = Cluster::start("api_close_race", 3, |cfg| cfg.validator = Some(g)).await;
+    let mut org = Org::new(46, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    let (a, b) = (org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1]));
+    let r = c
+        .http
+        .submit_settled(&org.params, &org.batch(vec![a.clone()]))
+        .await;
+    assert_eq!(
+        r.statuses,
+        [PackageStatus::Logged {
+            batch_no: 0,
+            position: 0
+        }]
+    );
+    gate.held.store(true, Ordering::SeqCst);
+    let (http, path) = (c.http.clone(), routes::batches(&org.eid()));
+    let body = encode(&org.batch(vec![a, b.clone()])).unwrap();
+    let post = tokio::spawn(async move { http.post(&path, body).await });
+    let g = gate.clone();
+    let waiting = wait_for(sc(Duration::from_secs(30)), || {
+        let g = g.clone();
+        async move { g.waiting.load(Ordering::SeqCst).then_some(()) }
+    })
+    .await;
+    assert!(waiting.is_some(), "the new ballot is in admission");
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    gate.held.store(false, Ordering::SeqCst);
+    let (s, body) = post.await.unwrap();
+    assert_eq!(s, 202, "{:?}", decode::<ApiError>(&body));
+    let out: wardens_protocol::wire::SubmitResponse = decode(&body).unwrap();
+    assert_eq!(
+        out.outcomes,
+        [
+            SubmitOutcome::AlreadyLogged {
+                batch_no: 0,
+                position: 0
+            },
+            SubmitOutcome::Refused {
+                error: AdmissionError::ElectionClosed
+            }
+        ]
+    );
+    assert_eq!(
+        c.http.status(&org.eid(), &org.digest(&b)).await,
+        PackageStatus::Unknown
+    );
+    c.kill().await;
+}
+
 fn assert_busy_retry_after(v: Option<&str>) -> u64 {
     let secs: u64 = v.expect("Busy carries Retry-After").parse().unwrap();
     assert!(BUSY_RETRY_AFTER_SECS.contains(&secs), "Retry-After {secs}");

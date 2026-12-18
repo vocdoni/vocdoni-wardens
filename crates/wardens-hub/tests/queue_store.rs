@@ -416,7 +416,8 @@ fn offers_refusals_and_the_sweep_move_rows_as_stated() {
         }
     );
     assert_eq!(count(&conn, "SELECT count(*) FROM cts"), 4);
-    let loaded = hub_store::load_queued(&conn, &EID, &[1, 2, 0], 2).unwrap();
+    let (loaded, damaged) = hub_store::load_queued(&conn, &EID, &[1, 2, 0], 2).unwrap();
+    assert!(damaged.is_empty());
     assert_eq!(loaded.iter().map(|q| q.seq).collect::<Vec<_>>(), [1, 0]);
     assert_eq!(loaded[0].cts, row(2, 2, 2, 10).cts);
     assert_eq!(loaded[0].envelope, row(2, 2, 2, 10).envelope);
@@ -554,4 +555,239 @@ fn status_lookups_do_not_scan_the_queue() {
         assert!(plan.iter().all(|p| !p.starts_with("SCAN")), "{plan:?}");
         assert!(plan.iter().any(|p| p.contains("pkg_digest=?")), "{plan:?}");
     }
+}
+
+fn cts_of(conn: &Connection, d: u8) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM cts WHERE pkg_digest = ?1",
+        [[d; 32].as_slice()],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Inserts a queue row for digest `d` behind the store's back, as no enqueue would.
+fn raw_queue_row(conn: &Connection, seq: i64, d: u8) {
+    conn.execute(
+        "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+             received_at, bytes, state, package, voter_pk, voter_sig)
+         VALUES (?1, ?2, ?3, ?3, ?3, 0, 0, 1, 'queued', x'00', x'00', x'00')",
+        params![EID.as_slice(), seq, [d; 32].as_slice()],
+    )
+    .unwrap();
+}
+
+/// SPEC.md "Secrets and backups": a package dropped as it is held (a later one of its voter is
+/// held already) takes the ciphertexts it had while queued with it.
+#[test]
+fn a_package_dropped_as_it_is_held_takes_its_queued_ciphertexts() {
+    let mut conn = store("drop_on_hold");
+    let (early, late) = (row(1, 7, 1, 10), row(2, 7, 2, 20));
+    enqueue(&mut conn, vec![early.clone(), late.clone()]);
+    for r in [&late, &early] {
+        let q = hub_store::QuarantineIn {
+            digest: r.digest,
+            voter_id: r.voter_id,
+            nonce: r.nonce,
+            envelope: &r.envelope,
+            cts: &r.cts,
+        };
+        assert!(matches!(
+            hub_store::hold(&mut conn, &EID, &q, 1, NOW, 10, 10).unwrap(),
+            hub_store::Hold::Held { .. }
+        ));
+    }
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 0);
+    assert_eq!((cts_of(&conn, 1), cts_of(&conn, 2)), (0, 2));
+}
+
+/// A refusal takes the ciphertexts of its row only when no logged or held package owns them.
+#[test]
+fn a_refusal_keeps_the_ciphertexts_of_a_logged_or_held_digest() {
+    let mut conn = store("refuse_owner");
+    let (held, logged) = (row(1, 1, 1, 10), row(3, 3, 3, 10));
+    enqueue(&mut conn, vec![held.clone(), logged.clone()]);
+    let q = hub_store::QuarantineIn {
+        digest: held.digest,
+        voter_id: held.voter_id,
+        nonce: held.nonce,
+        envelope: &held.envelope,
+        cts: &held.cts,
+    };
+    hub_store::hold(&mut conn, &EID, &q, 1, NOW, 10, 10).unwrap();
+    commit(&mut conn, &inflight(0, std::slice::from_ref(&logged)));
+    assert_eq!((cts_of(&conn, 1), cts_of(&conn, 3)), (2, 2));
+    raw_queue_row(&conn, 10, 1);
+    raw_queue_row(&conn, 11, 3);
+    hub_store::refuse(&mut conn, &EID, &[10, 11], A::DuplicatePackage, NOW).unwrap();
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 0);
+    assert_eq!((cts_of(&conn, 1), cts_of(&conn, 3)), (2, 2));
+}
+
+/// A queued row whose ciphertexts are damaged is reported apart, for the worker to refuse it,
+/// instead of being skipped at every load.
+#[test]
+fn a_row_with_damaged_ciphertexts_is_reported_by_the_load() {
+    let mut conn = store("damaged");
+    enqueue(&mut conn, vec![row(1, 1, 1, 10), row(3, 3, 3, 10)]);
+    conn.execute(
+        "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 2",
+        [[1u8; 32].as_slice()],
+    )
+    .unwrap();
+    let (loaded, damaged) = hub_store::load_queued(&conn, &EID, &[0, 1], 2).unwrap();
+    assert_eq!(loaded.iter().map(|q| q.seq).collect::<Vec<_>>(), [1]);
+    assert_eq!(damaged, [0]);
+}
+
+/// SPEC.md "Secrets and backups": a refusal and the close sweep zero the ciphertexts they free,
+/// in the database file and its WAL.
+#[test]
+fn refusals_and_the_sweep_zero_the_ciphertexts_they_free() {
+    let mut conn = store("erase");
+    let path =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("wardens-hub-queue-store/erase/hub.db");
+    let bytes = || -> Vec<u8> {
+        ["", "-wal"]
+            .iter()
+            .filter_map(|s| std::fs::read(format!("{}{s}", path.display())).ok())
+            .flatten()
+            .collect()
+    };
+    let on_disk = |b: &[u8], d: u8| b.windows(1088).any(|w| w == [d; 1088]);
+    enqueue(
+        &mut conn,
+        vec![row(10, 1, 1, 10), row(20, 2, 2, 10), row(30, 3, 3, 10)],
+    );
+    assert!(on_disk(&bytes(), 10));
+    hub_store::refuse(&mut conn, &EID, &[0], A::CustodyRefused, NOW).unwrap();
+    let b = bytes();
+    assert!(!on_disk(&b, 10) && !on_disk(&b, 11));
+    assert!(on_disk(&b, 20));
+    hub_store::sweep(&mut conn, &EID, A::ElectionClosed, NOW).unwrap();
+    let b = bytes();
+    for d in [20, 21, 30, 31] {
+        assert!(!on_disk(&b, d), "{d}");
+    }
+}
+
+/// Package `i` of its own voter, with no ciphertext.
+fn row_n(i: u32) -> QueueIn {
+    let mut r = row(0, 0, 0, 10);
+    let mut id = [0xAA; 32];
+    id[..4].copy_from_slice(&i.to_le_bytes());
+    (r.digest, r.voter_id, r.nonce, r.cts) = (id, id, id, Vec::new());
+    r
+}
+
+/// F12: near the voter cap the soft check scans the queue for its new voters once per enqueue
+/// transaction, then counts the new voters it inserts.
+#[test]
+fn the_voter_cap_soft_check_scans_the_queue_once_per_transaction() {
+    let mut conn = store("cap_scan");
+    let roomy = QueueLimits {
+        rows: 1 << 20,
+        ..ROOMY
+    };
+    let queued = 3000u32;
+    for chunk in (0..queued).collect::<Vec<_>>().chunks(500) {
+        let rows = chunk.iter().map(|i| row_n(*i)).collect();
+        let job = EnqueueJob {
+            voter_cap: 1 << 20,
+            ..job(rows)
+        };
+        hub_store::enqueue(&mut conn, &[job], NOW, roomy).unwrap();
+    }
+    let ops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let o = ops.clone();
+    conn.progress_handler(
+        100,
+        Some(move || {
+            o.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        }),
+    )
+    .unwrap();
+    let measured = |f: &mut dyn FnMut()| {
+        let before = ops.load(std::sync::atomic::Ordering::SeqCst);
+        f();
+        ops.load(std::sync::atomic::Ordering::SeqCst) - before
+    };
+    let scan = measured(&mut || {
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT q.voter_id) FROM ingest_queue q
+                 WHERE q.election_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM log_packages p
+                       WHERE p.election_id = ?1 AND p.voter_id = q.voter_id)
+                   AND NOT EXISTS (SELECT 1 FROM quarantine h
+                       WHERE h.election_id = ?1 AND h.voter_id = q.voter_id AND h.state = 'held')",
+                params![EID.as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, i64::from(queued));
+    });
+    let mut out = Vec::new();
+    let near = EnqueueJob {
+        voter_cap: queued + 20,
+        ..job((queued..queued + 40).map(row_n).collect())
+    };
+    let spent = measured(&mut || {
+        out = hub_store::enqueue(&mut conn, std::slice::from_ref(&near), NOW, roomy).unwrap();
+    });
+    let Enqueued::Done(o) = &out[0] else {
+        panic!("{out:?}")
+    };
+    assert!(
+        o[..20].iter().all(|x| matches!(x, O::Queued { .. })),
+        "{o:?}"
+    );
+    assert!(
+        o[20..].iter().all(|x| *x
+            == O::Refused {
+                error: A::VoterCapReached
+            }),
+        "{o:?}"
+    );
+    assert!(spent < 3 * scan, "{spent} VM steps, one scan is {scan}");
+}
+
+/// R10: once the election takes no ballot, a request with an envelope already logged or queued
+/// still learns where it is; the others are refused `ElectionClosed`, and nothing is stored. A
+/// request with no known envelope stays `NotOpen`.
+#[test]
+fn a_closed_election_still_answers_known_envelopes() {
+    let mut conn = store("closed_known");
+    let (logged, queued) = (row(1, 1, 1, 10), row(3, 3, 3, 10));
+    enqueue(&mut conn, vec![logged.clone(), queued.clone()]);
+    commit(&mut conn, &inflight(0, std::slice::from_ref(&logged)));
+    conn.execute("UPDATE elections SET close_requested_at = 1", [])
+        .unwrap();
+    let r = hub_store::enqueue(
+        &mut conn,
+        &[job(vec![logged, queued, row(5, 5, 5, 10)])],
+        NOW,
+        ROOMY,
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        [Enqueued::Done(vec![
+            O::AlreadyLogged {
+                batch_no: 0,
+                position: 0
+            },
+            O::AlreadyQueued { seq: 1 },
+            O::Refused {
+                error: A::ElectionClosed
+            }
+        ])]
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 1);
+    assert_eq!(cts_of(&conn, 5), 0);
+    assert_eq!(
+        hub_store::enqueue(&mut conn, &[job(vec![row(7, 7, 7, 10)])], NOW, ROOMY).unwrap(),
+        [Enqueued::NotOpen]
+    );
 }

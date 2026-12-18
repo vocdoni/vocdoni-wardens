@@ -21,11 +21,11 @@ use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, full_pkg_digest
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    self, ApiError, BUSY_RETRY_AFTER_SECS, BatchDigestsResponse, BatchPackagesResponse,
-    BatchResponse, CensusResponse, CloseElection, CloseResponse, ComplaintResponse,
-    CountedProofResponse, CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode,
-    ExclusionsResponse, ExtendResponse, ExtendTallyDeadline, FreezeResponse, HubToWarden,
-    LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES, ManifestResponse, PROTOCOL_HEADER,
+    self, AdmissionError, ApiError, BUSY_RETRY_AFTER_SECS, BatchDigestsResponse,
+    BatchPackagesResponse, BatchResponse, CensusResponse, CloseElection, CloseResponse,
+    ComplaintResponse, CountedProofResponse, CreateElection, CreateElectionResponse, ElectionInfo,
+    ErrorCode, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline, FreezeResponse,
+    HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES, ManifestResponse, PROTOCOL_HEADER,
     PROTOCOL_VERSION, PackageStatus, QueueStatus, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus,
     ResultResponse, SubmitBatch, SubmitOutcome, SubmitResponse, SumsResponse, WardenInfo,
     WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
@@ -768,6 +768,16 @@ async fn submit_batch(
                 for (pos, o) in queued_at.into_iter().zip(done) {
                     if let Some(slot) = outcomes.get_mut(pos) {
                         *slot = Some(o);
+                    }
+                }
+            }
+            // A request with a ballot already logged or queued still learns where it is.
+            Ok(Enqueued::NotOpen) if outcomes.iter().flatten().any(store::is_stored) => {
+                for pos in queued_at {
+                    if let Some(slot) = outcomes.get_mut(pos) {
+                        *slot = Some(SubmitOutcome::Refused {
+                            error: AdmissionError::ElectionClosed,
+                        });
                     }
                 }
             }

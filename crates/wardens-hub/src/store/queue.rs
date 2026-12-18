@@ -1,6 +1,8 @@
 //! The ingest queue (SPEC.md "Ingest queue"): envelopes that passed admission wait here, in
 //! arrival order per election, until the election worker offers them. A row holds the public
 //! form of its package; its ciphertexts are in `cts` like a logged or held package's.
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::package::{BallotEnvelope, ENVELOPE_VERSION};
 use wardens_protocol::wire::{
@@ -188,9 +190,10 @@ pub fn enqueue(
         )?
         .try_into()
         .unwrap_or(u64::MAX);
+    let mut cap = HashMap::new();
     let mut out = Vec::with_capacity(jobs.len());
     for job in jobs {
-        out.push(enqueue_job(&tx, job, now_ms, limits, &mut total)?);
+        out.push(enqueue_job(&tx, job, now_ms, limits, &mut total, &mut cap)?);
     }
     tx.commit()?;
     Ok(out)
@@ -200,12 +203,21 @@ fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
+/// Per election, what the voter-cap soft check reads once per enqueue transaction: the slots in
+/// use, and the new voters queued (read at the first need, then counted as rows go in).
+#[derive(Default)]
+struct CapCounts {
+    slots: Option<u64>,
+    new_queued: Option<u64>,
+}
+
 fn enqueue_job(
     tx: &rusqlite::Transaction<'_>,
     job: &EnqueueJob,
     now_ms: i64,
     limits: QueueLimits,
     total: &mut u64,
+    caps: &mut HashMap<ElectionId, CapCounts>,
 ) -> Result<Enqueued, HubStoreError> {
     let eid = &job.eid;
     let open: Option<(i64, i64, i64)> = tx
@@ -218,12 +230,10 @@ fn enqueue_job(
         })
         .optional()?;
     let now_s = u(now_ms) / 1000;
-    let Some((next_seq, rows, bytes)) = open else {
-        return Ok(Enqueued::NotOpen);
+    let Some((next_seq, rows, bytes)) = open.filter(|_| job.start <= now_s && now_s < job.end)
+    else {
+        return closed(tx, job);
     };
-    if now_s < job.start || now_s >= job.end {
-        return Ok(Enqueued::NotOpen);
-    }
     let add = job.rows.iter().fold(0u64, |a, r| {
         a.saturating_add(envelope_bytes(&r.envelope) as u64)
     });
@@ -235,23 +245,75 @@ fn enqueue_job(
         return Ok(Enqueued::Full);
     }
     let mut seq = u(next_seq);
-    let mut slots = None;
+    let counts = caps.entry(*eid).or_default();
     let mut out = Vec::with_capacity(job.rows.len());
     for (i, row) in job.rows.iter().enumerate() {
         let known = existing(tx, eid, &row.digest, &row.voter_id, &row.nonce, row.cast_at)?;
         let o = match known {
             Some(o) => o,
-            None => match refusal(tx, job, row, &mut slots, n - i as u64, limits)? {
+            None => match refusal(tx, job, row, counts, n - i as u64, limits)? {
                 Some(error) => SubmitOutcome::Refused { error },
                 None => insert(tx, eid, row, now_ms, &mut seq)?,
             },
         };
         if matches!(o, SubmitOutcome::Queued { .. }) {
             *total = total.saturating_add(envelope_bytes(&row.envelope) as u64);
+            if let Some(nq) = counts.new_queued.as_mut()
+                && new_voter(tx, eid, &row.voter_id)?
+            {
+                *nq = nq.saturating_add(1);
+            }
         }
         out.push(o);
     }
     Ok(Enqueued::Done(out))
+}
+
+/// True if `voter`'s only queued row is the one just inserted and it holds no slot.
+fn new_voter(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    voter: &VoterId,
+) -> Result<bool, HubStoreError> {
+    let mine: i64 = tx
+        .prepare_cached(
+            "SELECT count(*) FROM ingest_queue WHERE election_id = ?1 AND voter_id = ?2",
+        )?
+        .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?;
+    Ok(mine == 1 && !super::holds_slot(tx, eid, voter)?)
+}
+
+/// A job for an election that takes no ballot stores nothing. It is `NotOpen` unless an envelope
+/// of it is logged or queued already: then each envelope gets what the store knows of it, the
+/// others `Refused { ElectionClosed }`, so a resend still learns where its ballot is.
+fn closed(tx: &rusqlite::Transaction<'_>, job: &EnqueueJob) -> Result<Enqueued, HubStoreError> {
+    let mut out = Vec::with_capacity(job.rows.len());
+    for row in &job.rows {
+        let known = existing(
+            tx,
+            &job.eid,
+            &row.digest,
+            &row.voter_id,
+            &row.nonce,
+            row.cast_at,
+        )?;
+        out.push(known.unwrap_or(SubmitOutcome::Refused {
+            error: AdmissionError::ElectionClosed,
+        }));
+    }
+    Ok(if out.iter().any(is_stored) {
+        Enqueued::Done(out)
+    } else {
+        Enqueued::NotOpen
+    })
+}
+
+/// True for an outcome that says the envelope is in the log or the queue.
+pub fn is_stored(o: &SubmitOutcome) -> bool {
+    matches!(
+        o,
+        SubmitOutcome::AlreadyLogged { .. } | SubmitOutcome::AlreadyQueued { .. }
+    )
 }
 
 /// The outcome of an envelope the store already knows, from its header alone: the same package
@@ -330,7 +392,7 @@ fn refusal(
     tx: &rusqlite::Transaction<'_>,
     job: &EnqueueJob,
     row: &QueueIn,
-    slots: &mut Option<u64>,
+    counts: &mut CapCounts,
     left: u64,
     limits: QueueLimits,
 ) -> Result<Option<AdmissionError>, HubStoreError> {
@@ -353,9 +415,9 @@ fn refusal(
         return Ok(Some(AdmissionError::VoterQueueFull));
     }
     // SPEC.md "Voter cap": a soft check, only near the cap; the worker's stays authoritative.
-    let used = match *slots {
+    let used = match counts.slots {
         Some(s) => s,
-        None => *slots.insert(voter_slots(tx, eid)?),
+        None => *counts.slots.insert(voter_slots(tx, eid)?),
     };
     let queued: i64 = tx.query_row(
         "SELECT queued_rows FROM elections WHERE election_id = ?1",
@@ -368,17 +430,24 @@ fn refusal(
     if mine > 0 || super::holds_slot(tx, eid, voter)? {
         return Ok(None);
     }
-    let new_queued: i64 = tx.query_row(
-        "SELECT count(DISTINCT q.voter_id) FROM ingest_queue q
-         WHERE q.election_id = ?1
-           AND NOT EXISTS (SELECT 1 FROM log_packages p
-               WHERE p.election_id = ?1 AND p.voter_id = q.voter_id)
-           AND NOT EXISTS (SELECT 1 FROM quarantine h
-               WHERE h.election_id = ?1 AND h.voter_id = q.voter_id AND h.state = 'held')",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?;
-    if used.saturating_add(u(new_queued)) >= u64::from(job.voter_cap) {
+    // One scan of the queue per transaction: `enqueue_job` counts the new voters it inserts.
+    let new_queued = match counts.new_queued {
+        Some(n) => n,
+        None => {
+            let n: i64 = tx.query_row(
+                "SELECT count(DISTINCT q.voter_id) FROM ingest_queue q
+                 WHERE q.election_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM log_packages p
+                       WHERE p.election_id = ?1 AND p.voter_id = q.voter_id)
+                   AND NOT EXISTS (SELECT 1 FROM quarantine h
+                       WHERE h.election_id = ?1 AND h.voter_id = q.voter_id AND h.state = 'held')",
+                params![eid.as_slice()],
+                |r| r.get(0),
+            )?;
+            *counts.new_queued.insert(u(n))
+        }
+    };
+    if used.saturating_add(new_queued) >= u64::from(job.voter_cap) {
         return Ok(Some(AdmissionError::VoterCapReached));
     }
     Ok(None)
@@ -484,19 +553,19 @@ pub fn queue_window(
     Ok(out)
 }
 
-/// The rows of `seqs` still in the queue, in that order, with their ciphertexts. A row whose
-/// ciphertexts are damaged is left out and logged.
+/// The rows of `seqs` still in the queue, in that order, with their ciphertexts, and apart the
+/// seqs of rows whose ciphertexts are damaged, which the worker refuses.
 pub fn load_queued(
     conn: &Connection,
     eid: &ElectionId,
     seqs: &[u64],
     nu: u8,
-) -> Result<Vec<Queued>, HubStoreError> {
+) -> Result<(Vec<Queued>, Vec<u64>), HubStoreError> {
     let mut stmt = conn.prepare_cached(
         "SELECT pkg_digest, voter_id, nonce, package, voter_pk, voter_sig, csp_sig, proof
          FROM ingest_queue WHERE election_id = ?1 AND seq = ?2",
     )?;
-    let mut out = Vec::with_capacity(seqs.len());
+    let (mut out, mut damaged) = (Vec::with_capacity(seqs.len()), Vec::new());
     for seq in seqs {
         let at = i64::try_from(*seq).unwrap_or(i64::MAX);
         let row = stmt
@@ -523,6 +592,7 @@ pub fn load_queued(
         let cts = match package_cts(conn, eid, &digest, nu) {
             Err(HubStoreError::Corrupt(why)) => {
                 tracing::error!(package = ?digest, why, "queued package ciphertexts damaged, not offered");
+                damaged.push(*seq);
                 continue;
             }
             r => r?,
@@ -536,7 +606,7 @@ pub fn load_queued(
             cts,
         });
     }
-    Ok(out)
+    Ok((out, damaged))
 }
 
 /// Seqs of the `offered` rows in position order: the batch to offer again after a failed offer
@@ -612,8 +682,13 @@ fn refuse_in(
     let Some(d) = d else {
         return Ok(None);
     };
-    tx.prepare_cached("DELETE FROM cts WHERE election_id = ?1 AND pkg_digest = ?2")?
-        .execute(params![e, d])?;
+    // The ciphertexts of a digest the log or the quarantine holds are theirs, not the row's.
+    tx.prepare_cached(
+        "DELETE FROM cts WHERE election_id = ?1 AND pkg_digest = ?2
+         AND NOT EXISTS (SELECT 1 FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2)
+         AND NOT EXISTS (SELECT 1 FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2)",
+    )?
+    .execute(params![e, d])?;
     tx.prepare_cached(
         "INSERT OR REPLACE INTO ingest_refused (election_id, pkg_digest, code, at)
          VALUES (?1, ?2, ?3, ?4)",
@@ -654,8 +729,8 @@ pub fn refuse_digest(
     Ok(())
 }
 
-/// Rows `seqs` out of the queue, each recorded as `error`, in one transaction. Returns the
-/// digests taken out.
+/// Rows `seqs` out of the queue, each recorded as `error`, in one transaction that zeroes the
+/// ciphertexts it frees. Returns the digests taken out.
 pub fn refuse(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -663,33 +738,33 @@ pub fn refuse(
     error: AdmissionError,
     now_ms: i64,
 ) -> Result<Vec<Digest>, HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut out = Vec::new();
-    for seq in seqs {
-        out.extend(refuse_in(&tx, eid, *seq, error, now_ms)?);
-    }
-    tx.commit()?;
-    Ok(out)
+    super::erasing(conn, |tx| {
+        let mut out = Vec::new();
+        for seq in seqs {
+            out.extend(refuse_in(tx, eid, *seq, error, now_ms)?);
+        }
+        Ok(out)
+    })
 }
 
 /// Every row of the election out of the queue as `error` (the end of the close drain), in one
-/// transaction. Returns how many.
+/// transaction that zeroes the ciphertexts it frees. Returns how many.
 pub fn sweep(
     conn: &mut Connection,
     eid: &ElectionId,
     error: AdmissionError,
     now_ms: i64,
 ) -> Result<u64, HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let seqs: Vec<i64> = tx
-        .prepare("SELECT seq FROM ingest_queue WHERE election_id = ?1")?
-        .query_map(params![eid.as_slice()], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    for seq in &seqs {
-        refuse_in(&tx, eid, u(*seq), error, now_ms)?;
-    }
-    tx.commit()?;
-    Ok(seqs.len() as u64)
+    super::erasing(conn, |tx| {
+        let seqs: Vec<i64> = tx
+            .prepare("SELECT seq FROM ingest_queue WHERE election_id = ?1")?
+            .query_map(params![eid.as_slice()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for seq in &seqs {
+            refuse_in(tx, eid, u(*seq), error, now_ms)?;
+        }
+        Ok(seqs.len() as u64)
+    })
 }
 
 /// Rows of the election in the queue, queued or offered.
