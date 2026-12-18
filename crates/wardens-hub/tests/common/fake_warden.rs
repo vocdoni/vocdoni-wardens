@@ -75,6 +75,8 @@ pub struct Behavior {
     /// Refuses an offer holding any of these packages with an `Error`, as a stock warden
     /// refuses one whose package fails its checks.
     pub refuse_for: Vec<Digest>,
+    /// Answers every offer with an `Error` of this code, as a warden that fails.
+    pub offer_error: Option<wardens_protocol::wire::ErrorCode>,
     pub ack_tamper: AckTamper,
     /// Verified elections: answers `TallyStart` with an empty Ready, acks the freeze request
     /// and publishes per `tally` on the certificate.
@@ -96,6 +98,7 @@ impl Default for Behavior {
             nack_extra: Vec::new(),
             silent_for: Vec::new(),
             refuse_for: Vec::new(),
+            offer_error: None,
             ack_tamper: AckTamper::None,
             verified_tally: false,
         }
@@ -494,9 +497,15 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 (els.get(&election_id)?.index, packages.len() as u32)
             };
             let digest = |p: &[u8]| pkg_digest(p);
+            if let Some(code) = b.offer_error {
+                return Some(WardenToHub::Error {
+                    code,
+                    detail: "the warden failed".into(),
+                });
+            }
             if packages.iter().any(|p| b.refuse_for.contains(&digest(p))) {
                 return Some(WardenToHub::Error {
-                    code: wardens_protocol::wire::ErrorCode::BadSignature,
+                    code: wardens_protocol::wire::ErrorCode::BatchRejected,
                     detail: "a package of the offer fails its checks".into(),
                 });
             }

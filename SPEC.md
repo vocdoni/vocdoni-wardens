@@ -1034,9 +1034,10 @@ says so (`blocked: HeldCaps`).
 A timeout, a quorum out of reach, a failed ack round or a failed commit leaves the rows `offered`:
 the election backs off 1 s, doubling to 30 s, and the backoff resets on a commit. A stock warden
 that refuses the whole offer answers it with an `Error`; the offer ends as soon as the refusals
-leave q acks out of reach. Only an offer that more than ν − q members refused, with an `Error` or a
-NACK, counts towards isolating an envelope: wardens that stay silent and failures of the hub only
-back off, and never cost a ballot. After three refused offers of one batch only its first half is
+leave q acks out of reach. Only an offer that more than ν − q members refused for its envelopes
+(`BatchRejected`, `BadRequest` or a NACK) counts towards isolating an envelope: silent wardens,
+wardens that answer another error and failures of the hub only back off, and never cost a ballot.
+After three refused offers of one batch only its first half is
 offered, the second going back to `queued`, down to one envelope; one envelope refused three times
 alone is refused `CustodyRefused` and logged at `error` with the wardens' last refusal. Each new
 composition backs off from 1 s again. So an envelope the committee refuses keeps the others out

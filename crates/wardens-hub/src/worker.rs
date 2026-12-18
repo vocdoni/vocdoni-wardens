@@ -320,9 +320,9 @@ struct Worker {
     /// The next window of the queue, read while a batch is in custody.
     prefetch: Option<tokio::task::JoinHandle<Loaded>>,
     /// Per committee index, the frame of its push of the offer in flight, and the indices that
-    /// answered it with an `Error` (a stock warden's refusal of the whole offer).
+    /// answered it with an `Error` (a stock warden's refusal of the whole offer), with its code.
     offer_frames: BTreeMap<u8, u64>,
-    refused_offer: std::collections::BTreeSet<u8>,
+    refused_offer: BTreeMap<u8, ErrorCode>,
     /// Verified elections after the close: manifest, final packages and keys, loaded once.
     close_ctx: Option<Arc<CloseCtx>>,
     /// Last Ready, complaint or progress from each committee index (ms), for the freeze rule.
@@ -887,14 +887,20 @@ impl Worker {
         }
     }
 
-    /// True if more than `nu - q` members answered the offer in flight with a NACK or an `Error`:
-    /// the committee refused it, as opposed to staying silent.
+    /// True if more than `nu - q` members refused the offer in flight for its envelopes (a NACK,
+    /// `BatchRejected` or `BadRequest`); a warden's other errors say nothing of the envelopes.
     fn refused_by_committee(&self) -> bool {
         let Some(inf) = self.inflight.as_ref() else {
             return false;
         };
         let refusers = (1..=self.params.nu)
-            .filter(|i| inf.nacked.contains(i) || self.refused_offer.contains(i))
+            .filter(|i| {
+                inf.nacked.contains(i)
+                    || matches!(
+                        self.refused_offer.get(i),
+                        Some(ErrorCode::BatchRejected | ErrorCode::BadRequest)
+                    )
+            })
             .count();
         refusers > usize::from(self.params.nu.saturating_sub(self.params.quorum_q))
     }
@@ -1559,7 +1565,7 @@ impl Worker {
                 let i = u8::try_from(pos + 1).unwrap_or(0);
                 inf.acks.contains_key(&i)
                     || (!inf.nacked.contains(&i)
-                        && !self.refused_offer.contains(&i)
+                        && !self.refused_offer.contains_key(&i)
                         && !mute(i)
                         && self.app.sessions.connected_within(m, grace))
             })
@@ -1922,7 +1928,7 @@ impl Worker {
         if self.offer_frames.get(&index) != Some(&frame) {
             return false;
         }
-        self.refused_offer.insert(index);
+        self.refused_offer.insert(index, code);
         tracing::warn!(election = %self.eid_hex(), index, ?code, %detail, "custody offer refused");
         let text: String = format!("warden {index}: {code:?}: {detail}")
             .chars()

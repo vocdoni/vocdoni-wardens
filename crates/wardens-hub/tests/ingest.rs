@@ -344,6 +344,41 @@ async fn silent_wardens_never_cost_a_ballot() {
     c.kill().await;
 }
 
+/// G2: wardens that answer an offer with an error about themselves (`Internal` here), not about
+/// its envelopes, only make the election back off; no ballot is refused for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wardens_that_fail_never_cost_a_ballot() {
+    let mut c = Cluster::start("ingest_failing", 3, |cfg| {
+        cfg.timeouts.offer_backoff_max = Duration::from_millis(300);
+    })
+    .await;
+    let mut org = Org::new(215, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.offer_error = Some(ErrorCode::Internal));
+    }
+    let envs = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1])];
+    let digests: Vec<_> = envs.iter().map(|e| org.digest(e)).collect();
+    assert!(queued(&c.http.submit(&org.batch(envs)).await));
+    for i in 0..12 {
+        c.wardens[0]
+            .wait_push(Duration::from_secs(10), |m| {
+                matches!(m, HubToWarden::CustodyOffer { .. })
+            })
+            .await
+            .unwrap_or_else(|| panic!("offer {i}"));
+    }
+    for w in &c.wardens {
+        w.set_behavior(|b| b.offer_error = None);
+    }
+    let s = c.http.settle(&org.eid(), &digests, T).await;
+    assert!(
+        s.iter().all(|s| matches!(s, PackageStatus::Logged { .. })),
+        "{s:?}"
+    );
+    c.kill().await;
+}
+
 /// F3: after a commit the worker forms the next batch at once, so a backlog is logged batch after
 /// batch without waiting for the scheduler's ticks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
