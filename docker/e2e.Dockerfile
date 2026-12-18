@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Both variants: the e2e helpers use the test-hooks one, the explorer under test the production one.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/src/target,sharing=locked \
     CARGO_TARGET_DIR=/src/target scripts/sdk-wasm-build.sh all
 
 FROM node:22.24.0-bookworm-slim

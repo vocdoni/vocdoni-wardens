@@ -4,7 +4,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-verified -p wardens-cli -p wardens-gate \
       --features wardens-verified/parallel \
     && mkdir /out \
