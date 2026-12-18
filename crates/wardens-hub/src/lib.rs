@@ -520,6 +520,12 @@ impl HubHandle {
         self.app.sums_built.load(Ordering::SeqCst)
     }
 
+    /// Turns of the run loop of `eid`'s worker so far, while it runs.
+    #[cfg(feature = "test-hooks")]
+    pub fn worker_steps(&self, eid: &ElectionId) -> Option<u64> {
+        self.app.worker(eid).map(|h| h.stats().steps)
+    }
+
     /// How many tampered catch-up ciphertext answers this hub served.
     #[cfg(feature = "test-hooks")]
     pub fn tampered_served(&self) -> u64 {

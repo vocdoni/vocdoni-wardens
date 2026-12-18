@@ -261,6 +261,53 @@ async fn an_envelope_the_committee_refuses_is_isolated_and_refused() {
     c.kill().await;
 }
 
+/// G1: a close during an offer's backoff leaves the worker waiting for commands, not woken on
+/// every turn by the passed backoff, for as long as the election stays `Closing`.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_during_the_backoff_leaves_the_worker_idle() {
+    use wardens_protocol::wire::QueueStatus;
+    let c = Cluster::start("ingest_close_backoff", 3, |cfg| {
+        cfg.timeouts.ack_timeout = Duration::from_millis(200);
+        cfg.timeouts.offer_backoff = Duration::from_secs(2);
+        cfg.timeouts.tick = Duration::from_secs(1);
+        cfg.close_drain = Duration::ZERO;
+    })
+    .await;
+    let mut org = Org::new(214, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| {
+            b.ack = false;
+            b.report = false;
+        });
+    }
+    let eid = org.eid();
+    let e = org.ballot(&vks, 0, &[1]);
+    assert!(queued(&c.http.submit(&org.batch(vec![e])).await));
+    let http = c.http.clone();
+    let failed = wait_for(T, || {
+        let http = http.clone();
+        async move {
+            let q: QueueStatus = http.get_ok(&routes::queue(&eid)).await;
+            (q.failed_offers > 0).then_some(())
+        }
+    })
+    .await;
+    assert!(failed.is_some(), "a failed offer");
+    let _: CloseResponse = c.http.post_ok(&routes::close(&eid), &org.close()).await;
+    c.http
+        .wait_state(&eid, T, |s| s == ElectionState::Closing)
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let hub = c.hub.as_ref().unwrap();
+    let before = hub.worker_steps(&eid).expect("the worker runs");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = hub.worker_steps(&eid).expect("the worker runs");
+    assert!(after - before < 50, "{} turns in 3 s", after - before);
+    c.kill().await;
+}
+
 /// F2: offers that end because the wardens stay silent only back off; they never count towards
 /// isolating an envelope, so no ballot is refused for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

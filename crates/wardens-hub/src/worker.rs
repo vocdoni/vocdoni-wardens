@@ -123,6 +123,9 @@ pub struct QueueStats {
     /// The last refusal a warden sent for an offer, as it sent it.
     pub last_refusal: Option<String>,
     pub blocked: Option<QueueBlock>,
+    /// Turns of the worker's run loop, for tests of its idle wait.
+    #[cfg(feature = "test-hooks")]
+    pub steps: u64,
 }
 
 /// A worker's inbox, the enqueue writer's wake-up and the worker's queue stats.
@@ -466,10 +469,18 @@ impl Worker {
     async fn run(&mut self) {
         let queued = self.handle.queued.clone();
         while !self.state.is_terminal() {
-            let wake = [self.linger_until, self.next_offer_at]
-                .into_iter()
-                .flatten()
-                .min();
+            #[cfg(feature = "test-hooks")]
+            self.handle.set_stats(|s| s.steps += 1);
+            // The queue's timers mean nothing once the election takes no ballot: a passed one
+            // would wake the loop at once on every turn.
+            let wake = if self.state == ElectionState::Ready {
+                [self.linger_until, self.next_offer_at]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            } else {
+                None
+            };
             let step = tokio::select! {
                 biased;
                 _ = self.app.dead.wait() => Err(Stop),
@@ -2125,6 +2136,7 @@ impl Worker {
         };
         self.state = ElectionState::Closing;
         self.closing_at = Some(now);
+        (self.next_offer_at, self.linger_until) = (None, None);
         tracing::info!(election = %self.eid_hex(), batch_count = manifest.batch_count, "Closing");
         self.push_committee(&HubToWarden::TallyStart {
             manifest,
