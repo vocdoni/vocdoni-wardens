@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/src/target,sharing=locked \
     CARGO_TARGET_DIR=/src/target scripts/sdk-wasm-build.sh production \
     && scripts/no-test-hooks.sh packages/wardens-sdk-js/wasm/wardens_sdk_wasm_bg.wasm
 

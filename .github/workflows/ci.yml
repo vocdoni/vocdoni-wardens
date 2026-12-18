@@ -19,10 +19,10 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  ael:
-    name: ael spec check
+  quick:
+    name: ael spec check, lint and wasm32 builds
     runs-on: self-hosted
-    timeout-minutes: 10
+    timeout-minutes: 60
     env:
       # Pinned release and the sha256 of its linux x86_64 archive; bump both together.
       AEL_VERSION: v0.3.0
@@ -40,41 +40,77 @@ jobs:
           tar -xzf "$dir/ael.tar.gz" -C "$dir" ael
           echo "$dir" >> "$GITHUB_PATH"
       - run: ael check --strict </dev/null
-
-  lint:
-    runs-on: self-hosted
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1 # matches rust-toolchain.toml
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      # Per runner instance and job, so incremental builds survive runs and concurrent jobs never share a dir.
+      - name: persistent cargo target
+        run: |
+          dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/quick"
+          mkdir -p "$dir"
+          # Incremental artifacts only grow; start over past 40 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # The browser verifier: the SDK and its wasm exports type-check for wasm32.
       - run: cargo clippy -p wardens-sdk -p wardens-sdk-wasm --lib --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo build --release -p wardens-wasm --lib --target wasm32-unknown-unknown --locked
+      # The root package.json names pnpm, which setup-node would try to cache; this job uses node only.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          package-manager-cache: false
+      # A job-local root: self-hosted runners share ~/.cargo, whose bin other jobs may change.
+      - run: |
+          cargo install wasm-bindgen-cli --locked --root "$RUNNER_TEMP/wasm-bindgen" --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+          echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
+      - run: scripts/wasm-kat.sh
+      - run: scripts/wasm-verify-smoke.sh
 
   test:
-    name: wardens unit and integration tests
+    name: unit tests (${{ matrix.name }})
     runs-on: self-hosted
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: hub admission and lifecycle
+            id: hub-slow
+            packages: >-
+              -p wardens-hub --test admission_nack --test lifecycle
+          - name: hub the rest
+            id: hub-rest
+            packages: >-
+              -p wardens-hub --lib --bins --test admission --test api --test complaints --test cors
+              --test data_dir --test explorer --test metadata --test migration --test sessions
+              --test store --test verified_ready --test voter_cap
+          - name: other crates
+            id: crates
+            packages: >-
+              -p csp -p wardens-crypto -p wardens-protocol -p wardens-node -p wardens-sdk
+              -p wardens-gate -p wardens-sim
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@v2
-      # GitHub runners have 4 slow vCPUs; SLH-DSA-heavy tests (ceremonies, custody acks) run one
-      # at a time so their real-time timeouts measure the protocol, not CPU contention.
+      # Per runner instance and job, so incremental builds survive runs and concurrent jobs never share a dir.
+      - name: persistent cargo target
+        run: |
+          dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/test-${{ matrix.id }}"
+          mkdir -p "$dir"
+          # Incremental artifacts only grow; start over past 40 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+      # SLH-DSA-heavy tests (ceremonies, custody acks) run one at a time so their real-time timeouts measure the protocol, not CPU contention.
       # Release because the timing-scaled admission tests sign many times and debug SLH-DSA is far slower.
-      - run: >-
-          cargo test --release --all-features --locked
-          -p csp -p wardens-crypto -p wardens-protocol -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-gate -p wardens-sim
-          -- --test-threads=1
+      # The two hub legs list the hub's test targets so that together they cover each exactly once.
+      - run: cargo test --release --all-features --locked ${{ matrix.packages }} -- --test-threads=1
 
   e2e:
     name: wardens end-to-end tests
@@ -85,7 +121,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@v2
+      # Per runner instance and job, so incremental builds survive runs and concurrent jobs never share a dir.
+      - name: persistent cargo target
+        run: |
+          dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/e2e"
+          mkdir -p "$dir"
+          # Incremental artifacts only grow; start over past 40 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       # Real hub and wardens over localhost; SLH-DSA signing is CPU-heavy, so one test at a time.
       - run: cargo test --release -p wardens-e2e --locked -- --test-threads=1
 
@@ -99,7 +142,14 @@ jobs:
         with:
           toolchain: 1.99.1
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      # Per runner instance and job, so incremental builds survive runs and concurrent jobs never share a dir.
+      - name: persistent cargo target
+        run: |
+          dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/stark"
+          mkdir -p "$dir"
+          # Incremental artifacts only grow; start over past 40 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       # Proving tests are CPU and memory heavy on 4-vCPU runners: two test threads at a time.
       - run: >-
           cargo test --release --locked
@@ -126,7 +176,14 @@ jobs:
         with:
           toolchain: 1.99.1
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      # Per runner instance and job, so incremental builds survive runs and concurrent jobs never share a dir.
+      - name: persistent cargo target
+        run: |
+          dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/sdk-js"
+          mkdir -p "$dir"
+          # Incremental artifacts only grow; start over past 40 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@v4
         with:
           version: 11.15.1
@@ -176,19 +233,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@v2
+      # Per runner instance and job, so incremental builds survive runs and concurrent jobs never share a dir.
+      - name: persistent cargo target
+        run: |
+          dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/release"
+          mkdir -p "$dir"
+          # Incremental artifacts only grow; start over past 40 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified -p wardens-cli -p wardens-gate
       - name: release binaries contain no test hooks
         run: scripts/no-test-hooks.sh
       - name: simulator smoke (separate processes, 200 voters)
         run: |
-          target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
+          "$CARGO_TARGET_DIR/release/wardens-sim" run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
             --voters 200 --revote 0.10 --batch 256 --mode processes \
+            --hub-bin "$CARGO_TARGET_DIR/release/wardens-hub" --warden-bin "$CARGO_TARGET_DIR/release/warden" \
             --work-dir "$RUNNER_TEMP/smoke" --out "$RUNNER_TEMP/smoke.md"
       - name: simulator smoke (in-process, 1000 voters)
         run: |
-          target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
+          "$CARGO_TARGET_DIR/release/wardens-sim" run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
             --voters 1000 --revote 0.10 --batch 256 --mode in-process \
+            --hub-bin "$CARGO_TARGET_DIR/release/wardens-hub" --warden-bin "$CARGO_TARGET_DIR/release/warden" \
             --work-dir "$RUNNER_TEMP/inproc" --out "$RUNNER_TEMP/inproc.md"
       - uses: actions/upload-artifact@v7
         if: always()
@@ -196,30 +262,6 @@ jobs:
           name: simulator-reports
           path: ${{ runner.temp }}/*.md
           if-no-files-found: ignore
-
-  wasm:
-    name: wasm32 builds, known answers and the verifier smoke run
-    runs-on: self-hosted
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.1
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p wardens-wasm --lib --target wasm32-unknown-unknown --locked
-      # The root package.json names pnpm, which setup-node would try to cache; this job uses node only.
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          package-manager-cache: false
-      # A job-local root: self-hosted runners share ~/.cargo, whose bin other jobs may change.
-      - run: |
-          cargo install wasm-bindgen-cli --locked --root "$RUNNER_TEMP/wasm-bindgen" --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
-          echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
-      - run: scripts/wasm-kat.sh
-      - run: scripts/wasm-verify-smoke.sh
 
   explorer:
     name: explorer and sdk lint, tests, build and api document
@@ -231,7 +273,14 @@ jobs:
         with:
           toolchain: 1.99.1
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      # Per runner instance and job, so incremental builds survive runs and concurrent jobs never share a dir.
+      - name: persistent cargo target
+        run: |
+          dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/explorer"
+          mkdir -p "$dir"
+          # Incremental artifacts only grow; start over past 40 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@v4
         with:
           version: 11.15.1
@@ -263,35 +312,21 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v3
-      # buildx's type=gha cache needs the runtime token inside run steps.
-      - uses: crazy-max/ghaction-github-runtime@v3
-      # The Dockerfiles' cache mounts (cargo registry, git and target; pnpm store) live in the
-      # builder, carried across runs per lockfile pair. Only main pushes save them: actions/cache's
-      # post step runs after the dance's, which extracts them. Pull requests only restore.
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache@v4
-        id: mounts-save
-        with:
-          path: buildkit-mounts
-          key: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
-          restore-keys: buildkit-mounts-
-      - if: steps.mounts-save.outcome == 'skipped'
-        uses: actions/cache/restore@v4
-        with:
-          path: buildkit-mounts
-          key: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
-          restore-keys: buildkit-mounts-
-      - uses: reproducible-containers/buildkit-cache-dance@v3
-        with:
-          cache-map: |
-            {
-              "buildkit-mounts/cargo-registry": "/usr/local/cargo/registry",
-              "buildkit-mounts/cargo-git": "/usr/local/cargo/git",
-              "buildkit-mounts/target": "/src/target",
-              "buildkit-mounts/pnpm-store": "/root/.local/share/pnpm/store"
-            }
-          skip-extraction: ${{ steps.mounts-save.outcome == 'skipped' || steps.mounts-save.outputs.cache-hit == 'true' }}
+      # One builder per host keeps the Dockerfiles' cache mounts (cargo target, registry, pnpm store) between runs.
+      - name: persistent buildx builder
+        run: |
+          conf="$HOME/.cache/wardens-ci/buildkitd.toml"
+          mkdir -p "$(dirname "$conf")"
+          cat > "$conf.$$" <<'EOF'
+          [[worker.oci.gcpolicy]]
+            keepBytes = 80000000000
+            all = true
+          EOF
+          mv "$conf.$$" "$conf"
+          docker buildx inspect wardens-ci >/dev/null 2>&1 \
+            || docker buildx create --name wardens-ci --driver docker-container --buildkitd-config "$conf" \
+            || docker buildx inspect wardens-ci >/dev/null
+          docker buildx use wardens-ci
       - name: disk before the e2e
         run: df -h
       # Self-hosted runners share a docker host: free ports and a project name of this run.
@@ -310,7 +345,6 @@ jobs:
           } >> "$GITHUB_ENV"
       - run: docker/e2e.sh
         env:
-          E2E_CACHE: gha
           E2E_OUT_DIR: ${{ runner.temp }}/e2e-out
       - name: disk after the e2e
         if: always()
