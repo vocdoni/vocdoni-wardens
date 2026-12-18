@@ -86,6 +86,15 @@ export const saveLastVote = (
   save(storage, { ...state, votes: { ...state.votes, [voteKey(hubUrl, electionId, voterId)]: vote } })
 }
 
+/** Drops the remembered choices of a voter's last ballot; its verification code stays. */
+export const forgetChoices = (storage: StorageLike | undefined, hubUrl: string, electionId: string, voterId: string): LastVote | undefined => {
+  const vote = loadLastVote(storage, hubUrl, electionId, voterId)
+  if (!vote) return undefined
+  const kept: LastVote = { code: vote.code, at: vote.at, ...(vote.replaced ? { replaced: true } : {}) }
+  saveLastVote(storage, hubUrl, electionId, voterId, kept)
+  return kept
+}
+
 const SEED = /^[0-9a-f]{64}$/
 
 /** The voter key of a personal link: 64 hex characters after `#`, or nothing. */

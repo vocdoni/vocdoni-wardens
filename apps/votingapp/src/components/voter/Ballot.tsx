@@ -14,7 +14,7 @@ import { defaultHub } from '~sdk/defaultHub'
 import type { Anchor } from '~sdk/signers'
 import { castAnswers, openVoterKey, phasesFor, type VotePhase } from '~sdk/vote'
 import { voteLink } from '~store/elections'
-import { loadLastVote, loadOpenKey, saveLastVote, saveOpenKey, type LastVote } from '~store/voter'
+import { forgetChoices, loadLastVote, loadOpenKey, saveLastVote, saveOpenKey, type LastVote } from '~store/voter'
 import { CodeCard } from './CodeCard'
 import { CopyField } from './CopyField'
 import { PhaseList } from './PhaseList'
@@ -74,6 +74,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
   const [prefilled, setPrefilled] = useState(false)
   const [error, setError] = useState<string>()
   const [sent, setSent] = useState<Answer[]>()
+  const [forgotten, setForgotten] = useState(false)
 
   const problem = ballotProblem(questions, answers)
   const query = hubQuery(hubUrl, defaultHub())
@@ -114,6 +115,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
       saveLastVote(storage(), hubUrl, electionId, id, vote)
       setLast(vote)
       setSent(answers)
+      setForgotten(false)
       setStage('done')
       window.scrollTo({ top: 0 })
       void queryClient.invalidateQueries({ queryKey: [hubUrl, 'election', electionId] })
@@ -181,9 +183,31 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
               ))}
             </Stack>
             <Text fontSize='xs' color='fg.muted' mt={3}>
-              Remembered on this device only, so you can see it or change it later. Your ballot itself travelled sealed.
+              Remembered on this device only, so you can see it or change it later. Your ballot itself travelled sealed. On a
+              shared device, you can remove your choices from it; your verification code stays.
             </Text>
+            <Button
+              size='sm'
+              variant='outline'
+              mt={3}
+              onClick={() => {
+                // An open vote's id is made with its first ballot, after this page got its voter.
+                const id = voter.voterId ?? openKey?.voterId
+                if (id) forgetChoices(storage(), hubUrl, electionId, id)
+                setLast({ code: last.code, at: last.at, ...(last.replaced ? { replaced: true } : {}) })
+                setSent(undefined)
+                setForgotten(true)
+              }}
+              data-testid='forget-choices'
+            >
+              Forget my choices on this device
+            </Button>
           </Box>
+        )}
+        {forgotten && !shown && (
+          <Text role='status' fontSize='sm' color='fg.muted' data-testid='choices-forgotten'>
+            Your choices were removed from this device. Your vote still counts, and your verification code is below.
+          </Text>
         )}
 
         <CodeCard code={last.code} href={explorer.verify(last.code)} replaced={last.replaced} />

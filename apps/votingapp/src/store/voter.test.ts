@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { loadLastVote, loadOpenKey, saveLastVote, saveOpenKey, seedFromFragment, VOTER_STORAGE_KEY } from './voter'
+import { forgetChoices, loadLastVote, loadOpenKey, saveLastVote, saveOpenKey, seedFromFragment, VOTER_STORAGE_KEY } from './voter'
 
 const memory = () => {
   const data = new Map<string, string>()
@@ -35,6 +35,17 @@ describe('voter storage', () => {
     expect(loadLastVote(storage, HUB, 'e2', 'v1')).toBeUndefined()
     saveLastVote(storage, HUB, 'e1', 'v2', { code: 'C2', at: 2, answers: [['x'], 3] as never })
     expect(loadLastVote(storage, HUB, 'e1', 'v2')).toEqual({ code: 'C2', at: 2 })
+  })
+
+  it('forgets the choices of one voter and keeps the code', () => {
+    const storage = memory()
+    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'C1', at: 1, answers: [[1]], replaced: true })
+    saveLastVote(storage, HUB, 'e1', 'v2', { code: 'C2', at: 2, answers: [[0]] })
+    expect(forgetChoices(storage, HUB, 'e1', 'v1')).toEqual({ code: 'C1', at: 1, replaced: true })
+    expect(loadLastVote(storage, HUB, 'e1', 'v1')).toEqual({ code: 'C1', at: 1, replaced: true })
+    expect(storage.getItem(VOTER_STORAGE_KEY)).not.toContain('[[1]]')
+    expect(loadLastVote(storage, HUB, 'e1', 'v2')?.answers).toEqual([[0]])
+    expect(forgetChoices(storage, HUB, 'e1', 'v3')).toBeUndefined()
   })
 
   it('reads damaged state as empty', () => {
