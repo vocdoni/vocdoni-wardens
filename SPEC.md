@@ -1012,8 +1012,9 @@ the same and a warden that acked it sends its stored ack. Otherwise the batch is
 `queued` rows, up to `max_batch` and `MAX_BATCH_BYTES` (`envelope_bytes` of the public form, the
 `bytes` column); a batch below `--batch-fill` (default `max_batch`) waits until its oldest row is
 `--batch-linger-ms` (250 ms) old. Several envelopes of one voter may share a batch, in `seq` order.
-Right before the offer, in one transaction with the marking, the worker repeats the order-dependent
-checks of the old synchronous path per row against the log and the quarantine as they are: a row
+Right before the offer the worker repeats the order-dependent checks of the old synchronous path
+per row against the log and the quarantine as they are (only this worker changes them for its
+election), and the marking transaction then removes the rows found logged or refused: a row
 already logged leaves the queue, and a row whose nonce is used or quarantined, whose digest was
 quarantined, whose voter has `max_rejected_per_voter` rejections, whose `cast_at` its voter's
 logged or held packages or an earlier row of the batch outrank, or whose new voter is over the cap
@@ -1066,7 +1067,8 @@ seats. A client certifies a logged ballot with it (`wardens_sdk::flow::check_log
 certificate's fields equal the entry's, `log_head` follows from `prev_head`, `batch_no` and `D_b`,
 `CustodyCertificate::verify_with_digests` holds against the local trusted list (`K` and `D_b` from
 the digests, then q acks), and the ballot's digest is in the list. A 512-package batch costs about
-16 KiB to certify instead of its packages. The Rust SDK's `Sequencer::wait_logged` and
+16 KiB of digests plus the certificate (7,856 bytes per ack; about 56 KiB at ν = 5) to certify
+instead of its packages. The Rust SDK's `Sequencer::wait_logged` and
 `wait_logged` poll each status from 1 s, doubling to 10 s and never sooner than `retry_after_ms`,
 until it leaves the queue, and certify every logged ballot this way (`Fate`); a package refused
 `DuplicatePackage` is one the hub held before, so its status is followed too.

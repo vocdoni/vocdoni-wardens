@@ -706,13 +706,17 @@ async fn the_queue_route_follows_the_queue() {
     c.kill().await;
 }
 
-/// AC5b, F1: a ballot logged in a 512-package batch is certified from the batch's digests,
-/// well under 64 KiB, cacheable and immutable.
+/// AC5b, F1: a ballot logged in a 512-package batch is certified from the batch's digests and
+/// the five acks of a ν = 5 committee, under 64 KiB, cacheable and immutable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ballot_is_certified_from_its_batch_digests() {
     use wardens_protocol::wire::BatchDigestsResponse;
-    let mut c = Cluster::start("ingest_digests", 3, |_| {}).await;
-    let mut org = Org::new(210, &ElectionSpec::new(3, 2, 2, 1, 512));
+    // Every member's ack is kept: the commit waits for the fifth.
+    let mut c = Cluster::start("ingest_digests", 5, |cfg| {
+        cfg.timeouts.nack_grace = Duration::from_secs(30);
+    })
+    .await;
+    let mut org = Org::new(210, &ElectionSpec::new(5, 4, 4, 1, 512));
     let vks = c.ready(&mut org).await;
     for w in &mut c.wardens {
         w.disconnect();
@@ -741,9 +745,10 @@ async fn a_ballot_is_certified_from_its_batch_digests() {
     assert!(bytes.len() < 64 * 1024, "{} bytes", bytes.len());
     let got: BatchDigestsResponse = decode(&bytes).unwrap();
     assert_eq!(got.digests, digests);
+    assert_eq!(got.entry.cert.acks.len(), 5);
     got.entry
         .cert
-        .verify_with_digests(&org.params, &trusted(3), &got.digests)
+        .verify_with_digests(&org.params, &trusted(5), &got.digests)
         .unwrap();
     c.kill().await;
 }
