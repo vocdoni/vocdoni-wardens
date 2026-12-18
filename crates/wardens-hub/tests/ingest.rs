@@ -333,9 +333,15 @@ async fn silent_wardens_never_cost_a_ballot() {
             .await
             .unwrap_or_else(|| panic!("offer {i}"));
     }
+    for d in &digests {
+        let s = c.http.status(&org.eid(), d).await;
+        assert!(matches!(s, PackageStatus::Queued { .. }), "{s:?}");
+    }
+    // The acks come under the default ack_timeout: signing one can take longer than 200 ms.
     for w in &c.wardens {
         w.set_behavior(|b| b.ack = true);
     }
+    c.restart(|_| {}).await;
     let s = c.http.settle(&org.eid(), &digests, T).await;
     assert!(
         s.iter().all(|s| matches!(s, PackageStatus::Logged { .. })),
