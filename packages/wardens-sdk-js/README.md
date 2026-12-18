@@ -153,7 +153,7 @@ Two status types exist. `BallotStatus` is a ballot's fate as the voter service f
 
 ## The WASM runtime
 
-The SDK ships one `.wasm` and loads it on the first call that needs it, never for `sdk.api`. Its sha256 is compiled into the SDK and checked before every compile: other bytes give `WasmError` `integrity`. Seeds live in a `keys` worker, ballots are built in a `work` worker per SDK, and each verification runs in a `verify` worker of its own. Node workers keep the process alive only while a call is pending.
+The SDK ships one `.wasm` and loads it on the first call that needs it, never for `sdk.api` except `api.elections.metadata`, which checks a description in it. A page that imports only `ExplorerApi` bundles no WASM. Its sha256 is compiled into the SDK and checked before every compile: other bytes give `WasmError` `integrity`. Seeds live in a `keys` worker, ballots are built in a `work` worker per SDK, and each verification runs in a `verify` worker of its own. Node workers keep the process alive only while a call is pending.
 
 Every SDK given no `runtime` shares a default one. `createRuntime()` makes another, which its creator ends with `runtime.destroy()`; an SDK given options instead creates and destroys its own:
 

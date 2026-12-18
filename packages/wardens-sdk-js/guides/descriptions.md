@@ -53,6 +53,10 @@ is the nonce of the params the hub serves, the election id derives from that non
 document fits the params. A mismatch throws `VerificationError` `metadata_mismatch`; show no
 label then. Lists carry `title`, the hub's unchecked reading.
 
+A bare `ExplorerApi` carries no WASM, so its `elections.metadata` needs the `openMetadata` option
+(else `ConfigError`); `elections.metadataBytes(id)` returns the stored bytes unchecked, to pass to
+`openMetadata(bytes, detail.paramsHex, id)` before anything of them is shown.
+
 ```typescript
 import { decodeTally, encodeAnswers } from '@vocdoni/wardens-sdk';
 

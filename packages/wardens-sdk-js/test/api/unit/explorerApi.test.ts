@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   ConfigError,
   ExplorerApi,
@@ -12,7 +14,9 @@ import {
   WardensSDK,
   parseSearchQuery,
   stateCount,
+  type MetadataDocument,
 } from '../../../src';
+import { bytesToHex, hexToBytes } from '../../../src/utils/hex';
 import {
   fakeFetch,
   ID_A,
@@ -22,6 +26,8 @@ import {
   recordingLogger,
   summary,
 } from '../../helpers/fakeHub';
+import { realRuntime } from '../../helpers/organizerHub';
+import { REAL } from '../../helpers/runtimeEnv';
 
 const HUB = 'http://hub.test:8700';
 const sdkWith = (fetchImpl: typeof fetch, extra = {}) =>
@@ -375,4 +381,70 @@ describe('explorer API client', () => {
       'https://hub.test/base'
     );
   });
+});
+
+const metadataVectors = JSON.parse(
+  readFileSync(
+    fileURLToPath(new URL('../../fixtures/metadata-vectors.json', import.meta.url)),
+    'utf8'
+  )
+) as { metadata: { docHex: string; paramsHex: string; electionId: string } };
+
+// A hub that serves `doc` as the description of every election, with `paramsHex` as its params.
+const describingHub = (doc: Uint8Array | null, paramsHex = 'ab') =>
+  fakeFetch(url =>
+    url.pathname.endsWith('/metadata')
+      ? doc === null
+        ? { status: 404, body: { error: 'no description', code: 4046 } }
+        : { text: new TextDecoder().decode(doc) }
+      : { body: { maxValue: '3', params: { maxValue: '3' }, paramsHex } }
+  );
+
+describe('election descriptions', () => {
+  const doc = new TextEncoder().encode('{"v":1,"title":"Board"}');
+
+  it('a bare client hands over the exact bytes, unchecked, and refuses to check them itself', async () => {
+    const { fetchImpl, urls } = describingHub(doc);
+    const { api } = apiWith(fetchImpl);
+    expect(await api.elections.metadataBytes(ID_A)).toEqual(doc);
+    expect(urls).toEqual([`${HUB}/explorer/v1/elections/${ID_A}/metadata`]);
+    await expect(api.elections.metadata(ID_A)).rejects.toBeInstanceOf(ConfigError);
+    expect(urls).toHaveLength(1);
+    const none = apiWith(describingHub(null).fetchImpl).api;
+    expect(await none.elections.metadataBytes(ID_A)).toBeNull();
+  });
+
+  it('checks the bytes against the params served for the election before returning them', async () => {
+    const opened = { bytes: doc } as MetadataDocument;
+    const openMetadata = vi.fn(() => Promise.resolve(opened));
+    const { api } = apiWith(describingHub(doc, 'cafe').fetchImpl, { openMetadata });
+    expect(await api.elections.metadata(`0x${ID_A.toUpperCase()}`)).toBe(opened);
+    expect(openMetadata).toHaveBeenCalledWith(doc, 'cafe', ID_A);
+    const none = apiWith(describingHub(null).fetchImpl, { openMetadata }).api;
+    expect(await none.elections.metadata(ID_A)).toBeNull();
+    expect(openMetadata).toHaveBeenCalledTimes(1);
+  });
+
+  it.skipIf(!REAL)(
+    "sdk.api opens a description in WASM and refuses one that is not the election's",
+    async () => {
+      const runtime = realRuntime();
+      try {
+        const { docHex, paramsHex, electionId } = metadataVectors.metadata;
+        const bytes = hexToBytes(docHex);
+        const sdk = sdkWith(describingHub(bytes, paramsHex).fetchImpl, { runtime });
+        const opened = await sdk.api.elections.metadata(electionId);
+        expect(bytesToHex(opened?.bytes ?? new Uint8Array())).toBe(docHex);
+        const edited = new TextEncoder().encode(
+          new TextDecoder().decode(bytes).replace('"salt":"4', '"salt":"5')
+        );
+        const other = sdkWith(describingHub(edited, paramsHex).fetchImpl, { runtime });
+        await expect(other.api.elections.metadata(electionId)).rejects.toMatchObject({
+          reason: 'metadata_mismatch',
+        });
+      } finally {
+        await runtime.destroy();
+      }
+    }
+  );
 });

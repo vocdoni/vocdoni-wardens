@@ -15,8 +15,7 @@ import {
 } from '../errors';
 import { exchange, getWithRetry, retryAfterMs, sleep as realSleep, type Sleep } from '../hub/http';
 import { requireSafeUint, requireU32 } from '../integers';
-import { openMetadata, type MetadataDocument } from '../metadata';
-import type { WardensRuntime } from '../runtime/types';
+import type { MetadataDocument } from '../metadata';
 import type { Hex } from '../types';
 import { isDecimalString } from '../utils/decimal';
 import { isId, normalizeHex, normalizeId } from '../utils/hex';
@@ -54,9 +53,16 @@ export interface ExplorerApiOptions {
   logger?: Logger;
   /** Test seam: the wait between busy retries. */
   sleep?: Sleep;
-  /** Where `elections.metadata` checks a description; default: the shared runtime. */
-  runtime?: () => WardensRuntime;
+  /** What `elections.metadata` checks a description with, e.g. `openMetadata`; `sdk.api` has one. */
+  openMetadata?: MetadataOpener;
 }
+
+/** Binds a description's bytes to an election and its params as served: `openMetadata`. */
+export type MetadataOpener = (
+  bytes: Uint8Array,
+  paramsHex: Hex,
+  electionId: Hex
+) => Promise<MetadataDocument>;
 
 type Query = Record<string, string | number | undefined>;
 
@@ -99,7 +105,7 @@ export class ExplorerApi {
     this.wait = options.sleep ?? realSleep;
     const get = <T>(path: string, query?: Query, call?: CallOptions, raw?: boolean) =>
       this.request<T>(path, query, call, raw);
-    this.elections = new ElectionsApi(get, options.runtime);
+    this.elections = new ElectionsApi(get, options.openMetadata);
     this.wardens = new WardensApi(get);
   }
 
@@ -244,7 +250,7 @@ const requireDecimals = (route: string, values: unknown, what: string) => {
 export class ElectionsApi {
   constructor(
     private readonly fetchJson: Getter,
-    private readonly runtime?: () => WardensRuntime
+    private readonly open?: MetadataOpener
   ) {}
 
   /** Summaries, newest first, optionally of one state or one organizer. */
@@ -278,16 +284,13 @@ export class ElectionsApi {
   }
 
   /**
-   * The election's description, checked: its hash must be the nonce of the params the hub
-   * serves, whose id derives from it, and it must fit them. `null` without one (or on a hub
-   * that has none); a mismatch throws `VerificationError` `metadata_mismatch`, never shown.
+   * The election's stored description, unchecked: `null` without one (or on a hub that has
+   * none). Never show it before `openMetadata` binds it to the election.
    */
-  async metadata(electionId: Hex, options?: CallOptions): Promise<MetadataDocument | null> {
-    const eid = id(electionId);
-    let bytes: Uint8Array;
+  async metadataBytes(electionId: Hex, options?: CallOptions): Promise<Uint8Array | null> {
     try {
-      bytes = await this.fetchJson<Uint8Array>(
-        `/elections/${eid}/metadata`,
+      return await this.fetchJson<Uint8Array>(
+        `/elections/${id(electionId)}/metadata`,
         undefined,
         options,
         true
@@ -296,8 +299,22 @@ export class ElectionsApi {
       if (absent(err, 4046)) return null;
       throw err;
     }
+  }
+
+  /**
+   * The description, bound by the `openMetadata` option to the params the hub serves (`sdk.api`
+   * has it; without it, `ConfigError`). `null` without one; a mismatch throws `VerificationError`
+   * `metadata_mismatch`, never shown.
+   */
+  async metadata(electionId: Hex, options?: CallOptions): Promise<MetadataDocument | null> {
+    if (this.open === undefined) {
+      throw new ConfigError('elections.metadata needs the openMetadata option');
+    }
+    const eid = id(electionId);
+    const bytes = await this.metadataBytes(eid, options);
+    if (bytes === null) return null;
     const { paramsHex } = await this.get(eid, options);
-    return openMetadata(bytes, paramsHex, eid, { runtime: this.runtime?.() });
+    return this.open(bytes, paramsHex, eid);
   }
 
   /** Logged packages per time bucket (1 to 96, default 48); `null` on a hub without the route. */

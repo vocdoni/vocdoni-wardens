@@ -17,6 +17,7 @@ import {
 } from './errors';
 import { HubTransport } from './hub/transport';
 import { PUBLIC_KEY_BYTES } from './keys/serialize';
+import { openMetadata } from './metadata';
 import { Organizer } from './organizer/organizer';
 import type {
   CreateOptions,
@@ -101,7 +102,8 @@ export class WardensSDK {
       fetch: this.config.fetch,
       timeoutMs: settings.timeouts.requestMs,
       logger: this.config.logger,
-      runtime: () => this.runtime(),
+      openMetadata: (bytes, paramsHex, electionId) =>
+        openMetadata(bytes, paramsHex, electionId, { runtime: this.runtime() }),
     });
     if (this.config.trustedWardens !== undefined) {
       const source = settings.trustSource ?? 'user';
