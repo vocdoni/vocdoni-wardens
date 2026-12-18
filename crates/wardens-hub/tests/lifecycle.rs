@@ -16,10 +16,12 @@ use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, ExclusionSet};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
+#[cfg(feature = "test-hooks")]
+use wardens_protocol::wire::encode;
 use wardens_protocol::wire::{
     BatchResponse, CloseResponse, CreateElectionResponse, ErrorCode, ExclusionsResponse,
     HubToWarden, LogResponse, ManifestResponse, PackageStatus, ResultResponse, SubmitOutcome,
-    WardenToHub, encode, routes,
+    WardenToHub, routes,
 };
 
 const T: Duration = Duration::from_secs(30);
