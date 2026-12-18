@@ -22,7 +22,7 @@ export const QuestionCard = ({ index, total, question: q, answer, disabled, onCh
   return (
     <Box as='section' aria-labelledby={`${name}-title`} data-testid='question' data-valid={problem ? undefined : ''}>
       {total > 1 && (
-        <Text fontSize='xs' color='fg.subtle' textTransform='uppercase' letterSpacing='wide' mb={1}>
+        <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
           Question <Text as='span' fontFamily='mono'>{index + 1}</Text> of <Text as='span' fontFamily='mono'>{total}</Text>
         </Text>
       )}

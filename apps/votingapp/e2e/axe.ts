@@ -5,13 +5,7 @@ import { expect, type Page } from '@playwright/test'
  * Known violations, as `rule@where`, that the app still has: each entry is reported by the
  * suite and left out of the failure. The list is meant to be emptied, never extended silently.
  */
-export const AXE_ALLOWLIST: string[] = [
-  'color-contrast@/new',
-  'color-contrast@/vote',
-  'color-contrast@/vote (sent)',
-  'label-content-name-mismatch@/vote',
-  'color-contrast@/manage (result)',
-]
+export const AXE_ALLOWLIST: string[] = []
 
 /** No serious or critical accessibility violation on the page as it is now. */
 export const expectAccessible = async (page: Page, where: string) => {

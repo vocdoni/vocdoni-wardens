@@ -54,7 +54,7 @@ export const QuestionEditor = ({ index, total, question: q, onChange, onRemove }
   return (
     <Box as='section' aria-label={`Question ${index + 1}`} bg='bg.panel' border='1px solid' borderColor='border' borderRadius='lg' p={{ base: 4, md: 6 }} data-testid='question-editor'>
       <Flex justify='space-between' align='center' mb={3}>
-        <Text fontSize='xs' color='fg.subtle' textTransform='uppercase' letterSpacing='wide'>
+        <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide'>
           Question <Text as='span' fontFamily='mono'>{index + 1}</Text>
           {total > 1 && (
             <>

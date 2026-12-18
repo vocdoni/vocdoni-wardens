@@ -163,7 +163,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
 
         {shown && (
           <Box className='ph-no-capture' border='1px solid' borderColor='border' borderRadius='lg' p={4} data-testid='sent-summary'>
-            <Text fontSize='xs' color='fg.subtle' textTransform='uppercase' letterSpacing='wide' mb={2}>
+            <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={2}>
               {sent ? 'What you sent' : 'Your vote now'}
             </Text>
             <Stack gap={3}>
@@ -180,7 +180,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
                 </Box>
               ))}
             </Stack>
-            <Text fontSize='xs' color='fg.subtle' mt={3}>
+            <Text fontSize='xs' color='fg.muted' mt={3}>
               Remembered on this device only, so you can see it or change it later. Your ballot itself travelled sealed.
             </Text>
           </Box>

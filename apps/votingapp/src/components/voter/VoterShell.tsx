@@ -61,7 +61,7 @@ export const VoterShell = ({ children }: Props) => (
       px={5}
       py={3}
       fontSize='xs'
-      color='fg.subtle'
+      color='fg.muted'
       textAlign='center'
     >
       <Text>Your ballot is sealed on this device. Independent guardians, the wardens, count it; nobody can open a single ballot.</Text>

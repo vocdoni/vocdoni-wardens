@@ -47,7 +47,7 @@ const RawTable = ({ title, rows }: { title: string; rows: { label: string; value
 export const QuestionResult = ({ view, index, total }: { view: QuestionView; index: number; total: number }) => (
   <Box as='section' data-testid='question-result' data-consistent={view.consistent || undefined}>
     {total > 1 && (
-      <Text fontSize='xs' color='fg.subtle' textTransform='uppercase' letterSpacing='wide' mb={1}>
+      <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
         Question <Text as='span' fontFamily='mono'>{index + 1}</Text>
       </Text>
     )}

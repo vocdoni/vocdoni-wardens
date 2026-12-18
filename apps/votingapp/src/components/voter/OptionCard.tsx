@@ -1,4 +1,4 @@
-import { Box, chakra, Text } from '@chakra-ui/react'
+import { Box, chakra, Text, VisuallyHidden } from '@chakra-ui/react'
 import { LuCheck } from 'react-icons/lu'
 
 // The chosen card: the accent line doubled by a ring, so it reads 2px without moving the layout.
@@ -152,11 +152,11 @@ export const RankCard = ({ title, description, rank, next, disabled, onTap }: Ra
     data-locked={disabled ? '' : undefined}
     data-testid='option-card'
     aria-pressed={Boolean(rank)}
-    aria-label={rank ? `${title}, position ${rank}. Tap to remove it from your ranking.` : `${title}, not ranked. Tap to give it position ${next}.`}
     disabled={disabled}
     onClick={onTap}
   >
     <RankBadge rank={rank} />
     <Body title={title} description={description} checked={Boolean(rank)} />
+    <VisuallyHidden>{rank ? `Position ${rank}. Tap to remove it from your ranking.` : `Not ranked. Tap to give it position ${next}.`}</VisuallyHidden>
   </chakra.button>
 )
