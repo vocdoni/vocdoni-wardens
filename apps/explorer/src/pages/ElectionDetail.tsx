@@ -128,7 +128,7 @@ const ElectionDetailPage = () => {
             </>
           }
           value={`${election.theta} of ${election.nu}`}
-          help={`${election.nu} guard this election. Fewer than ${election.theta} together cannot open anything`}
+          help={`${election.nu} wardens guard this election. Fewer than ${election.theta} together cannot open anything`}
           data-testid='head-wardens'
         />
       </SimpleGrid>

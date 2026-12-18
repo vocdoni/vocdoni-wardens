@@ -49,7 +49,7 @@ A verdict is also only as honest as the site that served you this code. If you n
 - **Dashboard** (`/`): hub figures, elections by state, the wardens and who is online, the latest elections by title, and the way into "How it works".
 - **How it works** (`/how-it-works`): the path of a vote, one election step by step, what a check can and cannot prove, stock against verified elections, and the glossary. Every technical word on the site opens its definition where it is used.
 - **Election** (`/elections/<id>`, tab in `?tab=`): the title and description (shown only when they open against the election id), then Results, Participation, Committee, Log and Technical. The totals are drawn once, in the result block; a check marks that block and never adds a second tally.
-- **Check your vote** (`/verify`): takes a verification code, an old `id/digest` link or a receipt file, and shows the ballot's path: sent, logged in a batch, counted.
+- **Check your vote** (`/verify`): takes a verification code, an old `id/digest` link or a receipt file, and shows the ballot's path: sent, logged in a batch, counted. The page answers for one code at a time: a new code in the box or after the `#` drops the previous answer and its checks, and the page prints the code it is answering for.
 - **Wardens** (`/wardens`, `/wardens/<id>`): the registry, and for each warden its connection, the elections it guards and its part in each.
 
 A link may carry `?hub=<url>` on the election and verify pages. It is followed only to a hub in the configured list; any other gets "This link names a hub this site does not use". On a hub older than schema 17 the missing data (titles, step times, activity, warden pages) reads "not available".

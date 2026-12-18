@@ -1,10 +1,10 @@
 import { Box, Flex, Stack, Text } from '@chakra-ui/react'
 import { bytes, HashDisplay } from '@vocdoni/wardens-ui'
-import { LuCircleAlert, LuCircleCheck } from 'react-icons/lu'
+import { LuCircleAlert, LuCircleCheck, LuTriangleAlert } from 'react-icons/lu'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { TechnicalDetails } from '~components/shared/TechnicalDetails'
 import { TEXT } from '~election/present'
-import { REPLACED_ADVICE } from '~verify/journey'
+import { REPLACED_ADVICE, REPLACED_NEXT } from '~verify/journey'
 import type { VerificationReport } from '~types/api'
 import { presentReport, trustSourceLabel } from '~verify/present'
 
@@ -57,14 +57,14 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
       border='1px solid'
       borderColor='border'
       borderRadius='md'
-      p={3}
+      p={4}
       data-testid='receipt-fate'
       data-counted={String(receipt.counted)}
       data-tone={palette}
       data-replaced={replaced || undefined}
     >
       <Flex align='center' gap={2} wrap='wrap'>
-        <Text fontSize='sm' fontWeight='bold'>
+        <Text fontSize='md' fontWeight='bold'>
           This ballot
         </Text>
         {/* A box, not a Tag: tags clamp to one line, and the self-consistency label is long. */}
@@ -75,8 +75,8 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
           borderRadius='sm'
           px={2}
           py={0.5}
-          fontSize='sm'
-          fontWeight='medium'
+          fontSize='md'
+          fontWeight='bold'
           maxW='full'
         >
           {label}
@@ -88,6 +88,11 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
       {replaced && (
         <Text fontSize='sm' mt={1} data-testid='replaced-advice'>
           {REPLACED_ADVICE}
+        </Text>
+      )}
+      {replaced && (
+        <Text fontSize='sm' mt={1} data-testid='replaced-next'>
+          {REPLACED_NEXT}
         </Text>
       )}
       <Flex align='center' gap={2} mt={2} fontSize='xs' color='fg.muted' wrap='wrap'>
@@ -113,9 +118,18 @@ interface Props {
  */
 export const ReportView = ({ report, matchesPublished }: Props) => {
   const view = presentReport(report)
+  // A receipt's fields are answers only in a verified report; otherwise they are defaults.
+  const fate = report.verdict === 'verified' ? report.receipt : null
   return (
     <Stack gap={4} data-testid='verification-report' data-verdict={report.verdict} aria-live='polite'>
+      {/* First, and apart from the verdict: "Verified" below is about the election, not this ballot. */}
+      {fate && <ReceiptFate receipt={fate} light={report.checkKind === 'light'} selfConsistency={view.selfConsistency} />}
       <Box>
+        {fate && (
+          <Text fontSize='sm' fontWeight='bold' mb={2} data-testid='verdict-scope'>
+            {report.checkKind === 'light' ? 'The wardens’ signed list of counted ballots' : 'The election as a whole'}
+          </Text>
+        )}
         {/* A plain box, not a Tag: tags clamp to one line, and this label must never be cut short. */}
         <Box
           display='inline-block'
@@ -140,6 +154,14 @@ export const ReportView = ({ report, matchesPublished }: Props) => {
         <Text mt={2} fontSize='sm'>
           {view.summary}
         </Text>
+        {view.caveat && (
+          <Flex align='flex-start' gap={2} mt={2} fontSize='sm' data-testid='verdict-caveat'>
+            <Box fontSize='18px' lineHeight={1} mt='1px' color='orange.fg' aria-hidden>
+              <LuTriangleAlert />
+            </Box>
+            <Text fontWeight='medium'>{view.caveat}</Text>
+          </Flex>
+        )}
       </Box>
       {view.showTally && matchesPublished !== undefined && (
         <Flex align='flex-start' gap={2} fontSize='sm' data-testid='check-match' data-match={String(matchesPublished)}>
@@ -163,13 +185,9 @@ export const ReportView = ({ report, matchesPublished }: Props) => {
           </Text>
         </Box>
       )}
-      {/* A receipt's fields are answers only in a verified report; otherwise they are defaults. */}
-      {report.verdict === 'verified' && report.receipt && (
-        <ReceiptFate receipt={report.receipt} light={report.checkKind === 'light'} selfConsistency={view.selfConsistency} />
-      )}
-      {view.notes.length > 0 && (
+      {view.notes.some((note) => note !== view.caveat) && (
         <Box as='ul' pl={5} m={0} listStyleType='disc' fontSize='sm' color='fg.muted' aria-label='What this check covers'>
-          {view.notes.map((note) => (
+          {view.notes.filter((note) => note !== view.caveat).map((note) => (
             <Box as='li' key={note} mb={1}>
               {note}
             </Box>

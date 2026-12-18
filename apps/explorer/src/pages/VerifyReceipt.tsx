@@ -1,7 +1,6 @@
 import { Box, Button, Flex, Grid, Link, Stack, Text, Textarea } from '@chakra-ui/react'
-import { ReceiptError, decodeReceiptCode, isId, isReceiptCode, normalizeId, parseReceipt } from '@vocdoni/wardens-sdk'
 import { describeError, ModeTag, Notice, PageHeader, PageSection, QueryError, Term, hubHost, useHub } from '@vocdoni/wardens-ui'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef } from 'react'
 import { LuArrowRight, LuUpload } from 'react-icons/lu'
 import { Link as RouterLink, useLocation, useNavigate } from 'react-router'
 import { useBallot, useElection, useMetadata, useVerificationPlan } from '~api/hooks'
@@ -15,47 +14,11 @@ import { TechnicalDetails } from '~components/shared/TechnicalDetails'
 import { electionName } from '~election/present'
 import { useHubParam } from '~hooks/useHubParam'
 import { journeySteps } from '~verify/journey'
+import { useReceiptTarget, type Target } from '~verify/receiptTarget'
 import type { RunKey } from '~verify/run'
-import { verifierRuntime } from '~verify/runtime'
 import { useVerification } from '~verify/useVerification'
 
-/** The ballot being checked. A code or a receipt file also pins the settings the voter saw. */
-interface Target {
-  electionId: string
-  pkgDigest: string
-  code?: string
-  paramsHex?: string
-}
-
-/** `#<electionId>/<pkgDigest>`, the link form older receipts used. */
-export const parseReceiptFragment = (hash: string): Target | undefined => {
-  const [electionId, pkgDigest, ...rest] = hash.replace(/^#/, '').split('/')
-  if (rest.length > 0 || !electionId || !pkgDigest || !isId(electionId) || !isId(pkgDigest)) return undefined
-  return { electionId: normalizeId(electionId), pkgDigest: normalizeId(pkgDigest) }
-}
-
-/**
- * Reads what a voter pasted: a 130-character code, the two ids of an old link, or a receipt file.
- * Codes and files are decoded in WASM, as strictly as the command-line tool does.
- */
-export const readTarget = async (input: string): Promise<Target> => {
-  const text = input.trim().replace(/^#/, '')
-  // Widened first: the guard would otherwise narrow the text away for the other forms.
-  if (isReceiptCode(text as unknown)) {
-    const { electionId, pkgDigest } = await decodeReceiptCode(text, { runtime: verifierRuntime() })
-    return { electionId, pkgDigest, code: text }
-  }
-  const ids = parseReceiptFragment(text)
-  if (ids) return ids
-  if (text.startsWith('{')) return parseReceipt(text, { runtime: verifierRuntime() })
-  throw new ReceiptError('this is not a verification code')
-}
-
 const MAX_RECEIPT_BYTES = 64 * 1024
-const NOT_A_CODE =
-  'That is not a verification code. A code is 130 characters long: letters, digits, “-” and “_”. Copy it again from where you saved it.'
-
-const sameTarget = (a: Target | undefined, b: Target) => a?.electionId === b.electionId && a.pkgDigest === b.pkgDigest
 
 const VerifyReceiptPage = () => {
   const { app, hubUrl, sdk, trust } = useHub()
@@ -63,39 +26,17 @@ const VerifyReceiptPage = () => {
   const hubParam = useHubParam()
   const { hash } = useLocation()
   const navigate = useNavigate()
-  const [target, setTarget] = useState<Target>()
-  const [draft, setDraft] = useState('')
-  const [error, setError] = useState<string>()
+  // Stable: the hook follows the address again whenever this function changes.
+  const writeFragment = useCallback((fragment: string) => void navigate({ hash: `#${fragment}` }, { replace: true }), [navigate])
+  const { target, draft, setDraft, error, setError, check, edited } = useReceiptTarget(hash, writeFragment)
   const file = useRef<HTMLInputElement>(null)
-
-  const use = async (input: string, fromLink = false) => {
-    try {
-      const next = await readTarget(input)
-      setError(undefined)
-      // The address holds less than a receipt file does: it must not replace the file it came from.
-      setTarget((t) => (fromLink && sameTarget(t, next) && (!next.code || next.code === t?.code) ? t : next))
-      // The fragment is the one part of the address no server is sent.
-      if (!fromLink) navigate({ hash: `#${next.code ?? `${next.electionId}/${next.pkgDigest}`}` }, { replace: true })
-    } catch (err) {
-      setError(err instanceof ReceiptError && input.trim().startsWith('{') ? `${err.message}.` : NOT_A_CODE)
-    }
-  }
-  // A link opened over this page changes only the fragment: follow it, unless it names the ballot in hand.
-  const follow = useRef(use)
-  follow.current = use
-  useEffect(() => {
-    const fragment = hash.replace(/^#/, '')
-    if (!fragment) return
-    setDraft((d) => d || fragment)
-    void follow.current(fragment, true)
-  }, [hash])
 
   const upload = async (picked: File | undefined) => {
     if (!picked) return
     if (picked.size > MAX_RECEIPT_BYTES) return setError('That file is too large to be a receipt.')
     const text = await picked.text()
     setDraft(text)
-    await use(text)
+    await check(text)
   }
 
   const ready = Boolean(target) && !hubParam.switching
@@ -184,7 +125,7 @@ const VerifyReceiptPage = () => {
             data-testid='code-input'
           />
           <Flex gap={2} wrap='wrap'>
-            <Button size='sm' onClick={() => void use(draft)} disabled={!draft.trim()}>
+            <Button size='sm' onClick={() => void check(draft)} disabled={!draft.trim()}>
               Check this code
             </Button>
             <Button size='sm' variant='outline' onClick={() => file.current?.click()}>
@@ -208,8 +149,9 @@ const VerifyReceiptPage = () => {
             </Text>
           )}
           <Text fontSize='xs' color='fg.muted'>
-            Who learns what: the hub at {hubHost(hubUrl)} sees which ballot is looked up and from which network address.
-            The site serving this page does not, because the code stays after the “#” of the address.
+            Who learns what: the server that collects the ballots (the hub, at {hubHost(hubUrl)}) sees which ballot is
+            looked up and from which network address. The site serving this page does not, because the code stays after
+            the “#” of the address.
           </Text>
           <TechnicalDetails title='For auditors: other forms of a receipt'>
             <Text fontSize='sm' color='fg.muted'>
@@ -241,6 +183,18 @@ const VerifyReceiptPage = () => {
               </Text>
             ) : (
               <Stack gap={4} data-testid='hub-receipt-status' data-status={ballot.data.status}>
+                <Box fontSize='sm' data-testid='answer-for' data-edited={edited || undefined}>
+                  <Text>This answer is for the {target.code ? 'code' : 'ballot'}</Text>
+                  {/* Whole: two codes of one election differ only in the middle. */}
+                  <Text fontFamily='mono' fontSize='xs' overflowWrap='anywhere' color='fg.muted'>
+                    {target.code ?? target.pkgDigest}
+                  </Text>
+                  {edited && (
+                    <Text fontWeight='medium' mt={1}>
+                      The box above now holds something else: press “Check this code” to look that up.
+                    </Text>
+                  )}
+                </Box>
                 <Flex gap={2} wrap='wrap' align='center' fontSize='sm'>
                   <Text color='fg.muted'>Election</Text>
                   <Link asChild variant='plain' fontWeight='bold' data-testid='receipt-election'>

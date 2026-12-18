@@ -41,8 +41,9 @@ const WardensPage = () => {
         title='Wardens'
         subtitle={
           <Text as='span'>
-            <Term id='warden'>Wardens</Term> are the independent parties that guard elections. A ballot is locked on the
-            voter&rsquo;s device and cut into pieces, one per warden: no warden can open a ballot alone.
+            <Term id='warden'>Wardens</Term> are independent guardians who each hold a share of every sealed ballot. A
+            ballot is sealed on the voter&rsquo;s device and split into shares, one per warden: no warden can open a
+            ballot alone.
           </Text>
         }
       />

@@ -27,8 +27,12 @@ export const ParamsPanel = ({ election }: { election: ElectionDetail }) => {
             : `CSP credentials, up to ${count(eligibility.maxVoters)} voters`}
         </DetailRow>
         <DetailRow label='Committee (ν)'>{election.nu} wardens</DetailRow>
-        <DetailRow label='Tally threshold (θ)'>{election.theta} partial sums</DetailRow>
-        <DetailRow label='Custody quorum (q)'>{election.quorumQ} acknowledgements</DetailRow>
+        <DetailRow label='Tally threshold (θ)'>
+          {election.theta} of {election.nu} wardens needed to open the totals
+        </DetailRow>
+        <DetailRow label='Custody quorum (q)'>
+          {election.quorumQ} of {election.nu} wardens needed to store a ballot
+        </DetailRow>
         {!election.verified && (
           <>
             <DetailRow label='Ballot fields'>{election.numFields}</DetailRow>

@@ -87,8 +87,8 @@ const WardenDetailPage = () => {
         title={<span data-testid='warden-name'>{wardenName(warden)}</span>}
         subtitle={
           <Text as='span'>
-            A <Term id='warden'>warden</Term>: it keeps one piece of every locked ballot in the elections it guards, and
-            helps open the totals when voting closes. It can never open a ballot alone.
+            A <Term id='warden'>warden</Term>, one of the independent guardians: it holds a share of every sealed ballot
+            in the elections it guards, and helps open the totals when voting closes. It can never open a ballot alone.
           </Text>
         }
         actions={<HubSays />}

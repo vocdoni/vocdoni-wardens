@@ -85,7 +85,7 @@ const BatchDetailPage = () => {
             <DetailRow label='Ballots'>{b.k}</DetailRow>
             <DetailRow label='Signers'>
               {b.signerCount}
-              {election.data ? ` of ${election.data.nu}` : ''}
+              {election.data ? ` of ${election.data.nu} wardens` : ''}
               <Text fontSize='sm' fontWeight='normal' color='fg.muted'>
                 {b.signerIndices.map((i) => memberName(committee, i)).join(', ')}
               </Text>

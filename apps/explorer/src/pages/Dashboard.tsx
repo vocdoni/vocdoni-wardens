@@ -96,8 +96,8 @@ const DashboardPage = () => {
           <Figure
             icon={<LuShield />}
             label={<Term id='warden'>Wardens</Term>}
-            value={info.data ? `${info.data.wardensConnected} of ${info.data.wardens}` : '—'}
-            help='online right now, which is not a check of their work'
+            value={info.data ? `${info.data.wardensConnected} online of ${info.data.wardens}` : '—'}
+            help='connected right now, which is not a check of their work'
             data-testid='tile-wardens'
           />
         </SimpleGrid>
@@ -117,7 +117,7 @@ const DashboardPage = () => {
         </PageSection>
         <PageSection
           title='Wardens'
-          subtitle='The independent parties that guard the ballots. None of them can open a ballot alone.'
+          subtitle='Independent guardians who each hold a share of every sealed ballot. None of them can open a ballot alone.'
           right={
             <Button asChild size='xs' variant='outline'>
               <RouterLink to='/wardens'>
