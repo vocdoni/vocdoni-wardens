@@ -1,6 +1,6 @@
 import { Box, Button, Clipboard, Collapsible, Flex, IconButton, Progress, Text } from '@chakra-ui/react'
 import { useState } from 'react'
-import { bytes, count, Notice, TrustListEditor, TrustSummary } from '@vocdoni/wardens-ui'
+import { bytes, count, Notice, plural, Term, TrustListEditor, TrustSummary } from '@vocdoni/wardens-ui'
 import type { VerificationPlan, VerificationProgress } from '~types/api'
 
 /** The trust anchor of the next run, shown before it starts, with the editor one click away. */
@@ -12,7 +12,7 @@ export const TrustBlock = () => {
         <Flex justify='space-between' align='flex-start' gap={3}>
           <Box minW={0}>
             <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
-              Trust anchor
+              <Term id='trusted-wardens'>Trusted wardens</Term>
             </Text>
             {!open && <TrustSummary />}
           </Box>
@@ -73,7 +73,7 @@ export const RunProgress = ({ progress, onCancel }: { progress: VerificationProg
 export const PlanNote = ({ plan }: { plan: VerificationPlan }) =>
   plan.allowed ? (
     <Text fontSize='sm' color='fg.muted' data-testid='verification-plan'>
-      {count(plan.ballotCount)} ballots in {count(plan.batchCount)} batches
+      {plural(plan.ballotCount, 'ballot')} in {plural(plan.batchCount, 'batch', 'batches')}
       {plan.estimatedBytes !== null ? `, about ${bytes(plan.estimatedBytes)} to download` : ''}.
     </Text>
   ) : (

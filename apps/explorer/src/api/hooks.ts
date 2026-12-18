@@ -1,7 +1,16 @@
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { InvalidInputError, VerificationError, parseSearchQuery, planVerification } from '@vocdoni/wardens-sdk'
+import { keepPreviousData, useQueries, useQuery } from '@tanstack/react-query'
+import {
+  InvalidInputError,
+  VerificationError,
+  decodeTally,
+  parseSearchQuery,
+  planVerification,
+  type MetadataDocument,
+  type QuestionResult,
+} from '@vocdoni/wardens-sdk'
 import { retryQuery as retry, useHub } from '@vocdoni/wardens-ui'
 import type { BallotPolicy, ElectionState, VerificationReport } from '~types/api'
+import { verifierRuntime } from '~verify/runtime'
 
 /** The explorer polls: the hub pushes nothing. Final elections are not polled. */
 export const POLL_MS = 10_000
@@ -104,6 +113,139 @@ export const useComplaints = (electionId: string, page: number, enabled = true) 
   })
 }
 
+/** An election's description: the checked document, none, or one that does not open. */
+export type MetadataState =
+  | { status: 'loading' }
+  | { status: 'none' }
+  | { status: 'mismatch' }
+  | { status: 'ok'; doc: MetadataDocument }
+
+const MISMATCH = 'mismatch' as const
+/** Whether `err` says the description is not the one the election id binds. */
+export const isMetadataMismatch = (err: unknown) => err instanceof VerificationError && err.reason === 'metadata_mismatch'
+
+/** The description, hash-checked in WASM. One that fails the check is a state, never an error page. */
+export const useMetadata = (electionId: string | undefined): MetadataState => {
+  const { hubUrl, sdk } = useHub()
+  const q = useQuery({
+    queryKey: [hubUrl, 'metadata', electionId],
+    queryFn: async ({ signal }) => {
+      try {
+        return await sdk.api.elections.metadata(electionId as string, { signal })
+      } catch (err) {
+        if (isMetadataMismatch(err)) return MISMATCH
+        throw err
+      }
+    },
+    enabled: Boolean(electionId),
+    staleTime: Infinity,
+    retry,
+  })
+  if (q.data === MISMATCH) return { status: 'mismatch' }
+  if (q.data) return { status: 'ok', doc: q.data }
+  // A hub that cannot be asked leaves the election unnamed, as one without a description.
+  return q.isPending && q.fetchStatus !== 'idle' ? { status: 'loading' } : { status: 'none' }
+}
+/** A tally read by question with the sum checks, in WASM. `undefined` until decoded or when it cannot be. */
+export const useQuestionResults = (
+  electionId: string,
+  doc: MetadataDocument | undefined,
+  paramsHex: string,
+  tally: string[] | null | undefined,
+  counted: number | null | undefined
+): { results?: QuestionResult[]; pending: boolean; failed: boolean } => {
+  const enabled = Boolean(doc) && Array.isArray(tally) && typeof counted === 'number'
+  const q = useQuery({
+    queryKey: ['question-results', electionId, paramsHex, tally, counted],
+    queryFn: () => decodeTally(doc as MetadataDocument, paramsHex, tally as string[], counted as number, { runtime: verifierRuntime() }),
+    enabled,
+    staleTime: Infinity,
+    retry: false,
+  })
+  return { results: enabled ? q.data : undefined, pending: enabled && q.isPending, failed: enabled && q.isError }
+}
+/** Ballots per time bucket; `null` on a hub without the route, and the chart is then left out. */
+export const useActivity = (electionId: string, live: boolean) => {
+  const { hubUrl, sdk } = useHub()
+  return useQuery({
+    queryKey: [hubUrl, 'activity', electionId],
+    queryFn: ({ signal }) => sdk.api.elections.activity(electionId, { buckets: 24 }, { signal }),
+    refetchInterval: (query) => (live && !query.state.error ? POLL_MS * 3 : false),
+    retry,
+  })
+}
+/** How many batch certificates are read to count a warden's signatures: one request each. */
+export const SIGNER_SAMPLE = 8
+/** Who signed each of the latest batches, newest first. */
+export const useLatestSigners = (electionId: string, batchCount: number, enabled: boolean) => {
+  const { hubUrl, sdk } = useHub()
+  const numbers = Array.from({ length: Math.min(batchCount, SIGNER_SAMPLE) }, (_, i) => batchCount - 1 - i)
+  return useQueries({
+    queries: numbers.map((batchNo) => ({
+      queryKey: [hubUrl, 'batch', electionId, batchNo],
+      queryFn: ({ signal }: { signal: AbortSignal }) => sdk.api.elections.batch(electionId, batchNo, { signal }),
+      enabled,
+      staleTime: Infinity,
+      retry,
+    })),
+    combine: (results) => ({
+      sampled: numbers.length,
+      ready: results.every((r) => r.data !== undefined),
+      signers: results.map((r) => r.data?.signerIndices ?? []),
+    }),
+  })
+}
+/** One warden; `null` on a hub without the route. */
+export const useWarden = (wardenId: string | undefined) => {
+  const { hubUrl, sdk } = useHub()
+  return useQuery({
+    queryKey: [hubUrl, 'warden', wardenId],
+    queryFn: ({ signal }) => sdk.api.wardens.get(wardenId as string, { signal }),
+    enabled: Boolean(wardenId),
+    refetchInterval: POLL_MS,
+    retry,
+  })
+}
+/** The elections whose committee holds a warden. A hub without the filter answers an error. */
+export const useWardenElections = (wardenId: string, page: number, limit: number, enabled: boolean) => {
+  const { hubUrl, sdk } = useHub()
+  return useQuery({
+    queryKey: [hubUrl, 'warden-elections', wardenId, page, limit],
+    queryFn: ({ signal }) => sdk.api.elections.list({ page, limit, warden: wardenId }, { signal }),
+    enabled,
+    placeholderData: keepPreviousData,
+    retry: false,
+  })
+}
+/** What a warden did in one election, as the hub reports it. */
+export interface WardenPart {
+  state: ElectionState
+  published: boolean
+  abstained: boolean
+}
+/** A warden's part in each of a few elections: two requests per election, so keep the list short. */
+export const useWardenParts = (electionIds: string[], wardenId: string) => {
+  const { hubUrl, sdk } = useHub()
+  return useQueries({
+    queries: electionIds.map((electionId) => ({
+      queryKey: [hubUrl, 'warden-part', electionId, wardenId],
+      queryFn: async ({ signal }: { signal: AbortSignal }): Promise<WardenPart> => {
+        const [detail, result] = await Promise.all([
+          sdk.api.elections.get(electionId, { signal }),
+          sdk.api.elections.result(electionId, { signal }),
+        ])
+        const index = detail.committee.find((m) => m.wardenId === wardenId)?.index
+        return {
+          state: detail.state,
+          published: result.partials.some((p) => p.index === index),
+          abstained: result.abstains.some((a) => a.index === index),
+        }
+      },
+      staleTime: POLL_MS,
+      retry,
+    })),
+  })
+}
 export const useWardens = (page = 0, limit = 100) => {
   const { hubUrl, sdk } = useHub()
   return useQuery({

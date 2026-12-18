@@ -1,10 +1,8 @@
-import { Box, Button, Flex, Grid, Heading, SimpleGrid, Stack, Text } from '@chakra-ui/react'
-import { LuArrowRight, LuFileCheck, LuListChecks, LuShieldCheck } from 'react-icons/lu'
-import { Link as RouterLink } from 'react-router'
-import { useElections, useWardens } from '~api/hooks'
-import { ElectionsTable } from '~components/election/ElectionsTable'
+import { Box, Button, Flex, Grid, Heading, SimpleGrid, Skeleton, Text } from '@chakra-ui/react'
+import { ELECTION_STATES, stateCount } from '@vocdoni/wardens-sdk'
 import {
   count,
+  Donut,
   EmptyState,
   hubHost,
   HubReported,
@@ -12,23 +10,53 @@ import {
   PageHeader,
   PageSection,
   QueryError,
-  StatTile,
+  stateLabel,
+  Term,
   useHub,
   useInfo,
+  type VizColor,
 } from '@vocdoni/wardens-ui'
+import { LuArrowRight, LuCircleCheck, LuFileCheck, LuLandmark, LuShield, LuVote } from 'react-icons/lu'
+import { Link as RouterLink } from 'react-router'
+import { useElections, useWardens } from '~api/hooks'
+import { ElectionsTable } from '~components/election/ElectionsTable'
+import { WardenStrip } from '~components/home/WardenStrip'
+import { Figure } from '~components/shared/Figure'
+import type { ElectionState } from '~types/api'
 
-const HowTo = ({ icon, title, children }: { icon: React.ReactNode; title: string; children: React.ReactNode }) => (
-  <Box>
-    <Flex align='center' gap={2} mb={1} color='primary'>
-      {icon}
-      <Text fontWeight='bold' color='fg'>
-        {title}
-      </Text>
+// A state colour only where the part means a state of health; the rest take series colours.
+const STATE_COLORS: Record<ElectionState, VizColor> = {
+  ready: 's1',
+  key_ceremony: 's2',
+  closing: 's3',
+  tallying: 's4',
+  finished: 'good',
+  failed: 'critical',
+}
+
+const Step = ({ n, title, children }: { n: number; title: string; children: React.ReactNode }) => (
+  <Flex gap={3} align='flex-start'>
+    <Flex
+      boxSize='28px'
+      borderRadius='full'
+      border='1.5px solid'
+      borderColor='fg'
+      align='center'
+      justify='center'
+      fontFamily='mono'
+      fontSize='sm'
+      flexShrink={0}
+      aria-hidden
+    >
+      {n}
     </Flex>
-    <Text fontSize='sm' color='fg.muted'>
-      {children}
-    </Text>
-  </Box>
+    <Box>
+      <Text fontWeight='bold'>{title}</Text>
+      <Text fontSize='sm' color='fg.muted'>
+        {children}
+      </Text>
+    </Box>
+  </Flex>
 )
 
 const DashboardPage = () => {
@@ -36,8 +64,7 @@ const DashboardPage = () => {
   const info = useInfo()
   const elections = useElections(0, 6)
   const wardens = useWardens(0, 12)
-  const byState = info.data?.elections
-  const total = byState ? Object.values(byState).reduce((a, b) => a + b, 0) : undefined
+  const total = info.data ? ELECTION_STATES.reduce((sum, s) => sum + stateCount(info.data, s), 0) : undefined
 
   return (
     <Grid gap={6} templateColumns='minmax(0, 1fr)'>
@@ -45,14 +72,15 @@ const DashboardPage = () => {
         title={preset?.name ?? hubHost(hubUrl)}
         badges={info.data && <ModeTag verified={info.data.verified} />}
         subtitle={
-          <>
-            A read-only view of the hub at {hubUrl}. <HubReported>Everything on these pages is reported by the hub</HubReported>
-          </>
+          <Text as='span'>
+            A public window on the elections of the <Term id='hub'>hub</Term> at {hubHost(hubUrl)}: who guards them, how
+            many people voted and what the results are.
+          </Text>
         }
         actions={
           <Button asChild size='sm'>
             <RouterLink to='/verify'>
-              <LuFileCheck /> Check a receipt
+              <LuFileCheck /> Check your vote
             </RouterLink>
           </Button>
         }
@@ -61,92 +89,101 @@ const DashboardPage = () => {
       {info.isError ? (
         <QueryError error={info.error} onRetry={() => void info.refetch()} />
       ) : (
-        <SimpleGrid columns={{ base: 2, md: 3, xl: 6 }} gap={3} aria-label='Hub figures'>
-          <StatTile label='Elections' value={count(total)} />
-          <StatTile label='Voting open' value={count(byState?.ready)} />
-          <StatTile
-            label='In progress'
-            value={count(byState ? byState.keyCeremony + byState.closing + byState.tallying : undefined)}
-            help='Key ceremony, closing or tallying'
-          />
-          <StatTile label='Finished' value={count(byState?.finished)} />
-          <StatTile label='Failed' value={count(byState?.failed)} />
-          <StatTile
-            label='Wardens connected'
+        <SimpleGrid columns={{ base: 2, lg: 4 }} gap={3} aria-label='Hub figures'>
+          <Figure icon={<LuLandmark />} label='Elections' value={count(total)} help='Run on this hub so far' data-testid='tile-elections' />
+          <Figure icon={<LuVote />} label='Voting open' value={count(info.data?.elections.ready)} help='Accepting ballots now' data-testid='tile-open' />
+          <Figure icon={<LuCircleCheck />} label='Finished' value={count(info.data?.elections.finished)} help='Results published' data-testid='tile-finished' />
+          <Figure
+            icon={<LuShield />}
+            label={<Term id='warden'>Wardens</Term>}
             value={info.data ? `${info.data.wardensConnected} of ${info.data.wardens}` : '—'}
-            help={info.data ? `Protocol v${info.data.protocolVersion}, schema ${info.data.hubSchemaVersion}` : undefined}
+            help='connected right now'
+            data-testid='tile-wardens'
           />
         </SimpleGrid>
       )}
 
-      <Grid gap={6} templateColumns={{ base: 'minmax(0, 1fr)', xl: 'minmax(0, 2fr) minmax(0, 1fr)' }} alignItems='start'>
-        <PageSection
-          title='Latest elections'
-          right={
-            <Button asChild size='xs' variant='outline'>
-              <RouterLink to='/elections'>
-                All elections <LuArrowRight />
-              </RouterLink>
-            </Button>
-          }
-        >
-          {elections.isError ? (
-            <QueryError error={elections.error} onRetry={() => void elections.refetch()} />
-          ) : elections.data?.elections.length === 0 ? (
-            <EmptyState title='No elections yet' hint='This hub has not run an election.' />
+      <Grid gap={6} templateColumns={{ base: 'minmax(0, 1fr)', xl: 'minmax(0, 2fr) minmax(0, 3fr)' }} alignItems='stretch'>
+        <PageSection title='Elections by state' right={<HubReported />}>
+          {info.data ? (
+            <Donut
+              totalLabel='elections'
+              segments={ELECTION_STATES.map((s) => ({ id: s, label: stateLabel(s), value: stateCount(info.data, s), color: STATE_COLORS[s] }))}
+              data-testid='states-donut'
+            />
           ) : (
-            <ElectionsTable elections={elections.data?.elections} loading={elections.isLoading} rows={6} />
+            <Skeleton height='168px' />
           )}
         </PageSection>
-
         <PageSection
           title='Wardens'
-          subtitle='The hub’s registry. It is not a trust anchor.'
+          subtitle='The independent parties that guard the ballots. None of them can open a ballot alone.'
           right={
             <Button asChild size='xs' variant='outline'>
-              <RouterLink to='/wardens'>Details</RouterLink>
+              <RouterLink to='/wardens'>
+                All wardens <LuArrowRight />
+              </RouterLink>
             </Button>
           }
         >
           {wardens.isError ? (
             <QueryError error={wardens.error} onRetry={() => void wardens.refetch()} />
-          ) : wardens.data?.wardens.length === 0 ? (
+          ) : !wardens.data ? (
+            <Skeleton height='96px' />
+          ) : wardens.data.wardens.length === 0 ? (
             <EmptyState py={6} title='No wardens registered' />
           ) : (
-            <Stack as='ul' gap={2} listStyleType='none' m={0} p={0} aria-label='Wardens'>
-              {(wardens.data?.wardens ?? []).map((w) => (
-                <Flex as='li' key={w.wardenId} align='center' justify='space-between' gap={3}>
-                  <Text fontSize='sm' fontWeight='bold' truncate>
-                    {w.displayName || 'unnamed warden'}
-                  </Text>
-                  <Flex align='center' gap={2} flexShrink={0}>
-                    <Box boxSize='8px' borderRadius='full' bg={w.connected ? 'green.solid' : 'fg.subtle'} aria-hidden />
-                    <Text fontSize='xs' color='fg.muted'>
-                      {w.connected ? 'connected' : 'offline'}
-                    </Text>
-                  </Flex>
-                </Flex>
-              ))}
-            </Stack>
+            <WardenStrip wardens={wardens.data.wardens} />
           )}
         </PageSection>
       </Grid>
 
-      <Box bg='bg.subtle' border='1px solid' borderColor='border' borderRadius='lg' p={{ base: 4, md: 6 }}>
-        <Heading size='lg' mb={4}>
-          Reading is not verifying
-        </Heading>
+      <PageSection
+        title='Latest elections'
+        right={
+          <Button asChild size='xs' variant='outline'>
+            <RouterLink to='/elections'>
+              All elections <LuArrowRight />
+            </RouterLink>
+          </Button>
+        }
+      >
+        {elections.isError ? (
+          <QueryError error={elections.error} onRetry={() => void elections.refetch()} />
+        ) : elections.data?.elections.length === 0 ? (
+          <EmptyState title='No elections yet' hint='This hub has not run an election.' />
+        ) : (
+          <ElectionsTable elections={elections.data?.elections} loading={elections.isLoading} rows={6} />
+        )}
+      </PageSection>
+
+      <Box bg='bg.subtle' border='1px solid' borderColor='border' borderRadius='lg' p={{ base: 4, md: 6 }} data-testid='how-entry'>
+        <Flex justify='space-between' align='center' gap={4} wrap='wrap' mb={5}>
+          <Box>
+            <Heading size='lg'>How it works, in three steps</Heading>
+            <Text fontSize='sm' color='fg.muted' mt={1}>
+              Reading this site is not the same as checking an election. Here is the difference.
+            </Text>
+          </Box>
+          <Button asChild variant='outline' size='sm'>
+            <RouterLink to='/how-it-works'>
+              See how it works <LuArrowRight />
+            </RouterLink>
+          </Button>
+        </Flex>
         <SimpleGrid columns={{ base: 1, md: 3 }} gap={6}>
-          <HowTo icon={<LuListChecks />} title='Browse'>
-            Elections, batches, ballots and results are shown as the hub reports them. A hub can show anything.
-          </HowTo>
-          <HowTo icon={<LuShieldCheck />} title='Verify'>
-            On an election’s page, the verifier re-checks the log, every ballot’s eligibility and the tally in your
-            browser, against a list of wardens you trust.
-          </HowTo>
-          <HowTo icon={<LuFileCheck />} title='Check a receipt'>
-            If you voted, your receipt shows whether your ballot was counted, without revealing how you voted.
-          </HowTo>
+          <Step n={1} title='Voters seal their ballots'>
+            Each ballot is locked on the voter&rsquo;s own device and split into shares, one per warden. The hub logs it
+            and cannot read it.
+          </Step>
+          <Step n={2} title='Wardens open only the totals'>
+            After voting closes, enough wardens together add up their shares. Out come the totals, never a single
+            ballot.
+          </Step>
+          <Step n={3} title='Anyone can check'>
+            This site shows what the hub reports. On an election&rsquo;s page your browser can redo the count, and a
+            voter can check their own ballot with a code.
+          </Step>
         </SimpleGrid>
       </Box>
     </Grid>

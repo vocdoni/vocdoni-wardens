@@ -8,6 +8,7 @@ import {
   findBallot,
   logHeadAt,
   mockHex,
+  mockMetadataBytes,
   mockPolicyBytes,
   mockTrustedList,
   paramsHexOf,
@@ -31,6 +32,7 @@ import type {
   SearchHit,
   WardenInfo,
 } from '~types/api'
+import type { TimelineStep as ApiTimelineStep } from '@vocdoni/wardens-sdk'
 
 export interface MockAnswer {
   status: number
@@ -93,7 +95,45 @@ const paged = <T>(name: string, total: number, page: number, limit: number, item
   })
 }
 
+const MINUTE = 60_000
+// The hub's clock: created before voting opens, each later step when the state was reached.
+const timelineOf = (e: MockElection): ApiTimelineStep[] => {
+  const start = Date.parse(e.start)
+  const end = Date.parse(e.end)
+  const steps: ApiTimelineStep[] = [{ step: 'created', at: start - 20 * MINUTE }]
+  if (e.failure === 'ceremony_timeout') return [...steps, { step: 'failed', at: start - 5 * MINUTE }]
+  if (e.state === 'key_ceremony') return steps
+  steps.push({ step: 'ready', at: start - 15 * MINUTE })
+  if (e.state === 'ready') return steps
+  steps.push({ step: 'closing', at: end })
+  if (e.state === 'closing') return steps
+  steps.push({ step: 'tallying', at: end + MINUTE })
+  if (e.state === 'tallying') return steps
+  return [...steps, { step: e.state === 'failed' ? 'failed' : 'finished', at: end + 2 * MINUTE }]
+}
+const activityOf = (e: MockElection, buckets: number) => {
+  const from = Date.parse(e.start) / 1000
+  const to = Date.parse(e.end) / 1000
+  const bucketSeconds = Math.max(1, Math.ceil((to - from) / buckets))
+  const counts = Array.from({ length: buckets }, () => 0)
+  if (ballotCount(e) <= 10_000) {
+    for (let b = 0; b < batchCount(e); b++) {
+      for (let p = 0; p < batchSize(e, b); p++) {
+        const i = Math.floor((Date.parse(ballotAt(e, [b, p]).castAt) / 1000 - from) / bucketSeconds)
+        if (i >= 0 && i < buckets) counts[i] += 1
+      }
+    }
+  }
+  return { from, to, bucketSeconds, counts }
+}
+const wardenOf = (hub: MockHub, i: number): WardenInfo => {
+  const w = hub.wardens[i]
+  if (hub.schema === 16) return w
+  const seen = Date.UTC(2026, 11, 16, 12, 0, 0) - (i + 1) * 3_600_000
+  return { ...w, electionCount: hub.elections.length, connectedSince: w.connected ? seen : null, lastSeen: seen + 1_800_000 }
+}
 const summaryOf = (hub: MockHub, e: MockElection): ElectionSummary => ({
+  ...(hub.schema === 17 ? { title: e.metadata?.doc.title ?? null } : {}),
   electionId: e.electionId,
   state: e.state,
   start: e.start,
@@ -131,7 +171,7 @@ const detailOf = (hub: MockHub, e: MockElection): ElectionDetail => {
       organizerPk: summary.organizerPk,
       eligibility:
         e.eligibility === 'census'
-          ? { type: 'census', root: mockHex(`${e.key}/census`), size: Math.max(voterCount(e), 8) }
+          ? { type: 'census', root: mockHex(`${e.key}/census`), size: e.censusSize ?? Math.max(voterCount(e), 8) }
           : { type: 'csp', cspPk: mockHex(`${e.key}/csp`).repeat(2), maxVoters: 1000 },
       ballotRules: e.verified ? mockHex(`${e.key}/rules`) : '00'.repeat(32),
       committee: hub.wardens.map((w) => w.wardenId),
@@ -145,6 +185,7 @@ const detailOf = (hub: MockHub, e: MockElection): ElectionDetail => {
     quarantinedCount: e.quarantined.length,
     excludedCount: exclusionsKnown(e) ? e.excluded.length : null,
     complaintCount: e.complaints.length,
+    ...(hub.schema === 17 ? { timeline: timelineOf(e) } : {}),
   }
 }
 
@@ -190,7 +231,8 @@ const ballotOf = (hub: MockHub, e: MockElection, pkgDigest: string): BallotDetai
   return { status: 'unknown' }
 }
 
-const resultOf = (e: MockElection): ResultDetail => ({
+const resultOf = (hub: MockHub, e: MockElection): ResultDetail => ({
+  ...(hub.schema === 17 ? { countedCount: e.state === 'finished' ? voterCount(e) - e.excluded.length : null } : {}),
   state: e.state,
   failure: e.failure,
   tally: e.tally,
@@ -230,7 +272,14 @@ const electionRoutes = (hub: MockHub, e: MockElection, rest: string[], params: U
     }
   }
   if (section === 'ballots' && arg !== undefined && rest.length === 2) return ok(ballotOf(hub, e, idOf(arg)))
-  if (section === 'result' && rest.length === 1) return ok(resultOf(e))
+  if (section === 'result' && rest.length === 1) return ok(resultOf(hub, e))
+  if (hub.schema === 17 && section === 'metadata' && rest.length === 1) {
+    return e.metadata ? { status: 200, body: null, bytes: mockMetadataBytes(e) } : fail(404, 4046, 'metadata not found')
+  }
+  if (hub.schema === 17 && section === 'activity' && rest.length === 1) {
+    query(params, ['buckets'])
+    return ok(activityOf(e, Number(params.get('buckets') ?? 48)))
+  }
   if (section === 'exclusions' && rest.length === 1) {
     const { page, limit } = query(params, ['page', 'limit'])
     const total = exclusionsKnown(e) ? e.excluded.length : 0
@@ -263,7 +312,7 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
     return ok<HubInfo>({
       protocolVersion: 10,
       envelopeVersion: 2,
-      hubSchemaVersion: 16,
+      hubSchemaVersion: hub.schema,
       verified: hub.verified,
       wardens: hub.wardens.length,
       wardensConnected: hub.wardens.filter((w) => w.connected).length,
@@ -273,7 +322,11 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
 
   if (head === 'elections') {
     if (rest.length === 0) {
-      const { page, limit } = query(params, ['page', 'limit', 'state', 'organizer'])
+      const { page, limit } = query(params, ['page', 'limit', 'state', 'organizer', ...(hub.schema === 17 ? ['warden'] : [])])
+      const warden = params.get('warden')
+      if (warden !== null && !hub.wardens.some((w) => w.wardenId === idOf(warden))) {
+        return paged('elections', 0, page, limit, () => undefined)
+      }
       const state = params.get('state')
       if (state !== null && !['key_ceremony', 'ready', 'closing', 'tallying', 'finished', 'failed'].includes(state)) {
         return fail(400, 4000, 'bad parameter: state')
@@ -289,7 +342,11 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
 
   if (head === 'wardens' && rest.length === 0) {
     const { page, limit } = query(params, ['page', 'limit'])
-    return paged<WardenInfo>('wardens', hub.wardens.length, page, limit, (i) => hub.wardens[i])
+    return paged<WardenInfo>('wardens', hub.wardens.length, page, limit, (i) => wardenOf(hub, i))
+  }
+  if (head === 'wardens' && rest.length === 1 && hub.schema === 17) {
+    const i = hub.wardens.findIndex((w) => w.wardenId === idOf(rest[0]))
+    return i < 0 ? fail(404, 4045, 'warden not found') : ok(wardenOf(hub, i))
   }
 
   if (head === 'search' && rest.length === 0) {
@@ -318,6 +375,13 @@ export const answerMockHub = (hub: MockHub, path: string, params: URLSearchParam
   if (policy) {
     const found = hub.elections.find((e) => e.electionId === policy[1] && e.policy !== null)
     return found ? { status: 200, body: null, bytes: mockPolicyBytes(found) } : { status: 404, body: null, text: 'not found' }
+  }
+  // What a verification code is resolved against: the mock runtime reads the id, never these bytes.
+  const info = /^\/v1\/elections\/([0-9a-f]{64})$/.exec(path)
+  if (info) {
+    return hub.elections.some((e) => e.electionId === info[1])
+      ? { status: 200, body: null, bytes: new TextEncoder().encode(info[1]) }
+      : { status: 404, body: null, text: 'not found' }
   }
   if (!path.startsWith('/explorer/v1/')) return undefined
   try {

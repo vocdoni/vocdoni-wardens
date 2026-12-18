@@ -11,7 +11,7 @@ export const ElectionBreadcrumb = ({ electionId, tail }: { electionId?: string; 
       <>
         {' / '}
         <Link asChild variant='plain'>
-          <RouterLink to={`/elections/${electionId}`}>Election {electionId.slice(0, 8)}…</RouterLink>
+          <RouterLink to={`/elections/${electionId}?tab=log`}>Election {electionId.slice(0, 8)}</RouterLink>
         </Link>
       </>
     )}

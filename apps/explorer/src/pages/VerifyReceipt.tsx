@@ -1,104 +1,106 @@
-import { Box, Button, Flex, Grid, Input, Link, Stack, Tabs, Tag, Text, Textarea } from '@chakra-ui/react'
-import { ReceiptError, isId, normalizeId, parseReceipt } from '@vocdoni/wardens-sdk'
+import { Box, Button, Flex, Grid, Link, Stack, Text, Textarea } from '@chakra-ui/react'
+import { ReceiptError, decodeReceiptCode, isId, isReceiptCode, normalizeId, parseReceipt } from '@vocdoni/wardens-sdk'
+import { describeError, HubReported, ModeTag, Notice, PageHeader, PageSection, QueryError, Term, Timeline, hubHost, useHub } from '@vocdoni/wardens-ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { LuUpload } from 'react-icons/lu'
+import { LuArrowRight, LuUpload } from 'react-icons/lu'
 import { Link as RouterLink, useLocation, useNavigate } from 'react-router'
-import {
-  describeError,
-  HashDisplay,
-  hubHost,
-  HubReported,
-  ModeTag,
-  Notice,
-  PageHeader,
-  PageSection,
-  QueryError,
-  useHub,
-} from '@vocdoni/wardens-ui'
-import { BallotFlags } from '~components/shared/BallotFlags'
-import { useBallot, useElection, useReportFields, useVerificationPlan } from '~api/hooks'
-import { BALLOT_STATUS, fateText } from '~components/election/ballotFate'
-import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
+import { useBallot, useElection, useMetadata, useVerificationPlan } from '~api/hooks'
+import { HubParamNotice } from '~components/shared/HubParamNotice'
 import { ReportView } from '~components/verify/ReportView'
 import { PlanNote, RunProgress, TrustBlock } from '~components/verify/RunParts'
+import { electionName } from '~election/present'
+import { useHubParam } from '~hooks/useHubParam'
+import { journeySteps } from '~verify/journey'
 import type { RunKey } from '~verify/run'
 import { verifierRuntime } from '~verify/runtime'
 import { useVerification } from '~verify/useVerification'
 
-/** The receipt being checked. `paramsHex` is present only when it came from a receipt file. */
+/** The ballot being checked. A code or a receipt file also pins the settings the voter saw. */
 interface Target {
   electionId: string
   pkgDigest: string
+  code?: string
   paramsHex?: string
 }
 
-/** `#<electionId>/<pkgDigest>`: the fragment is the one part of the address no server is sent. */
+/** `#<electionId>/<pkgDigest>`, the link form older receipts used. */
 export const parseReceiptFragment = (hash: string): Target | undefined => {
   const [electionId, pkgDigest, ...rest] = hash.replace(/^#/, '').split('/')
   if (rest.length > 0 || !electionId || !pkgDigest || !isId(electionId) || !isId(pkgDigest)) return undefined
   return { electionId: normalizeId(electionId), pkgDigest: normalizeId(pkgDigest) }
 }
 
+/**
+ * Reads what a voter pasted: a 130-character code, the two ids of an old link, or a receipt file.
+ * Codes and files are decoded in WASM, as strictly as the command-line tool does.
+ */
+export const readTarget = async (input: string): Promise<Target> => {
+  const text = input.trim().replace(/^#/, '')
+  // Widened first: the guard would otherwise narrow the text away for the other forms.
+  if (isReceiptCode(text as unknown)) {
+    const { electionId, pkgDigest } = await decodeReceiptCode(text, { runtime: verifierRuntime() })
+    return { electionId, pkgDigest, code: text }
+  }
+  const ids = parseReceiptFragment(text)
+  if (ids) return ids
+  if (text.startsWith('{')) return parseReceipt(text, { runtime: verifierRuntime() })
+  throw new ReceiptError('this is not a verification code')
+}
+
 const MAX_RECEIPT_BYTES = 64 * 1024
+const NOT_A_CODE =
+  'That is not a verification code. A code is 130 characters long: letters, digits, “-” and “_”. Copy it again from where you saved it.'
+
+const sameTarget = (a: Target | undefined, b: Target) => a?.electionId === b.electionId && a.pkgDigest === b.pkgDigest
 
 const VerifyReceiptPage = () => {
   const { app, hubUrl, sdk, trust } = useHub()
   const { resolved } = trust
+  const hubParam = useHubParam()
   const { hash } = useLocation()
   const navigate = useNavigate()
-  const fromHash = useMemo(() => parseReceiptFragment(hash), [hash])
-
-  const [target, setTarget] = useState<Target | undefined>(fromHash)
-  const [tab, setTab] = useState(fromHash ? 'ids' : 'file')
+  const [target, setTarget] = useState<Target>()
   const [draft, setDraft] = useState('')
-  const [electionInput, setElectionInput] = useState(fromHash?.electionId ?? '')
-  const [digestInput, setDigestInput] = useState(fromHash?.pkgDigest ?? '')
   const [error, setError] = useState<string>()
   const file = useRef<HTMLInputElement>(null)
 
-  // A link opened over this page changes only the fragment: follow it, unless it names the receipt in hand.
-  useEffect(() => {
-    if (!fromHash) return
-    setTarget((t) => (t?.electionId === fromHash.electionId && t.pkgDigest === fromHash.pkgDigest ? t : fromHash))
-    setElectionInput(fromHash.electionId)
-    setDigestInput(fromHash.pkgDigest)
-  }, [fromHash])
-
-  const choose = (next: Target) => {
-    setTarget(next)
-    setError(undefined)
-    setElectionInput(next.electionId)
-    setDigestInput(next.pkgDigest)
-    navigate({ hash: `#${next.electionId}/${next.pkgDigest}` }, { replace: true })
-  }
-
-  // Parsed as strictly as wardens-cli: the params are decoded in WASM, which this loads.
-  const loadReceiptText = async (text: string) => {
+  const use = async (input: string, fromLink = false) => {
     try {
-      choose(await parseReceipt(text, { runtime: verifierRuntime() }))
+      const next = await readTarget(input)
+      setError(undefined)
+      // The address holds less than a receipt file does: it must not replace the file it came from.
+      setTarget((t) => (fromLink && sameTarget(t, next) && (!next.code || next.code === t?.code) ? t : next))
+      // The fragment is the one part of the address no server is sent.
+      if (!fromLink) navigate({ hash: `#${next.code ?? `${next.electionId}/${next.pkgDigest}`}` }, { replace: true })
     } catch (err) {
-      setError(err instanceof ReceiptError ? `${err.message}.` : 'The receipt could not be read.')
+      setError(err instanceof ReceiptError && input.trim().startsWith('{') ? `${err.message}.` : NOT_A_CODE)
     }
   }
+  // A link opened over this page changes only the fragment: follow it, unless it names the ballot in hand.
+  const follow = useRef(use)
+  follow.current = use
+  useEffect(() => {
+    const fragment = hash.replace(/^#/, '')
+    if (!fragment) return
+    setDraft((d) => d || fragment)
+    void follow.current(fragment, true)
+  }, [hash])
 
   const upload = async (picked: File | undefined) => {
     if (!picked) return
     if (picked.size > MAX_RECEIPT_BYTES) return setError('That file is too large to be a receipt.')
     const text = await picked.text()
     setDraft(text)
-    await loadReceiptText(text)
+    await use(text)
   }
 
-  const lookUp = () => {
-    if (!isId(electionInput) || !isId(digestInput)) {
-      return setError('Both the election id and the receipt digest are 64 hexadecimal characters.')
-    }
-    choose({ electionId: normalizeId(electionInput), pkgDigest: normalizeId(digestInput) })
-  }
-
-  const election = useElection(target?.electionId)
-  const ballot = useBallot(target?.electionId, target?.pkgDigest)
-  const plan = useVerificationPlan(target?.electionId ?? '', false, Boolean(target) && election.isSuccess)
+  const ready = Boolean(target) && !hubParam.switching
+  const election = useElection(ready ? target?.electionId : undefined)
+  const ballot = useBallot(ready ? target?.electionId : undefined, target?.pkgDigest)
+  const metadata = useMetadata(election.data?.electionId)
+  const plan = useVerificationPlan(target?.electionId ?? '', false, ready && election.isSuccess)
+  // What a check is given: the code, the whole receipt, or the bare digest of an old link.
+  const pinned = target?.code ?? (target?.paramsHex ? `${target.pkgDigest}/${target.paramsHex}` : undefined)
 
   const keys = useMemo((): { light?: RunKey; full?: RunKey } => {
     if (!target) return {}
@@ -111,39 +113,28 @@ const VerifyReceiptPage = () => {
     if (!anchor) return {}
     const base = { hubUrl, electionId: target.electionId, checkBallotProofs: false, ...anchor }
     return {
-      // The light check answers for one set of retained params, so they are part of the question.
+      // The light check answers for one set of retained settings, so they are part of the question.
       // It has no self-consistency form: without a list there is nothing to run.
-      light:
-        target.paramsHex && resolved.status === 'ready'
-          ? { ...base, kind: 'light', receipt: `${target.pkgDigest}/${target.paramsHex}` }
-          : undefined,
-      // A receipt file pins its params in the full check too, so they are part of its question.
-      full: {
-        ...base,
-        kind: 'full',
-        receipt: target.paramsHex ? `${target.pkgDigest}/${target.paramsHex}` : target.pkgDigest,
-      },
+      light: pinned && resolved.status === 'ready' ? { ...base, kind: 'light', receipt: pinned } : undefined,
+      full: { ...base, kind: 'full', receipt: pinned ?? target.pkgDigest },
     }
-  }, [target, resolved, hubUrl])
-
+  }, [target, pinned, resolved, hubUrl])
   const current = useMemo(() => [keys.light, keys.full].filter((k): k is RunKey => Boolean(k)), [keys])
   const { state, start, cancel } = useVerification(current)
-  const fields = useReportFields(state.status === 'done' ? state.report : undefined)
 
+  const receiptOf = (t: Target) =>
+    t.code ?? (t.paramsHex ? { electionId: t.electionId, pkgDigest: t.pkgDigest, paramsHex: t.paramsHex } : undefined)
   const runLight = () => {
-    if (!keys.light || !target?.paramsHex) return
-    const receipt = { electionId: target.electionId, pkgDigest: target.pkgDigest, paramsHex: target.paramsHex }
+    const receipt = target && receiptOf(target)
+    if (!keys.light || !receipt) return
     start(keys.light, async (signal) => {
       await sdk.init()
       return sdk.checkReceipt(receipt, { signal })
     })
   }
-
   const runFull = () => {
     if (!keys.full || !target) return
-    // The whole receipt when the page holds a file (its params pinned); a bare digest otherwise.
-    const { electionId, pkgDigest, paramsHex } = target
-    const receipt = paramsHex ? { electionId, pkgDigest, paramsHex } : pkgDigest
+    const receipt = receiptOf(target) ?? target.pkgDigest
     // The SDK holds the selected list; without one the full check runs against the hub's own list.
     const selfConsistency = keys.full.trustSource === 'hub'
     start(keys.full, async (signal, onProgress) => {
@@ -156,158 +147,118 @@ const VerifyReceiptPage = () => {
   const selfCheck = resolved.status === 'none'
   const running = state.status === 'running'
   const lightBlocked = selfCheck
-    ? 'The light check needs a trusted-wardens list. Add one above, or run the full check as a ' +
-      'self-consistency check.'
-    : !target?.paramsHex
-      ? 'The light check needs your receipt file: it holds the election parameters you saw when you voted.'
+    ? 'The light check needs a trusted wardens list. Add one above, or run the full check as a self-consistency check.'
+    : !pinned
+      ? 'The light check needs your verification code or receipt file: it holds the election settings you saw when you voted.'
       : verified === false
-        ? 'This is a stock election. The light check exists only for verified elections; use the full check.'
+        ? 'This is a stock election. The light check exists only for verified elections: use the full check.'
         : undefined
-  const status = ballot.data ? (BALLOT_STATUS[ballot.data.status] ?? BALLOT_STATUS.unknown) : undefined
+  const title = metadata.status === 'ok' ? metadata.doc.metadata.title : undefined
 
   return (
     <Grid gap={6} templateColumns='minmax(0, 1fr)'>
+      {hubParam.refused && <HubParamNotice />}
       <PageHeader
-        title='Check a receipt'
-        subtitle='See whether your ballot was counted. A receipt identifies your ballot package; it does not reveal how you voted.'
-      />
-
-      <Notice status='info' title='Who learns what'>
-        The hub at {hubHost(hubUrl)} sees which receipt is checked, and from which network address. The site serving
-        this explorer does not: the ids stay in the part of the address after “#”, which browsers never send.
-      </Notice>
-
-      <PageSection title='Your receipt'>
-        <Tabs.Root value={tab} onValueChange={(e) => setTab(e.value)}>
-          <Tabs.List mb={4}>
-            <Tabs.Trigger value='file'>Receipt file</Tabs.Trigger>
-            <Tabs.Trigger value='ids'>Election id and digest</Tabs.Trigger>
-          </Tabs.List>
-          <Tabs.Content value='file' p={0}>
-            <Stack gap={3}>
-              <Text fontSize='sm' color='fg.muted'>
-                The receipt your voting application saved. It is read in this browser and not uploaded anywhere.
-              </Text>
-              <Textarea
-                aria-label='Receipt file contents'
-                placeholder='{"electionId": "…", "pkgDigest": "…", "paramsHex": "…"}'
-                fontFamily='mono'
-                fontSize='xs'
-                rows={5}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-              />
-              <Flex gap={2} wrap='wrap'>
-                <Button size='sm' onClick={() => void loadReceiptText(draft)} disabled={!draft.trim()}>
-                  Use this receipt
-                </Button>
-                <Button size='sm' variant='outline' onClick={() => file.current?.click()}>
-                  <LuUpload /> Upload receipt file
-                </Button>
-                <input
-                  ref={file}
-                  type='file'
-                  accept='.json,application/json'
-                  hidden
-                  aria-label='Receipt file'
-                  onChange={(e) => {
-                    void upload(e.target.files?.[0])
-                    e.target.value = ''
-                  }}
-                />
-              </Flex>
-            </Stack>
-          </Tabs.Content>
-          <Tabs.Content value='ids' p={0}>
-            <Stack gap={3}>
-              <Text fontSize='sm' color='fg.muted'>
-                Without the file you can still see what the hub reports and run the full check.
-              </Text>
-              <Input
-                aria-label='Election id'
-                placeholder='Election id'
-                fontFamily='mono'
-                value={electionInput}
-                onChange={(e) => setElectionInput(e.target.value)}
-              />
-              <Input
-                aria-label='Receipt digest'
-                placeholder='Receipt digest (package digest)'
-                fontFamily='mono'
-                value={digestInput}
-                onChange={(e) => setDigestInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') lookUp()
-                }}
-              />
-              <Button size='sm' alignSelf='flex-start' onClick={lookUp} disabled={!electionInput.trim() || !digestInput.trim()}>
-                Look up
-              </Button>
-            </Stack>
-          </Tabs.Content>
-        </Tabs.Root>
-        {error && (
-          <Text mt={3} fontSize='sm' color='red.fg' role='alert'>
-            {error}
+        title='Check your vote'
+        subtitle={
+          <Text as='span'>
+            Paste the <Term id='receipt'>verification code</Term> you got after voting to follow your ballot: sent, logged,
+            counted. The code does not show how you voted.
           </Text>
-        )}
+        }
+      />
+      <PageSection title='Your verification code'>
+        <Stack gap={3}>
+          <Textarea
+            aria-label='Verification code or receipt'
+            placeholder='Paste your 130-character code here'
+            fontFamily='mono'
+            fontSize='sm'
+            rows={3}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            data-testid='code-input'
+          />
+          <Flex gap={2} wrap='wrap'>
+            <Button size='sm' onClick={() => void use(draft)} disabled={!draft.trim()}>
+              Check this code
+            </Button>
+            <Button size='sm' variant='outline' onClick={() => file.current?.click()}>
+              <LuUpload /> Upload a receipt file
+            </Button>
+            <input
+              ref={file}
+              type='file'
+              accept='.json,application/json'
+              hidden
+              aria-label='Receipt file'
+              onChange={(e) => {
+                void upload(e.target.files?.[0])
+                e.target.value = ''
+              }}
+            />
+          </Flex>
+          {error && (
+            <Text fontSize='sm' color='red.fg' role='alert' data-testid='code-error'>
+              {error}
+            </Text>
+          )}
+          <Text fontSize='xs' color='fg.muted'>
+            Older receipts work too: a receipt file (JSON), or an election id and a ballot digest written as
+            &ldquo;id/digest&rdquo;. Who learns what: the hub at {hubHost(hubUrl)} sees which ballot is looked up and from
+            which network address. The site serving this page does not, because the code stays after the “#” of the
+            address.
+          </Text>
+        </Stack>
       </PageSection>
 
       {target && (
         <>
-          <PageSection title='What the hub reports' subtitle='The hub’s own account of this receipt. Not a check.' right={<HubReported />}>
+          <PageSection
+            title='What happened to your ballot'
+            subtitle='The hub’s own account, step by step. To be sure of it, run a check below.'
+            right={<HubReported />}
+          >
             {election.isError || ballot.isError ? (
               describeError(election.error ?? ballot.error, hubUrl, app.noun).notFound ? (
                 <Notice status='warning' title='This hub does not know the election'>
-                  The receipt may belong to another hub. Switch hub in the header and try again.
+                  The code may belong to another hub. Switch hub in the header and try again.
                 </Notice>
               ) : (
                 <QueryError error={election.error ?? ballot.error} onRetry={() => (void election.refetch(), void ballot.refetch())} />
               )
-            ) : !ballot.data || !status ? (
+            ) : !ballot.data || !election.data ? (
               <Text color='fg.muted' aria-busy='true'>
                 Asking the hub…
               </Text>
             ) : (
-              <Stack gap={3} data-testid='hub-receipt-status' data-status={ballot.data.status}>
-                <Flex gap={2} wrap='wrap' align='center'>
-                  <Tag.Root colorPalette={status.palette}>
-                    <Tag.Label>{status.label}</Tag.Label>
-                  </Tag.Root>
-                  {ballot.data.status === 'logged' && (
-                    <BallotFlags superseded={ballot.data.superseded} excluded={ballot.data.excluded} counted={ballot.data.counted} />
-                  )}
-                  {election.data && <ModeTag verified={election.data.verified} />}
+              <Stack gap={4} data-testid='hub-receipt-status' data-status={ballot.data.status}>
+                <Flex gap={2} wrap='wrap' align='center' fontSize='sm'>
+                  <Text color='fg.muted'>Election</Text>
+                  <Link asChild variant='plain' fontWeight='bold' data-testid='receipt-election'>
+                    <RouterLink to={`/elections/${target.electionId}`}>
+                      {electionName(target.electionId, title)} <LuArrowRight />
+                    </RouterLink>
+                  </Link>
+                  <ModeTag verified={election.data.verified} />
                 </Flex>
-                <Text>{fateText(ballot.data)}</Text>
-                <DetailGrid columns={{ base: 1, md: 2 }} gap={4}>
-                  <DetailRow label='Election'>
-                    <HashDisplay value={target.electionId} to={`/elections/${target.electionId}`} copyLabel='Election id' left={12} right={8} />
-                  </DetailRow>
-                  <DetailRow label='Receipt digest'>
-                    <HashDisplay
-                      value={target.pkgDigest}
-                      to={`/elections/${target.electionId}/ballots/${target.pkgDigest}`}
-                      copyLabel='Receipt digest'
-                      left={12}
-                      right={8}
-                    />
-                  </DetailRow>
-                </DetailGrid>
+                <Timeline
+                  label='Your ballot, step by step'
+                  steps={journeySteps(ballot.data, target.electionId, target.pkgDigest, election.data.state)}
+                  data-testid='vote-journey'
+                />
               </Stack>
             )}
           </PageSection>
 
-          <PageSection title='Check it yourself' subtitle='Run the protocol’s verifier in this browser, against the wardens you trust.'>
+          <PageSection title='Check it yourself' subtitle='Let your browser confirm it, instead of taking the hub’s word.'>
             <Stack gap={4}>
               <TrustBlock />
-
               {selfCheck && (
-                <Notice status='warning' title='No trusted-wardens list for this hub'>
+                <Notice status='warning' title='No trusted wardens list for this hub'>
                   Without one, a check only compares the hub with its own warden list. Add a list above to verify.
                 </Notice>
               )}
-
               {running ? (
                 <RunProgress progress={state.progress} onCancel={cancel} />
               ) : (
@@ -315,8 +266,9 @@ const VerifyReceiptPage = () => {
                   <Box border='1px solid' borderColor='border' borderRadius='md' p={4}>
                     <Text fontWeight='bold'>Light check</Text>
                     <Text fontSize='sm' color='fg.muted' mt={1} mb={3}>
-                      Fast. Uses the counted set the wardens signed and the parameters in your receipt. It relies on
-                      fewer than r dishonest wardens and cannot tell why a receipt is not counted.
+                      Takes a moment. Uses the list of counted ballots the wardens signed (the{' '}
+                      <Term id='counted-set'>counted set</Term>) and the settings in your code. It says whether your
+                      ballot is counted, not why.
                     </Text>
                     <Button size='sm' onClick={runLight} disabled={Boolean(lightBlocked) || !keys.light}>
                       Run the light check
@@ -330,8 +282,8 @@ const VerifyReceiptPage = () => {
                   <Box border='1px solid' borderColor='border' borderRadius='md' p={4}>
                     <Text fontWeight='bold'>Full check</Text>
                     <Text fontSize='sm' color='fg.muted' mt={1} mb={3}>
-                      Verifies the whole election, then says what became of this ballot and why. Works for stock and
-                      verified elections.
+                      Redoes the whole count in your browser, then says what became of your ballot and why. Works for
+                      every election.
                     </Text>
                     <Button
                       size='sm'
@@ -350,7 +302,6 @@ const VerifyReceiptPage = () => {
                   </Box>
                 </Grid>
               )}
-
               {resolved.status === 'error' && (
                 <Text fontSize='sm' color='red.fg'>
                   Fix the trusted list above to run a check.
@@ -363,21 +314,24 @@ const VerifyReceiptPage = () => {
               )}
               {state.status === 'done' && (
                 <Box borderTop='1px solid' borderColor='border' pt={4}>
-                  <ReportView report={state.report} fields={fields} />
+                  <ReportView report={state.report} />
                 </Box>
               )}
             </Stack>
           </PageSection>
         </>
       )}
-
       {!target && (
         <Text fontSize='sm' color='fg.muted'>
-          No receipt?{' '}
+          No code?{' '}
           <Link asChild variant='plain'>
             <RouterLink to='/elections'>Browse the elections</RouterLink>
           </Link>{' '}
-          and verify one as a whole.
+          and check one as a whole, or read{' '}
+          <Link asChild variant='plain'>
+            <RouterLink to='/how-it-works'>how it works</RouterLink>
+          </Link>
+          .
         </Text>
       )}
     </Grid>
