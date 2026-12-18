@@ -577,9 +577,10 @@ async fn wait_logged_follows_each_status_until_it_leaves_the_queue() {
     assert!(matches!(err, SdkError::Timeout(_)), "{err:?}");
 }
 
-/// A hub that answers batch 0's first package `Queued` for `queued_polls` polls, `ahead` falling
-/// by one each poll when `moving`, then `Logged` at position 0, and serves batch 0's digests.
-fn moving_hub(queued_polls: usize, moving: bool) -> Handler {
+/// A hub that answers batch 0's first package `Queued` with `retry_after_ms` for `queued_polls`
+/// polls, `ahead` falling by one in the first `moving` of them, then `Logged` at position 0, and
+/// serves batch 0's digests.
+fn moving_hub(queued_polls: usize, moving: usize, retry_after_ms: u64) -> Handler {
     let e = election();
     let id = e.params.election_id;
     let x = digests(0)[0];
@@ -598,9 +599,9 @@ fn moving_hub(queued_polls: usize, moving: bool) -> Handler {
             }
             let queued = PackageStatus::Queued {
                 seq: 500,
-                ahead: if moving { 500 - n as u64 } else { 500 },
+                ahead: 500 - n.min(moving) as u64,
                 since_ms: 0,
-                retry_after_ms: 1000,
+                retry_after_ms,
                 blocked: None,
             };
             return (200, encode(&queued).unwrap());
@@ -625,7 +626,7 @@ async fn wait_logged_waits_for_a_moving_queue_past_its_timeout() {
             .await
     };
     // Polls at 0 and 0.5 s find the queue moving, so the one at 2.5 s finds the ballot logged.
-    let fates = wait(moving_hub(2, true), Duration::from_millis(500))
+    let fates = wait(moving_hub(2, usize::MAX, 1000), Duration::from_millis(500))
         .await
         .unwrap();
     assert!(
@@ -633,12 +634,34 @@ async fn wait_logged_waits_for_a_moving_queue_past_its_timeout() {
         "{fates:?}"
     );
     let start = std::time::Instant::now();
-    let err = wait(moving_hub(usize::MAX, false), Duration::from_millis(1500))
+    let err = wait(moving_hub(usize::MAX, 0, 1000), Duration::from_millis(1500))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Timeout(_)), "{err:?}");
     assert!(
         start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// G5: the hub's `retry_after_ms` extends a moving queue's wait by at most 4 × `POLL_MAX`, so a
+/// queue that stops moving times out about 40 s after its last move, however large the hint.
+#[tokio::test]
+async fn wait_logged_bounds_the_hubs_retry_hint() {
+    let e = election();
+    let c = HubClient::new(&serve(moving_hub(usize::MAX, 1, u64::MAX)).await, WAIT).unwrap();
+    let seq = Sequencer::new(c, e.trusted.clone());
+    let receipt = [digests(0)[0]];
+    let start = std::time::Instant::now();
+    let wait = seq.wait_logged(&e.params, &receipt, Duration::from_millis(500));
+    let err = tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .expect("the wait ends")
+        .unwrap_err();
+    assert!(matches!(err, SdkError::Timeout(_)), "{err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(45),
         "{:?}",
         start.elapsed()
     );

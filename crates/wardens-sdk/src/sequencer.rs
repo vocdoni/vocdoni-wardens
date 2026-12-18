@@ -202,7 +202,7 @@ impl Sequencer {
     /// certifies each logged one with `GET /batches/{n}/digests`, fetched once per batch
     /// ([`flow::check_logged`]). `Timeout` once `timeout` passed with one still queued, unless
     /// the queue moves: a poll that finds a ballot's `ahead` lower than the last one keeps the
-    /// wait going at least `4 × retry_after_ms` (at least 1 s) longer.
+    /// wait going `4 × retry_after_ms` longer, the hint taken between 1 s and 10 s.
     pub async fn wait_logged(
         &self,
         params: &ElectionParams,
@@ -230,7 +230,8 @@ impl Sequencer {
                         let after = Duration::from_millis(retry_after_ms);
                         // A moving queue is waited for: only one that stalls times out.
                         if last.is_some_and(|l| ahead < l) {
-                            let moving = tokio::time::Instant::now() + 4 * after.max(POLL_FIRST);
+                            let moving =
+                                tokio::time::Instant::now() + 4 * after.clamp(POLL_FIRST, POLL_MAX);
                             deadline = deadline.max(moving);
                         }
                         *last = Some(ahead);
