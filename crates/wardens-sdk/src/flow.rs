@@ -7,6 +7,7 @@ use wardens_crypto::{CryptoError, UserPublicKey, UserSigningKey};
 use wardens_protocol::batch::{log_head_next, package_digests};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::{Credential, credential_tuple};
+use wardens_protocol::error::CustodyError;
 use wardens_protocol::package::{BallotEnvelope, build_package, full_pkg_digest, public_form};
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
@@ -14,8 +15,9 @@ use wardens_protocol::params::{
 };
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::wire::{
-    BatchCommittedResponse, CloseElection, CreateElection, CreateElectionResponse, ElectionInfo,
-    ExtendTallyDeadline, MAX_BATCH_BYTES, SubmitBatch, WardensResponse, batch_bytes,
+    BatchCommittedResponse, BatchDigestsResponse, CloseElection, CreateElection,
+    CreateElectionResponse, ElectionInfo, ExtendTallyDeadline, MAX_BATCH_BYTES, SubmitBatch,
+    WardensResponse, batch_bytes,
 };
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
@@ -446,6 +448,35 @@ pub fn check_committed(
         return Err(VerifyError::CertHead.into());
     }
     Ok(())
+}
+
+/// Where a ballot is logged, from `GET /batches/{n}/digests` (SPEC.md "Ingest queue"): the
+/// certificate matches its entry and verifies against `trusted` over exactly these digests, the
+/// entry's head follows from its fields, and `digest` is among them. Returns its position. The
+/// hub cannot pass off another batch, which would need a quorum of acks over its digests.
+pub fn check_logged(
+    params: &ElectionParams,
+    trusted: &TrustedWardens,
+    digest: &Digest,
+    r: &BatchDigestsResponse,
+) -> Result<u32, SdkError> {
+    let (e, c) = (&r.entry, &r.entry.cert);
+    if (c.batch_no, c.prev_head, c.d_b, c.k) != (e.batch_no, e.prev_head, e.d_b, e.k) {
+        return Err(VerifyError::Custody(CustodyError::CertNotInLog(e.batch_no)).into());
+    }
+    if log_head_next(&e.prev_head, e.batch_no, &e.d_b) != e.log_head {
+        return Err(VerifyError::CertHead.into());
+    }
+    c.verify_with_digests(params, trusted, &r.digests)
+        .map_err(VerifyError::Custody)?;
+    let at = r
+        .digests
+        .iter()
+        .position(|d| d == digest)
+        .ok_or(SdkError::InvalidInput(
+            "the ballot is not in the batch the hub names",
+        ))?;
+    u32::try_from(at).map_err(|_| SdkError::InvalidInput("position"))
 }
 
 /// The public forms of submitted (full-form) packages: what the log holds and `D_b` covers

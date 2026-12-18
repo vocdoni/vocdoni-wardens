@@ -22,6 +22,7 @@ use wardens_hub::hooks::{HubCrashPoint, HubHooks};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::hooks::NodeHooks;
 use wardens_node::{WardenConfig, WardenHandle, identity};
+use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintProver;
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
@@ -37,11 +38,20 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags;
 use wardens_protocol::tally::LoggedPackage;
 use wardens_protocol::wire::{
-    AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
-    ResultResponse, SubmitBatch,
+    AdmissionError, CloseElection, CreateElection, ResultResponse, SubmitBatch, SubmitOutcome,
 };
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
-use wardens_sdk::{HubClient, RetryPolicy, SdkError, Sequencer};
+use wardens_sdk::{Fate, HubClient, RetryPolicy, Sequencer};
+
+/// A submission once its envelopes left the hub's queue (SPEC.md "Ingest queue"): the
+/// certificate of the batch that logged them (the last, if several), and the packages held, or
+/// refused for lack of quarantine room, instead.
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub certificate: CustodyCertificate,
+    pub quarantined: Vec<Digest>,
+    pub refused: Vec<Digest>,
+}
 
 const POLL: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -464,23 +474,50 @@ impl Cluster {
         }
     }
 
-    /// Submits one batch through the SDK sequencer, which checks the custody certificate.
-    pub async fn submit(
-        &self,
-        e: &Election,
-        envelopes: Vec<BallotEnvelope>,
-    ) -> BatchCommittedResponse {
+    /// Queues one request through the SDK sequencer and waits until each envelope left the
+    /// queue; a logged one's certificate is checked against the trusted list.
+    pub async fn submit(&self, e: &Election, envelopes: Vec<BallotEnvelope>) -> Committed {
         let retry = RetryPolicy {
             attempts: 1,
             backoff: Duration::ZERO,
         };
-        Sequencer::new(self.client.clone(), self.trusted.clone())
-            .submit_batch(&e.keys, envelopes, retry)
+        let digests: Vec<Digest> = (envelopes.iter())
+            .map(|x| full_pkg_digest(&e.keys.params, &x.package).expect("digest"))
+            .collect();
+        let fates = Sequencer::new(self.client.clone(), self.trusted.clone())
+            .submit_and_wait(&e.keys, envelopes, retry, Duration::from_secs(600))
             .await
-            .expect("submit batch")
+            .expect("submit batch");
+        let (mut last, mut quarantined, mut refused) = (None, Vec::new(), Vec::new());
+        for (d, f) in digests.iter().zip(fates) {
+            match f {
+                Fate::Logged {
+                    batch_no,
+                    certificate,
+                    ..
+                } => {
+                    if last
+                        .as_ref()
+                        .is_none_or(|(n, _): &(u32, CustodyCertificate)| batch_no > *n)
+                    {
+                        last = Some((batch_no, certificate));
+                    }
+                }
+                Fate::Refused(AdmissionError::QuarantineFull) => refused.push(*d),
+                Fate::Quarantined { .. } | Fate::Rejected { .. } | Fate::Unknown => {
+                    quarantined.push(*d)
+                }
+                Fate::Refused(e) => panic!("refused: {e:?}"),
+            }
+        }
+        Committed {
+            certificate: last.expect("a logged batch").1,
+            quarantined,
+            refused,
+        }
     }
 
-    /// Submits a batch the hub must reject and returns its per-position admission errors.
+    /// Sends envelopes the hub must refuse and returns their per-position admission errors.
     pub async fn reject(
         &self,
         e: &Election,
@@ -490,13 +527,39 @@ impl Cluster {
             election_id: e.id(),
             envelopes,
         };
-        match self.client.submit_batch(&req).await {
-            Err(SdkError::Api(a)) => {
-                assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
-                a.batch_errors
+        let r = self.client.submit(&req).await.expect("answered");
+        (0u32..)
+            .zip(r.outcomes)
+            .map(|(pos, o)| match o {
+                SubmitOutcome::Refused { error } => (pos, error),
+                o => panic!("{pos}: expected a refusal, got {o:?}"),
+            })
+            .collect()
+    }
+
+    /// Queues envelopes the committee refuses and waits until an offer of them failed (SPEC.md
+    /// "Ingest queue": the hub keeps them queued and offers them again, split).
+    pub async fn refused_by_custody(&self, e: &Election, envelopes: Vec<BallotEnvelope>) {
+        let req = SubmitBatch {
+            election_id: e.id(),
+            envelopes,
+        };
+        let r = self.client.submit(&req).await.expect("answered");
+        assert!(
+            r.outcomes
+                .iter()
+                .all(|o| matches!(o, SubmitOutcome::Queued { .. })),
+            "{r:?}"
+        );
+        let (client, id) = (self.client.clone(), e.id());
+        wait_until("a refused offer", Duration::from_secs(120), || {
+            let client = client.clone();
+            async move {
+                let q = client.queue(&id).await.ok()?;
+                (q.failed_offers >= 1).then_some(())
             }
-            other => panic!("expected BatchRejected, got {other:?}"),
-        }
+        })
+        .await;
     }
 
     pub async fn close(&self, e: &Election) -> ElectionState {

@@ -8,7 +8,7 @@ use wardens_sdk::SdkError;
 
 use crate::harness::*;
 
-fn assert_not_open(r: Result<wardens_protocol::wire::BatchCommittedResponse, SdkError>) {
+fn assert_not_open(r: Result<crate::harness::cluster::Committed, SdkError>) {
     match r {
         Err(SdkError::Api(e)) => assert_eq!(e.code, ErrorCode::NotOpen, "{e:?}"),
         other => panic!("expected NotOpen, got {other:?}"),
@@ -96,4 +96,14 @@ async fn ac_e03_close_by_organizer_and_by_scheduler() {
     assert_eq!(manifest.batch_count, 1);
     c.assert_verified(&b, &expected_b).await;
     c.shutdown().await;
+}
+
+/// The hub's longest close drain ends 10 s before the wardens stop acking ballots received after
+/// `end` (SPEC.md "Ingest queue"), so a drained batch is never refused for lateness.
+#[test]
+fn the_close_drain_ends_inside_the_wardens_close_skew() {
+    assert_eq!(
+        wardens_hub::config::MAX_CLOSE_DRAIN.as_secs() + 10,
+        wardens_node::tally::CLOSE_SKEW
+    );
 }

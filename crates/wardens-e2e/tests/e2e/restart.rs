@@ -5,10 +5,9 @@ use std::time::Duration;
 use wardens_hub::HubTimeouts;
 use wardens_hub::hooks::{HubCrashPoint, HubHooks};
 use wardens_node::hooks::{NodeCrashPoint, NodeHooks};
+use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::Consistency;
-use wardens_protocol::wire::ErrorCode;
-use wardens_sdk::SdkError;
 
 use crate::harness::*;
 
@@ -73,34 +72,37 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
         (1, b0.log_head)
     );
 
-    // Hub crash with a batch in flight: the offer reached the wardens, the hub died before
-    // collecting the acks. The resubmitted batch takes the same log position.
+    // AC3: a hub crash with a batch in flight. The envelopes were queued (202) and offered,
+    // the hub died before collecting the acks; after the restart the same batch is offered
+    // again and logged at the same position, with no client sending anything again.
     c.kill_hub().await;
     c.restart_hub_with(HubHooks {
         crash_at: Some(HubCrashPoint::AfterCustodyOffer),
     })
     .await;
     c.wait_connected(&all, CONNECT_TIMEOUT).await;
-    let client = c.client();
-    let (eid, kset, trusted, b2) = (e.id, e.keys.clone(), c.trusted(), batch(2));
-    let inflight = tokio::spawn(async move {
-        wardens_sdk::Sequencer::new(client, trusted)
-            .submit_batch(
-                &kset,
-                b2,
-                wardens_sdk::RetryPolicy {
-                    attempts: 1,
-                    backoff: Duration::ZERO,
-                },
-            )
-            .await
-    });
-    c.wait_hub_crashed(CRASH_WAIT).await;
-    let r = tokio::time::timeout(CRASH_WAIT, inflight)
+    let once = wardens_sdk::RetryPolicy {
+        attempts: 1,
+        backoff: Duration::ZERO,
+    };
+    let receipts = |b: &[BallotEnvelope]| -> Vec<wardens_protocol::Digest> {
+        (b.iter())
+            .map(|x| wardens_sdk::receipt(&e.params, x).unwrap())
+            .collect()
+    };
+    let b2_digests = receipts(&batch(2));
+    let queued = c
+        .sequencer()
+        .enqueue(&e.keys, batch(2), once)
         .await
-        .unwrap()
-        .unwrap();
-    assert!(r.is_err(), "a crashed hub returned a certificate: {r:?}");
+        .expect("queued before the crash");
+    assert!(
+        queued
+            .iter()
+            .all(|o| matches!(o, wardens_protocol::wire::SubmitOutcome::Queued { .. })),
+        "{queued:?}"
+    );
+    c.wait_hub_crashed(CRASH_WAIT).await;
     // Every warden stored the offered packages as pending before the crash.
     for i in all {
         wait_until("pending batch 2 stored", Duration::from_secs(30), || {
@@ -108,7 +110,7 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
                 .warden_db(i)
                 .query_row(
                     "SELECT COUNT(*) FROM packages WHERE election_id = ?1 AND batch_no = 2",
-                    [eid.as_slice()],
+                    [e.id.as_slice()],
                     |r| r.get(0),
                 )
                 .unwrap();
@@ -119,15 +121,21 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
     c.kill_hub().await;
     c.restart_hub().await;
     c.wait_connected(&all, CONNECT_TIMEOUT).await;
-    assert_eq!(c.client().log(&e.id).await.unwrap().entries.len(), 2);
-    let b2 = c.submit(&e, batch(2)).await;
+    let fates = c
+        .sequencer()
+        .wait_logged(&e.params, &b2_digests, Duration::from_secs(120))
+        .await
+        .unwrap();
+    let b2 = crate::harness::cluster::Committed::of(&b2_digests, fates).unwrap();
     assert_eq!(
         (b2.certificate.batch_no, b2.certificate.prev_head),
         (2, b1.log_head)
     );
+    assert_eq!(c.client().log(&e.id).await.unwrap().entries.len(), 3);
 
-    // Warden crash with a batch in flight: warden 1 stores the packages and dies before acking,
-    // so custody fails; after its restart the resubmitted batch commits.
+    // AC13: a warden crash with a batch in flight. Warden 1 stores the packages and dies before
+    // acking, so custody fails and the batch stays queued; after its restart the batch is logged
+    // with no client sending anything again.
     c.kill_warden(1).await;
     c.restart_warden_with(
         1,
@@ -138,10 +146,11 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
     )
     .await;
     c.wait_connected(&all, CONNECT_TIMEOUT).await;
-    match c.try_submit(&e, batch(3)).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
+    let b3_digests = receipts(&batch(3));
+    c.sequencer()
+        .enqueue(&e.keys, batch(3), once)
+        .await
+        .expect("queued");
     c.wait_warden_crashed(1, CRASH_WAIT).await;
     c.kill_warden(1).await;
     let stored: u32 = c
@@ -153,9 +162,15 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
         )
         .unwrap();
     assert_eq!(stored, 10, "packages stored before the crash");
+    assert!(c.client().log(&e.id).await.unwrap().entries.len() == 3);
     c.restart_warden(1).await;
     c.wait_connected(&all, CONNECT_TIMEOUT).await;
-    let b3 = c.submit(&e, batch(3)).await;
+    let fates = c
+        .sequencer()
+        .wait_logged(&e.params, &b3_digests, Duration::from_secs(120))
+        .await
+        .unwrap();
+    let b3 = crate::harness::cluster::Committed::of(&b3_digests, fates).unwrap();
     assert_eq!(
         (b3.certificate.batch_no, b3.certificate.prev_head),
         (3, b2.log_head)

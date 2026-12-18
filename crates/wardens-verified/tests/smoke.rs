@@ -377,13 +377,22 @@ async fn binaries_run_a_verified_election() {
         attempts: 1,
         backoff: Duration::ZERO,
     };
-    let r = Sequencer::new(client.clone(), trusted.clone())
-        .submit_batch(&keys, envelopes.clone(), retry)
+    let fates = Sequencer::new(client.clone(), trusted.clone())
+        .submit_and_wait(&keys, envelopes.clone(), retry, Duration::from_secs(600))
         .await
         .expect("submit");
     let bad = full_pkg_digest(&keys.params, &envelopes[2].package).expect("digest");
-    assert_eq!(r.quarantined, vec![bad]);
-    assert_eq!(r.certificate.k, 2);
+    // The bad ballot is held at once; the other two are logged in one batch of two.
+    assert!(
+        matches!(fates[2], wardens_sdk::Fate::Quarantined { .. }),
+        "{fates:?}"
+    );
+    for f in &fates[..2] {
+        assert!(
+            matches!(f, wardens_sdk::Fate::Logged { certificate, .. } if certificate.k == 2),
+            "{f:?}"
+        );
+    }
     let (index, proof) = wait_until("rejected", Duration::from_secs(120), || async move {
         match c.package_status(&eid, &bad).await.ok()? {
             PackageStatus::Rejected { index, proof } => Some((index, proof)),

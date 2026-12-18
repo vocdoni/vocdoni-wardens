@@ -10,10 +10,12 @@ use common::*;
 use wardens_protocol::VoterId;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, BatchResponse, ErrorCode, LogResponse,
-    ManifestResponse, PackageStatus, encode, routes,
+    AdmissionError, ApiError, BatchDigestsResponse, ErrorCode, ManifestResponse, PackageStatus,
+    SubmitOutcome, SubmitResponse, encode, routes,
 };
-use wardens_sdk::{HubClient, RetryPolicy, SdkError, Sequencer, VerifyError, load_trusted_wardens};
+use wardens_sdk::{
+    Fate, HubClient, RetryPolicy, SdkError, Sequencer, VerifyError, load_trusted_wardens,
+};
 
 fn api_err(code: ErrorCode, errs: Vec<(u32, AdmissionError)>) -> (u16, Vec<u8>) {
     (
@@ -27,17 +29,60 @@ fn api_err(code: ErrorCode, errs: Vec<(u32, AdmissionError)>) -> (u16, Vec<u8>) 
     )
 }
 
-fn committed(batch: usize) -> BatchCommittedResponse {
+/// `pkgDigest` of each package of `batch`, in position order.
+fn digests(batch: usize) -> Vec<wardens_protocol::Digest> {
     let e = election();
-    let entry = &e.data.log[batch];
-    BatchCommittedResponse {
-        certificate: entry.cert.clone(),
-        log_head: entry.log_head,
-        quarantined: Vec::new(),
-        refused: Vec::new(),
-        already_logged: Vec::new(),
+    (e.batch_packages[batch].iter())
+        .map(|p| wardens_protocol::package::full_pkg_digest(&e.params, p).unwrap())
+        .collect()
+}
+
+/// `GET /batches/{batch}/digests` as the hub serves it.
+fn batch_digests(batch: usize) -> BatchDigestsResponse {
+    BatchDigestsResponse {
+        entry: election().data.log[batch].clone(),
+        digests: digests(batch),
     }
 }
+
+/// A 202 answer queuing each of `n` envelopes.
+fn queued(n: usize) -> (u16, Vec<u8>) {
+    let outcomes = (0..n as u64)
+        .map(|seq| SubmitOutcome::Queued { seq })
+        .collect();
+    (202, encode(&SubmitResponse { outcomes }).unwrap())
+}
+
+/// A hub that queues batch `batch`'s envelopes, reports each logged in batch `batch` at its
+/// position, and serves `served` as that batch's digests.
+fn logged_hub(batch: usize, served: BatchDigestsResponse) -> Handler {
+    let id = election().params.election_id;
+    let n = digests(batch).len();
+    let statuses: HashMap<String, Vec<u8>> = (digests(batch).iter().enumerate())
+        .map(|(i, d)| {
+            let s = PackageStatus::Logged {
+                batch_no: batch as u32,
+                position: i as u32,
+            };
+            (routes::package(&id, d), encode(&s).unwrap())
+        })
+        .collect();
+    let served = encode(&served).unwrap();
+    Arc::new(move |m, p, _| {
+        if m == "POST" && p == routes::batches(&id) {
+            return queued(n);
+        }
+        if let Some(s) = statuses.get(p) {
+            return (200, s.clone());
+        }
+        if p == routes::batch_digests(&id, batch as u32) {
+            return (200, served.clone());
+        }
+        (404, b"not found".to_vec())
+    })
+}
+
+const WAIT: Duration = Duration::from_secs(20);
 
 fn policy(attempts: u32) -> RetryPolicy {
     RetryPolicy {
@@ -102,98 +147,102 @@ async fn manifest_is_none_before_close_and_decodes_after() {
     let _: Vec<VoterId> = Vec::new();
 }
 
+/// F1: every ballot of the batch is certified from the batch's digests, against the
+/// sequencer's own trusted list.
 #[tokio::test]
 async fn sequencer_returns_verified_certificate() {
     let e = election();
-    let id = e.params.election_id;
-    let mut m = HashMap::new();
-    m.insert(
-        format!("POST {}", routes::batches(&id)),
-        (200, encode(&committed(0)).unwrap()),
-    );
-    let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
+    let c = HubClient::new(&serve(logged_hub(0, batch_digests(0))).await, WAIT).unwrap();
     let seq = Sequencer::new(c, e.trusted.clone());
-    let resp = seq
-        .submit_batch(&e.verified, submitted(e, 0), policy(1))
+    let fates = seq
+        .submit_and_wait(&e.verified, submitted(e, 0), policy(1), WAIT)
         .await
         .unwrap();
-    assert_eq!(resp, committed(0));
+    assert_eq!(fates.len(), digests(0).len());
+    for (i, f) in fates.into_iter().enumerate() {
+        assert_eq!(
+            f,
+            Fate::Logged {
+                batch_no: 0,
+                position: i as u32,
+                certificate: e.data.log[0].cert.clone(),
+                log_head: e.data.log[0].log_head,
+            }
+        );
+    }
 }
 
+/// The certificate of another batch, a made-up head, a batch without the ballot, and a
+/// sequencer with no trusted warden are all refused.
 #[tokio::test]
 async fn sequencer_rejects_forged_and_foreign_certificates() {
     let e = election();
-    let id = e.params.election_id;
-    // Certificate of batch 1 returned for the packages of batch 0.
-    let mut m = HashMap::new();
-    m.insert(
-        format!("POST {}", routes::batches(&id)),
-        (200, encode(&committed(1)).unwrap()),
+    let wait = |served: BatchDigestsResponse, trusted: wardens_protocol::params::TrustedWardens| async move {
+        let c = HubClient::new(&serve(logged_hub(0, served)).await, WAIT).unwrap();
+        Sequencer::new(c, trusted)
+            .submit_and_wait(&e.verified, submitted(e, 0), policy(1), WAIT)
+            .await
+            .unwrap_err()
+    };
+    // Batch 1's entry over batch 0's digests.
+    let mut foreign = batch_digests(0);
+    foreign.entry = e.data.log[1].clone();
+    let err = wait(foreign, e.trusted.clone()).await;
+    assert!(
+        matches!(err, SdkError::Verify(VerifyError::Custody(_))),
+        "{err:?}"
     );
-    let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
-    let seq = Sequencer::new(c, e.trusted.clone());
-    let err = seq
-        .submit_batch(&e.verified, submitted(e, 0), policy(1))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, SdkError::Verify(VerifyError::Custody(_))));
-
-    // Right certificate but a log head the hub made up.
-    let mut resp = committed(0);
-    resp.log_head[0] ^= 1;
-    let mut m = HashMap::new();
-    m.insert(
-        format!("POST {}", routes::batches(&id)),
-        (200, encode(&resp).unwrap()),
+    // The right certificate, a log head the hub made up.
+    let mut head = batch_digests(0);
+    head.entry.log_head[0] ^= 1;
+    let err = wait(head, e.trusted.clone()).await;
+    assert!(
+        matches!(err, SdkError::Verify(VerifyError::CertHead)),
+        "{err:?}"
     );
-    let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
-    let seq = Sequencer::new(c, e.trusted.clone());
-    let err = seq
-        .submit_batch(&e.verified, submitted(e, 0), policy(1))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, SdkError::Verify(VerifyError::CertHead)));
-
+    // The right batch, the ballot's digest missing from the list served.
+    let mut missing = batch_digests(0);
+    missing.digests[0][0] ^= 1;
+    let err = wait(missing, e.trusted.clone()).await;
+    assert!(
+        matches!(err, SdkError::Verify(VerifyError::Custody(_))),
+        "{err:?}"
+    );
     // The sequencer's own trust set decides, not the hub's: no trusted signers -> reject.
-    let mut m = HashMap::new();
-    m.insert(
-        format!("POST {}", routes::batches(&id)),
-        (200, encode(&committed(0)).unwrap()),
-    );
-    let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
     let none = wardens_protocol::params::TrustedWardens::default();
-    let err = Sequencer::new(c, none)
-        .submit_batch(&e.verified, submitted(e, 0), policy(1))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, SdkError::Verify(VerifyError::Custody(_))));
+    let err = wait(batch_digests(0), none).await;
+    assert!(
+        matches!(err, SdkError::Verify(VerifyError::Custody(_))),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
 async fn sequencer_retries_busy_then_succeeds_and_gives_up() {
     let e = election();
-    let id = e.params.election_id;
+    let n = submitted(e, 0).len();
     let calls = Arc::new(AtomicUsize::new(0));
-    let body = encode(&committed(0)).unwrap();
     let c2 = calls.clone();
     let handler: Handler = Arc::new(move |_, _, _| {
         if c2.fetch_add(1, Ordering::SeqCst) < 2 {
             api_err(ErrorCode::Busy, vec![])
         } else {
-            (200, body.clone())
+            queued(n)
         }
     });
     let c = HubClient::new(&serve(handler).await, Duration::from_secs(5)).unwrap();
     let seq = Sequencer::new(c, e.trusted.clone());
-    seq.submit_batch(&e.verified, submitted(e, 0), policy(3))
+    let out = seq
+        .enqueue(&e.verified, submitted(e, 0), policy(3))
         .await
         .unwrap();
+    assert_eq!(out.len(), n);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
     // Too few attempts: the last Busy is returned.
     calls.store(0, Ordering::SeqCst);
     let err = seq
-        .submit_batch(&e.verified, submitted(e, 0), policy(2))
+        .enqueue(&e.verified, submitted(e, 0), policy(2))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Api(a) if a.code == ErrorCode::Busy));
@@ -207,32 +256,31 @@ async fn sequencer_retries_busy_then_succeeds_and_gives_up() {
     });
     let c = HubClient::new(&serve(handler).await, Duration::from_secs(5)).unwrap();
     let err = Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&e.verified, submitted(e, 0), policy(5))
+        .enqueue(&e.verified, submitted(e, 0), policy(5))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Api(a) if a.code == ErrorCode::NotOpen));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let _ = id;
 }
 
 #[tokio::test]
 async fn sequencer_retries_unavailable_after_retry_after() {
     let e = election();
+    let n = submitted(e, 0).len();
     let calls = Arc::new(AtomicUsize::new(0));
-    let body = encode(&committed(0)).unwrap();
     let c2 = calls.clone();
     let handler: Handler = Arc::new(move |_, _, _| {
         if c2.fetch_add(1, Ordering::SeqCst) < 2 {
             api_err(ErrorCode::Unavailable, vec![])
         } else {
-            (200, body.clone())
+            queued(n)
         }
     });
     let c = HubClient::new(&serve_with(handler, Some(1)).await, Duration::from_secs(5)).unwrap();
     let start = std::time::Instant::now();
     // backoff is 10 ms: only the hub's Retry-After explains a 1 s wait per retry.
     Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&e.verified, submitted(e, 0), policy(3))
+        .enqueue(&e.verified, submitted(e, 0), policy(3))
         .await
         .unwrap();
     let took = start.elapsed();
@@ -264,60 +312,61 @@ fn unavailable_is_retryable_and_not_open_is_not() {
         status,
         body: String::new(),
     };
-    for status in [502, 503, 504] {
+    // A proxy's timeouts too: a submission sent again is idempotent (SPEC.md "Ingest queue").
+    for status in [408, 502, 503, 504, 520, 521, 522, 523, 524] {
         assert!(http(status).is_retryable(), "{status}");
     }
-    for status in [400, 404, 500, 501, 505] {
+    for status in [400, 404, 500, 501, 505, 519, 525] {
         assert!(!http(status).is_retryable(), "{status}");
     }
 }
 
+/// F3: a resend of logged packages is answered `AlreadyLogged`, each certified as logged; an
+/// envelope refused at the request keeps its own reason.
 #[tokio::test]
 async fn duplicate_resubmission_returns_the_committed_certificate() {
     let e = election();
     let id = e.params.election_id;
-    let dups: Vec<_> = (0..3)
-        .map(|i| (i, AdmissionError::DuplicatePackage))
-        .collect();
+    let ds = digests(0);
+    let logged = |position| SubmitOutcome::AlreadyLogged {
+        batch_no: 0,
+        position,
+    };
+    let mut outcomes: Vec<_> = (0..ds.len() as u32).map(logged).collect();
+    outcomes[1] = SubmitOutcome::Refused {
+        error: AdmissionError::NotInCensus,
+    };
     let mut m = HashMap::new();
     m.insert(
         format!("POST {}", routes::batches(&id)),
-        api_err(ErrorCode::BatchRejected, dups),
+        (202, encode(&SubmitResponse { outcomes }).unwrap()),
     );
+    for (i, d) in ds.iter().enumerate() {
+        let s = PackageStatus::Logged {
+            batch_no: 0,
+            position: i as u32,
+        };
+        m.insert(
+            format!("GET {}", routes::package(&id, d)),
+            (200, encode(&s).unwrap()),
+        );
+    }
     m.insert(
-        format!("GET {}", routes::log(&id)),
-        (
-            200,
-            encode(&LogResponse {
-                entries: e.data.log.clone(),
-            })
-            .unwrap(),
-        ),
+        format!("GET {}", routes::batch_digests(&id, 0)),
+        (200, encode(&batch_digests(0)).unwrap()),
     );
-    let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
-    let seq = Sequencer::new(c, e.trusted.clone());
-    let resp = seq
-        .submit_batch(&e.verified, submitted(e, 0), policy(1))
+    let c = HubClient::new(&serve(static_routes(m)).await, WAIT).unwrap();
+    let fates = Sequencer::new(c, e.trusted.clone())
+        .submit_and_wait(&e.verified, submitted(e, 0), policy(1), WAIT)
         .await
         .unwrap();
-    assert_eq!(resp, committed(0));
-
-    // Mixed rejection reasons are surfaced, not papered over.
-    let mixed = vec![
-        (0, AdmissionError::DuplicatePackage),
-        (1, AdmissionError::NotInCensus),
-    ];
-    let mut m = HashMap::new();
-    m.insert(
-        format!("POST {}", routes::batches(&id)),
-        api_err(ErrorCode::BatchRejected, mixed),
-    );
-    let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
-    let err = Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&e.verified, submitted(e, 0), policy(1))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, SdkError::Api(a) if a.code == ErrorCode::BatchRejected));
+    assert_eq!(fates[1], Fate::Refused(AdmissionError::NotInCensus));
+    for (i, f) in fates.iter().enumerate().filter(|(i, _)| *i != 1) {
+        assert!(
+            matches!(f, Fate::Logged { batch_no: 0, position, .. } if *position == i as u32),
+            "{f:?}"
+        );
+    }
 }
 
 #[test]
@@ -417,126 +466,113 @@ async fn response_bodies_are_capped() {
     ));
 }
 
-/// A verified copy of the fixture's key set (certificates do not cover the flags).
-fn verified_keys() -> wardens_protocol::ceremony::VerifiedKeySet {
-    let mut k = election().verified.clone();
-    k.params.flags |= wardens_protocol::params::FLAG_VERIFIED;
-    k
-}
-
-/// A hub that answers the first batch with a duplicate at position 0, `status` for that
-/// package, the fixture's log and batch 0, and `then` (in order) for the next batches.
-fn retry_hub(status: PackageStatus, then: Vec<(u16, Vec<u8>)>) -> Handler {
+/// A hub that answers `status` for batch 0's first package after `queued_polls` answers
+/// `Queued`, and serves batch 0's digests.
+fn status_hub(status: PackageStatus, queued_polls: usize) -> Handler {
     let e = election();
     let id = e.params.election_id;
-    let x = wardens_protocol::package::full_pkg_digest(&e.params, &e.batch_packages[0][0]).unwrap();
-    let posts = Arc::new(AtomicUsize::new(0));
-    let log = encode(&LogResponse {
-        entries: e.data.log.clone(),
-    })
-    .unwrap();
-    let batch0 = encode(&BatchResponse {
-        entry: e.data.log[0].clone(),
-        envelopes: envelopes(e, 0),
+    let x = digests(0)[0];
+    let polls = Arc::new(AtomicUsize::new(0));
+    let queued = encode(&PackageStatus::Queued {
+        seq: 0,
+        ahead: 0,
+        since_ms: 0,
+        retry_after_ms: 0,
+        blocked: None,
     })
     .unwrap();
     let status = encode(&status).unwrap();
-    Arc::new(move |m, p, _| {
-        if m == "POST" && p == routes::batches(&id) {
-            let n = posts.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                return api_err(
-                    ErrorCode::BatchRejected,
-                    vec![(0, AdmissionError::DuplicatePackage)],
-                );
-            }
-            return then.get(n - 1).cloned().unwrap_or((500, vec![]));
-        }
+    let served = encode(&batch_digests(0)).unwrap();
+    Arc::new(move |_, p, _| {
         if p == routes::package(&id, &x) {
-            return (200, status.clone());
+            let n = polls.fetch_add(1, Ordering::SeqCst);
+            return (
+                200,
+                if n < queued_polls {
+                    queued.clone()
+                } else {
+                    status.clone()
+                },
+            );
         }
-        if p == routes::log(&id) {
-            return (200, log.clone());
-        }
-        if p == routes::batch(&id, 0) {
-            return (200, batch0.clone());
+        if p == routes::batch_digests(&id, 0) {
+            return (200, served.clone());
         }
         (404, b"not found".to_vec())
     })
 }
 
-/// Batch 0's first package, then batch 1's packages: position 0 is the duplicate.
-fn retry_envelopes() -> Vec<wardens_protocol::package::BallotEnvelope> {
-    let e = election();
-    let mut v = vec![submitted(e, 0).remove(0)];
-    v.extend(submitted(e, 1));
-    v
-}
-
-async fn retry(
+async fn wait_one(
     status: PackageStatus,
-    then: Vec<(u16, Vec<u8>)>,
-    attempts: u32,
-) -> Result<BatchCommittedResponse, SdkError> {
+    queued_polls: usize,
+    timeout: Duration,
+) -> Result<Fate, SdkError> {
     let e = election();
-    let c = HubClient::new(
-        &serve(retry_hub(status, then)).await,
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&verified_keys(), retry_envelopes(), policy(attempts))
-        .await
+    let c = HubClient::new(&serve(status_hub(status, queued_polls)).await, WAIT).unwrap();
+    let fates = Sequencer::new(c, e.trusted.clone())
+        .wait_logged(&e.params, &[digests(0)[0]], timeout)
+        .await?;
+    Ok(fates.into_iter().next().unwrap())
 }
 
+/// `wait_logged` polls a queued ballot until it leaves the queue, believes a `Logged` claim only
+/// where the certified digests put it, and returns the other fates as the hub states them.
 #[tokio::test]
-async fn a_partial_duplicate_retry_checks_each_duplicate_and_sends_the_rest() {
-    let e = election();
-    let x = wardens_protocol::package::full_pkg_digest(&e.params, &e.batch_packages[0][0]).unwrap();
-    let ok = (200, encode(&committed(1)).unwrap());
+async fn wait_logged_follows_each_status_until_it_leaves_the_queue() {
     let logged = PackageStatus::Logged {
         batch_no: 0,
         position: 0,
     };
-    // Logged where the verified log says: dropped, reported, the rest committed.
-    let r = retry(logged.clone(), vec![ok.clone()], 1).await.unwrap();
-    assert_eq!(r.certificate, committed(1).certificate);
-    assert_eq!(r.already_logged, vec![x]);
-    // A Logged claim the log does not back is not believed.
+    let start = std::time::Instant::now();
+    let f = wait_one(logged, 1, WAIT).await.unwrap();
+    assert!(
+        matches!(
+            f,
+            Fate::Logged {
+                batch_no: 0,
+                position: 0,
+                ..
+            }
+        ),
+        "{f:?}"
+    );
+    assert!(
+        start.elapsed() >= Duration::from_millis(900),
+        "polled again after 1 s"
+    );
+    // A Logged claim at another position than the certified digests: not believed.
     let wrong = PackageStatus::Logged {
         batch_no: 0,
         position: 1,
     };
-    let err = retry(wrong, vec![ok.clone()], 1).await.unwrap_err();
-    assert!(
-        matches!(&err, SdkError::Api(a) if a.batch_errors == vec![(0, AdmissionError::DuplicatePackage)]),
-        "{err:?}"
-    );
-    // Unknown: the duplicate error stands.
-    assert!(
-        retry(PackageStatus::Unknown, vec![ok.clone()], 1)
-            .await
-            .is_err()
-    );
-    // Rejected: left out and listed.
-    let rejected = PackageStatus::Rejected {
-        index: 1,
-        proof: vec![],
-    };
-    let r = retry(rejected, vec![ok.clone()], 1).await.unwrap();
-    assert_eq!(r.quarantined, vec![x]);
-    // The resubmission runs under the caller's policy (Busy, then committed) ...
-    let busy = api_err(ErrorCode::Busy, vec![]);
-    let r = retry(logged.clone(), vec![busy, ok], 2).await.unwrap();
-    assert_eq!(r.already_logged, vec![x]);
-    // ... and its errors name the caller's positions: its 1 is the caller's 2.
-    let refused = api_err(
-        ErrorCode::BatchRejected,
-        vec![(1, AdmissionError::NotInCensus)],
-    );
-    let err = retry(logged, vec![refused], 1).await.unwrap_err();
-    assert!(
-        matches!(&err, SdkError::Api(a) if a.batch_errors == vec![(2, AdmissionError::NotInCensus)]),
-        "{err:?}"
-    );
+    assert!(wait_one(wrong, 0, WAIT).await.is_err());
+    for (status, fate) in [
+        (PackageStatus::Unknown, Fate::Unknown),
+        (
+            PackageStatus::Rejected {
+                index: 1,
+                proof: vec![],
+            },
+            Fate::Rejected { index: 1 },
+        ),
+        (
+            PackageStatus::Quarantined { nacked_by: vec![2] },
+            Fate::Quarantined { nacked_by: vec![2] },
+        ),
+        (
+            PackageStatus::Refused {
+                error: AdmissionError::ElectionClosed,
+                at_ms: 1,
+            },
+            Fate::Refused(AdmissionError::ElectionClosed),
+        ),
+    ] {
+        assert_eq!(wait_one(status, 0, WAIT).await.unwrap(), fate);
+    }
+    // Still queued at the timeout.
+    let never = PackageStatus::Unknown;
+    let err = wait_one(never, usize::MAX, Duration::from_millis(1500))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::Timeout(_)), "{err:?}");
 }

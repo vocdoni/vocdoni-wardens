@@ -24,13 +24,6 @@ async fn nothing_logged(c: &Cluster, e: &Election) {
     }
 }
 
-fn insufficient_custody(r: Result<impl std::fmt::Debug, SdkError>) {
-    match r {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
-}
-
 /// A census voter's ballot with a valid proof, which the voter never signed.
 fn unsigned(mut env: BallotEnvelope) -> BallotEnvelope {
     env.voter_sig.clear();
@@ -52,7 +45,7 @@ async fn a_hub_that_skips_admission_gets_no_ack_for_an_unsigned_ballot() {
     let e = c.create(spec, &[0, 1, 2]).await;
     let mut ballots = with_proofs(build_ballots(&e.keys, &[(0, vec![1]), (1, vec![1])]).await);
     ballots[1] = unsigned(ballots[1].clone());
-    insufficient_custody(c.try_submit(&e, ballots).await);
+    c.refused_by_custody(&e, ballots).await;
     nothing_logged(&c, &e).await;
     c.shutdown().await;
 }
@@ -72,11 +65,11 @@ async fn an_unverified_election_is_checked_the_same_way() {
         .await;
     let mut ballots = build_ballots(&e.keys, &[(0, vec![1]), (2, vec![1])]).await;
     ballots[0] = unsigned(ballots[0].clone());
-    insufficient_custody(c.try_submit(&e, ballots).await);
+    c.refused_by_custody(&e, ballots).await;
     nothing_logged(&c, &e).await;
     // A voter outside the census, signing its own ballot, is refused too.
     let outsider = build_ballots(&e.keys, &[(7, vec![1])]).await;
-    insufficient_custody(c.try_submit(&e, outsider).await);
+    c.refused_by_custody(&e, outsider).await;
     assert!(c.client().log(&e.id).await.unwrap().entries.is_empty());
     c.shutdown().await;
 }
@@ -133,7 +126,7 @@ async fn census_weights_bind_the_ballot_proofs_and_weigh_in_the_tally() {
     spec.verified = true;
     let e = c.create_weighted(spec, &[(0, 1), (1, 3)]).await;
     let ballots = build_weighted_ballots(&e.keys, &[(1, vec![3])], &[(1, 3)]).await;
-    insufficient_custody(c.try_submit(&e, vec![proven(&ballots[0], 1)]).await);
+    c.refused_by_custody(&e, vec![proven(&ballots[0], 1)]).await;
     nothing_logged(&c, &e).await;
     c.shutdown().await;
 }

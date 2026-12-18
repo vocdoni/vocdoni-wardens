@@ -11,6 +11,7 @@ use wardens_hub::hooks::HubHooks;
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::hooks::NodeHooks;
 use wardens_node::{NodeTimeouts, WardenConfig, WardenHandle};
+use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver};
@@ -19,10 +20,10 @@ use wardens_protocol::params::{CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{
-    BatchCommittedResponse, HubToWarden, ResultResponse, WardenToHub, hex32,
+    AdmissionError, ApiError, ErrorCode, HubToWarden, ResultResponse, WardenToHub, hex32,
 };
 use wardens_protocol::{ElectionId, WardenId};
-use wardens_sdk::{ElectionSpec, HubClient, Organizer, RetryPolicy, SdkError, Sequencer};
+use wardens_sdk::{ElectionSpec, Fate, HubClient, Organizer, RetryPolicy, SdkError, Sequencer};
 
 use super::keys::{organizer_sk, voter_vid, warden_pk, warden_sk, warden_wid};
 use super::util::{now_s, wait_until};
@@ -31,6 +32,60 @@ use super::util::{now_s, wait_until};
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bound for start-up, reconnects and the key ceremony.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// A submission once its envelopes left the hub's queue (SPEC.md "Ingest queue"): the
+/// certificate and log head of the batch that logged them (the last, if several), the packages
+/// held instead, and each envelope's fate.
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub certificate: CustodyCertificate,
+    pub log_head: wardens_protocol::Digest,
+    pub quarantined: Vec<wardens_protocol::Digest>,
+    pub fates: Vec<Fate>,
+}
+
+impl Committed {
+    /// `fates` of a submission of `digests`: a certified batch when one envelope is logged,
+    /// else `BatchRejected` with each envelope's error (`Quarantined` for a held one).
+    pub fn of(
+        digests: &[wardens_protocol::Digest],
+        fates: Vec<Fate>,
+    ) -> Result<Committed, SdkError> {
+        let (mut quarantined, mut errors, mut last) = (Vec::new(), Vec::new(), None);
+        for (pos, (d, f)) in (0u32..).zip(digests.iter().zip(&fates)) {
+            match f {
+                Fate::Logged {
+                    batch_no,
+                    certificate,
+                    log_head,
+                    ..
+                } => {
+                    if last.as_ref().is_none_or(|(n, _, _)| batch_no > n) {
+                        last = Some((*batch_no, certificate.clone(), *log_head));
+                    }
+                }
+                Fate::Refused(e) => errors.push((pos, *e)),
+                Fate::Quarantined { .. } | Fate::Rejected { .. } | Fate::Unknown => {
+                    quarantined.push(*d);
+                    errors.push((pos, AdmissionError::Quarantined));
+                }
+            }
+        }
+        match last {
+            Some((_, certificate, log_head)) => Ok(Committed {
+                certificate,
+                log_head,
+                quarantined,
+                fates,
+            }),
+            None => Err(SdkError::Api(ApiError {
+                code: ErrorCode::BatchRejected,
+                detail: "no envelope was logged".into(),
+                batch_errors: errors,
+            })),
+        }
+    }
+}
 
 pub struct ClusterConfig {
     /// Registry size (3, 5 or 8). Cluster wardens are numbered 1..=n_wardens.
@@ -688,30 +743,73 @@ impl Cluster {
         }
     }
 
-    /// Submits one batch through the SDK sequencer (one try) and returns the verified response.
+    /// Queues one request through the SDK sequencer (one try), waits until each envelope left
+    /// the queue and returns the certified batch, see [`Committed::of`].
     pub async fn try_submit(
         &self,
         e: &Election,
         envelopes: Vec<BallotEnvelope>,
-    ) -> Result<BatchCommittedResponse, SdkError> {
-        self.sequencer()
-            .submit_batch(
-                &e.keys,
-                envelopes,
-                RetryPolicy {
-                    attempts: 1,
-                    backoff: Duration::ZERO,
-                },
-            )
-            .await
+    ) -> Result<Committed, SdkError> {
+        let digests = (envelopes.iter())
+            .map(|x| wardens_sdk::receipt(&e.params, x))
+            .collect::<Result<Vec<_>, _>>()?;
+        let once = RetryPolicy {
+            attempts: 1,
+            backoff: Duration::ZERO,
+        };
+        let fates = self
+            .sequencer()
+            .submit_and_wait(&e.keys, envelopes, once, CLIENT_TIMEOUT)
+            .await?;
+        Committed::of(&digests, fates)
     }
 
-    pub async fn submit(
+    pub async fn submit(&self, e: &Election, envelopes: Vec<BallotEnvelope>) -> Committed {
+        self.try_submit(e, envelopes).await.expect("submit batch")
+    }
+
+    /// [`Self::try_submit`] under the SDK's default retry policy.
+    pub async fn submit_retrying(
         &self,
         e: &Election,
         envelopes: Vec<BallotEnvelope>,
-    ) -> BatchCommittedResponse {
-        self.try_submit(e, envelopes).await.expect("submit batch")
+    ) -> Result<Committed, SdkError> {
+        let digests = (envelopes.iter())
+            .map(|x| wardens_sdk::receipt(&e.params, x))
+            .collect::<Result<Vec<_>, _>>()?;
+        let fates = self
+            .sequencer()
+            .submit_and_wait(&e.keys, envelopes, RetryPolicy::default(), CLIENT_TIMEOUT)
+            .await?;
+        Committed::of(&digests, fates)
+    }
+
+    /// Queues `envelopes` and waits until the committee refused an offer of them (SPEC.md
+    /// "Ingest queue": the hub keeps them queued and offers them again, split).
+    pub async fn refused_by_custody(&self, e: &Election, envelopes: Vec<BallotEnvelope>) {
+        let once = RetryPolicy {
+            attempts: 1,
+            backoff: Duration::ZERO,
+        };
+        let out = (self.sequencer().enqueue(&e.keys, envelopes, once).await).expect("queued");
+        assert!(
+            out.iter().all(|o| matches!(
+                o,
+                wardens_protocol::wire::SubmitOutcome::Queued { .. }
+                    | wardens_protocol::wire::SubmitOutcome::AlreadyQueued { .. }
+            )),
+            "{out:?}"
+        );
+        let client = self.client();
+        wait_until("a refused offer", Duration::from_secs(120), || {
+            let client = client.clone();
+            let id = e.id;
+            async move {
+                let q = client.queue(&id).await.ok()?;
+                (q.failed_offers >= 1).then_some(())
+            }
+        })
+        .await;
     }
 
     pub async fn close(&self, e: &Election) -> ElectionState {

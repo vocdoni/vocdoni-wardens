@@ -10,8 +10,7 @@ use wardens_node::hooks::NodeHooks;
 use wardens_protocol::complaint::decode_complaint;
 use wardens_protocol::package::{BallotEnvelope, parse_full_package, parse_package};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{ErrorCode, PackageStatus, routes};
-use wardens_sdk::SdkError;
+use wardens_protocol::wire::{PackageStatus, routes};
 
 use crate::harness::*;
 use crate::verified::{stored_packages, verified_cluster, verified_election};
@@ -254,10 +253,7 @@ async fn an_altered_offered_ciphertext_is_refused_before_opening() {
     .await;
     let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1]).await;
     let ballots = build_ballots(&e.keys, &[(0, vec![1]), (1, vec![0])]).await;
-    match c.try_submit(&e, ballots).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
+    c.refused_by_custody(&e, ballots).await;
     for i in 1..=3 {
         assert_eq!(c.warden_metrics(i).packages_opened, 0, "warden {i}");
         assert_eq!(stored_packages(&c, i), 0, "warden {i}");

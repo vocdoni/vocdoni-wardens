@@ -41,11 +41,11 @@ use wardens_protocol::tally::{
     CommitmentSums, Consistency, PartialResult, counted_set, partial_body, tally_partials,
 };
 use wardens_protocol::validator::BallotValidator;
-use wardens_protocol::wire::{AdmissionError, ErrorCode, PackageStatus, SubmitBatch, WardenToHub};
+use wardens_protocol::wire::{AdmissionError, PackageStatus, WardenToHub};
 use wardens_sdk::{
-    NotCounted, ReceiptError, SdkError, VerifiedElectionData, VerifyError,
-    fetch_verified_election_data, verify_ballot_counted, verify_ballot_counted_online,
-    verify_rejection, verify_verified_election, verify_verified_election_data,
+    NotCounted, ReceiptError, VerifiedElectionData, VerifyError, fetch_verified_election_data,
+    verify_ballot_counted, verify_ballot_counted_online, verify_rejection,
+    verify_verified_election, verify_verified_election_data,
 };
 
 const NU: u8 = 5;
@@ -631,14 +631,8 @@ async fn verified_altered_offer_gets_no_custody() {
     let c = Cluster::start_with("verified-altered-e", NU, setup).await;
     let mut rng = StdRng::seed_from_u64(0xF0_14);
     let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..2])).await;
-    let req = SubmitBatch {
-        election_id: e.id(),
-        envelopes: envelopes(&e, &first_votes(2), 400),
-    };
-    match c.client.submit_batch(&req).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
+    c.refused_by_custody(&e, envelopes(&e, &first_votes(2), 400))
+        .await;
     assert!(c.client.log(&e.id()).await.expect("log").entries.is_empty());
     c.shutdown().await;
 }
@@ -669,14 +663,7 @@ async fn verified_replayed_package_is_refused() {
         (audit.check(&e.policy.wardens, &pkg, w, env.validity_proof.as_deref()))
             .expect("valid proof");
     }
-    let req = SubmitBatch {
-        election_id: e.id(),
-        envelopes: vec![envelopes[3].clone()],
-    };
-    match c.client.submit_batch(&req).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
+    c.refused_by_custody(&e, vec![envelopes[3].clone()]).await;
     assert_eq!(c.client.log(&e.id()).await.expect("log").entries.len(), 1);
     c.shutdown().await;
 }

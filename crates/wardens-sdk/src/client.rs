@@ -12,12 +12,13 @@ use wardens_protocol::metadata::MAX_METADATA_BYTES;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
+    ApiError, BatchDigestsResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
     CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse,
     CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
     ExtendResponse, ExtendTallyDeadline, FreezeResponse, LogResponse, MAX_BODY_BYTES,
-    ManifestResponse, PackageStatus, RETRY_AFTER_SECS, ReadyResponse, ResultResponse, SubmitBatch,
-    SumsResponse, WardensResponse, decode, encode, routes,
+    ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus, QueueStatus,
+    RETRY_AFTER_SECS, ReadyResponse, ResultResponse, SubmitBatch, SubmitResponse, SumsResponse,
+    WardensResponse, decode, encode, routes,
 };
 
 use crate::error::SdkError;
@@ -278,10 +279,12 @@ impl HubClient {
                 None,
             );
         };
+        // Every POST says which protocol it speaks; the batch route refuses another one.
         let req = client
             .post(format!("{}{path}", self.base))
             .timeout(*timeout)
             .header(CONTENT_TYPE, content_type)
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
             .body(body);
         let (r, hint) = self.call_hinted(req, MAX_BODY_BYTES).await;
         (r.and_then(|(status, body)| Self::judge(status, body)), hint)
@@ -305,19 +308,17 @@ impl HubClient {
         Ok(r.census)
     }
 
-    pub async fn submit_batch(
-        &self,
-        req: &SubmitBatch,
-    ) -> Result<BatchCommittedResponse, SdkError> {
-        self.submit_raw_inner(&req.election_id, encode(req)?).await
+    /// `POST /batches`: the hub's outcome for each envelope, once it stored the accepted ones
+    /// (SPEC.md "Ingest queue").
+    pub async fn submit(&self, req: &SubmitBatch) -> Result<SubmitResponse, SdkError> {
+        self.submit_hinted(req).await.0
     }
 
-    /// `submit_batch` plus the hub's `Retry-After`, for the sequencer's backoff.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) async fn submit_batch_hinted(
+    /// [`Self::submit`] plus the hub's `Retry-After`, for the sequencer's backoff.
+    pub(crate) async fn submit_hinted(
         &self,
         req: &SubmitBatch,
-    ) -> (Result<BatchCommittedResponse, SdkError>, Option<Duration>) {
+    ) -> (Result<SubmitResponse, SdkError>, Option<Duration>) {
         let body = match encode(req) {
             Ok(b) => b,
             Err(e) => return (Err(e.into()), None),
@@ -334,15 +335,7 @@ impl HubClient {
         &self,
         id: &ElectionId,
         body: Vec<u8>,
-    ) -> Result<BatchCommittedResponse, SdkError> {
-        self.submit_raw_inner(id, body).await
-    }
-
-    async fn submit_raw_inner(
-        &self,
-        id: &ElectionId,
-        body: Vec<u8>,
-    ) -> Result<BatchCommittedResponse, SdkError> {
+    ) -> Result<SubmitResponse, SdkError> {
         Ok(decode(&self.post(&routes::batches(id), body).await?)?)
     }
 
@@ -361,13 +354,27 @@ impl HubClient {
         Ok(decode(&b)?)
     }
 
-    /// Verified elections: what became of a submitted package (logged, quarantined, rejected).
+    /// What became of a submitted package: queued, logged, quarantined, rejected or refused.
     pub async fn package_status(
         &self,
         id: &ElectionId,
         digest: &Digest,
     ) -> Result<PackageStatus, SdkError> {
         Ok(decode(&self.get(&routes::package(id, digest)).await?)?)
+    }
+
+    /// A logged batch's entry and package digests; check them with [`crate::flow::check_logged`].
+    pub async fn batch_digests(
+        &self,
+        id: &ElectionId,
+        n: u32,
+    ) -> Result<BatchDigestsResponse, SdkError> {
+        Ok(decode(&self.get(&routes::batch_digests(id, n)).await?)?)
+    }
+
+    /// The election's queue in counts (operators and benchmarks).
+    pub async fn queue(&self, id: &ElectionId) -> Result<QueueStatus, SdkError> {
+        Ok(decode(&self.get(&routes::queue(id)).await?)?)
     }
 
     pub async fn log(&self, id: &ElectionId) -> Result<LogResponse, SdkError> {

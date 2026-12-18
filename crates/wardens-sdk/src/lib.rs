@@ -3,9 +3,9 @@
 //!
 //! Key sets, params, certificates, logs, tallies and complaints are checked against a locally
 //! configured [`wardens_protocol::params::TrustedWardens`] and the organizer's signature. What
-//! the hub says about a submitted package is taken as stated, since the hub may censor: the
-//! sequencer's `quarantined` and `refused` lists and the `Quarantined` and `Rejected` statuses
-//! (a rejection's complaint can be checked with [`verify_rejection`]).
+//! the hub says about a submitted package is taken as stated, since the hub may censor: its
+//! `Queued`, `Quarantined`, `Rejected` and `Refused` statuses (a rejection's complaint can be
+//! checked with [`verify_rejection`]); a `Logged` one is certified.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -40,7 +40,7 @@ pub use error::{NotCounted, ReceiptError, SdkError, VerifyError};
 pub use organizer::{ElectionSpec, Organizer, census_eligibility};
 pub use receipt_code::{ReceiptCode, ReceiptCodeError, resolve_receipt_code};
 #[cfg(not(target_arch = "wasm32"))]
-pub use sequencer::{RetryPolicy, Sequencer, split_for_submission};
+pub use sequencer::{Fate, RetryPolicy, Sequencer, split_for_submission};
 pub use transcript::Transcript;
 pub use trusted::{load_trusted_wardens, parse_trusted_wardens};
 pub use verifier::{
@@ -54,6 +54,6 @@ pub use verifier::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use voter::{
-    Voter, VoterPolicy, cast_ballot, cast_ballot_at, fetch_verified_key_set,
-    fetch_verified_key_set_with_policy, receipt,
+    Cast, Voter, VoterPolicy, cast_ballot, cast_ballot_at, fetch_verified_key_set,
+    fetch_verified_key_set_with_policy, receipt, wait_logged,
 };

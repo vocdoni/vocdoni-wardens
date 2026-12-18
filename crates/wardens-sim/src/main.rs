@@ -270,7 +270,7 @@ async fn drive(
         metrics.envelope_bytes = e.package.len() + e.voter_pk.len() + e.voter_sig.len();
     }
 
-    // Submit in batches, sequentially; latency is submit -> verified certificate.
+    // Submit in batches, sequentially; latency is submit -> every envelope logged and certified.
     let sequencer = Sequencer::new(client.clone(), trusted.clone());
     let retry = RetryPolicy {
         attempts: 5,
@@ -283,7 +283,15 @@ async fn drive(
         let tail = rest.split_off(batch.min(rest.len()));
         let chunk = std::mem::replace(&mut rest, tail);
         let t = Instant::now();
-        sequencer.submit_batch(&keys, chunk, retry).await?;
+        let fates = sequencer
+            .submit_and_wait(&keys, chunk, retry, Duration::from_secs(600))
+            .await?;
+        if let Some(f) = fates
+            .iter()
+            .find(|f| !matches!(f, wardens_sdk::Fate::Logged { .. }))
+        {
+            bail!("a ballot was not logged: {f:?}");
+        }
         metrics.ack_ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
     metrics.submit_secs = phase.elapsed().as_secs_f64();

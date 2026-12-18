@@ -7,8 +7,7 @@ use wardens_protocol::package::{BallotEnvelope, CLOCK_SKEW};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::AdmissionError;
 use wardens_sdk::{
-    ReceiptError, SdkError, Voter, cast_ballot_at, fetch_verified_election_data,
-    verify_ballot_counted,
+    Fate, ReceiptError, Voter, cast_ballot_at, fetch_verified_election_data, verify_ballot_counted,
 };
 
 use crate::harness::*;
@@ -30,14 +29,11 @@ async fn held_ballot_scenario(c: &Cluster, e: &Election, proofs: bool) -> [Ballo
         (b0, b1) = (with_proofs(b0), with_proofs(b1));
     }
     c.submit(e, b0).await;
-    let refused = c.try_submit(e, b1.clone()).await.unwrap_err();
-    assert_eq!(refused.cast_at_behind(), Some(s + 1), "{refused:?}");
-    let SdkError::Api(api) = refused else {
-        panic!("not an ApiError")
-    };
+    // The older ballot is refused alone at enqueue; the tie is queued and logged.
+    let r = c.submit(e, b1).await;
     let behind = AdmissionError::CastAtBehind { min: s + 1 };
-    assert_eq!(api.batch_errors, vec![(0, behind)]);
-    c.submit(e, b1.split_off(1)).await;
+    assert_eq!(r.fates[0], Fate::Refused(behind), "{:?}", r.fates);
+    assert!(matches!(r.fates[1], Fate::Logged { .. }), "{:?}", r.fates);
     c.close(e).await;
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");

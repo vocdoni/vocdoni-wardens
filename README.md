@@ -247,8 +247,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_protocol::params::CensusEntry;
 use wardens_sdk::{
-    ElectionSpec, HubClient, Organizer, RetryPolicy, Sequencer, Voter, fetch_verified_key_set,
-    load_trusted_wardens, verify_election,
+    ElectionSpec, Fate, HubClient, Organizer, RetryPolicy, Sequencer, Voter,
+    fetch_verified_key_set, load_trusted_wardens, verify_election,
 };
 
 async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -268,11 +268,15 @@ async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> 
     let id = organizer.create_election(spec, census, &trusted).await?.election_id;
     organizer.wait_ready(&id, &trusted, Duration::from_secs(60)).await?;
 
-    // Voter: check the key set against the local trusted list, build and submit a ballot.
+    // Voter: check the key set against the local trusted list, build and queue a ballot, then
+    // wait until it is logged and certified.
     let keys = fetch_verified_key_set(&client, &id, &trusted).await?;
     let ballot = voter.build_ballot(&keys, &[1, 0])?;
     let sequencer = Sequencer::new(client.clone(), trusted.clone());
-    sequencer.submit_batch(&keys, vec![ballot], RetryPolicy::default()).await?;
+    let fates = sequencer
+        .submit_and_wait(&keys, vec![ballot], RetryPolicy::default(), Duration::from_secs(60))
+        .await?;
+    assert!(matches!(fates[0], Fate::Logged { .. }));
 
     // Close, wait for the tally, then audit it as anyone could.
     organizer.close(&id).await?;
@@ -285,8 +289,9 @@ async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> 
 
 A voter that submits its own ballot can call `voter.cast(&client, &keys, &[1, 0])` (or
 `cast_ballot` with its own builder, as a verified voter does): the hub refuses a ballot cast before
-the voter's latest logged or held one (`CastAtBehind { min }`, a device clock behind the earlier
-ballot), and these sign it once more at `max(clock, min)` and submit it. A sequencer cannot re-sign;
+the voter's latest logged, held or queued one (`CastAtBehind { min }`, a device clock behind the
+earlier ballot), and these sign it once more at `max(clock, min)` and submit it. Both return once
+the hub stored the ballot (`Cast`); `wait_logged` follows it until it is logged and certified. A sequencer cannot re-sign;
 it returns the refusal, and `SdkError::cast_at_behind` reads the bound.
 
 Verified elections use `verify_verified_election` and, for a voter's receipt,

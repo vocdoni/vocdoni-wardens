@@ -222,8 +222,12 @@ pub async fn raw_post(
     } else {
         format!("Content-Length: {len}")
     };
+    let (h, v) = (
+        wardens_protocol::wire::PROTOCOL_HEADER,
+        wardens_protocol::wire::PROTOCOL_VERSION,
+    );
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\n{framing}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\n{h}: {v}\r\n{framing}\r\nConnection: close\r\n\r\n"
     );
     let mut first_chunk = vec![0u8; 1 << 20];
     first_chunk[..first.len()].copy_from_slice(first);

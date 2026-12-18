@@ -13,7 +13,7 @@ use wardens_protocol::error::PackageError;
 use wardens_protocol::package::{BallotEnvelope, full_pkg_digest};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, voter_id};
 
-use wardens_protocol::wire::BatchCommittedResponse;
+use wardens_protocol::wire::{AdmissionError, SubmitOutcome};
 
 use crate::client::HubClient;
 use crate::error::SdkError;
@@ -60,42 +60,78 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Submits the ballot `build(cast_at)` alone, cast at this machine's clock ([`cast_at`]); see
+/// A ballot sent alone: its receipt, `cast_at` and the hub's outcome (SPEC.md "Ingest queue").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cast {
+    pub receipt: Digest,
+    pub cast_at: u64,
+    pub outcome: SubmitOutcome,
+}
+
+/// Sends the ballot `build(cast_at)` alone, cast at this machine's clock ([`cast_at`]); see
 /// [`cast_ballot_at`].
 pub async fn cast_ballot<F>(
     client: &HubClient,
     keys: &VerifiedKeySet,
     build: F,
-) -> Result<BatchCommittedResponse, SdkError>
+) -> Result<Cast, SdkError>
 where
     F: FnMut(u64) -> Result<BallotEnvelope, SdkError>,
 {
     cast_ballot_at(client, keys, cast_at(&keys.params), build).await
 }
 
-/// Submits the ballot `build(first)` alone. A `CastAtBehind { min }` refusal (this voter has a
-/// ballot logged or held cast later, SPEC.md "Ballot order") builds and submits it once more,
-/// cast at `max(clock, min)`; every other outcome, a second refusal included, is returned.
+/// Sends the ballot `build(first)` alone. Refused `CastAtBehind { min }` (this voter has a
+/// ballot logged, held or queued cast later, SPEC.md "Ballot order"), it builds and sends it once
+/// more, cast at `max(clock, min)`; every other outcome, a second refusal included, is returned.
+/// Follow it with [`wait_logged`].
 pub async fn cast_ballot_at<F>(
     client: &HubClient,
     keys: &VerifiedKeySet,
     first: u64,
     mut build: F,
-) -> Result<BatchCommittedResponse, SdkError>
+) -> Result<Cast, SdkError>
 where
     F: FnMut(u64) -> Result<BallotEnvelope, SdkError>,
 {
-    let batch = |envelope| flow::batch_request(keys.params.election_id, vec![envelope]);
-    match client.submit_batch(&batch(build(first)?)).await {
-        Err(e) => match e.cast_at_behind() {
-            Some(min) => {
-                let again = batch(build(flow::recast_at(&keys.params, unix_now(), min))?);
-                client.submit_batch(&again).await
-            }
-            None => Err(e),
-        },
-        ok => ok,
+    let send = async |at: u64, envelope: BallotEnvelope| -> Result<Cast, SdkError> {
+        let receipt = receipt(&keys.params, &envelope)?;
+        let req = flow::batch_request(keys.params.election_id, vec![envelope]);
+        let outcome = (client.submit(&req).await?.outcomes.into_iter().next())
+            .ok_or(SdkError::InvalidInput("the hub answered no outcome"))?;
+        Ok(Cast {
+            receipt,
+            cast_at: at,
+            outcome,
+        })
+    };
+    let cast = send(first, build(first)?).await?;
+    match cast.outcome {
+        SubmitOutcome::Refused {
+            error: AdmissionError::CastAtBehind { min },
+        } => {
+            let again = flow::recast_at(&keys.params, unix_now(), min);
+            send(again, build(again)?).await
+        }
+        _ => Ok(cast),
     }
+}
+
+/// Follows a cast ballot until it leaves the queue, and certifies it if logged
+/// ([`crate::Sequencer::wait_logged`]).
+pub async fn wait_logged(
+    client: &HubClient,
+    trusted: &TrustedWardens,
+    params: &ElectionParams,
+    receipt: &Digest,
+    timeout: std::time::Duration,
+) -> Result<crate::sequencer::Fate, SdkError> {
+    let seq = crate::Sequencer::new(client.clone(), trusted.clone());
+    let fates = seq.wait_logged(params, &[*receipt], timeout).await?;
+    fates
+        .into_iter()
+        .next()
+        .ok_or(SdkError::InvalidInput("no fate"))
 }
 
 pub struct Voter {
@@ -150,14 +186,14 @@ impl Voter {
         self.sign_ballot(keys, votes, 1, cast_at)
     }
 
-    /// Builds this voter's unverified census ballot and submits it with [`cast_ballot`], so a
+    /// Builds this voter's unverified census ballot and sends it with [`cast_ballot`], so a
     /// clock behind its earlier ballot is corrected once.
     pub async fn cast(
         &self,
         client: &HubClient,
         keys: &VerifiedKeySet,
         votes: &[u64],
-    ) -> Result<BatchCommittedResponse, SdkError> {
+    ) -> Result<Cast, SdkError> {
         cast_ballot(client, keys, |at| self.build_ballot_at(keys, votes, at)).await
     }
 

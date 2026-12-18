@@ -827,7 +827,7 @@ A warden can be down, slow or restarting at any time. The table shows what each 
 |---|---|---|---|
 | Creating the election | Every committee warden connected to the hub | 0 | The hub refuses with `CommitteeNotConnected`. Nothing is created |
 | Key ceremony | A signed key from all ν wardens within `ceremony_timeout`. A warden that reconnects in time gets the request again | 0 at the deadline | `Failed(CeremonyTimeout)`. Wardens destroy their seeds after `end + MAX_TALLY_DEADLINE`. Create a new election |
-| Voting | q custody acks per batch within `ack_timeout` | ν − q | The batch is rejected with `InsufficientCustody` and the log is unchanged. The election stays `Ready`, and the SDK sequencer retries |
+| Voting | q custody acks per batch within `ack_timeout` | ν − q | The offer fails and the log is unchanged. The election stays `Ready`, its ballots stay queued and the hub offers them again with backoff ([Ingest queue](#65-ingest-queue)) |
 | Close | Exclusion reports (verified: Ready messages). The hub freezes the exclusion set when all ν are in. After `report_timeout` it freezes as soon as θ are in (verified: r, once every missing warden is down, refused or silent, at the latest at `ready_deadline`; then r freeze acks) | ν − θ (verified: ν − r) | The hub keeps waiting. With too few at `tally_deadline`: `Failed(TallyTimeout)`, no tally |
 | Tally | θ partial sums | ν − θ, counting abstains | `Failed(TallyTimeout)` at `tally_deadline`, no tally. Fewer than θ published sums reveal nothing about the votes |
 | After the tally | Nothing | Any | The result stands. A warden destroys its seed, and deletes its own ciphertexts with it, when it learns the result after an authorized close, which a warden that missed the close checks from the organizer's signature or `end`; at the latest at `end + MAX_TALLY_DEADLINE`. The hub deletes every private ciphertext with the terminal state ([Custody](#25-custody)) |
@@ -1051,7 +1051,10 @@ seats. A client certifies a logged ballot with it (`wardens_sdk::flow::check_log
 certificate's fields equal the entry's, `log_head` follows from `prev_head`, `batch_no` and `D_b`,
 `CustodyCertificate::verify_with_digests` holds against the local trusted list (`K` and `D_b` from
 the digests, then q acks), and the ballot's digest is in the list. A 512-package batch costs about
-16 KiB to certify instead of its packages.
+16 KiB to certify instead of its packages. The Rust SDK's `Sequencer::wait_logged` and
+`wait_logged` poll each status from 1 s, doubling to 10 s and never sooner than `retry_after_ms`,
+until it leaves the queue, and certify every logged ballot this way (`Fate`); a package refused
+`DuplicatePackage` is one the hub held before, so its status is followed too.
 
 `GET /v1/elections/{id}/queue` answers `QueueStatus` in counts only: rows `queued` and `offered`,
 `queued_bytes`, `oldest_age_ms`, the batch `in_custody`, packages logged in the last minute, the
@@ -1103,8 +1106,8 @@ described in sections 2 to 6.
   rejects it for good. An honest package has no valid complaint, so no warden, and no group of
   wardens, can reject or exclude it; a voter who sends bad ciphertexts only gets its own ballot
   rejected.
-- Batches are capped by bytes, not by count; see [Limits](#155-limits). `Sequencer::submit_batches`
-  splits a batch to fit.
+- Batches are capped by bytes, not by count; see [Limits](#155-limits). `Sequencer::enqueue_batches`
+  splits a submission to fit.
 
 ### 7.2 Verified tally
 
@@ -3175,7 +3178,7 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   plain-http hub sends none of these headers, and any client can omit them. A page can therefore
   still hold the unreserved seats, and nothing stops a script from holding all of them.
 - Every batch, in every election, takes at most 48 MiB of envelopes with framing
-  (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::submit_batches`
+  (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::enqueue_batches`
   splits a larger submission. At ν = 16 and 16 fields that is about 260 packages without proofs.
   The shared batch check refuses a larger batch (`BatchCheckError::TooLarge`) for every caller: the
   hub, a warden's custody offer and catch-up, before any envelope is checked.

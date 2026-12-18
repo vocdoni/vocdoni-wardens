@@ -13,7 +13,7 @@ use wardens_protocol::package::{HEADER_LEN, header_cast_at};
 use wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, LoggedPackage};
-use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode};
+use wardens_protocol::wire::{AdmissionError, ErrorCode, HubToWarden, WardenToHub, decode};
 use wardens_sdk::{
     HubClient, NotCounted, ReceiptError, SdkError, VerifyError, fetch_verified_election_data,
     verify_ballot_counted, verify_ballot_counted_light, verify_ballot_counted_online,
@@ -1204,10 +1204,16 @@ async fn verified_replayed_package_is_refused_by_the_wardens() {
     let votes: Vec<Vote> = (0..3).map(|n| (n, vec![1])).collect();
     c.submit(&e, with_proofs(build_ballots(&e.keys, &votes).await))
         .await;
+    // Every offer carrying the revote carries the replay too: the hub isolates the revote and
+    // refuses it once it fails alone (SPEC.md "Ingest queue").
     let revote = with_proofs(build_ballots(&e.keys, &[(0, vec![0])]).await);
     match c.try_submit(&e, revote).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
+        Err(SdkError::Api(a)) => assert_eq!(
+            a.batch_errors,
+            vec![(0, AdmissionError::CustodyRefused)],
+            "{a:?}"
+        ),
+        other => panic!("expected CustodyRefused, got {other:?}"),
     }
     for i in 1..=3 {
         assert_eq!(
@@ -1289,7 +1295,12 @@ async fn verified_retry_of_a_logged_and_a_new_package_verifies_the_logged_one() 
         .await
         .expect("the new one is sent");
     assert_eq!(r.certificate.k, 1);
-    assert_eq!(r.already_logged, vec![d0]);
+    // The logged one is found logged, at its place in batch 0, and certified.
+    assert!(
+        matches!(&r.fates[0], wardens_sdk::Fate::Logged { batch_no: 0, .. }),
+        "{:?} ({d0:?})",
+        r.fates
+    );
     c.shutdown().await;
 }
 

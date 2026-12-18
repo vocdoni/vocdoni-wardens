@@ -6,7 +6,7 @@ use wardens_hub::HubTimeouts;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
-use wardens_sdk::{RetryPolicy, SdkError};
+use wardens_sdk::SdkError;
 
 use crate::harness::*;
 
@@ -49,23 +49,14 @@ pub async fn verified_election(c: &Cluster, committee: &[usize], theta: u8, q: u
     c.create(spec, &voters).await
 }
 
-fn insufficient_custody(r: Result<impl std::fmt::Debug, SdkError>) {
-    match r {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
-}
-
-/// A submission expected to commit, retried as the SDK does: the short ack timeouts of these
-/// tests can expire under load, and a re-offer gets the stored acks back at once.
+/// A submission expected to commit, retried as the SDK does; the hub re-offers a batch whose
+/// acks the short ack timeouts of these tests let expire, and gets the stored acks back.
 async fn submit_retrying(
     c: &Cluster,
     e: &Election,
     ballots: Vec<wardens_protocol::package::BallotEnvelope>,
-) -> Result<wardens_protocol::wire::BatchCommittedResponse, SdkError> {
-    c.sequencer()
-        .submit_batch(&e.keys, ballots, RetryPolicy::default())
-        .await
+) -> Result<crate::harness::cluster::Committed, SdkError> {
+    c.submit_retrying(e, ballots).await
 }
 
 /// Rows in warden `i`'s `packages` table.
@@ -100,7 +91,7 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
         election_id: e.id,
         envelopes: big,
     };
-    match c.client().submit_batch(&req).await {
+    match c.client().submit(&req).await {
         Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::BatchTooLarge, "{a:?}"),
         other => panic!("expected BatchTooLarge, got {other:?}"),
     }
@@ -108,14 +99,18 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
     assert_eq!(wardens_sdk::split_for_submission(req.envelopes).len(), 2);
 
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    let certs = c
-        .sequencer()
-        .submit_batches(&e.keys, ballots.clone(), RetryPolicy::default())
+    let r = submit_retrying(&c, &e, ballots.clone())
         .await
-        .expect("submit verified batches");
-    assert_eq!(certs.len(), 1, "12 small ballots fit one verified batch");
+        .expect("submit verified ballots");
+    let batches: std::collections::BTreeSet<u32> = (r.fates.iter())
+        .map(|f| match f {
+            wardens_sdk::Fate::Logged { batch_no, .. } => *batch_no,
+            f => panic!("{f:?}"),
+        })
+        .collect();
+    assert_eq!(batches.len(), 1, "12 small ballots fit one verified batch");
     // q = nu: every warden checked every proof and acked.
-    assert_eq!(certs[0].certificate.acks.len(), 3);
+    assert_eq!(r.certificate.acks.len(), 3);
     let served = c.client().batch(&e.id, 0).await.unwrap();
     let public: Vec<_> = (ballots.iter())
         .map(|b| {
@@ -162,7 +157,7 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
     let mut ballots = with_proofs(build_ballots(&e.keys, &votes).await);
     // A proof made for other bytes.
     ballots[2].validity_proof = ballots[1].validity_proof.clone();
-    insufficient_custody(c.try_submit(&e, ballots.clone()).await);
+    c.refused_by_custody(&e, ballots.clone()).await;
     for i in 1..=3 {
         assert_eq!(
             stored_packages(&c, i),
@@ -170,10 +165,27 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
             "warden {i} stored a refused batch"
         );
     }
-    // Without the bad envelope the same ballots commit, as batch 0: the log did not move.
+    // Split until the bad envelope is offered alone (SPEC.md "Ingest queue"): the others are
+    // logged, the first of them in batch 0 (the log did not move), and it is refused.
+    let bad = wardens_sdk::receipt(&e.params, &ballots[2]).unwrap();
     ballots.remove(2);
     let r = submit_retrying(&c, &e, ballots).await.unwrap();
-    assert_eq!(r.certificate.batch_no, 0);
+    assert!(
+        r.fates
+            .iter()
+            .any(|f| matches!(f, wardens_sdk::Fate::Logged { batch_no: 0, .. })),
+        "{:?}",
+        r.fates
+    );
+    let fate = c
+        .sequencer()
+        .wait_logged(&e.params, &[bad], Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(
+        fate,
+        [wardens_sdk::Fate::Refused(AdmissionError::CustodyRefused)]
+    );
     c.shutdown().await;
 }
 
@@ -190,7 +202,7 @@ async fn verified_altered_cd_is_refused_by_the_wardens() {
     let e = verified_election(&c, &[1, 2, 3], 2, 2).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    insufficient_custody(c.try_submit(&e, ballots).await);
+    c.refused_by_custody(&e, ballots).await;
     for i in 1..=3 {
         assert_eq!(
             stored_packages(&c, i),
@@ -202,7 +214,7 @@ async fn verified_altered_cd_is_refused_by_the_wardens() {
     // its voter's signature: refused all the same.
     let plain = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1]).await;
     let ballots = with_proofs(build_ballots(&plain.keys, &[(0, vec![1])]).await);
-    insufficient_custody(c.try_submit(&plain, ballots).await);
+    c.refused_by_custody(&plain, ballots).await;
     assert!(c.client().log(&plain.id).await.unwrap().entries.is_empty());
     c.shutdown().await;
 }

@@ -18,6 +18,29 @@ use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{TrustedWardens, warden_id};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::ErrorCode;
+
+/// Waits until every envelope of `chunk` (queued by the hub) is logged and certified (SPEC.md
+/// "Ingest queue"); the last batch that logged one.
+async fn logged_batch(
+    seq: &Sequencer,
+    keys: &VerifiedKeySet,
+    chunk: &[BallotEnvelope],
+) -> Result<u32, SdkError> {
+    let digests = (chunk.iter())
+        .map(|e| wardens_sdk::receipt(&keys.params, e))
+        .collect::<Result<Vec<_>, _>>()?;
+    let fates = seq
+        .wait_logged(&keys.params, &digests, Duration::from_secs(600))
+        .await?;
+    let mut last = 0;
+    for f in fates {
+        match f {
+            wardens_sdk::Fate::Logged { batch_no, .. } => last = last.max(batch_no),
+            _ => return Err(SdkError::InvalidInput("a queued ballot was not logged")),
+        }
+    }
+    Ok(last)
+}
 use wardens_sdk::{
     ElectionSpec, HubClient, Organizer, RetryPolicy, SdkError, Sequencer, Voter,
     load_trusted_wardens, verify_election,
@@ -546,7 +569,7 @@ async fn submit_chunks(
                         let policy = RetryPolicy::default();
                         let mut retried = 0;
                         let r = seq
-                            .submit_batch_observed(&keys, chunk.clone(), policy, |e, wait| {
+                            .enqueue_observed(&keys, chunk.clone(), policy, |e, wait| {
                                 ctx.shared.status(status_of(e));
                                 *errs.entry(kind_of(e)).or_default() += 1;
                                 retried += 1;
@@ -561,15 +584,19 @@ async fn submit_chunks(
                         }
                         r
                     } else {
-                        seq.submit_batch(&keys, chunk.clone(), once).await
+                        seq.enqueue(&keys, chunk.clone(), once).await
+                    };
+                    let res = match res {
+                        Ok(_) => logged_batch(&seq, &keys, &chunk).await,
+                        Err(e) => Err(e),
                     };
                     match res {
-                        Ok(resp) => {
-                            ctx.shared.status("200 submit".into());
+                        Ok(batch_no) => {
+                            ctx.shared.status("202 queued, logged".into());
                             rec.attempt_ms = t.elapsed().as_secs_f64() * 1e3;
                             rec.total_ms = first.elapsed().as_secs_f64() * 1e3;
                             rec.committed_at = secs_since(ctx.t_submit);
-                            rec.batch_no = Some(resp.certificate.batch_no);
+                            rec.batch_no = Some(batch_no);
                             rec.ok = true;
                             break;
                         }
