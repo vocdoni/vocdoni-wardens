@@ -40,10 +40,14 @@ describe('docker/webapp/runtime-config.sh', () => {
   it("reads each app's own variables and keys", () => {
     const env = { EXPLORER_HUB_URL: 'http://explorer.test', VOTINGAPP_HUB_URL: 'http://votingapp.test' }
     expect(run({ WEBAPP: 'explorer', ...env }).config).toEqual({ HUB_URL: 'http://explorer.test', HUBS: '' })
-    expect(run({ WEBAPP: 'votingapp', ...env, VOTINGAPP_EXPLORER_URL: 'http://e.test' }).config).toEqual({
+    expect(
+      run({ WEBAPP: 'votingapp', ...env, VOTINGAPP_EXPLORER_URL: 'http://e.test', VOTINGAPP_GATE_URL: 'http://g.test' })
+        .config,
+    ).toEqual({
       HUB_URL: 'http://votingapp.test',
       HUBS: '',
       EXPLORER_URL: 'http://e.test',
+      GATE_URL: 'http://g.test',
     })
   })
 

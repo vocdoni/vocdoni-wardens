@@ -179,7 +179,7 @@ describe('CommitteeGrid', () => {
     renderUi(<CommitteeGrid members={members} threshold={2} onSelect={onSelect} />)
     expect(screen.getByTestId('committee-grid-threshold').getAttribute('aria-label')).toBe('2 of 3')
     expect(screen.getByTestId('committee-grid-summary').textContent).toBe(
-      'Any 2 of these 3 wardens together can open the total. A smaller group cannot.'
+      'Any 2 of these 3 wardens together can open the totals. A smaller group cannot.'
     )
     const cells = screen.getAllByTestId('committee-grid-cell')
     expect(cells.map((c) => c.getAttribute('data-status'))).toEqual(['good', 'waiting', 'offline'])
@@ -206,7 +206,7 @@ describe('HowItWorks', () => {
       'result',
     ])
     const label = screen.getByRole('img').getAttribute('aria-label') ?? ''
-    expect(label).toContain('Any 3 of the 5 together open the total, never a single ballot.')
+    expect(label).toContain('Any 3 of the 5 together open the totals, never a single ballot.')
     expect(label).toContain('Anyone can re-check it.')
     expect(root.textContent).toContain('sealed ballot')
   })

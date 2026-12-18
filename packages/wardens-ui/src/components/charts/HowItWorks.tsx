@@ -121,8 +121,8 @@ export const HowItWorks = ({ threshold, committee, 'data-testid': testId = 'how-
       id: 'wardens',
       title: 'Wardens',
       text: known
-        ? `Each holds one share of every ballot. Any ${theta} of the ${nu} together open the total, never a single ballot.`
-        : 'Each holds one share of every ballot. A set number of them (θ of ν) together open the total, never a single ballot.',
+        ? `Each holds one share of every ballot. Any ${theta} of the ${nu} together open the totals, never a single ballot.`
+        : 'Each holds one share of every ballot. A set number of them (θ of ν) together open the totals, never a single ballot.',
       icon: <WardensIcon threshold={theta} committee={nu} />,
     },
     {

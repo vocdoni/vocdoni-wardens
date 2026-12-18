@@ -10,11 +10,12 @@ export const GLOSSARY = {
   warden: {
     term: 'Warden',
     definition:
-      'An independent party that guards an election. Each warden holds one share of every sealed ballot and can never open a ballot alone.',
+      'An independent guardian who holds a share of every sealed ballot and can never open a ballot alone.',
   },
   hub: {
     term: 'Hub',
-    definition: 'The server that receives sealed ballots and keeps the public log of them. It cannot read a ballot.',
+    definition:
+      'The server that receives sealed ballots and keeps the public log of them, also called the voting service in the voting app. It cannot read a ballot.',
   },
   committee: {
     term: 'Committee (ν)',
@@ -23,7 +24,7 @@ export const GLOSSARY = {
   threshold: {
     term: 'Threshold (θ)',
     definition:
-      'How many wardens must work together to open the total. The letter θ (theta) is that number, and a smaller group cannot open anything.',
+      'How many wardens must work together to open the totals. The letter θ (theta) is that number, and a smaller group cannot open anything.',
   },
   quorum: {
     term: 'Quorum',
@@ -80,7 +81,7 @@ export const GLOSSARY = {
   stock: {
     term: 'Stock election',
     definition:
-      'The basic kind of election. Ballots are not proven valid, so the result relies on the voters’ apps filling them in correctly.',
+      'A basic election: the count can be checked, but nothing proves each ballot followed the voting rules. The result relies on the voters’ apps filling ballots in correctly.',
   },
   verified: {
     term: 'Verified election',

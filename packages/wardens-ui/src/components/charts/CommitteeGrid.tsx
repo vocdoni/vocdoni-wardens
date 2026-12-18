@@ -85,7 +85,7 @@ export const CommitteeGrid = ({
               <Text as='span' fontFamily='mono' fontWeight='bold' color='fg'>
                 {n}
               </Text>{' '}
-              wardens together can open the total. A smaller group cannot.
+              wardens together can open the totals. A smaller group cannot.
             </>
           )}
         </Text>
