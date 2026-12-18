@@ -82,13 +82,13 @@ jobs:
           - name: hub admission and lifecycle
             id: hub-slow
             packages: >-
-              -p wardens-hub --test admission_nack --test lifecycle
+              -p wardens-hub --test admission_nack --test lifecycle --test ingest
           - name: hub the rest
             id: hub-rest
             packages: >-
               -p wardens-hub --lib --bins --test admission --test api --test complaints --test cors
               --test data_dir --test explorer --test metadata --test migration --test sessions
-              --test store --test verified_ready --test voter_cap
+              --test store --test verified_ready --test voter_cap --test queue_store
           - name: other crates
             id: crates
             packages: >-
