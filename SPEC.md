@@ -3391,7 +3391,9 @@ receipts. No protocol or verification logic is written in TypeScript. Its limits
 - `castBallot` returns once the hub queued the ballot (`status: 'queued'`), which certifies
   nothing; `waitForBallotStatus` follows it to `logged`, with the certificate checked from
   `GET /batches/{n}/digests`, or to `refused` with the reason ([Ingest queue](#65-ingest-queue)).
-  It polls from 1 s, doubling to 10 s and never sooner than the hub's `retryAfterMs`. Every POST
+  It polls from 1 s, doubling to 10 s and never sooner than the hub's `retryAfterMs`; its timeout
+  (by default 120 s to `logged`) ends only a queue that does not move: a poll that finds `ahead`
+  lower than the last one keeps the wait going at least 4 × `retryAfterMs` past it. Every POST
   carries `wardens-protocol`; a 408 and a proxy's 502-504 or 520-524 are retried, since a resend
   of the same envelope is answered as already queued or logged.
 - Writes from a page need `--cors-write-origin` on the hub; a page that reads needs

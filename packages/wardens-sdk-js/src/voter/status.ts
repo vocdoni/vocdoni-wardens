@@ -123,10 +123,15 @@ const reached = (status: BallotStatus, target: 'logged' | 'counted') =>
 /** The longest wait between two polls (SPEC.md "Ingest queue"). */
 const POLL_MAX_MS = 10_000;
 
+/** The least `retryAfterMs` a moving queue's wait is extended by four times. */
+const MOVING_MIN_MS = 1_000;
+
 /**
  * Polls {@link ballotStatus}, yielding each change, until the target, a final fate
  * (`rejected`, `refused`, `superseded`, `excluded`) or the timeout (`WaitTimeoutError`). The
  * wait starts at `pollIntervalMs`, doubles up to 10 s and is never shorter than the hub's hint.
+ * While the queue moves (`ahead` lower than at the last poll) the wait goes on at least 4 ×
+ * `retryAfterMs` past that poll: the timeout ends only a queue that does not move.
  */
 export async function* watchStatus(
   ctx: VoterContext,
@@ -147,7 +152,9 @@ export async function* watchStatus(
   const now = ctx.nowMs ?? Date.now;
   const wait = ctx.sleep ?? realSleep;
   const started = now();
+  let deadline = started + timeoutMs;
   let last: string | undefined;
+  let lastAhead: number | undefined;
   for (;;) {
     const status = await ballotStatus(ctx, cache, electionId, pkgDigest, options);
     const seen = JSON.stringify([status.status, status.batchNo, status.position, status.certified]);
@@ -156,10 +163,15 @@ export async function* watchStatus(
       yield status;
     }
     if (reached(status.status, target)) return;
-    const waited = now() - started;
-    if (waited >= timeoutMs) throw new WaitTimeoutError(`the ballot to be ${target}`, waited);
+    const t = now();
+    const queue = status.status === 'queued' ? status.queue : null;
+    if (queue && lastAhead !== undefined && queue.ahead < lastAhead) {
+      deadline = Math.max(deadline, t + 4 * Math.max(queue.retryAfterMs, MOVING_MIN_MS));
+    }
+    lastAhead = queue?.ahead;
+    if (t >= deadline) throw new WaitTimeoutError(`the ballot to be ${target}`, t - started);
     const hint = Math.min(status.queue?.retryAfterMs ?? 0, POLL_MAX_MS);
-    await wait(Math.min(Math.max(pollMs, hint), timeoutMs - waited), options.signal);
+    await wait(Math.min(Math.max(pollMs, hint), deadline - t), options.signal);
     pollMs = Math.max(pollMs, Math.min(pollMs * 2, POLL_MAX_MS));
   }
 }

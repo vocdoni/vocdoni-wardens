@@ -439,6 +439,7 @@ describe('castBallot', () => {
       });
       expect(fake.log).toContain('batch_certified');
       expect(h.count('GET', `${ELECTION}/batches/3/digests`)).toBe(1);
+      expect(h.count('GET', `${ELECTION}/batches/3/packages`)).toBe(0);
     });
 
     it('Logged with a certificate that fails: VerificationError, never logged', async () => {
@@ -505,6 +506,7 @@ describe('castBallot', () => {
       signers: [1, 2],
     });
     expect(ok.hub.count('GET', `${ELECTION}/batches/3/digests`)).toBe(1);
+    expect(ok.hub.count('GET', `${ELECTION}/batches/3/packages`)).toBe(0);
 
     const { voter, fake } = setup(req => (req.method === 'POST' ? answer : undefined));
     fake.ops.batch_certified = () => {
@@ -765,6 +767,7 @@ describe('ballot statuses', () => {
     const { voter, hub: h, fake } = setup(at([fate({ fate: 'logged', batchNo: 3, position: 0 })]));
     for (let i = 0; i < 3; i++) await voter.getBallotStatus(EID, FIRST);
     expect(h.count('GET', `${ELECTION}/batches/3/digests`)).toBe(1);
+    expect(h.count('GET', `${ELECTION}/batches/3/packages`)).toBe(0);
     expect(h.count('GET', ELECTION)).toBe(1);
     expect(fake.log.filter(op => op === 'batch_certified')).toHaveLength(1);
   });
@@ -846,6 +849,29 @@ describe('ballot statuses', () => {
       expect(err).toMatchObject({ waitedMs: limit });
       expect(waits.waits.every(ms => ms <= 10_000)).toBe(true);
     }
+  });
+
+  it('waits past its timeout while the queue moves, and times out a queue that stalls', async () => {
+    const queued = (ahead: number) =>
+      fate({
+        fate: 'queued',
+        queued: { seq: 60_000, ahead, sinceMs: 1, retryAfterMs: 10_000, blocked: null },
+      });
+    const inBatch = fate({ fate: 'logged', batchNo: 3, position: 0 });
+    // About 300 s of a queue whose `ahead` falls at every poll, then logged.
+    let now = 0;
+    const waits = recordingSleep(ms => (now += ms));
+    const moving = Array.from({ length: 31 }, (_, i) => queued(60_000 - i * 2_000));
+    const { voter } = setup(at([...moving, inBatch]), { sleep: waits.sleep, nowMs: () => now });
+    expect((await voter.waitForBallotStatus(EID, FIRST)).status).toBe('logged');
+    expect(now).toBeGreaterThanOrEqual(300_000);
+
+    let then = 0;
+    const stalled = recordingSleep(ms => (then += ms));
+    const stuck = setup(at([queued(60_000)]), { sleep: stalled.sleep, nowMs: () => then });
+    const err = await failure(stuck.voter.waitForBallotStatus(EID, FIRST));
+    expect(err).toBeInstanceOf(WaitTimeoutError);
+    expect(err).toMatchObject({ waitedMs: 120_000 });
   });
 
   it('polls from 1 s doubling to 10 s, never sooner than the hub asks, until refused', async () => {
