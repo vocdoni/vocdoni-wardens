@@ -494,6 +494,10 @@ async fn invitations_are_mailed_with_the_fixed_template() {
     );
     assert!(text.contains(&link), "{text}");
     assert!(text.contains("\"Board 2027\"") && text.contains("abuse@vote.test"));
+    assert!(
+        text.contains("Voting closes on ") && text.contains(" (UTC)."),
+        "{text}"
+    );
     // A title a mail client could link is not quoted.
     let q = mailed(&hub, 1, "Vote at evil.com", "email", 2);
     let r = g.invite(&q, &[("c@example.org", 0)], ORGANIZER).await;

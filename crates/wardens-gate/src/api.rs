@@ -398,11 +398,12 @@ async fn invitations(
             ));
         }
     }
+    let closes = format_close(p.end);
     let mut results = Vec::with_capacity(n);
     for (i, email) in list.iter().zip(addresses) {
         let now = (s.clock)();
         let e = hex::encode(eid);
-        let (y, m) = civil_month(now / 86_400);
+        let (y, m, _) = civil_date(now / 86_400);
         let l = &s.limits;
         let limits = [
             Limit {
@@ -442,7 +443,7 @@ async fn invitations(
                     hex::encode(eid),
                     hex::encode(i.seed)
                 );
-                let text = mail::invitation_text(&meta.title, &link, &s.abuse_contact);
+                let text = mail::invitation_text(&meta.title, &link, &closes, &s.abuse_contact);
                 match mailer.send(&email, &text).await {
                     Ok(()) => results.push(InvitationResult {
                         email,
@@ -464,8 +465,8 @@ async fn invitations(
     Ok(Json(InvitationsView { results }))
 }
 
-/// Year and month of a day count since 1970-01-01 (H. Hinnant's civil_from_days).
-fn civil_month(days: u64) -> (u64, u64) {
+/// Year, month and day of a day count since 1970-01-01 (H. Hinnant's civil_from_days).
+fn civil_date(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
     let doe = z - era * 146_097;
@@ -473,7 +474,34 @@ fn civil_month(days: u64) -> (u64, u64) {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + u64::from(m <= 2), m)
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    (yoe + era * 400 + u64::from(m <= 2), m, d)
+}
+
+/// Unix seconds as "18 December 2026, 14:30" (UTC).
+fn format_close(secs: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let (y, m, d) = civil_date(secs / 86_400);
+    let rem = secs % 86_400;
+    format!(
+        "{d} {} {y}, {:02}:{:02}",
+        MONTHS.get(m as usize - 1).unwrap_or(&"?"),
+        rem / 3_600,
+        rem % 3_600 / 60
+    )
 }
 
 #[cfg(test)]
@@ -504,8 +532,18 @@ mod tests {
 
     #[test]
     fn months_are_calendar_months() {
-        assert_eq!(civil_month(0), (1970, 1));
-        assert_eq!(civil_month(1_800_000_000 / 86_400), (2027, 1));
-        assert_eq!(civil_month(951_782_400 / 86_400), (2000, 2));
+        assert_eq!(civil_date(0), (1970, 1, 1));
+        assert_eq!(civil_date(1_800_000_000 / 86_400), (2027, 1, 15));
+        assert_eq!(civil_date(951_782_400 / 86_400), (2000, 2, 29));
+    }
+
+    #[test]
+    fn the_close_time_is_formatted_in_utc() {
+        assert_eq!(format_close(0), "1 January 1970, 00:00");
+        assert_eq!(
+            format_close(951_782_400 + 86_399),
+            "29 February 2000, 23:59"
+        );
+        assert_eq!(format_close(1_800_000_000), "15 January 2027, 08:00");
     }
 }

@@ -88,9 +88,9 @@ pub fn quotable_title(title: &str) -> Option<&str> {
     (!lower.contains("://") && !lower.contains("www.") && !dotted).then_some(title)
 }
 
-/// The fixed invitation body: the quoted title or "an election", the link, why the mail came
+/// The fixed invitation body: the quoted title or "an election", the link, when voting closes, why the mail came
 /// and where to report abuse.
-pub fn invitation_text(title: &str, link: &str, abuse: &str) -> String {
+pub fn invitation_text(title: &str, link: &str, closes: &str, abuse: &str) -> String {
     let what = match quotable_title(title) {
         Some(t) => format!("\"{t}\""),
         None => "an election".to_string(),
@@ -98,6 +98,7 @@ pub fn invitation_text(title: &str, link: &str, abuse: &str) -> String {
     format!(
         "You are invited to vote in {what}.\n\n\
          Your personal voting link:\n{link}\n\n\
+         Voting closes on {closes} (UTC).\n\n\
          The link is your key to vote: do not share it. You can change your vote with it until \
          voting ends.\n\n\
          You receive this mail because the organizer of this election entered your address. If \
@@ -124,7 +125,13 @@ mod tests {
         ] {
             assert_eq!(quotable_title(bad), None, "{bad}");
         }
-        let text = invitation_text("evil.com", "http://vote.test/vote/1#2", "abuse@x");
+        let text = invitation_text(
+            "evil.com",
+            "http://vote.test/vote/1#2",
+            "18 December 2026, 14:30",
+            "abuse@x",
+        );
         assert!(text.contains("in an election.") && !text.contains("evil"));
+        assert!(text.contains("Voting closes on 18 December 2026, 14:30 (UTC).\n"));
     }
 }
