@@ -3,7 +3,7 @@ import { Link as RouterLink } from 'react-router'
 import { WardenConnection, wardenName, WardenSeen } from '~components/warden/wardenStatus'
 import type { WardenInfo } from '~types/api'
 
-/** The hub's wardens side by side: who is on the line now. Each one opens its page. */
+/** The hub's wardens side by side: who is online now, which says nothing of their work. Each one opens its page. */
 export const WardenStrip = ({ wardens }: { wardens: WardenInfo[] }) => (
   <Grid as='ul' aria-label='Wardens' listStyleType='none' m={0} p={0} gap={2} templateColumns='repeat(auto-fill, minmax(190px, 1fr))' data-testid='warden-strip'>
     {wardens.map((w) => (

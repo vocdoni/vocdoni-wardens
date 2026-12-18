@@ -1,6 +1,6 @@
 import { Box, Button, Flex, Grid, Link, Stack, Text, Textarea } from '@chakra-ui/react'
 import { ReceiptError, decodeReceiptCode, isId, isReceiptCode, normalizeId, parseReceipt } from '@vocdoni/wardens-sdk'
-import { describeError, HubReported, ModeTag, Notice, PageHeader, PageSection, QueryError, Term, Timeline, hubHost, useHub } from '@vocdoni/wardens-ui'
+import { describeError, ModeTag, Notice, PageHeader, PageSection, QueryError, Term, hubHost, useHub } from '@vocdoni/wardens-ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { LuArrowRight, LuUpload } from 'react-icons/lu'
 import { Link as RouterLink, useLocation, useNavigate } from 'react-router'
@@ -8,6 +8,10 @@ import { useBallot, useElection, useMetadata, useVerificationPlan } from '~api/h
 import { HubParamNotice } from '~components/shared/HubParamNotice'
 import { ReportView } from '~components/verify/ReportView'
 import { PlanNote, RunProgress, TrustBlock } from '~components/verify/RunParts'
+import { VoteJourney } from '~components/verify/VoteJourney'
+import { ElectionTell } from '~components/election/ElectionTell'
+import { HubSays } from '~components/shared/HubSays'
+import { TechnicalDetails } from '~components/shared/TechnicalDetails'
 import { electionName } from '~election/present'
 import { useHubParam } from '~hooks/useHubParam'
 import { journeySteps } from '~verify/journey'
@@ -150,9 +154,9 @@ const VerifyReceiptPage = () => {
     ? 'The light check needs a trusted wardens list. Add one above, or run the full check as a self-consistency check.'
     : !pinned
       ? 'The light check needs your verification code or receipt file: it holds the election settings you saw when you voted.'
-      : verified === false
-        ? 'This is a stock election. The light check exists only for verified elections: use the full check.'
-        : undefined
+      : undefined
+  // A stock election has no light check, so its one check is offered alone.
+  const lightOffered = verified !== false
   const title = metadata.status === 'ok' ? metadata.doc.metadata.title : undefined
 
   return (
@@ -163,7 +167,7 @@ const VerifyReceiptPage = () => {
         subtitle={
           <Text as='span'>
             Paste the <Term id='receipt'>verification code</Term> you got after voting to follow your ballot: sent, logged,
-            counted. The code does not show how you voted.
+            counted. The code does not show how you voted, and neither does this page: nobody can look that up.
           </Text>
         }
       />
@@ -204,11 +208,15 @@ const VerifyReceiptPage = () => {
             </Text>
           )}
           <Text fontSize='xs' color='fg.muted'>
-            Older receipts work too: a receipt file (JSON), or an election id and a ballot digest written as
-            &ldquo;id/digest&rdquo;. Who learns what: the hub at {hubHost(hubUrl)} sees which ballot is looked up and from
-            which network address. The site serving this page does not, because the code stays after the “#” of the
-            address.
+            Who learns what: the hub at {hubHost(hubUrl)} sees which ballot is looked up and from which network address.
+            The site serving this page does not, because the code stays after the “#” of the address.
           </Text>
+          <TechnicalDetails title='For auditors: other forms of a receipt'>
+            <Text fontSize='sm' color='fg.muted'>
+              Older receipts work too: a receipt file (JSON), or an election id and a ballot digest written as
+              &ldquo;id/digest&rdquo;.
+            </Text>
+          </TechnicalDetails>
         </Stack>
       </PageSection>
 
@@ -216,8 +224,8 @@ const VerifyReceiptPage = () => {
         <>
           <PageSection
             title='What happened to your ballot'
-            subtitle='The hub’s own account, step by step. To be sure of it, run a check below.'
-            right={<HubReported />}
+            subtitle='What the hub, the server that collects the ballots, says about it. To be sure of it, run a check below.'
+            right={<HubSays />}
           >
             {election.isError || ballot.isError ? (
               describeError(election.error ?? ballot.error, hubUrl, app.noun).notFound ? (
@@ -241,12 +249,11 @@ const VerifyReceiptPage = () => {
                     </RouterLink>
                   </Link>
                   <ModeTag verified={election.data.verified} />
+                  <Box w='full' data-testid='receipt-election-tell'>
+                    <ElectionTell election={election.data} />
+                  </Box>
                 </Flex>
-                <Timeline
-                  label='Your ballot, step by step'
-                  steps={journeySteps(ballot.data, target.electionId, target.pkgDigest, election.data.state)}
-                  data-testid='vote-journey'
-                />
+                <VoteJourney steps={journeySteps(ballot.data, target.electionId, target.pkgDigest, election.data.state)} />
               </Stack>
             )}
           </PageSection>
@@ -262,28 +269,43 @@ const VerifyReceiptPage = () => {
               {running ? (
                 <RunProgress progress={state.progress} onCancel={cancel} />
               ) : (
-                <Grid gap={4} templateColumns={{ base: 'minmax(0, 1fr)', lg: 'minmax(0, 1fr) minmax(0, 1fr)' }}>
-                  <Box border='1px solid' borderColor='border' borderRadius='md' p={4}>
-                    <Text fontWeight='bold'>Light check</Text>
-                    <Text fontSize='sm' color='fg.muted' mt={1} mb={3}>
-                      Takes a moment. Uses the list of counted ballots the wardens signed (the{' '}
-                      <Term id='counted-set'>counted set</Term>) and the settings in your code. It says whether your
-                      ballot is counted, not why.
-                    </Text>
-                    <Button size='sm' onClick={runLight} disabled={Boolean(lightBlocked) || !keys.light}>
-                      Run the light check
-                    </Button>
-                    {lightBlocked && (
-                      <Text fontSize='xs' color='fg.muted' mt={2} data-testid='light-blocked'>
-                        {lightBlocked}
+                <Grid
+                  gap={4}
+                  templateColumns={{ base: 'minmax(0, 1fr)', lg: lightOffered ? 'minmax(0, 1fr) minmax(0, 1fr)' : 'minmax(0, 1fr)' }}
+                >
+                  {lightOffered && (
+                    <Box border='1px solid' borderColor='border' borderRadius='md' p={4} data-testid='light-check'>
+                      <Text fontWeight='bold'>
+                        Quick answer: is it counted?{' '}
+                        <Text as='span' fontSize='xs' fontWeight='normal' color='fg.muted'>
+                          (light check)
+                        </Text>
                       </Text>
-                    )}
-                  </Box>
-                  <Box border='1px solid' borderColor='border' borderRadius='md' p={4}>
-                    <Text fontWeight='bold'>Full check</Text>
+                      <Text fontSize='sm' color='fg.muted' mt={1} mb={3}>
+                        Takes a moment. Uses the list of counted ballots the wardens signed (the{' '}
+                        <Term id='counted-set'>counted set</Term>) and the settings in your code. It says whether your
+                        ballot is counted, not why.
+                      </Text>
+                      <Button size='sm' onClick={runLight} disabled={Boolean(lightBlocked) || !keys.light}>
+                        Run the light check
+                      </Button>
+                      {lightBlocked && (
+                        <Text fontSize='xs' color='fg.muted' mt={2} data-testid='light-blocked'>
+                          {lightBlocked}
+                        </Text>
+                      )}
+                    </Box>
+                  )}
+                  <Box border='1px solid' borderColor='border' borderRadius='md' p={4} data-testid='full-check'>
+                    <Text fontWeight='bold'>
+                      Recount the whole election{' '}
+                      <Text as='span' fontSize='xs' fontWeight='normal' color='fg.muted'>
+                        (full check)
+                      </Text>
+                    </Text>
                     <Text fontSize='sm' color='fg.muted' mt={1} mb={3}>
-                      Redoes the whole count in your browser, then says what became of your ballot and why. Works for
-                      every election.
+                      Your browser downloads the public log and adds up every counted ballot again, then says what
+                      became of your ballot and why.
                     </Text>
                     <Button
                       size='sm'

@@ -120,6 +120,42 @@ describe('the result block', () => {
     expect(screen.getByTestId('counted-line').textContent).toContain('2 ballots')
   })
 
+  it('lists a ranking by points, best first, and explains points in the question header', async () => {
+    const tally = [2, 0, 0, 1, 1, 0, 1, 4, 1]
+    block({ metadata: doc.metadata, tally: tally.map(String), results: await decode(tally), counted: 2 })
+    const ranking = screen.getAllByTestId('question')[2]
+    expect(within(ranking).getAllByTestId('result-bars-value').map((n) => n.textContent)).toEqual(['4 points', '1 point', '1 point'])
+    expect(within(ranking).getAllByTestId('result-bars-row')[0].dataset.leader).toBe('true')
+    const help = within(ranking).getByTestId('points-help')
+    expect(help.textContent).toContain('First choice gets 2 points, the next one point fewer, last gets 0; more points = more preferred')
+    // In the header: before the bars, not a footnote after them.
+    expect(help.compareDocumentPosition(within(ranking).getByTestId('result-bars')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(within(ranking).getByTestId('question-outcome').textContent).toMatch(/^Most points: .+, with 4 points\.$/)
+  })
+
+  it('says who has the most in a sentence, and calls a tie a tie', async () => {
+    const tally = [2, 0, 0, 1, 1, 0, 4, 2, 0]
+    const results = await decode(tally)
+    const views = questionViews(doc.metadata, results, true)
+    expect(views[0].outcome).toBe('Most votes: Ana, with 2 votes.')
+    expect(views[1].outcome).toMatch(/^Tie for the most votes: .+ and .+, with 1 vote each\.$/)
+    expect(questionViews(doc.metadata, results, false).map((v) => v.outcome)).toEqual([undefined, undefined, undefined])
+  })
+
+  it('says in one box what was checked and what was not', () => {
+    const { unmount } = block({ tally: ['4', '3'], mark: 'checked' })
+    const box = screen.getByTestId('result-trust')
+    expect(within(box).getByTestId('trust-short').textContent).toBe('In short: the count adds up, but nothing proves that each ballot followed the rules.')
+    expect(within(box).getByTestId('result-mark').textContent).toContain(`Results ${TEXT.checked}.`)
+    expect(within(box).getByTestId('ballots-unproven').textContent).toContain(TEXT.stock)
+    // One copy of the stock sentence, in the box.
+    expect(screen.getAllByText(TEXT.stock)).toHaveLength(1)
+    unmount()
+    block({ election: election({ verified: true }), tally: ['4', '3'], mark: 'checked' })
+    expect(screen.getByTestId('trust-short').textContent).toBe('In short: the count adds up, and every ballot carries a proof that it followed the rules.')
+    expect(screen.queryByTestId('ballots-unproven')).toBeNull()
+  })
+
   it('names no leader before the election has finished', async () => {
     const tally = [2, 0, 0, 1, 1, 0, 4, 2, 0]
     const results = await decode(tally)
@@ -185,7 +221,8 @@ describe('the result block', () => {
 
   it('without a check the totals are the hub’s word', () => {
     block({ tally: ['76861433640456465', '3'] })
-    expect(screen.getByText('Reported by the hub, not checked yet')).toBeTruthy()
+    expect(screen.getByTestId('result-block').textContent).toContain('Reported by the hub, not checked yet')
+    expect(screen.getByTestId('count-unchecked').textContent).toMatch(/not checked yet/i)
     expect(screen.queryByTestId('result-mark')).toBeNull()
     expect(screen.getAllByTestId('tally-value')[0].dataset.value).toBe('76861433640456465')
   })

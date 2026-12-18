@@ -43,7 +43,7 @@ test('a warden’s page opens from the committee grid', async ({ page }) => {
   await cell.getByRole('link').click()
   await expect(page).toHaveURL(new RegExp(`/wardens/${wardenId}$`))
   await expect(page.getByTestId('warden-name')).toBeVisible()
-  await expect(page.getByTestId('warden-connected')).toContainText(/Connected|Offline/)
+  await expect(page.getByTestId('warden-connected')).toContainText(/Online|Offline/)
   await expect(page.getByRole('heading', { name: 'Elections it guards' })).toBeVisible()
 })
 

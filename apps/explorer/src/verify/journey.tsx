@@ -1,13 +1,20 @@
-import { Link } from '@chakra-ui/react'
-import type { TimelineStep } from '@vocdoni/wardens-ui'
+import { Link, Text } from '@chakra-ui/react'
+import { Term, type TimelineStep } from '@vocdoni/wardens-ui'
 import { Link as RouterLink } from 'react-router'
 import type { BallotDetail, ElectionState } from '~types/api'
 
+/** What to do about a replaced ballot: the one sentence both the hub's account and a check give. */
+export const REPLACED_ADVICE =
+  'Nothing to do if you voted again: only the latest ballot counts. If you did not vote again, tell the organizer.'
+
+/** A timeline step, plus the one state a timeline lacks: replaced by the voter's own later ballot. */
+export type JourneyStep = Omit<TimelineStep, 'status'> & { status: TimelineStep['status'] | 'replaced' }
+
 /**
- * A ballot's path as the hub reports it: sent, logged in a batch, counted. A step the ballot did
- * not pass is marked failed with the reason; one still ahead is pending.
+ * A ballot's path as the hub reports it: sent, logged, counted. A step the ballot did not pass is
+ * marked failed with the reason, except a ballot its own voter replaced; one still ahead is pending.
  */
-export const journeySteps = (ballot: BallotDetail, electionId: string, pkgDigest: string, state: ElectionState): TimelineStep[] => {
+export const journeySteps = (ballot: BallotDetail, electionId: string, pkgDigest: string, state: ElectionState): JourneyStep[] => {
   if (ballot.status === 'unknown') {
     return [
       {
@@ -17,11 +24,11 @@ export const journeySteps = (ballot: BallotDetail, electionId: string, pkgDigest
         description:
           'The hub holds no ballot with this code in this election. Check that you copied the whole code, and that this is the hub your ballot was sent to.',
       },
-      { id: 'logged', title: 'Logged in a batch', status: 'pending' },
+      { id: 'logged', title: 'Stored by the wardens and logged', status: 'pending' },
       { id: 'counted', title: 'Counted', status: 'pending' },
     ]
   }
-  const sent: TimelineStep = {
+  const sent: JourneyStep = {
     id: 'sent',
     title: 'Sent',
     status: 'done',
@@ -52,32 +59,45 @@ export const journeySteps = (ballot: BallotDetail, electionId: string, pkgDigest
       { id: 'counted', title: 'Counted', status: 'pending' },
     ]
   }
-  const logged: TimelineStep = {
+  const logged: JourneyStep = {
     id: 'logged',
-    title: `Logged in batch ${ballot.batchNo}`,
+    title: 'Stored by the wardens and logged',
     status: 'done',
     description: (
       <>
-        Enough wardens signed that they stored it, and it is in the public log.{' '}
+        Enough wardens signed that they stored it, and it is in the public log, in{' '}
+        <Term id='batch'>batch {ballot.batchNo}</Term>.{' '}
         <Link asChild variant='plain'>
           <RouterLink to={`/elections/${electionId}/ballots/${pkgDigest}`}>See the log entry</RouterLink>
         </Link>
       </>
     ),
   }
-  const counted: TimelineStep = ballot.superseded
+  const counted: JourneyStep = ballot.superseded
     ? {
         id: 'counted',
-        title: 'Not counted: replaced by a later vote',
-        status: 'failed',
-        description: 'The same voter sent a newer ballot. Only the latest one counts, so this one does not.',
+        title: 'Replaced by a newer vote from the same voter',
+        status: 'replaced',
+        description: (
+          <>
+            The same voter voted again after this ballot, so this one is not counted and the newer one is.
+            <Text as='span' display='block' fontSize='sm' fontWeight='medium' mt={1} color='fg' data-testid='replaced-advice'>
+              {REPLACED_ADVICE}
+            </Text>
+            <Text as='span' display='block' fontSize='sm' mt={1}>
+              The code on this page cannot be used to vote: voting again takes the voter&rsquo;s own access to the
+              election.
+            </Text>
+          </>
+        ),
       }
     : ballot.excluded
       ? {
           id: 'counted',
           title: 'Not counted: excluded',
           status: 'failed',
-          description: 'A warden reported that it could not open its share of this ballot, so it was left out of the count.',
+          description:
+            'A warden reported that it could not open its share of this ballot, so it was left out of the count. Tell the organizer: this is not something a voter did wrong.',
         }
       : ballot.counted
         ? { id: 'counted', title: 'Counted', status: 'done', description: 'Your ballot is one of the ballots the results were added up from.' }

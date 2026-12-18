@@ -108,6 +108,12 @@ export const openElection = async (page: Page, state = 'finished'): Promise<stri
   return ID.exec(page.url())![0]
 }
 
+/** Reopens the election page with the automatic check off, as the hub alone reports it. */
+export const withoutAutoCheck = async (page: Page) => {
+  await page.goto(`${page.url().split('?')[0]}?check=manual`)
+  await expect(page.getByTestId('election-title')).toBeVisible()
+}
+
 /** Opens one of the election page's tabs. */
 export const openTab = async (page: Page, name: 'Results' | 'Participation' | 'Committee' | 'Log' | 'Technical') => {
   const tab = page.getByTestId('election-tabs').getByRole('tab', { name, exact: true })

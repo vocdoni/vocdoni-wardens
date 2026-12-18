@@ -3,8 +3,24 @@ import { parseSearchQuery } from '@vocdoni/wardens-sdk'
 import { useEffect, useState } from 'react'
 import { LuSearch } from 'react-icons/lu'
 import { Link as RouterLink, useSearchParams } from 'react-router'
-import { useSearch } from '~api/hooks'
-import { EmptyState, HashDisplay, HubReported, PageHeader, PageSection, QueryError } from '@vocdoni/wardens-ui'
+import { useElection, useSearch } from '~api/hooks'
+import { ElectionTell } from '~components/election/ElectionTell'
+import { HubSays } from '~components/shared/HubSays'
+import { electionName } from '~election/present'
+import { EmptyState, HashDisplay, PageHeader, PageSection, QueryError } from '@vocdoni/wardens-ui'
+
+/** A hit's election by name and date, as the hub reports them: an id alone tells a reader nothing. */
+const HitElection = ({ electionId }: { electionId: string }) => {
+  const { data } = useElection(electionId)
+  return (
+    <div data-testid='hit-election'>
+      <Link asChild variant='plain' fontWeight='bold'>
+        <RouterLink to={`/elections/${electionId}`}>{electionName(electionId, data?.title)}</RouterLink>
+      </Link>
+      {data && <ElectionTell election={data} />}
+    </div>
+  )
+}
 
 const SearchPage = () => {
   const [params, setParams] = useSearchParams()
@@ -45,7 +61,7 @@ const SearchPage = () => {
       ) : !q ? (
         <EmptyState icon={LuSearch} title='Paste an id to look it up' hint='A receipt file holds both the election id and the digest.' />
       ) : (
-        <PageSection title='Results' right={<HubReported />}>
+        <PageSection title='Results' right={<HubSays />}>
           {search.isError ? (
             <QueryError error={search.error} onRetry={() => void search.refetch()} />
           ) : !hits ? (
@@ -77,7 +93,10 @@ const SearchPage = () => {
                     {hit.type === 'election' ? 'Election' : 'Ballot'}
                   </Text>
                   {hit.type === 'election' ? (
-                    <HashDisplay value={hit.electionId} full to={`/elections/${hit.electionId}`} copyLabel='Election id' fontSize='sm' />
+                    <>
+                      <HitElection electionId={hit.electionId} />
+                      <HashDisplay value={hit.electionId} full to={`/elections/${hit.electionId}`} copyLabel='Election id' fontSize='sm' />
+                    </>
                   ) : (
                     <>
                       <HashDisplay
@@ -88,11 +107,9 @@ const SearchPage = () => {
                         fontSize='sm'
                       />
                       <Text fontSize='sm' color='fg.muted'>
-                        in{' '}
-                        <Link asChild variant='plain'>
-                          <RouterLink to={`/elections/${hit.electionId}`}>election {hit.electionId.slice(0, 12)}…</RouterLink>
-                        </Link>
+                        in the election
                       </Text>
+                      <HitElection electionId={hit.electionId} />
                     </>
                   )}
                 </Flex>

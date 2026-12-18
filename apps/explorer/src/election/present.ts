@@ -1,5 +1,5 @@
 import type { ElectionMetadata, QuestionResult, TimelineStep as ApiTimelineStep } from '@vocdoni/wardens-sdk'
-import type { ResultRow, StepStatus, TimelineStep } from '@vocdoni/wardens-ui'
+import { plural, utc, type ResultRow, type StepStatus, type TimelineStep } from '@vocdoni/wardens-ui'
 import type { ElectionDetail, ElectionState, VerificationReport } from '~types/api'
 
 /** The sentences the design fixes word for word. Tests and both apps rely on them. */
@@ -17,6 +17,32 @@ export const TEXT = {
 } as const
 
 export const shortId = (electionId: string) => electionId.slice(0, 8)
+
+/** A date to the minute in UTC: enough to tell two elections of one title apart. */
+export const shortDate = (value: string | number) => utc(new Date(value).toISOString()).replace(/:\d\d UTC$/, ' UTC')
+
+/**
+ * What tells an election from another of the same title: when it was created, or when its voting
+ * starts where the hub keeps no creation time (every list), and the start of its id.
+ */
+export const electionTell = (e: { electionId: string; start: string; timeline?: { step: string; at: number }[] | null }, now = Date.now()) => {
+  const created = e.timeline?.find((s) => s.step === 'created')?.at
+  const when =
+    created !== undefined
+      ? `Created ${shortDate(created)}`
+      : `Voting ${Date.parse(e.start) > now ? 'starts' : 'started'} ${shortDate(e.start)}`
+  return { when, id: shortId(e.electionId), text: `${when} · id ${shortId(e.electionId)}` }
+}
+
+/** The ids of the elections that share their title with another one of the same list. */
+export const sameTitleIds = (elections: { electionId: string; title?: string | null }[]): Set<string> => {
+  const seen = new Map<string, string[]>()
+  for (const e of elections) {
+    const title = e.title?.trim().toLowerCase()
+    if (title) seen.set(title, [...(seen.get(title) ?? []), e.electionId])
+  }
+  return new Set([...seen.values()].filter((ids) => ids.length > 1).flat())
+}
 
 /** The name an election goes by: its title when one is given, else its short id. */
 export const electionName = (electionId: string, title?: string | null) => title?.trim() || `Election ${shortId(electionId)}`
@@ -40,13 +66,27 @@ export interface QuestionView {
   /** What a voter could pick, in words. */
   rule: string
   consistent: boolean
-  /** Bars for a consistent question. Empty otherwise: a broken total is never drawn. */
+  /** Bars for a consistent question. Empty otherwise: a broken total is never drawn. Ranked ones come best first. */
   rows: ResultRow[]
+  /** Who has the most, or that it is a tie, in a sentence. Only for a finished, consistent question with votes. */
+  outcome?: string
   /** Every option with its exact total, for the table of a question that does not add up. */
   raw: { label: string; value: string }[]
 }
 
 export const BLANK_LABEL = 'Blank vote'
+
+const UNITS = { ranked: ['point', 'points'], votes: ['vote', 'votes'] } as const
+
+const listOf = (names: string[]) => (names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`)
+
+// "Most", never "winner": the explorer does not know the rule the organizer decides by.
+const outcomeOf = (type: QuestionResult['type'], leaders: { label: string }[], top: bigint) => {
+  const [one, many] = UNITS[type === 'ranked' ? 'ranked' : 'votes']
+  const amount = plural(Number(top), one, many)
+  if (leaders.length === 1) return `Most ${many}: ${leaders[0].label}, with ${amount}.`
+  return `Tie for the most ${many}: ${listOf(leaders.map((l) => l.label))}, with ${amount} each.`
+}
 
 const ruleOf = (q: ElectionMetadata['questions'][number]) => {
   if (q.type === 'single') return 'One choice'
@@ -58,7 +98,7 @@ const ruleOf = (q: ElectionMetadata['questions'][number]) => {
 
 /**
  * Joins the organizer's questions with their decoded totals. `finished` allows a leader: the one
- * option with the most, never the blank one and never a tie.
+ * option with the most, never the blank one and never a tie, which `outcome` names instead.
  */
 export const questionViews = (metadata: ElectionMetadata, results: QuestionResult[], finished: boolean): QuestionView[] =>
   metadata.questions.map((q, i) => {
@@ -74,16 +114,18 @@ export const questionViews = (metadata: ElectionMetadata, results: QuestionResul
     const top = named.reduce((max, o) => (o.value > max ? o.value : max), 0n)
     const leaders = named.filter((o) => o.value === top)
     const leader = finished && consistent && top > 0n && leaders.length === 1 ? leaders[0] : undefined
+    // Number() is safe here only: a consistent total is at most the ballots counted times a small rank.
+    const rows = options.map((o, j) => ({ id: String(j), label: o.label, description: o.description, value: Number(o.value), leader: o === leader }))
+    // Points read as a ranking, so the list is one: best first, ties in ballot order.
+    if (q.type === 'ranked') rows.sort((a, b) => b.value - a.value)
     return {
       title: q.title,
       description: q.description,
       type: q.type,
       rule: ruleOf(q),
       consistent,
-      // Number() is safe here only: a consistent total is at most the ballots counted times a small rank.
-      rows: consistent
-        ? options.map((o, j) => ({ id: String(j), label: o.label, description: o.description, value: Number(o.value), leader: o === leader }))
-        : [],
+      rows: consistent ? rows : [],
+      outcome: finished && consistent && top > 0n ? outcomeOf(q.type, leaders, top) : undefined,
       raw: options.map((o) => ({ label: o.label, value: o.value.toString() })),
     }
   })
@@ -153,3 +195,11 @@ export const timelineSteps = (
 
 /** Ballots that replaced an earlier one of the same voter. */
 export const revotes = (ballotCount: number, voterCount: number) => Math.max(0, ballotCount - voterCount)
+
+/** Why there are more ballots than people who voted, in a sentence. */
+export const ballotsHelp = (ballotCount: number, voterCount: number) => {
+  const extra = revotes(ballotCount, voterCount)
+  if (ballotCount === 0) return 'No ballot has arrived yet'
+  if (extra === 0) return 'One per person who voted: nobody voted again'
+  return `${plural(voterCount, 'person', 'people')} voted. ${extra === 1 ? '1 earlier ballot was' : `${extra} earlier ballots were`} replaced when the voter voted again: only the latest one counts`
+}

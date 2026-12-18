@@ -89,8 +89,8 @@ export const CommitteeTab = ({ election, result }: Props) => {
             <Term id='quorum'>quorum</Term> of {election.quorumQ} wardens has signed that it stored it.
           </li>
           <li>
-            <strong>Sum published</strong>: after voting closes, each warden publishes its <Term id='partial-sum'>partial sum</Term>
-            . Any {election.theta} of them give the totals.
+            <strong>Sum published</strong>: after voting closes, each warden publishes its piece of the result (its{' '}
+            <Term id='partial-sum'>partial sum</Term>). Any {election.theta} of them give the totals.
           </li>
           {election.verified && (
             <li>

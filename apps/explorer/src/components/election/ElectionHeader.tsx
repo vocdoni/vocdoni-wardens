@@ -3,8 +3,18 @@ import { ElectionStateTag, HashDisplay, ModeTag, Notice, PageHeader, RelativeTim
 import { LuBadgeCheck, LuCalendarClock } from 'react-icons/lu'
 import type { MetadataState } from '~api/hooks'
 import { ElectionBreadcrumb } from '~components/election/ElectionChrome'
-import { electionName, TEXT } from '~election/present'
+import { electionName, electionTell, TEXT } from '~election/present'
 import type { ElectionDetail } from '~types/api'
+
+const LOCAL = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+
+/** A time on the reader's own clock, said so: UTC alone leaves a reader to do the sum. */
+const Local = ({ value }: { value: string | number }) => (
+  <Text as='span' color='fg.muted' data-testid='local-time'>
+    {' '}
+    · {LOCAL.format(new Date(value))} your time
+  </Text>
+)
 
 /** When people can vote, in words: the signed window against the reader's clock. */
 const Window = ({ election, now = Date.now() }: { election: ElectionDetail; now?: number }) => {
@@ -20,10 +30,12 @@ const Window = ({ election, now = Date.now() }: { election: ElectionDetail; now?
     ) : election.state === 'ready' ? (
       <>
         Voting until {utc(election.end)} (<RelativeTime value={election.end} />)
+        <Local value={election.end} />
       </>
     ) : closedAt !== undefined ? (
       <>
         Voting closed <RelativeTime value={closedAt} /> ({utc(new Date(closedAt).toISOString())})
+        <Local value={closedAt} />
       </>
     ) : (
       'Voting has closed'
@@ -66,8 +78,11 @@ export const ElectionHeader = ({ election, metadata }: Props) => {
         }
         subtitle={<Window election={election} />}
       />
-      <Flex align='center' gap={2} mt={-3} mb={4} fontSize='sm' color='fg.muted' wrap='wrap'>
-        <Text>Election id</Text>
+      <Flex align='center' gap={2} mt={-3} mb={4} fontSize='sm' color='fg.muted' wrap='wrap' data-testid='election-identity'>
+        <Text color='fg' fontWeight='medium'>
+          {electionTell(election).when}
+        </Text>
+        <Text>· Election id</Text>
         <HashDisplay value={election.electionId} copyLabel='Election id' left={12} right={8} />
         <Text>
           · a <Term id={election.verified ? 'verified' : 'stock'}>{election.verified ? 'verified' : 'stock'} election</Term>

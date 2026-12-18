@@ -5,7 +5,6 @@ import {
   Donut,
   EmptyState,
   hubHost,
-  HubReported,
   ModeTag,
   PageHeader,
   PageSection,
@@ -22,6 +21,7 @@ import { useElections, useWardens } from '~api/hooks'
 import { ElectionsTable } from '~components/election/ElectionsTable'
 import { WardenStrip } from '~components/home/WardenStrip'
 import { Figure } from '~components/shared/Figure'
+import { HubSays } from '~components/shared/HubSays'
 import type { ElectionState } from '~types/api'
 
 // A state colour only where the part means a state of health; the rest take series colours.
@@ -73,8 +73,8 @@ const DashboardPage = () => {
         badges={info.data && <ModeTag verified={info.data.verified} />}
         subtitle={
           <Text as='span'>
-            A public window on the elections of the <Term id='hub'>hub</Term> at {hubHost(hubUrl)}: who guards them, how
-            many people voted and what the results are.
+            A public window on the elections of the <Term id='hub'>hub</Term> at {hubHost(hubUrl)}, the server that
+            collects the sealed ballots: who guards them, how many people voted and what the results are.
           </Text>
         }
         actions={
@@ -97,14 +97,14 @@ const DashboardPage = () => {
             icon={<LuShield />}
             label={<Term id='warden'>Wardens</Term>}
             value={info.data ? `${info.data.wardensConnected} of ${info.data.wardens}` : '—'}
-            help='connected right now'
+            help='online right now, which is not a check of their work'
             data-testid='tile-wardens'
           />
         </SimpleGrid>
       )}
 
       <Grid gap={6} templateColumns={{ base: 'minmax(0, 1fr)', xl: 'minmax(0, 2fr) minmax(0, 3fr)' }} alignItems='stretch'>
-        <PageSection title='Elections by state' right={<HubReported />}>
+        <PageSection title='Elections by state' right={<HubSays />}>
           {info.data ? (
             <Donut
               totalLabel='elections'
