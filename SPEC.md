@@ -1037,12 +1037,12 @@ that refuses the whole offer answers it with an `Error`; the offer ends as soon 
 leave q acks out of reach. Only an offer that more than ν − q members refused for its envelopes
 (`BatchRejected`, `BadRequest` or a NACK) counts towards isolating an envelope: silent wardens,
 wardens that answer another error and failures of the hub only back off, and never cost a ballot.
-After three refused offers of one batch only its first half is
-offered, the second going back to `queued`, down to one envelope; one envelope refused three times
-alone is refused `CustodyRefused` and logged at `error` with the wardens' last refusal. Each new
-composition backs off from 1 s again. So an envelope the committee refuses keeps the others out
-for at most `3 × (ceil(log2 max_batch) + 1)` failed offers (30 at 512), each composition backing
-off from 1 s.
+After three refused offers of one batch only its first half is offered, the second going back to
+`queued` and offered next, before any fresh window, down to one envelope; one envelope refused
+three times alone is refused `CustodyRefused` and logged at `error` with the wardens' last
+refusal. Each new composition backs off from 1 s again. So, whatever the backlog, an envelope the
+committee refuses keeps the others out for at most `3 × (ceil(log2 max_batch) + 1)` failed offers
+(30 at 512), each composition backing off from 1 s.
 
 **Close.** The election stops taking ballots at the first of: the organizer's close accepted, `now
 >= end`. From then the enqueue transaction refuses every request (`NotOpen`), and the trigger

@@ -317,6 +317,9 @@ struct Worker {
     next_offer_at: Option<Instant>,
     /// A batch below `batch_fill` waits until then for more envelopes.
     linger_until: Option<Instant>,
+    /// The second half of the last split batch: offered next, so a fresh window cannot take the
+    /// refused envelope into a full batch again.
+    split_rest: Vec<u64>,
     /// The next window of the queue, read while a batch is in custody.
     prefetch: Option<tokio::task::JoinHandle<Loaded>>,
     /// Per committee index, the frame of its push of the offer in flight, and the indices that
@@ -378,6 +381,8 @@ struct Worker {
 /// rows with the count of queued rows.
 enum Pick {
     Again(Vec<u64>),
+    /// The rows a split sent back to `queued`, offered before any fresh window.
+    Rest(Vec<u64>),
     Fresh(Vec<(u64, i64)>, u64),
 }
 
@@ -437,6 +442,7 @@ impl Worker {
             backoff_step: 0,
             next_offer_at: None,
             linger_until: None,
+            split_rest: Vec::new(),
             prefetch: None,
             offer_frames: BTreeMap::new(),
             refused_offer: Default::default(),
@@ -1084,6 +1090,7 @@ impl Worker {
         }
         let c = &self.app.config;
         let (eid, max, nu) = (self.eid, c.max_batch as usize, self.params.nu);
+        let rest = self.split_rest.clone();
         let held_bound = self.params.verified().then(|| {
             (
                 c.max_quarantine.saturating_add(c.max_parked) as u64,
@@ -1106,6 +1113,9 @@ impl Worker {
                 let again = store::offered_seqs(c, &eid)?;
                 if !again.is_empty() {
                     return Ok((full, Pick::Again(again)));
+                }
+                if !rest.is_empty() {
+                    return Ok((full, Pick::Rest(rest)));
                 }
                 let window = store::queue_window(c, &eid, max, MAX_BATCH_BYTES)?;
                 Ok((full, Pick::Fresh(window, store::queued_rows(c, &eid)?)))
@@ -1133,8 +1143,9 @@ impl Worker {
         if blocked.is_some() {
             return Ok(());
         }
+        let from_rest = matches!(pick, Pick::Rest(_));
         let seqs = match pick {
-            Pick::Again(seqs) => seqs,
+            Pick::Again(seqs) | Pick::Rest(seqs) => seqs,
             Pick::Fresh(window, queued) => {
                 // Cut by bytes, or as large as `batch_fill`: full. Else it waits for more, until
                 // its oldest envelope is `batch_linger` old; the close drain does not wait.
@@ -1199,9 +1210,12 @@ impl Worker {
         if left {
             crate::ingest::refresh(&self.app).await;
         }
+        if from_rest {
+            self.split_rest.clear();
+        }
         if marked.is_empty() {
             // Rows left the queue: the next batch is formed at once, not at the next tick.
-            if left {
+            if left || from_rest {
                 self.handle.queued.notify_one();
             }
             return Ok(());
@@ -1376,7 +1390,9 @@ impl Worker {
             Err(e) => return self.db_failed("read the offered batch", &e),
         };
         let r = if seqs.len() > 1 {
-            let half: Vec<u64> = seqs.iter().take(seqs.len().div_ceil(2)).copied().collect();
+            let (first, second) = seqs.split_at(seqs.len().div_ceil(2));
+            let half = first.to_vec();
+            self.split_rest = second.to_vec();
             tracing::warn!(election = %self.eid_hex(), offered = seqs.len(), kept = half.len(), "batch refused 3 times: offering its first half");
             self.app
                 .db

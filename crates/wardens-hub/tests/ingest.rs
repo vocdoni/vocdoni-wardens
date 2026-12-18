@@ -440,6 +440,65 @@ async fn each_composition_backs_off_from_the_start() {
     c.kill().await;
 }
 
+/// G3: with a backlog, the second half of a split batch is offered next, so a fresh window
+/// cannot take the refused envelope into a full batch again: it is refused after
+/// `3 × (log2 max_batch + 1)` refused offers and the others are logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_envelope_is_isolated_in_the_bound_with_a_backlog() {
+    let mut c = Cluster::start("ingest_isolate_backlog", 3, |cfg| {
+        cfg.max_batch = 8;
+    })
+    .await;
+    let mut org = Org::new(216, &ElectionSpec::new(3, 2, 2, 1, 24));
+    let vks = c.ready(&mut org).await;
+    for w in &mut c.wardens {
+        w.disconnect();
+    }
+    let envs: Vec<_> = (0..24).map(|v| org.ballot(&vks, v, &[1])).collect();
+    let digests: Vec<_> = envs.iter().map(|e| org.digest(e)).collect();
+    let bad = digests[7];
+    for chunk in envs.chunks(8) {
+        assert!(queued(&c.http.submit(&org.batch(chunk.to_vec())).await));
+    }
+    for w in &c.wardens {
+        w.set_behavior(|b| b.refuse_for = vec![bad]);
+    }
+    let addr = c.addr();
+    for w in &mut c.wardens {
+        w.reconnect(addr).await;
+    }
+    let s = c.http.settle(&org.eid(), &digests, T).await;
+    for (i, s) in s.iter().enumerate() {
+        if i == 7 {
+            assert!(
+                matches!(
+                    s,
+                    PackageStatus::Refused {
+                        error: AdmissionError::CustodyRefused,
+                        ..
+                    }
+                ),
+                "{s:?}"
+            );
+        } else {
+            assert!(matches!(s, PackageStatus::Logged { .. }), "{i}: {s:?}");
+        }
+    }
+    let holds_bad = |m: &HubToWarden| match m {
+        HubToWarden::CustodyOffer { envelopes, .. } => envelopes
+            .iter()
+            .any(|e| wardens_protocol::package::pkg_digest(&e.package) == bad),
+        _ => false,
+    };
+    let refused = c.wardens[0]
+        .drain_pushes()
+        .iter()
+        .filter(|m| holds_bad(m))
+        .count();
+    assert!(refused <= 12, "{refused} offers held the refused envelope");
+    c.kill().await;
+}
+
 /// F8: a queued ballot whose ciphertexts are damaged is refused `CustodyRefused` instead of
 /// staying at the head of the queue; the others are logged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
