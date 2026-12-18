@@ -81,16 +81,21 @@ export const CommitteeTab = ({ election, result }: Props) => {
         </Text>
         <Stack as='ul' gap={2} pl={5} m={0} listStyleType='disc' fontSize='sm' color='fg.muted'>
           <li>
-            The <Term id='committee'>committee</Term> has {election.nu} wardens. The <Term id='threshold'>threshold</Term> is{' '}
-            {election.theta}: fewer than that cannot open anything, so no single warden can read a ballot.
+            <strong>
+              {election.theta} of {election.nu} wardens needed to open the totals
+            </strong>
+            : the <Term id='committee'>committee</Term> has {election.nu} wardens and the{' '}
+            <Term id='threshold'>threshold</Term> is {election.theta}. Fewer than {election.theta} cannot open anything, so
+            no single warden can read a ballot.
           </li>
           <li>
-            <strong>Signed batches</strong>: a <Term id='batch'>batch</Term> of ballots enters the log once a{' '}
-            <Term id='quorum'>quorum</Term> of {election.quorumQ} wardens has signed that it stored it.
+            <strong>Signed batches</strong>: a <Term id='batch'>batch</Term> of ballots enters the log once{' '}
+            {election.quorumQ} of {election.nu} wardens (the <Term id='quorum'>quorum</Term>) have signed that they stored
+            it.
           </li>
           <li>
             <strong>Sum published</strong>: after voting closes, each warden publishes its piece of the result (its{' '}
-            <Term id='partial-sum'>partial sum</Term>). Any {election.theta} of them give the totals.
+            <Term id='partial-sum'>partial sum</Term>). Any {election.theta} of the {election.nu} give the totals.
           </li>
           {election.verified && (
             <li>

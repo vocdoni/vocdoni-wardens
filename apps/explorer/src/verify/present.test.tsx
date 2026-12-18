@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '@vocdoni/wardens-ui'
 import type { VerificationReport } from '~types/api'
-import { REPLACED_ADVICE } from '~verify/journey'
+import { REPLACED_ADVICE, REPLACED_NEXT } from '~verify/journey'
 import { NOT_COUNTED_LABEL, RECEIPT_MISMATCH_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
 
 const BIG = '76861433640456465'
@@ -160,6 +160,17 @@ describe('report presentation', () => {
     expect(fate.dataset.tone).toBe('gray')
     expect(fate.textContent).toContain('the same voter cast a later ballot')
     expect(within(fate).getByTestId('replaced-advice').textContent).toBe(REPLACED_ADVICE)
+  })
+
+  it('a replaced ballot is said before "Verified", which is labelled as the election’s', () => {
+    const badge = show(report({ receipt: receipt(), verifiedElection: false }))
+    const fate = screen.getByTestId('receipt-fate')
+    expect(fate.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.getByTestId('verdict-scope').textContent).toBe('The election as a whole')
+    expect(within(fate).getByTestId('replaced-next').textContent).toBe(REPLACED_NEXT)
+    // The limit of a stock pass sits with the verdict, once, not in the small print under it.
+    expect(screen.getByTestId('verdict-caveat').textContent).toMatch(/^Not covered: whether each ballot followed the ballot rules/)
+    expect(screen.getByLabelText('What this check covers').textContent).not.toMatch(/Not covered/)
   })
 
   it('an excluded ballot stays a red "Not counted", with no revote advice', () => {

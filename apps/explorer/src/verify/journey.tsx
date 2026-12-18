@@ -7,6 +7,9 @@ import type { BallotDetail, ElectionState } from '~types/api'
 export const REPLACED_ADVICE =
   'Nothing to do if you voted again: only the latest ballot counts. If you did not vote again, tell the organizer.'
 
+/** Where a voter whose ballot was replaced finds the answer they came for. */
+export const REPLACED_NEXT = 'To see that your latest vote is counted, check the code you got when you voted last.'
+
 /** A timeline step, plus the one state a timeline lacks: replaced by the voter's own later ballot. */
 export type JourneyStep = Omit<TimelineStep, 'status'> & { status: TimelineStep['status'] | 'replaced' }
 
@@ -84,9 +87,12 @@ export const journeySteps = (ballot: BallotDetail, electionId: string, pkgDigest
             <Text as='span' display='block' fontSize='sm' fontWeight='medium' mt={1} color='fg' data-testid='replaced-advice'>
               {REPLACED_ADVICE}
             </Text>
+            <Text as='span' display='block' fontSize='sm' mt={1} color='fg' data-testid='replaced-next'>
+              {REPLACED_NEXT}
+            </Text>
             <Text as='span' display='block' fontSize='sm' mt={1}>
-              The code on this page cannot be used to vote: voting again takes the voter&rsquo;s own access to the
-              election.
+              The code on this page cannot be used to vote: to vote again, a voter uses the same link or sign-in they
+              voted with the first time.
             </Text>
           </>
         ),

@@ -22,7 +22,8 @@ export const PartialsPanel = ({ election, result }: { election: ElectionDetail; 
     {result.partials.length > 0 ? (
       <>
         <Text fontSize='sm' color='fg.muted' mb={2}>
-          <Term id='partial-sum'>Partial sums</Term> from {result.partials.length} of {election.nu} wardens (θ = {election.theta}).
+          <Term id='partial-sum'>Partial sums</Term> published by {result.partials.length} of {election.nu} wardens; {election.theta} of {election.nu} wardens are needed
+          to open the totals.
           {result.consistency && ` ${CONSISTENCY[result.consistency]}`}
         </Text>
         <Table.ScrollArea>

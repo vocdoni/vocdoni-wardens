@@ -21,9 +21,10 @@ export const TrustBlock = () => {
             </Text>
             {!open && resolved.status === 'ready' && (
               <Text fontSize='sm' data-testid='trust-plain'>
-                A check accepts only what the {plural(resolved.wardens, 'warden')} on{' '}
-                {resolved.source === 'user' ? 'your list' : 'the list from this site’s operator'} signed, whatever the hub
-                says. This is the <Term id='trusted-wardens'>trusted wardens list</Term>.
+                A check believes only the {plural(resolved.wardens, 'warden')}{' '}
+                {resolved.source === 'user' ? 'you listed' : 'named by whoever runs this site'}: what they signed counts,
+                whatever the server that collects the ballots says. Those wardens are the{' '}
+                <Term id='trusted-wardens'>trusted wardens list</Term>.
               </Text>
             )}
             {!open && resolved.status !== 'ready' && <TrustSummary />}

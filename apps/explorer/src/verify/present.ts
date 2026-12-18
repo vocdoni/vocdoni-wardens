@@ -12,6 +12,8 @@ export interface VerdictView {
   summary: string
   /** What the check does and does not cover, in plain words. */
   notes: string[]
+  /** The one of `notes` that limits a pass, shown beside the verdict rather than under it. */
+  caveat?: string
   /** The same limits in the protocol's terms, for a reader who audits. */
   auditorNotes: string[]
   /** Whether the report's tally may be shown as the outcome. */
@@ -50,8 +52,9 @@ const SCOPE_NOTE =
   'listed here, or that every submitted ballot was admitted.'
 
 // The stock or verified caveat comes from the report's authenticated params, never the JSON API.
-const passNotes = (report: VerificationReport): Pick<VerdictView, 'notes' | 'auditorNotes'> => {
+const passNotes = (report: VerificationReport): Pick<VerdictView, 'notes' | 'auditorNotes' | 'caveat'> => {
   const notes: string[] = []
+  let caveat: string | undefined
   const auditorNotes: string[] = []
   if (report.trustSource === 'hub') {
     notes.push(
@@ -63,10 +66,10 @@ const passNotes = (report: VerificationReport): Pick<VerdictView, 'notes' | 'aud
     notes.push('The quick check cannot tell why a ballot is not counted. The full check can.')
     auditorNotes.push('The light check relies on fewer than r dishonest wardens.')
   } else if (report.verifiedElection === false) {
-    notes.push(
+    caveat =
       'Not covered: whether each ballot followed the ballot rules. In this kind of election (a stock election) ' +
-        'nothing proves that, and the wardens are trusted on which ballots they left out.'
-    )
+      'nothing proves that, and the wardens are trusted on which ballots they left out of the count.'
+    notes.push(caveat)
     auditorNotes.push(
       'Stock election: ballot validity and exclusions have weaker guarantees. Nothing proves that each ballot is ' +
         'well formed, and the wardens’ exclusions are trusted by design (SPEC §15.2).'
@@ -81,7 +84,7 @@ const passNotes = (report: VerificationReport): Pick<VerdictView, 'notes' | 'aud
   }
   notes.push(SCOPE_PLAIN)
   auditorNotes.push(SCOPE_NOTE)
-  return { notes, auditorNotes }
+  return { notes, auditorNotes, caveat }
 }
 
 /** Turns a report into its badge, summary and caveats. */
