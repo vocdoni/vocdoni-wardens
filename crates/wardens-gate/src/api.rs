@@ -33,16 +33,19 @@ type Answer<T> = Result<Json<T>, GateError>;
 
 pub(crate) fn router(state: State, cors: Option<CorsLayer>) -> Router {
     let limit = state.limits.max_body_bytes;
+    let admitted = Router::new()
+        .route("/config", get(config))
+        .route("/challenge", get(challenge))
+        .route("/csp/credential", post(credential))
+        .route("/mail/invitations", post(invitations))
+        .layer(middleware::from_fn_with_state(state.clone(), admit));
+    // Outside admission: a platform probe has no client header and must not spend a bucket.
     let routes = Router::new()
         .route(
             "/health",
             get(|| async { Json(serde_json::json!({ "status": "ok" })) }),
         )
-        .route("/config", get(config))
-        .route("/challenge", get(challenge))
-        .route("/csp/credential", post(credential))
-        .route("/mail/invitations", post(invitations))
-        .layer(middleware::from_fn_with_state(state.clone(), admit))
+        .merge(admitted)
         .layer(DefaultBodyLimit::max(limit))
         .with_state(state);
     match cors {
@@ -103,10 +106,16 @@ async fn challenge(AxState(s): AxState<State>) -> Answer<challenge::Challenge> {
 }
 
 /// The solution, checked then consumed; consuming it is the first write.
-fn spend(s: &State, solution: &str) -> Result<(), GateError> {
+async fn spend(s: &State, solution: &str) -> Result<(), GateError> {
     let now = (s.clock)();
     let solved = challenge::verify(&s.hmac_key, solution, now)?;
-    match s.store.consume(&solved.challenge, solved.expires, now) {
+    let store = s.store.clone();
+    // A failed or panicked task refuses the request (fail closed).
+    let used =
+        tokio::task::spawn_blocking(move || store.consume(&solved.challenge, solved.expires, now))
+            .await
+            .map_err(GateError::store)?;
+    match used {
         Ok(true) => Ok(()),
         Ok(false) => Err(GateError::bad(
             "solution_used",
@@ -209,7 +218,7 @@ async fn credential(
     let req = json_body(body)?;
     let eid = hex32(&req.election_id, "electionId")?;
     let voter = hex32(&req.voter_id, "voterId")?;
-    spend(&s, &req.solution)?;
+    spend(&s, &req.solution).await?;
     let info = ready_election(&s, &eid).await?;
     let max_voters = match &info.params.eligibility {
         Eligibility::Csp { csp_pk, max_voters } if *csp_pk == s.csp_pk => *max_voters,
@@ -320,7 +329,7 @@ async fn invitations(
             "this gate sends no mail",
         ));
     };
-    spend(&s, &req.solution)?;
+    spend(&s, &req.solution).await?;
     let n = req.invitations.len();
     if n == 0 || n > MAX_INVITATIONS {
         return Err(GateError::bad(
@@ -412,7 +421,7 @@ async fn invitations(
                 window: 0,
             },
             Limit {
-                key: format!("mail/address/{e}/{email}"),
+                key: format!("mail/address/{e}/{}", address_hash(&email)),
                 max: l.mails_per_address,
                 window: 0,
             },
@@ -428,7 +437,10 @@ async fn invitations(
                 window: 0,
             },
         ];
-        let taken = s.store.take(&limits, now);
+        let store = s.store.clone();
+        let taken = tokio::task::spawn_blocking(move || store.take(&limits, now))
+            .await
+            .map_err(GateError::store)?;
         match taken {
             Err(e) => return Err(GateError::store(e)),
             Ok(Err(_)) => results.push(InvitationResult {
@@ -464,6 +476,12 @@ async fn invitations(
         }
     }
     Ok(Json(InvitationsView { results }))
+}
+
+/// The counter key of an address: its hash, so `gate.db` keeps no address in clear.
+fn address_hash(email: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(email.to_lowercase().as_bytes()))
 }
 
 /// Year, month and day of a day count since 1970-01-01 (H. Hinnant's civil_from_days).

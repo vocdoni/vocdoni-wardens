@@ -2181,14 +2181,15 @@ is open to the `--cors-origin` origins only.
 The gate builds the link itself, `<--vote-url>/vote/<electionId>#<seed hex>`, and accepts no URL
 or free text. The subject is `You are invited to vote`, followed by `: <title>` when the title is quotable, and the
 body is a fixed template that quotes the title only
-when it holds no `://`, no `www.` and no `.` before a letter (else it says "an election"), and
-ends with why the mail came and the `MAIL_ABUSE_CONTACT`. Mail goes through Resend
+when it holds no `://`, no `www.` and no `.` before a letter (else it says "an election"), also
+says when voting closes (the params' `end`, UTC), and ends with why the mail came and the `MAIL_ABUSE_CONTACT`. Mail goes through Resend
 (`RESEND_API_KEY` and `MAIL_FROM`, a `text` part only, so click tracking rewrites no link) or, for
 tests, `--mail-outbox <dir>` (one file per mail, a warning at start); the two exclude each other,
 and with neither `/config.mail` is false and invitations answer `mail_disabled`. Seeds are held
-in memory only, and the gate never logs a request body, a seed or a link.
+in memory only; the store keeps a hash (SHA-256 of the lowercased address) of each invited
+address, not the address. The gate never logs a request body, a seed or a link.
 
-Every route takes a token of the client's bucket (`--burst`, `--per-minute`); bodies are capped
+Every route but `/health` takes a token of the client's bucket (`--burst`, `--per-minute`); bodies are capped
 at 64 KiB. The client is the socket peer, or with `--client-ip-header <name>` that header's last
 value, and the gate must then be reachable only through the proxy that sets it; an IPv6 client is
 its /64. Every counter is read and written in the transaction that allows the action, so a store

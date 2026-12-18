@@ -66,7 +66,7 @@ pub fn issue<R: CryptoRng + ?Sized>(
     rng.fill_bytes(&mut nonce);
     // The trailing `&` ends the salt: without it digits of the number could move into the expiry.
     let salt = format!("{}?expires={}&", hex::encode(nonce), now + CHALLENGE_TTL);
-    let number = rng.next_u64() % (max + 1);
+    let number = rng.next_u64() % max.saturating_add(1).max(1);
     let challenge = sha_hex(&format!("{salt}{number}"));
     Ok(Challenge {
         algorithm: ALGORITHM.into(),
@@ -134,6 +134,11 @@ mod tests {
 
     fn rng() -> impl CryptoRng {
         wardens_crypto::os_rng()
+    }
+
+    #[test]
+    fn the_largest_max_number_does_not_panic() {
+        assert!(issue(&[7u8; 32], u64::MAX, 1_000, &mut rng()).is_ok());
     }
 
     #[test]

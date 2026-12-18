@@ -228,7 +228,9 @@ pub async fn run(config: GateConfig) -> anyhow::Result<GateHandle> {
     let mailer = match config.mail {
         MailConfig::None => None,
         MailConfig::Resend { key, from, url } => Some(Mailer::Resend {
-            client: reqwest::Client::builder().build()?,
+            client: reqwest::Client::builder()
+                .user_agent(concat!("wardens-gate/", env!("CARGO_PKG_VERSION")))
+                .build()?,
             url,
             key,
             from,
