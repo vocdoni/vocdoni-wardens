@@ -499,6 +499,39 @@ async fn a_refused_envelope_is_isolated_in_the_bound_with_a_backlog() {
     c.kill().await;
 }
 
+/// G7: the first offer of a split batch waits `offer_backoff`, not the backoff of the third
+/// refused offer before the split.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_batch_is_offered_after_the_first_backoff() {
+    let mut c = Cluster::start("ingest_split_wait", 3, |cfg| {
+        cfg.timeouts.offer_backoff = Duration::from_millis(500);
+        cfg.timeouts.offer_backoff_max = Duration::from_secs(30);
+    })
+    .await;
+    let mut org = Org::new(217, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    let envs = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1])];
+    let bad = org.digest(&envs[0]);
+    for w in &c.wardens {
+        w.set_behavior(|b| b.refuse_for = vec![bad]);
+    }
+    assert!(queued(&c.http.submit(&org.batch(envs)).await));
+    let mut at = Vec::new();
+    for i in 0..4 {
+        c.wardens[0]
+            .wait_push(Duration::from_secs(20), |m| {
+                matches!(m, HubToWarden::CustodyOffer { .. })
+            })
+            .await
+            .unwrap_or_else(|| panic!("offer {i}"));
+        at.push(std::time::Instant::now());
+    }
+    // 500 ms after the split; the third refusal's own backoff would be 2 s.
+    let gap = at[3] - at[2];
+    assert!(gap < Duration::from_millis(1500), "{gap:?}");
+    c.kill().await;
+}
+
 /// F8: a queued ballot whose ciphertexts are damaged is refused `CustodyRefused` instead of
 /// staying at the head of the queue; the others are logged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

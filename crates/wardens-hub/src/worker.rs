@@ -1408,9 +1408,10 @@ impl Worker {
                 })
                 .await
         };
-        // A new composition backs off from `offer_backoff` again.
+        // A new composition backs off from `offer_backoff` again, its first offer included.
         self.offer_fails = 0;
         self.backoff_step = 0;
+        self.next_offer_at = Some(Instant::now() + t.offer_backoff);
         self.handle.set_stats(|s| s.failed_offers = 0);
         match r {
             Ok(()) => {
