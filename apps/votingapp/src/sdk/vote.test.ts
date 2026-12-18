@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { atLeast, openVoterKey, ROBOT_STEP_MS } from './vote'
+import { atLeast, openVoterKey, ROBOT_STEP_MS, waitStored } from './vote'
 
 vi.mock('@vocdoni/wardens-sdk', () => ({
   GateClient: class {
@@ -9,9 +9,11 @@ vi.mock('@vocdoni/wardens-sdk', () => ({
   solveChallenge: () => Promise.resolve({}),
   bytesToHex: () => '0102',
 }))
+const waitForBallotStatus = vi.hoisted(() => vi.fn())
 vi.mock('~sdk/signers', () => ({
   newDemoKey: () => Promise.resolve({ seed: 'aa', publicKey: 'pk' }),
   voterIdOf: () => Promise.resolve('voter'),
+  withSigningSdk: (_hub: string, _anchor: unknown, _seed: string, use: (sdk: unknown) => unknown) => use({ waitForBallotStatus }),
 }))
 
 describe('the robot check step', () => {
@@ -42,5 +44,16 @@ describe('the robot check step', () => {
     const stored = { seed: 'aa', publicKey: 'pk', voterId: 'voter', credential: 'cc' }
     expect(await openVoterKey({ gateUrl: 'http://gate.example.org', electionId: 'e1', stored, onPhase })).toBe(stored)
     expect(onPhase).not.toHaveBeenCalled()
+  })
+})
+
+describe('waiting for the wardens', () => {
+  it("keeps the SDK's wait, which goes on while the queue moves, unless a timeout is given", async () => {
+    waitForBallotStatus.mockResolvedValue({ status: 'logged' })
+    const args = { hubUrl: 'http://hub', anchor: { text: '', source: 'config' as const }, electionId: 'e1', pkgDigest: 'dd', seed: 'aa' }
+    expect(await waitStored(args)).toEqual({ state: 'stored' })
+    expect(waitForBallotStatus).toHaveBeenLastCalledWith('e1', 'dd', {})
+    await waitStored({ ...args, timeoutMs: 5_000 })
+    expect(waitForBallotStatus).toHaveBeenLastCalledWith('e1', 'dd', { timeoutMs: 5_000 })
   })
 })

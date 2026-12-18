@@ -91,7 +91,10 @@ export const castAnswers = async (args: CastArgs): Promise<Sent> => {
 /** Where a queued ballot ended: stored by the wardens (certified), or refused with the hub's reason. */
 export type Stored = { state: 'stored' } | { state: 'refused'; reason: string }
 
-/** Follows a queued ballot until q wardens certified it, or the hub refused it (SPEC.md "Ingest queue"). */
+/**
+ * Follows a queued ballot until q wardens certified it, or the hub refused it (SPEC.md "Ingest
+ * queue"). The SDK's wait goes on while the queue moves, so only a stalled queue times out.
+ */
 export const waitStored = async (args: {
   hubUrl: string
   anchor: Anchor
@@ -101,11 +104,14 @@ export const waitStored = async (args: {
   timeoutMs?: number
 }): Promise<Stored> =>
   withSigningSdk(args.hubUrl, args.anchor, args.seed, async (sdk) => {
-    const s = await sdk.waitForBallotStatus(args.electionId, args.pkgDigest, { timeoutMs: args.timeoutMs ?? 600_000 })
+    const s = await sdk.waitForBallotStatus(args.electionId, args.pkgDigest, args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs })
     if (s.status === 'refused') return { state: 'refused', reason: s.refused?.reason ?? 'unknown' }
     if (s.status === 'rejected') return { state: 'refused', reason: 'rejected' }
     return { state: 'stored' }
   })
+
+/** How long after a wait for the wardens ended without an answer the voter's page asks again. */
+export const RESUME_WAIT_MS = 5_000
 
 /** A refusal in plain words, for the voter. */
 export const refusalText = (reason: string): string =>

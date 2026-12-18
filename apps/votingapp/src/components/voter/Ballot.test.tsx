@@ -4,10 +4,14 @@ import type { ElectionDetail, MetadataDocument } from '@vocdoni/wardens-sdk'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadLastVote, saveLastVote } from '~store/voter'
 import { renderUi } from '~test/render'
+import { RESUME_WAIT_MS } from '~sdk/vote'
 import { Ballot } from './Ballot'
 
 const HUB = 'http://localhost:8700'
 const ID = 'ab'.repeat(32)
+
+const waitStored = vi.hoisted(() => vi.fn())
+vi.mock('~sdk/vote', async (original) => ({ ...(await original<typeof import('~sdk/vote')>()), waitStored }))
 
 vi.mock('@vocdoni/wardens-ui', async (original) => ({
   ...(await original<typeof import('@vocdoni/wardens-ui')>()),
@@ -73,5 +77,28 @@ describe('Ballot, changing a vote', () => {
     fireEvent.click(screen.getByTestId('change-vote'))
     expect(screen.getByTestId('change-note').textContent).toBe('Answer the questions again.')
     expect((screen.getByRole('radio', { name: /Locus Iste/ }) as HTMLInputElement).checked).toBe(false)
+  })
+})
+
+describe('Ballot, a queued vote', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    waitStored.mockReset()
+  })
+
+  it('follows it again after a wait that ended without an answer, until stored', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    try {
+      waitStored.mockRejectedValueOnce(new Error('timed out')).mockResolvedValueOnce({ state: 'stored' })
+      saveLastVote(window.localStorage, HUB, ID, 'v1', { code: 'CODE', at: 1, pkgDigest: 'dd'.repeat(32), state: 'queued' })
+      show()
+      expect(screen.getByTestId('code-state').getAttribute('data-state')).toBe('queued')
+      await vi.advanceTimersByTimeAsync(RESUME_WAIT_MS)
+      expect(waitStored).toHaveBeenCalledTimes(2)
+      await vi.waitFor(() => expect(loadLastVote(window.localStorage, HUB, ID, 'v1')?.state).toBe('stored'))
+      await vi.waitFor(() => expect(screen.getByTestId('code-state').getAttribute('data-state')).toBe('stored'))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

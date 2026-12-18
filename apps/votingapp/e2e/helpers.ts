@@ -85,6 +85,25 @@ export const vote = async (page: Page, link: string, pick: Pick, axeAs?: string)
   return sentCode(page)
 }
 
+/**
+ * Votes and opens the link again at once, while the ballot most likely waits in the hub's queue:
+ * the page resumes the wait and shows the ballot stored. Returns the code and the state shown
+ * before the visit ended.
+ */
+export const voteAndComeBack = async (page: Page, link: string, pick: Pick) => {
+  await page.goto(link)
+  await expect(page.getByTestId('vote-button')).toBeVisible({ timeout: 180_000 })
+  await answer(page, pick)
+  await page.getByTestId('vote-button').click()
+  await expect(page.getByTestId('voted')).toBeVisible({ timeout: 180_000 })
+  const before = await page.getByTestId('code-state').getAttribute('data-state')
+  const shown = (await page.getByTestId('verification-code').textContent())?.trim() ?? ''
+  await page.goto(link)
+  const code = await sentCode(page)
+  expect(code).toBe(shown)
+  return { before, code }
+}
+
 /** Changes the vote on the voter's page and returns the new code, which says it replaced one. */
 export const revote = async (page: Page, pick: Pick) => {
   await page.getByTestId('change-vote').click()

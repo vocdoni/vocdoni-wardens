@@ -14,6 +14,7 @@ import {
   revote,
   uniqueTitle,
   vote,
+  voteAndComeBack,
   voterLinks,
   voterPage,
   type Mode,
@@ -33,6 +34,16 @@ test('the organizer sees the three ways to let people vote and their warnings', 
     await expect(page.getByTestId('access-warning')).toHaveCount(1)
   }
   await expectAccessible(page, '/new')
+})
+
+test('a voter who comes back while the ballot is queued sees it stored', async ({ page, browser }) => {
+  await createVote(page, 'links', uniqueTitle('links'), { voters: 1 })
+  const [link] = await voterLinks(page)
+  const voter = await voterPage(browser)
+  const { before, code } = await voteAndComeBack(voter, link, FIRST)
+  // Queued unless the wardens stored it before the page could be left.
+  expect(['queued', 'stored']).toContain(before)
+  expect(code.length).toBeGreaterThan(40)
 })
 
 for (const mode of ['links', 'email', 'open'] as Mode[]) {

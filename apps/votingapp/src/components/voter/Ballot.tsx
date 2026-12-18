@@ -12,7 +12,7 @@ import { answerLabels, ballotProblem, emptyAnswers, rememberedAnswers, type Answ
 import { localTime } from '~lib/format'
 import { defaultHub } from '~sdk/defaultHub'
 import type { Anchor } from '~sdk/signers'
-import { castAnswers, openVoterKey, phasesFor, refusalText, waitStored, type VotePhase } from '~sdk/vote'
+import { castAnswers, openVoterKey, phasesFor, refusalText, RESUME_WAIT_MS, waitStored, type VotePhase } from '~sdk/vote'
 import { voteLink } from '~store/elections'
 import { forgetChoices, loadLastVote, loadOpenKey, saveLastVote, saveOpenKey, type LastVote } from '~store/voter'
 import { CodeCard } from './CodeCard'
@@ -86,15 +86,24 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
     const id = linkId ?? openKey?.voterId
     if (!waiting || !seed || !id) return
     let live = true
-    waitStored({ hubUrl, anchor, electionId, pkgDigest: waiting, seed })
-      .then((end) => {
-        const now = loadLastVote(storage(), hubUrl, electionId, id)
-        if (!live || now?.pkgDigest !== waiting) return
-        const vote: LastVote = { ...now, state: end.state, ...(end.state === 'refused' ? { reason: end.reason } : {}) }
-        saveLastVote(storage(), hubUrl, electionId, id, vote)
-        setLast(vote)
-      })
-      .catch(() => undefined) // Still queued, or the hub is away: the next visit resumes the wait.
+    const follow = async () => {
+      for (;;) {
+        try {
+          const end = await waitStored({ hubUrl, anchor, electionId, pkgDigest: waiting, seed })
+          const now = loadLastVote(storage(), hubUrl, electionId, id)
+          if (!live || now?.pkgDigest !== waiting) return
+          const vote: LastVote = { ...now, state: end.state, ...(end.state === 'refused' ? { reason: end.reason } : {}) }
+          saveLastVote(storage(), hubUrl, electionId, id, vote)
+          setLast(vote)
+          return
+        } catch {
+          // A queue that stalled or a hub that is away: the wait resumes while the page is open.
+          await new Promise((resolve) => setTimeout(resolve, RESUME_WAIT_MS))
+          if (!live) return
+        }
+      }
+    }
+    void follow()
     return () => {
       live = false
     }
