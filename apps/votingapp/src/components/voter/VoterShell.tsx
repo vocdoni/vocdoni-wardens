@@ -64,7 +64,7 @@ export const VoterShell = ({ children }: Props) => (
       color='fg.subtle'
       textAlign='center'
     >
-      <Text>Your ballot is sealed on this device. Independent guardians count it; nobody can open a single ballot.</Text>
+      <Text>Your ballot is sealed on this device. Independent guardians, the wardens, count it; nobody can open a single ballot.</Text>
       <Link href={explorerLinks(readExplorerUrl()).howItWorks} target='_blank' rel='noreferrer' color='fg.muted' textDecoration='underline'>
         How it works
       </Link>

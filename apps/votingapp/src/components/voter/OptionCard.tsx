@@ -1,5 +1,4 @@
 import { Box, chakra, Text } from '@chakra-ui/react'
-import type { ReactNode } from 'react'
 import { LuCheck } from 'react-icons/lu'
 
 // The chosen card: the accent line doubled by a ring, so it reads 2px without moving the layout.
@@ -107,8 +106,8 @@ export const ChoiceCard = ({ type, name, title, description, checked, locked, qu
   </chakra.label>
 )
 
-/** The position before a ranked option: filled once given, the next free one ringed until then. */
-export const RankBadge = ({ value, set }: { value: ReactNode; set: boolean }) => (
+/** The position before a ranked option: filled with its rank once given, an empty circle until then. */
+export const RankBadge = ({ rank }: { rank?: number }) => (
   <Box
     as='span'
     aria-hidden
@@ -117,17 +116,19 @@ export const RankBadge = ({ value, set }: { value: ReactNode; set: boolean }) =>
     justifyContent='center'
     flexShrink={0}
     boxSize='32px'
-    borderRadius='xs'
+    borderRadius='full'
     fontFamily='mono'
     fontSize='sm'
-    fontWeight={set ? 'bold' : 'normal'}
-    border='1.5px solid'
-    borderColor={set ? 'primary' : 'border.emphasized'}
-    bg={set ? 'primary' : 'transparent'}
-    color={set ? 'bg.panel' : 'fg.subtle'}
+    fontWeight='bold'
+    border='1.5px'
+    borderStyle={rank ? 'solid' : 'dashed'}
+    borderColor={rank ? 'primary' : 'fg.subtle'}
+    bg={rank ? 'primary' : 'transparent'}
+    color='bg.panel'
     data-testid='rank-badge'
+    data-ranked={rank ? '' : undefined}
   >
-    {value}
+    {rank}
   </Box>
 )
 
@@ -155,7 +156,7 @@ export const RankCard = ({ title, description, rank, next, disabled, onTap }: Ra
     disabled={disabled}
     onClick={onTap}
   >
-    <RankBadge value={rank ?? next} set={Boolean(rank)} />
+    <RankBadge rank={rank} />
     <Body title={title} description={description} checked={Boolean(rank)} />
   </chakra.button>
 )

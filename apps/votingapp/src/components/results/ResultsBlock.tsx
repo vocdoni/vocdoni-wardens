@@ -108,14 +108,14 @@ export const ResultsBlock = ({ election, description }: Props) => {
   if (election.state === 'failed') {
     return (
       <Notice status='error' title='This vote failed'>
-        The <Plain id='guardians'>independent guardians</Plain> could not finish it, so there is no result.
+        The <Plain id='wardens'>wardens</Plain> could not finish it, so there is no result.
       </Notice>
     )
   }
   if (!tally) {
     return (
       <Notice status='info' title='Counting'>
-        Voting has closed. The <Plain id='guardians'>independent guardians</Plain> are adding up the sealed ballots; the result
+        Voting has closed. The <Plain id='wardens'>wardens</Plain> are adding up the sealed ballots; the result
         appears here in a moment.
       </Notice>
     )

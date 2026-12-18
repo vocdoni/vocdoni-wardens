@@ -82,7 +82,7 @@ export const ResultCheck = ({ check, explorerHref }: { check: Check; explorerHre
         <Plain id='service'>voting service</Plain> says. The numbers match. Only each voter’s last ballot is counted.
         <Detail summary='What was checked'>
           Every counted ballot is in the public log, the log and the count carry the signatures of the{' '}
-          <Plain id='guardians'>independent guardians</Plain> on this site’s <Plain id='trusted-list'>list</Plain>, and the
+          <Plain id='wardens'>wardens</Plain> on this site’s <Plain id='trusted-list'>list</Plain>, and the
           published totals are what their pieces of the count add up to. The explorer shows each step.
         </Detail>
       </Notice>,
@@ -92,7 +92,7 @@ export const ResultCheck = ({ check, explorerHref }: { check: Check; explorerHre
   if (outcome.kind === 'self') {
     return box(
       <Notice status='neutral' title={SELF_CHECKED}>
-        This site has no <Plain id='trusted-list'>list of trusted guardians</Plain> to compare with, so the check only shows that
+        This site has no <Plain id='trusted-list'>list of trusted wardens</Plain> to compare with, so the check only shows that
         the voting service’s records agree with themselves. A dishonest service would pass it too.
       </Notice>,
       'self'

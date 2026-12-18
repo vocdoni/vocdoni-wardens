@@ -198,7 +198,7 @@ const VotePage = () => {
     if (!anchor) {
       return (
         <Notice status='warning' title='This site cannot check this vote'>
-          It has no <Plain id='trusted-list'>list of trusted guardians</Plain>, so it will not send a ballot. Ask the organizer.
+          It has no <Plain id='trusted-list'>list of trusted wardens</Plain>, so it will not send a ballot. Ask the organizer.
         </Notice>
       )
     }

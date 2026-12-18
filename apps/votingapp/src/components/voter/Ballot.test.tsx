@@ -41,6 +41,7 @@ describe('Ballot, changing a vote', () => {
     show()
     expect(screen.getByTestId('sent-summary').textContent).toMatch(/Your vote now.*Locus Iste.*on this device only/)
     expect(screen.getByTestId('replaced-note')).toBeTruthy()
+    expect(screen.getByTestId('keep-link-note').textContent).toMatch(/Keep the e-mail or message/)
     fireEvent.click(screen.getByTestId('change-vote'))
     expect(screen.getByTestId('change-note').textContent).toBe('Your last vote is filled in; change what you want and vote again.')
     expect((screen.getByRole('radio', { name: /Locus Iste/ }) as HTMLInputElement).checked).toBe(true)

@@ -4,14 +4,14 @@ import type { ReactNode } from 'react'
 
 /** This app's words for the protocol's terms, each with the technical name a reader may meet elsewhere. */
 export const PLAIN = {
-  guardians: {
-    term: 'Independent guardians',
+  wardens: {
+    term: 'Wardens',
     definition:
-      'Separate computers run by different parties, called wardens. Each one holds a piece of every sealed ballot. None of them can open a ballot alone, and together they only ever open the totals.',
+      'Independent guardians who each hold a share of every sealed ballot: separate computers run by different parties. None of them can open a ballot alone, and together they only ever open the totals.',
   },
   service: {
     term: 'Voting service',
-    definition: 'The server that receives the sealed ballots and keeps the public list of them, called the hub. It cannot read a ballot.',
+    definition: 'The server that receives the sealed ballots and keeps the public list of them. The explorer calls it the hub. It cannot read a ballot.',
   },
   'invitation-service': {
     term: 'Invitation service',
@@ -20,7 +20,7 @@ export const PLAIN = {
   setup: {
     term: 'Getting ready',
     definition:
-      'Before voting opens, every guardian makes a fresh key for this vote, so that ballots can be sealed. This is called the key ceremony and takes under a minute.',
+      'Before voting opens, every warden makes a fresh key for this vote, so that ballots can be sealed. This is called the key ceremony and takes under a minute.',
   },
   code: {
     term: 'Verification code',
@@ -46,21 +46,21 @@ export const PLAIN = {
       'A short puzzle that your device solves by itself, with nothing for you to do. It slows down programs that try to vote many times. It does not find out who you are.',
   },
   'trusted-list': {
-    term: 'List of trusted guardians',
+    term: 'List of trusted wardens',
     definition:
-      'The guardians this site accepts, called the trusted wardens list. The site checks what the voting service says against it, so the service cannot swap in guardians of its own.',
+      'The wardens this site accepts. The site checks what the voting service (the hub) says against this list, so the service cannot swap in wardens of its own.',
   },
   'voter-key': {
     term: 'Voter’s key',
     definition: 'The secret part of a voter’s link. Whoever has it can vote as that voter, but cannot read a vote already sent.',
   },
   threshold: {
-    term: 'Needed to count',
-    definition: 'How many guardians must work together to open the totals, called the threshold. A smaller group can open nothing.',
+    term: 'Wardens needed to open the totals',
+    definition: 'How many wardens must work together to open the totals, called the threshold. A smaller group can open nothing, and no group can open a single ballot.',
   },
   quorum: {
-    term: 'Needed to store',
-    definition: 'How many guardians must confirm they stored a ballot before it is accepted, called the quorum.',
+    term: 'Wardens needed to store a ballot',
+    definition: 'How many wardens must confirm they stored a ballot before it is accepted, called the quorum.',
   },
 } as const satisfies Record<string, { term: string; definition: string }>
 

@@ -9,6 +9,7 @@ import { useGateConfig } from '~api/hooks'
 import { AccessCards } from '~components/editor/AccessCards'
 import { Field } from '~components/editor/Field'
 import { Plain } from '~components/help/Plain'
+import { committeeText } from '~lib/format'
 import { QuestionEditor } from '~components/editor/QuestionEditor'
 import { TrustBlock } from '~components/hub/TrustBlock'
 import { gateOffer, readGateUrl } from '~config/gate'
@@ -231,38 +232,43 @@ const NewElectionPage = () => {
           <Collapsible.Root {...panel} lazyMount>
             <Collapsible.Trigger asChild>
               <Button variant='plain' size='sm' px={0} h='auto' w='full' justifyContent='space-between' data-testid='advanced'>
-                Advanced: who guards this vote <LuChevronDown />
+                Advanced: the wardens who guard this vote <LuChevronDown />
               </Button>
             </Collapsible.Trigger>
             <Collapsible.Content>
               <Stack gap={4} pt={4}>
                 <Text fontSize='sm' color='fg.muted'>
-                  <Plain id='guardians'>Independent guardians</Plain> keep the ballots sealed and count them together. These
-                  settings are right as they are for almost every vote: you can leave them alone.
+                  <Plain id='wardens'>Wardens</Plain> are independent guardians who each hold a share of every sealed ballot
+                  and count them together. These settings are right as they are for almost every vote: you can leave them
+                  alone.
                   {info.data && (
                     <>
                       {' '}
                       <Text as='span' fontFamily='mono'>
                         {info.data.wardensConnected}
                       </Text>{' '}
-                      guardians are connected now.
+                      wardens are connected now.
                     </>
                   )}
                 </Text>
                 <SimpleGrid columns={3} gap={3} alignItems='end'>
-                  <Field label='Guardians' htmlFor='nu'>
+                  <Field label='Wardens' htmlFor='nu'>
                     <Input id='nu' inputMode='numeric' fontFamily='mono' value={draft.nu} onChange={text('nu')} />
                   </Field>
-                  <Field label='Needed to count' htmlFor='theta'>
+                  <Field label='Needed to open the totals' htmlFor='theta'>
                     <Input id='theta' inputMode='numeric' fontFamily='mono' value={draft.theta} onChange={text('theta')} />
                   </Field>
-                  <Field label='Needed to store' htmlFor='quorum'>
+                  <Field label='Needed to store a ballot' htmlFor='quorum'>
                     <Input id='quorum' inputMode='numeric' fontFamily='mono' value={draft.quorumQ} onChange={text('quorumQ')} />
                   </Field>
                 </SimpleGrid>
+                <Text fontSize='sm' fontWeight='medium' data-testid='committee-summary'>
+                  {committeeText(draft.theta.trim() || '?', draft.nu.trim() || '?')}.
+                </Text>
                 <Text fontSize='xs' color='fg.muted'>
-                  Fewer guardians than <Plain id='threshold'>“Needed to count”</Plain> can never open the result.{' '}
-                  <Plain id='quorum'>“Needed to store”</Plain> is how many must confirm each ballot.
+                  The explorer shows this vote with the same words. Fewer wardens than{' '}
+                  <Plain id='threshold'>“Needed to open the totals”</Plain> can open nothing.{' '}
+                  <Plain id='quorum'>“Needed to store a ballot”</Plain> is how many must confirm each ballot.
                 </Text>
                 <TrustBlock />
               </Stack>
@@ -271,8 +277,8 @@ const NewElectionPage = () => {
 
           <Stack gap={3}>
             {anchorStatus === 'missing' && (
-              <Notice status='warning' title='This site has no list of trusted guardians'>
-                Creating a vote checks the guardians against that <Plain id='trusted-list'>list</Plain>. Set one under Advanced or
+              <Notice status='warning' title='This site has no list of trusted wardens'>
+                Creating a vote checks the wardens against that <Plain id='trusted-list'>list</Plain>. Set one under Advanced or
                 in the menu at the top right.
               </Notice>
             )}

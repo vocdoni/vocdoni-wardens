@@ -33,7 +33,7 @@ export const PHASE_LABELS: Record<VotePhase, string> = {
   pass: 'Getting your voting pass',
   sealing: 'Sealing your ballot on this device',
   sending: 'Sending the sealed ballot',
-  confirming: 'Waiting for the independent guardians to confirm they stored it',
+  confirming: 'Waiting for the wardens to confirm they stored it',
 }
 
 /** The steps of one send. The robot check and the pass happen only when this browser holds no pass yet. */

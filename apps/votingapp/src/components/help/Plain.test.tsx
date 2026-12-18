@@ -5,12 +5,14 @@ import { Detail, Plain, PLAIN, StateBadge } from './Plain'
 
 describe('plain words', () => {
   it('opens the definition, which names the technical word', async () => {
-    renderUi(<Plain id='guardians'>independent guardians</Plain>)
-    const word = screen.getByRole('button', { name: 'independent guardians' })
-    expect(word.getAttribute('data-glossary')).toBe('guardians')
+    renderUi(<Plain id='wardens'>wardens</Plain>)
+    const word = screen.getByRole('button', { name: 'wardens' })
+    expect(word.getAttribute('data-glossary')).toBe('wardens')
     fireEvent.click(word)
-    expect((await screen.findByTestId('glossary-popover')).textContent).toContain(PLAIN.guardians.definition)
-    expect(PLAIN.guardians.definition).toMatch(/called wardens/)
+    expect((await screen.findByTestId('glossary-popover')).textContent).toContain(PLAIN.wardens.definition)
+    expect(PLAIN.wardens.definition).toContain('Independent guardians who each hold a share of every sealed ballot')
+    expect(PLAIN.service.definition).toMatch(/calls it the hub/)
+    expect(PLAIN['trusted-list'].definition).toMatch(/\(the hub\)/)
     expect(PLAIN['invitation-service'].definition).toMatch(/called the gate/)
     expect(PLAIN.setup.definition).toMatch(/key ceremony/)
     expect(PLAIN.basic.definition).toMatch(/stock election/)

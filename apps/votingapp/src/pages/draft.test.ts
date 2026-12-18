@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkDraft, clampLimits, draftToMetadata, fieldCount, initialDraft, isEmail, newQuestion, parseEmails, type Draft, type QuestionDraft } from './draft'
+import { addOption, checkDraft, clampLimits, draftToMetadata, fieldCount, initialDraft, isEmail, newQuestion, parseEmails, removeOption, setLimit, type Draft, type QuestionDraft } from './draft'
 
 const NOW = Date.parse('2026-12-18T10:00:00Z')
 
@@ -127,5 +127,26 @@ describe('helpers', () => {
     expect(clampLimits(question({ min: 0, max: 0 }))).toEqual({ min: 1, max: 1 })
     expect(clampLimits(question({ min: 3, max: 2 }))).toEqual({ min: 2, max: 2 })
     expect(clampLimits(question({ min: 1, max: 99 }))).toEqual({ min: 1, max: 3 })
+  })
+})
+
+describe('limits of a multiple choice question', () => {
+  const q = question({ type: 'multiple', min: 1, max: 3 })
+
+  it('stay as set when an option is added', () => {
+    expect(addOption(q)).toMatchObject({ min: 1, max: 3 })
+    expect(addOption(q).options).toHaveLength(4)
+  })
+
+  it('are clamped for good when an option is removed', () => {
+    const smaller = removeOption(q, 0)
+    expect(smaller).toMatchObject({ min: 1, max: 2 })
+    expect(addOption(smaller)).toMatchObject({ min: 1, max: 2 })
+  })
+
+  it('never cross and never leave the options', () => {
+    expect(setLimit(q, 'min', 9)).toMatchObject({ min: 3, max: 3 })
+    expect(setLimit({ ...q, min: 2 }, 'max', 1)).toMatchObject({ min: 1, max: 1 })
+    expect(setLimit(q, 'max', 0)).toMatchObject({ min: 1, max: 1 })
   })
 })
