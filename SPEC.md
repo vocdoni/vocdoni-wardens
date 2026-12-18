@@ -533,7 +533,7 @@ does not re-encode to the same bytes, such as a padded varint.
 
 | Constant | Value | Where | What it versions |
 |---|---|---|---|
-| `PROTOCOL_VERSION` | 10 | `wardens_protocol::wire` | Hub and warden sessions and wire types; 10 sends each warden its own ciphertexts in the custody offer |
+| `PROTOCOL_VERSION` | 11 | `wardens_protocol::wire` | Hub and warden sessions and wire types, and the `wardens-protocol` header of every ballot submission; 11 queues submitted ballots ([Ingest queue](#65-ingest-queue)) |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
 | `PACKAGE_VERSION` | 8 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at`, in its full and its public form |
 | `ENVELOPE_VERSION` | 2 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`); `package` is the full form when submitted |
@@ -2237,7 +2237,7 @@ that reads the version: they add the tables `election_metadata`, `election_event
 `election_wardens` from each stored election's params, and set version 17; no existing table
 changes, and a failure leaves the file at 16. A version 16 binary refuses a version 17 file, so
 going back to it needs a copy of the database taken before the upgrade. A new hub database uses
-16 KiB pages. The protocol version (10), the params version (5), the package version
+16 KiB pages. The protocol version (11), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.

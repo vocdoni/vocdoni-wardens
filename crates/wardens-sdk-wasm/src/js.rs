@@ -37,7 +37,7 @@ export interface VersionsJson {
   };
   routes: Record<
     "health" | "elections" | "election" | "census" | "batches" | "batch" | "batchPackages"
-    | "close" | "log" | "manifest" | "exclusions" | "result" | "freeze" | "sums" | "counted"
+    | "batchDigests" | "queue" | "close" | "log" | "manifest" | "exclusions" | "result" | "freeze" | "sums" | "counted"
     | "complaint" | "ready" | "readyStatus" | "package" | "extend" | "policy" | "wardens",
     string
   >;
@@ -92,11 +92,17 @@ export interface ResultJson {
 }
 /** `JSON.parse(decode_package_status(bytes))`. */
 export interface PackageStatusJson {
-  fate: "unknown" | "logged" | "quarantined" | "rejected";
+  fate: "unknown" | "logged" | "quarantined" | "rejected" | "queued" | "refused";
   batchNo: number | null;
   position: number | null;
   nackedBy: number[] | null;
   rejectedBy: number | null;
+  queued: {
+    seq: number; ahead: number; sinceMs: number; retryAfterMs: number;
+    blocked: "heldCaps" | "committee" | null;
+  } | null;
+  /** `min`: `CastAtBehind` only, a decimal string. */
+  refused: { error: string; min?: string; atMs: number } | null;
 }
 /** `JSON.parse(receipt_check(json))`. */
 export interface ReceiptJson { electionId: string; pkgDigest: string; paramsHex: string }

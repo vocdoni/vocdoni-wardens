@@ -52,6 +52,8 @@
         "fate": "unknown",
         "nackedBy": null,
         "position": null,
+        "queued": null,
+        "refused": null,
         "rejectedBy": null
       },
       "hex": "00"
@@ -62,6 +64,8 @@
         "fate": "logged",
         "nackedBy": null,
         "position": 5,
+        "queued": null,
+        "refused": null,
         "rejectedBy": null
       },
       "hex": "010205"
@@ -75,6 +79,8 @@
           3
         ],
         "position": null,
+        "queued": null,
+        "refused": null,
         "rejectedBy": null
       },
       "hex": "02020103"
@@ -85,9 +91,44 @@
         "fate": "rejected",
         "nackedBy": null,
         "position": null,
+        "queued": null,
+        "refused": null,
         "rejectedBy": 2
       },
       "hex": "03021007070707070707070707070707070707"
+    },
+    {
+      "decoded": {
+        "batchNo": null,
+        "fate": "queued",
+        "nackedBy": null,
+        "position": null,
+        "queued": {
+          "ahead": 3,
+          "blocked": "committee",
+          "retryAfterMs": 2000,
+          "seq": 9,
+          "sinceMs": 1700000000000
+        },
+        "refused": null,
+        "rejectedBy": null
+      },
+      "hex": "04090380d095ffbc31d00f0101"
+    },
+    {
+      "decoded": {
+        "batchNo": null,
+        "fate": "refused",
+        "nackedBy": null,
+        "position": null,
+        "queued": null,
+        "refused": {
+          "atMs": 1700000000500,
+          "error": "VoterQueueFull"
+        },
+        "rejectedBy": null
+      },
+      "hex": "0513f4d395ffbc31"
     }
   ],
   "receiptRejected": {
@@ -145,7 +186,10 @@
       "VoterCapReached",
       "WeightMismatch",
       "CastAtOutOfWindow",
-      "CastAtBehind"
+      "CastAtBehind",
+      "ElectionClosed",
+      "CustodyRefused",
+      "VoterQueueFull"
     ],
     "caps": {
       "credentialLen": 3381,
@@ -193,9 +237,10 @@
     "paramsVersion": 5,
     "policyVersion": 3,
     "proofSuite": "b5c5",
-    "protocolVersion": 10,
+    "protocolVersion": 11,
     "routes": {
       "batch": "/v1/elections/{id}/batches/{n}",
+      "batchDigests": "/v1/elections/{id}/batches/{n}/digests",
       "batchPackages": "/v1/elections/{id}/batches/{n}/packages",
       "batches": "/v1/elections/{id}/batches",
       "census": "/v1/elections/{id}/census",
@@ -212,6 +257,7 @@
       "manifest": "/v1/elections/{id}/manifest",
       "package": "/v1/elections/{id}/packages/{digest}",
       "policy": "/v1/elections/{id}/policy",
+      "queue": "/v1/elections/{id}/queue",
       "ready": "/v1/elections/{id}/readys/{index}",
       "readyStatus": "/v1/elections/{id}/readys/{index}/status",
       "result": "/v1/elections/{id}/result",

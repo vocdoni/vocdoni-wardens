@@ -576,7 +576,7 @@ export interface components {
       /**
        * Format: int32
        * @description The hub-warden session protocol version.
-       * @example 10
+       * @example 11
        */
       protocolVersion: number;
       /** @description This hub has a ballot validator, so it serves verified elections only. */

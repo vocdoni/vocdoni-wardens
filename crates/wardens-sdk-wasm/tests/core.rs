@@ -54,7 +54,7 @@ fn assert_err(r: Result<impl std::fmt::Debug, Error>, kind: Kind, reason: &str) 
 #[test]
 fn versions_name_every_protocol_constant_and_error() {
     let v = parse(&versions().unwrap());
-    assert_eq!(v["protocolVersion"], 10);
+    assert_eq!(v["protocolVersion"], 11);
     assert_eq!(v["paramsVersion"], 5);
     assert_eq!(v["packageVersion"], 8);
     assert_eq!(v["envelopeVersion"], 2);
@@ -66,6 +66,8 @@ fn versions_name_every_protocol_constant_and_error() {
     assert_eq!(v["caps"]["userSigLen"], 3309);
     assert_eq!(v["routes"]["wardens"], routes::WARDENS);
     assert_eq!(v["routes"]["batchPackages"], routes::BATCH_PACKAGES);
+    assert_eq!(v["routes"]["batchDigests"], routes::BATCH_DIGESTS);
+    assert_eq!(v["routes"]["queue"], routes::QUEUE);
     // A code added to the protocol fails here, and so the TypeScript unions are regenerated.
     assert_eq!(
         v["errorCodes"],
@@ -112,7 +114,10 @@ fn versions_name_every_protocol_constant_and_error() {
             "VoterCapReached",
             "WeightMismatch",
             "CastAtOutOfWindow",
-            "CastAtBehind"
+            "CastAtBehind",
+            "ElectionClosed",
+            "CustodyRefused",
+            "VoterQueueFull"
         ])
     );
 }
@@ -599,8 +604,23 @@ fn the_wardens_election_result_and_package_responses_decode() {
     let fate = |fate: &str, batch: Value, position: Value, nacked: Value, rejected: Value| {
         json!({
             "fate": fate, "batchNo": batch, "position": position, "nackedBy": nacked,
-            "rejectedBy": rejected,
+            "rejectedBy": rejected, "queued": null, "refused": null,
         })
+    };
+    let queue = |queued: Value, refused: Value| {
+        let mut v = fate(
+            if queued.is_null() {
+                "refused"
+            } else {
+                "queued"
+            },
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        );
+        (v["queued"], v["refused"]) = (queued, refused);
+        v
     };
     let null = || Value::Null;
     let cases = [
@@ -627,6 +647,37 @@ fn the_wardens_election_result_and_package_responses_decode() {
                 proof: vec![7; 100],
             },
             fate("rejected", null(), null(), null(), json!(2)),
+        ),
+        (
+            PackageStatus::Queued {
+                seq: 7,
+                ahead: u64::MAX,
+                since_ms: 1_700_000_000_000,
+                retry_after_ms: 1000,
+                blocked: Some(wardens_protocol::wire::QueueBlock::HeldCaps),
+            },
+            queue(
+                json!({"seq": 7, "ahead": (1u64 << 53) - 1, "sinceMs": 1_700_000_000_000u64,
+                    "retryAfterMs": 1000, "blocked": "heldCaps"}),
+                null(),
+            ),
+        ),
+        (
+            PackageStatus::Refused {
+                error: AdmissionError::CastAtBehind { min: 42 },
+                at_ms: 5,
+            },
+            queue(
+                null(),
+                json!({"error": "CastAtBehind", "min": "42", "atMs": 5}),
+            ),
+        ),
+        (
+            PackageStatus::Refused {
+                error: AdmissionError::ElectionClosed,
+                at_ms: 6,
+            },
+            queue(null(), json!({"error": "ElectionClosed", "atMs": 6})),
         ),
     ];
     for (s, want) in cases {

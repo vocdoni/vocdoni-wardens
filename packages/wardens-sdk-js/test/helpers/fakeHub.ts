@@ -52,7 +52,7 @@ export const summary = (over: Record<string, unknown> = {}) => ({
 
 /** `GET /explorer/v1/info` of a hub on this build's protocol versions. */
 export const info = (over: Record<string, unknown> = {}) => ({
-  protocolVersion: 10,
+  protocolVersion: 11,
   envelopeVersion: 2,
   hubSchemaVersion: 16,
   verified: false,

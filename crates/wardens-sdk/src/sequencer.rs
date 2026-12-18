@@ -296,7 +296,9 @@ impl Sequencer {
                     logged.push(d);
                 }
                 PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => out.push(d),
-                PackageStatus::Unknown => return Ok(None),
+                PackageStatus::Unknown
+                | PackageStatus::Queued { .. }
+                | PackageStatus::Refused { .. } => return Ok(None),
             }
             drop.insert(*pos as usize);
         }
@@ -322,7 +324,9 @@ impl Sequencer {
                     batches.insert(batch_no);
                 }
                 PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => out.push(*d),
-                PackageStatus::Unknown => return Err(SdkError::Api(dup)),
+                PackageStatus::Unknown
+                | PackageStatus::Queued { .. }
+                | PackageStatus::Refused { .. } => return Err(SdkError::Api(dup)),
             }
         }
         let Some(&n) = batches.iter().next() else {

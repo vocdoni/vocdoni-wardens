@@ -64,7 +64,7 @@ const checks = [
   pk.length === 1952,
   destroyed?.kind === 'signer' && destroyed?.reason === 'destroyed',
   notExtractable?.reason === 'not_extractable',
-  versions.errorCodes.includes('ProtocolVersion') && versions.admissionErrors.at(-1) === 'CastAtBehind',
+  versions.errorCodes.includes('ProtocolVersion') && versions.admissionErrors.at(-1) === 'VoterQueueFull',
   // The shipped build has the voter exports and no test hook (AC2).
   typeof sdk.ballot_prepare_verified === 'function' && !('envelope_ciphertexts' in sdk),
   credReq.purpose === 'csp-credential' && credReq.body.length === 144,

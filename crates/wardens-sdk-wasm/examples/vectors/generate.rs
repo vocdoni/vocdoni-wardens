@@ -22,9 +22,9 @@ use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::tally::{Consistency, ElectionResult};
 use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, CloseResponse, CreateElectionResponse, ElectionInfo,
-    ErrorCode, ExtendResponse, PackageStatus, ResultResponse, WardenInfo, WardensResponse, decode,
-    encode,
+    AdmissionError, ApiError, BatchCommittedResponse, CloseResponse, CreateElectionResponse,
+    ElectionInfo, ErrorCode, ExtendResponse, PackageStatus, QueueBlock, ResultResponse, WardenInfo,
+    WardensResponse, decode, encode,
 };
 use wardens_sdk::flow::{self, Signing};
 use wardens_sdk_wasm::{
@@ -426,6 +426,14 @@ fn shared(c: &Ctx) -> Res<Value> {
         PackageStatus::Logged { batch_no: 2, position: 5 },
         PackageStatus::Quarantined { nacked_by: vec![1, 3] },
         PackageStatus::Rejected { index: 2, proof: vec![7; 16] },
+        PackageStatus::Queued {
+            seq: 9,
+            ahead: 3,
+            since_ms: 1_700_000_000_000,
+            retry_after_ms: 2000,
+            blocked: Some(QueueBlock::Committee),
+        },
+        PackageStatus::Refused { error: AdmissionError::VoterQueueFull, at_ms: 1_700_000_000_500 },
     ]
     .iter()
     .map(|s| {

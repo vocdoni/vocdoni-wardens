@@ -206,7 +206,7 @@ impl StateCounts {
 #[serde(rename_all = "camelCase")]
 pub struct Info {
     /// The hub-warden session protocol version.
-    #[schema(example = 10)]
+    #[schema(example = 11)]
     pub protocol_version: u16,
     /// The ballot envelope format version.
     #[schema(example = 2)]

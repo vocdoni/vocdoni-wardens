@@ -8,7 +8,8 @@ use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::Consistency;
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, ElectionInfo, PackageStatus, ResultResponse, WardensResponse, decode,
+    AdmissionError, ApiError, ElectionInfo, PackageStatus, QueueBlock, ResultResponse,
+    WardensResponse, decode,
 };
 
 use crate::errors::{Error, json};
@@ -171,10 +172,35 @@ struct PackageStatusDto {
     position: Option<u32>,
     nacked_by: Option<Vec<u8>>,
     rejected_by: Option<u8>,
+    queued: Option<QueuedDto>,
+    refused: Option<RefusedDto>,
 }
 
+/// Hub hints, untrusted; numbers above 2^53 - 1 are cut to it so JavaScript reads them exactly.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueuedDto {
+    seq: u64,
+    ahead: u64,
+    since_ms: u64,
+    retry_after_ms: u64,
+    blocked: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefusedDto {
+    error: String,
+    /// `CastAtBehind`: unix seconds, a decimal string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min: Option<String>,
+    at_ms: u64,
+}
+
+const MAX_SAFE: u64 = (1 << 53) - 1;
+
 /// `GET /v1/elections/{id}/packages/{digest}`: `{ fate, batchNo, position, nackedBy,
-/// rejectedBy }`. A rejection's proof is not returned.
+/// rejectedBy, queued, refused }`. A rejection's proof is not returned.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn decode_package_status(bytes: &[u8]) -> Result<String, Error> {
     let s: PackageStatus = decode(bytes).map_err(Error::decode)?;
@@ -184,6 +210,8 @@ pub fn decode_package_status(bytes: &[u8]) -> Result<String, Error> {
         position: None,
         nacked_by: None,
         rejected_by: None,
+        queued: None,
+        refused: None,
     };
     match s {
         PackageStatus::Unknown => {}
@@ -195,6 +223,36 @@ pub fn decode_package_status(bytes: &[u8]) -> Result<String, Error> {
         }
         PackageStatus::Rejected { index, .. } => {
             (d.fate, d.rejected_by) = ("rejected", Some(index));
+        }
+        PackageStatus::Queued {
+            seq,
+            ahead,
+            since_ms,
+            retry_after_ms,
+            blocked,
+        } => {
+            d.fate = "queued";
+            d.queued = Some(QueuedDto {
+                seq: seq.min(MAX_SAFE),
+                ahead: ahead.min(MAX_SAFE),
+                since_ms: since_ms.min(MAX_SAFE),
+                retry_after_ms: retry_after_ms.min(MAX_SAFE),
+                blocked: blocked.map(|b| match b {
+                    QueueBlock::HeldCaps => "heldCaps",
+                    QueueBlock::Committee => "committee",
+                }),
+            });
+        }
+        PackageStatus::Refused { error, at_ms } => {
+            d.fate = "refused";
+            d.refused = Some(RefusedDto {
+                error: name(&error)?,
+                min: match error {
+                    AdmissionError::CastAtBehind { min } => Some(min.to_string()),
+                    _ => None,
+                },
+                at_ms: at_ms.min(MAX_SAFE),
+            });
         }
     }
     json(&d)

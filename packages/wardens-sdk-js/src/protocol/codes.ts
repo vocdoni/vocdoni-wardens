@@ -46,6 +46,9 @@ export const ADMISSION_ERROR_CODES = [
   'WeightMismatch',
   'CastAtOutOfWindow',
   'CastAtBehind',
+  'ElectionClosed',
+  'CustodyRefused',
+  'VoterQueueFull',
 ] as const;
 
 /** Why the hub refused one package of a batch. */

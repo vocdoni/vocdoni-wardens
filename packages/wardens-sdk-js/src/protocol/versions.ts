@@ -10,7 +10,7 @@ export interface ProtocolVersions {
 }
 
 export const PROTOCOL_VERSIONS: Readonly<ProtocolVersions> = Object.freeze({
-  protocol: 10,
+  protocol: 11,
   params: 5,
   package: 8,
   envelope: 2,

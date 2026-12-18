@@ -2118,7 +2118,7 @@
             "type": "integer",
             "format": "int32",
             "description": "The hub-warden session protocol version.",
-            "example": 10,
+            "example": 11,
             "minimum": 0
           },
           "verified": {

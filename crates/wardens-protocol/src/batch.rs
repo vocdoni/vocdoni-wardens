@@ -273,10 +273,21 @@ impl CustodyCertificate {
         trusted: &TrustedWardens,
         packages: &[Vec<u8>],
     ) -> Result<(), CustodyError> {
-        if u32::try_from(packages.len()).ok() != Some(self.k) {
+        self.verify_with_digests(params, trusted, &package_digests(packages))
+    }
+
+    /// D6.9 with the batch's package digests in position order (`GET /batches/{n}/digests`):
+    /// `K` and `D_b` from the digests, then [`Self::verify`].
+    pub fn verify_with_digests(
+        &self,
+        params: &ElectionParams,
+        trusted: &TrustedWardens,
+        digests: &[Digest],
+    ) -> Result<(), CustodyError> {
+        if u32::try_from(digests.len()).ok() != Some(self.k) {
             return Err(CustodyError::CountMismatch);
         }
-        if batch_digest(&self.election_id, &package_digests(packages)) != self.d_b {
+        if batch_digest(&self.election_id, digests) != self.d_b {
             return Err(CustodyError::DigestMismatch);
         }
         self.verify(params, trusted)

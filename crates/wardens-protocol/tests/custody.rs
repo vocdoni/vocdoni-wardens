@@ -192,6 +192,32 @@ fn certificate_rejects_forged_ack_tampered_package_and_wrong_k() {
             .verify_with_packages(&f.params, &f.trusted, &b.packages[..2]),
         Err(CustodyError::CountMismatch)
     );
+    // The same checks from the digests alone (`GET /batches/{n}/digests`).
+    let digests = package_digests(&b.packages);
+    b.cert
+        .verify_with_digests(&f.params, &f.trusted, &digests)
+        .unwrap();
+    let mut swapped = digests.clone();
+    swapped.swap(0, 1);
+    assert_eq!(
+        b.cert.verify_with_digests(&f.params, &f.trusted, &swapped),
+        Err(CustodyError::DigestMismatch)
+    );
+    assert_eq!(
+        b.cert
+            .verify_with_digests(&f.params, &f.trusted, &digests[..2]),
+        Err(CustodyError::CountMismatch)
+    );
+    let mut extra = digests.clone();
+    extra.push(digests[0]);
+    assert_eq!(
+        b.cert.verify_with_digests(&f.params, &f.trusted, &extra),
+        Err(CustodyError::CountMismatch)
+    );
+    assert!(matches!(
+        forged.verify_with_digests(&f.params, &f.trusted, &digests),
+        Err(CustodyError::Signature(_))
+    ));
     let mut moved = b.cert.clone();
     moved.batch_no = 1;
     assert_eq!(

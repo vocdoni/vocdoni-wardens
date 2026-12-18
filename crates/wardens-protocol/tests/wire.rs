@@ -162,10 +162,10 @@ fn largest_package() -> usize {
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 10 sends each warden its own ciphertexts in the custody offer; 1 to 9 were used
-    // before.
-    assert_eq!(PROTOCOL_VERSION, 10);
-    for old in 1..=9u16 {
+    // version 11 queues submitted ballots (SPEC.md "Ingest queue"); 1 to 10 were used before.
+    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(wardens_protocol::wire::PROTOCOL_HEADER, "wardens-protocol");
+    for old in 1..=10u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }
@@ -361,7 +361,12 @@ fn error_variant_indices_are_pinned() {
     let behind = A::CastAtBehind { min: 300 };
     assert_eq!(encode(&behind).unwrap(), [n, 0xac, 0x02]);
     assert_eq!(decode::<AdmissionError>(&[n, 0xac, 0x02]).unwrap(), behind);
-    assert!(decode::<AdmissionError>(&[n + 1]).is_err());
+    let queue = [A::ElectionClosed, A::CustodyRefused, A::VoterQueueFull];
+    for (i, e) in (n + 1..).zip(&queue) {
+        assert_eq!(encode(e).unwrap(), [i], "{e:?}");
+        assert_eq!(decode::<AdmissionError>(&[i]).unwrap(), *e);
+    }
+    assert!(decode::<AdmissionError>(&[n + 1 + queue.len() as u8]).is_err());
     use ErrorCode as C;
     let codes = [
         C::BadRequest,
@@ -433,4 +438,47 @@ fn a_padded_varint_or_length_prefix_is_refused() {
         Err(DecodeError::InvalidValue("non-canonical encoding"))
     );
     assert_eq!(decode::<ErrorCode>(&code), Ok(ErrorCode::Internal));
+}
+
+/// The submit outcomes and the appended package states keep their postcard indices: an older
+/// client decodes the four states it knows and fails on the new ones, never misreads them.
+#[test]
+fn submit_outcomes_and_package_states_are_pinned() {
+    use wardens_protocol::wire::{PackageStatus as P, QueueBlock, SubmitOutcome as O};
+    let outcomes = [
+        (O::Queued { seq: 5 }, vec![0, 5]),
+        (O::AlreadyQueued { seq: 300 }, vec![1, 0xac, 0x02]),
+        (
+            O::AlreadyLogged {
+                batch_no: 2,
+                position: 7,
+            },
+            vec![2, 2, 7],
+        ),
+        (
+            O::Refused {
+                error: AdmissionError::VoterQueueFull,
+            },
+            vec![3, 19],
+        ),
+    ];
+    for (o, bytes) in &outcomes {
+        assert_eq!(&encode(o).unwrap(), bytes, "{o:?}");
+        assert_eq!(&decode::<O>(bytes).unwrap(), o);
+    }
+    let queued = P::Queued {
+        seq: 1,
+        ahead: 2,
+        since_ms: 3,
+        retry_after_ms: 4,
+        blocked: Some(QueueBlock::Committee),
+    };
+    assert_eq!(encode(&queued).unwrap(), [4, 1, 2, 3, 4, 1, 1]);
+    let refused = P::Refused {
+        error: AdmissionError::ElectionClosed,
+        at_ms: 9,
+    };
+    assert_eq!(encode(&refused).unwrap(), [5, 17, 9]);
+    assert_eq!(encode(&P::Unknown).unwrap(), [0]);
+    assert_eq!(encode(&QueueBlock::HeldCaps).unwrap(), [0]);
 }

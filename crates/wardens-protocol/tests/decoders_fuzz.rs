@@ -47,7 +47,8 @@ proptest! {
             Frame<HubToWarden>, Frame<WardenToHub>, CreateElection, CreateElectionResponse,
             ElectionInfo, CensusResponse, SubmitBatch, BatchCommittedResponse, CloseElection,
             CloseResponse, LogResponse, BatchResponse, ManifestResponse, ExclusionsResponse,
-            ResultResponse, WardensResponse, ApiError);
+            ResultResponse, WardensResponse, ApiError, SubmitResponse, PackageStatus,
+            QueueStatus, BatchDigestsResponse);
         let _ = peek_envelope_count(&bytes);
         let _ = parse_hex32(&String::from_utf8_lossy(&bytes));
     }

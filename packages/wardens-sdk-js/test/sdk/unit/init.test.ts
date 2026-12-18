@@ -22,7 +22,7 @@ describe('init()', () => {
     await sdk.init();
     expect(urls).toEqual([`${HUB}/explorer/v1/info`]);
     expect(sdk.isInitialized()).toBe(true);
-    expect(sdk.hubInfo).toMatchObject({ protocolVersion: 10, envelopeVersion: 2 });
+    expect(sdk.hubInfo).toMatchObject({ protocolVersion: 11, envelopeVersion: 2 });
     expect(sdk.trust).toEqual({ source: 'user', count: 2, sha256: null });
   });
 
@@ -43,7 +43,7 @@ describe('init()', () => {
       verifyHub: false,
     });
     await expect(lax.init()).resolves.toBeUndefined();
-    expect(WardensSDK.protocol).toMatchObject({ protocol: 10, envelope: 2 });
+    expect(WardensSDK.protocol).toMatchObject({ protocol: 11, envelope: 2 });
   });
 
   it('checks the list syntax, with no fallback, and may be retried after a failure', async () => {

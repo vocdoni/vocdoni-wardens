@@ -20,8 +20,12 @@ use crate::tally::{
 use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
-/// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 10;
+/// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election. Clients send it
+/// with every ballot submission in [`PROTOCOL_HEADER`].
+pub const PROTOCOL_VERSION: u16 = 11;
+/// HTTP header of `POST /v1/elections/{id}/batches` holding [`PROTOCOL_VERSION`] in decimal: a
+/// request without it, or with another value, is refused before its body is read.
+pub const PROTOCOL_HEADER: &str = "wardens-protocol";
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (SPEC.md
@@ -71,6 +75,8 @@ pub mod routes {
     pub const BATCHES: &str = "/v1/elections/{id}/batches";
     pub const BATCH: &str = "/v1/elections/{id}/batches/{n}";
     pub const BATCH_PACKAGES: &str = "/v1/elections/{id}/batches/{n}/packages";
+    pub const BATCH_DIGESTS: &str = "/v1/elections/{id}/batches/{n}/digests";
+    pub const QUEUE: &str = "/v1/elections/{id}/queue";
     pub const CLOSE: &str = "/v1/elections/{id}/close";
     pub const LOG: &str = "/v1/elections/{id}/log";
     pub const MANIFEST: &str = "/v1/elections/{id}/manifest";
@@ -105,6 +111,12 @@ pub mod routes {
     }
     pub fn batch_packages(id: &ElectionId, n: u32) -> String {
         format!("{}/batches/{n}/packages", election(id))
+    }
+    pub fn batch_digests(id: &ElectionId, n: u32) -> String {
+        format!("{}/batches/{n}/digests", election(id))
+    }
+    pub fn queue(id: &ElectionId) -> String {
+        format!("{}/queue", election(id))
     }
     pub fn close(id: &ElectionId) -> String {
         format!("{}/close", election(id))
@@ -366,6 +378,13 @@ pub enum AdmissionError {
     CastAtBehind {
         min: u64,
     },
+    /// The election stopped taking ballots while this one was queued, and the close drain ended
+    /// before it was logged.
+    ElectionClosed,
+    /// Offered alone, it was refused by the committee in every try while a quorum was connected.
+    CustodyRefused,
+    /// This voter already has `max_queued_per_voter` ballots queued: wait for one to settle.
+    VoterQueueFull,
 }
 
 /// Body of every non-2xx HTTP response.
@@ -571,6 +590,64 @@ pub struct SubmitBatch {
     pub envelopes: Vec<BallotEnvelope>,
 }
 
+/// What became of one envelope of a `POST /batches` (SPEC.md "Ingest queue").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubmitOutcome {
+    /// Stored in the election's queue; `seq` is its place in the election's arrival order.
+    Queued { seq: u64 },
+    /// The same package is queued already, at `seq`.
+    AlreadyQueued { seq: u64 },
+    /// The same package is in the log.
+    AlreadyLogged { batch_no: u32, position: u32 },
+    /// Not stored.
+    Refused { error: AdmissionError },
+}
+
+/// 202 response of `POST /batches`: one outcome per envelope, in request order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitResponse {
+    pub outcomes: Vec<SubmitOutcome>,
+}
+
+/// Why the hub forms no batch from a non-empty queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueBlock {
+    /// Verified elections: the quarantine retains its bound of held packages.
+    HeldCaps,
+    /// Fewer than `quorum_q` committee members are connected.
+    Committee,
+}
+
+/// `GET /v1/elections/{id}/queue`: counts only, never a package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStatus {
+    /// Envelopes waiting for an offer.
+    pub queued: u64,
+    /// Envelopes of the batch being offered (in custody, or between tries).
+    pub offered: u64,
+    /// Stored bytes of both, public form and ciphertexts.
+    pub queued_bytes: u64,
+    /// Age of the oldest envelope of either, in milliseconds.
+    pub oldest_age_ms: Option<u64>,
+    /// The batch number in custody now.
+    pub in_custody: Option<u32>,
+    /// Packages logged in the last 60 seconds.
+    pub logged_last_minute: u64,
+    /// Failed offers of the batch being offered.
+    pub failed_offers: u32,
+    /// The last refusal a warden sent for an offer, as it sent it.
+    pub last_refusal: Option<String>,
+    pub blocked: Option<QueueBlock>,
+}
+
+/// `GET /v1/elections/{id}/batches/{n}/digests`: a log entry and its package digests in position
+/// order, enough to check that a ballot is in it (`CustodyCertificate::verify_with_digests`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchDigestsResponse {
+    pub entry: LogEntryInfo,
+    pub digests: Vec<Digest>,
+}
+
 /// 200 response of `POST /batches`: the batch is in the log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchCommittedResponse {
@@ -604,6 +681,20 @@ pub enum PackageStatus {
     Rejected {
         index: u8,
         proof: Vec<u8>,
+    },
+    /// In the election's queue: `ahead` bounds the envelopes queued before it, `since_ms` is when
+    /// it was queued (unix ms) and `retry_after_ms` the soonest a client should ask again.
+    Queued {
+        seq: u64,
+        ahead: u64,
+        since_ms: u64,
+        retry_after_ms: u64,
+        blocked: Option<QueueBlock>,
+    },
+    /// Taken out of the queue without being logged, at `at_ms` (unix ms).
+    Refused {
+        error: AdmissionError,
+        at_ms: u64,
     },
 }
 
