@@ -989,8 +989,8 @@ from all requests in one IMMEDIATE transaction; if it fails, each request's enve
 in a transaction of their own, so one request cannot fail the others. Once a minute the writer
 logs at `info` its group commits (`enqueue_groups`, one fsynced transaction each), their rows
 (`enqueue_rows`) and the p95 and the maximum of their wait for the writer mutex
-(`writer_wait_ms_p95`, `writer_wait_ms_max`). The enqueue transaction decides every outcome: it repeats
-the lookups above against the log, the quarantine and the queue, refuses a voter with
+(`writer_wait_ms_p95`, `writer_wait_ms_max`). The enqueue transaction decides every outcome: it
+repeats the lookups above against the log, the quarantine and the queue, refuses a voter with
 `max_rejected_per_voter` rejected packages (`TooManyRejected`, verified elections), a `cast_at`
 below the voter's latest held or queued one (`CastAtBehind`), a voter with
 `--max-queued-per-voter` (2) envelopes queued (`VoterQueueFull`), and near the voter cap a new
@@ -1020,15 +1020,16 @@ quarantined, whose voter has `max_rejected_per_voter` rejections, whose `cast_at
 logged or held packages or an earlier row of the batch outrank, or whose new voter is over the cap
 leaves it with its ciphertexts and a refusal record (`ingest_refused`). A row whose ciphertexts in
 `cts` are damaged is refused `CustodyRefused` the same way and logged at `error`. A refusal never
-deletes the ciphertexts of a digest that the log or the quarantine holds. While a batch is in custody
-the worker reads the next window; it re-reads the rows' state before the offer, so a refusal or a
-terminal state in between wins. A commit (`commit_batch`) takes its rows out of the queue in its
-transaction, and the worker forms the next batch at once, without waiting for a tick; so it does
-after an offer whose rows all left the queue. A verified NACK moves a row to the quarantine in the transaction that holds or parks
-it (its ciphertexts stay, the quarantine owns them); a NACKed row the quarantine has no room for is
-refused `QuarantineFull`. Re-admission of held packages alternates with queue batches. While the
-held packages fill the bound of [Admission-time complaints](#721-admission-time-complaints) no
-queue batch is formed, and a queued ballot's status says so (`blocked: HeldCaps`).
+deletes the ciphertexts of a digest that the log or the quarantine holds. While a batch is in
+custody the worker reads the next window; it re-reads the rows' state before the offer, so a refusal
+or a terminal state in between wins. A commit (`commit_batch`) takes its rows out of the queue in
+its transaction, and the worker forms the next batch at once, without waiting for a tick; it does
+the same after an offer whose rows all left the queue. A verified NACK moves a row to the quarantine
+in the transaction that holds or parks it (its ciphertexts stay, the quarantine owns them); a NACKed
+row the quarantine has no room for is refused `QuarantineFull`. Re-admission of held packages
+alternates with queue batches. While the held packages fill the bound of [Admission-time
+complaints](#721-admission-time-complaints) no queue batch is formed, and a queued ballot's status
+says so (`blocked: HeldCaps`).
 
 A timeout, a quorum out of reach, a failed ack round or a failed commit leaves the rows `offered`:
 the election backs off 1 s, doubling to 30 s, and the backoff resets on a commit. A stock warden
@@ -1085,7 +1086,7 @@ elections together at most `--max-queue-bytes-total`, by default 80 % of the fre
 data directory's filesystem plus the bytes queued, read every 5 s. If the free space cannot be
 read, the hub-wide cap is `--max-queue-bytes-total` if set, else there is none, logged at `error`.
 The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the log's copy of each
-ballot take more on disk, so the disk guard is the floor: below 2 GiB free every submission is
+ballot take more on disk, and the 2 GiB floor is the disk guard: below it every submission is
 `Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
 
 **Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 17` refuses while any row is queued,
