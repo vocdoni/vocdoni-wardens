@@ -72,7 +72,12 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
         .route(routes::BATCHES, post(submit_batch))
         .route(routes::CLOSE, post(close_election))
         .route(routes::EXTEND, post(extend_tally_deadline))
-        .route(routes::METADATA, post(post_metadata))
+        // The path is also a read GET. Merged, OPTIONS goes to the method router that has a handler
+        // for it, so the write layer answers the preflight of the POST.
+        .route(
+            routes::METADATA,
+            post(post_metadata).options(|| async { StatusCode::NO_CONTENT }),
+        )
         .layer(DefaultBodyLimit::disable());
     // Handler errors and body-limit refusals come out through the layer, so they carry the headers.
     let posts = match write_cors {

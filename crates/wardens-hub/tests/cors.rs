@@ -359,3 +359,45 @@ async fn a_bad_write_origin_list_refuses_to_start() {
         assert!(e.to_string().contains("cors origin"), "{e}");
     }
 }
+
+/// The metadata path is a read GET and a write POST: its preflight is the write router's, its
+/// GET stays the read router's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_preflight_uses_the_write_cors() {
+    const READ: &str = "https://read.example";
+    const WRITE: &str = "https://write.example";
+    let h = hub("cors_metadata", |c| {
+        c.cors_origins = vec![READ.into()];
+        c.cors_write_origins = vec![WRITE.into()];
+    })
+    .await;
+    let a = h.addr;
+    let path = routes::metadata(&[7; 32]);
+    let preflight = [
+        ("access-control-request-method", "POST"),
+        ("access-control-request-headers", "content-type"),
+    ];
+
+    let (s, acao, headers) = cors_of(a, Method::OPTIONS, &path, WRITE, &preflight).await;
+    assert!(s < 300, "{s}");
+    assert_eq!(acao.as_deref(), Some(WRITE));
+    let methods = headers["access-control-allow-methods"].to_str().unwrap();
+    assert!(
+        methods.contains("POST") && !methods.contains("GET"),
+        "{methods}"
+    );
+    let allowed = headers["access-control-allow-headers"].to_str().unwrap();
+    assert!(allowed.contains("content-type"), "{allowed}");
+
+    let (_, acao, _) = cors_of(a, Method::OPTIONS, &path, READ, &preflight).await;
+    assert_eq!(acao, None);
+
+    let (_, acao, _) = cors_of(a, Method::GET, &path, READ, &[]).await;
+    assert_eq!(acao.as_deref(), Some(READ));
+
+    // A plain POST path keeps its preflight.
+    let (s, acao, _) = cors_of(a, Method::OPTIONS, routes::ELECTIONS, WRITE, &preflight).await;
+    assert!(s < 300, "{s}");
+    assert_eq!(acao.as_deref(), Some(WRITE));
+    h.kill().await;
+}
