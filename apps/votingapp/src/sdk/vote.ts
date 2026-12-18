@@ -25,7 +25,7 @@ const PHASE_OF: Record<CastStage, VotePhase> = {
   submitting: 'sending',
   retrying: 'sending',
   recasting: 'sending',
-  certifying: 'confirming',
+  certifying: 'sending',
 }
 
 export const PHASE_LABELS: Record<VotePhase, string> = {
@@ -33,12 +33,15 @@ export const PHASE_LABELS: Record<VotePhase, string> = {
   pass: 'Getting your voting pass',
   sealing: 'Sealing your ballot on this device',
   sending: 'Sending the sealed ballot',
-  confirming: 'Waiting for the wardens to confirm they stored it',
+  confirming: 'Waiting for the wardens to store it',
 }
 
-/** The steps of one send. The robot check and the pass happen only when this browser holds no pass yet. */
+/**
+ * The steps of one send, which ends once the hub queued the ballot; the wardens store it later
+ * (`waitStored`). The robot check and the pass happen only when this browser holds no pass yet.
+ */
 export const phasesFor = (needsPass: boolean): VotePhase[] =>
-  needsPass ? ['robot', 'pass', 'sealing', 'sending', 'confirming'] : ['sealing', 'sending', 'confirming']
+  needsPass ? ['robot', 'pass', 'sealing', 'sending'] : ['sealing', 'sending']
 
 /** The robot check often ends at once; its step stays this long so the voter sees it happen. */
 export const ROBOT_STEP_MS = 800
@@ -61,8 +64,14 @@ interface CastArgs {
   onPhase?: (phase: VotePhase) => void
 }
 
-/** Seals and sends one ballot with the voter's key; the verification code of what was logged. */
-export const castAnswers = async (args: CastArgs): Promise<string> => {
+/** A sent ballot: its verification code and the digest its status is followed by. */
+export interface Sent {
+  code: string
+  pkgDigest: string
+}
+
+/** Seals and sends one ballot with the voter's key. The hub has queued it, not stored it yet. */
+export const castAnswers = async (args: CastArgs): Promise<Sent> => {
   args.onPhase?.('sealing')
   const votes = await encodeAnswers(args.doc, args.answers)
   return withSigningSdk(args.hubUrl, args.anchor, args.seed, async (sdk) => {
@@ -75,9 +84,39 @@ export const castAnswers = async (args: CastArgs): Promise<string> => {
       },
       { onProgress: (p) => args.onPhase?.(PHASE_OF[p.stage] ?? 'sending') }
     )
-    return encodeReceiptCode(result.receipt)
+    return { code: await encodeReceiptCode(result.receipt), pkgDigest: result.pkgDigest }
   })
 }
+
+/** Where a queued ballot ended: stored by the wardens (certified), or refused with the hub's reason. */
+export type Stored = { state: 'stored' } | { state: 'refused'; reason: string }
+
+/** Follows a queued ballot until q wardens certified it, or the hub refused it (SPEC.md "Ingest queue"). */
+export const waitStored = async (args: {
+  hubUrl: string
+  anchor: Anchor
+  electionId: string
+  pkgDigest: string
+  seed: string
+  timeoutMs?: number
+}): Promise<Stored> =>
+  withSigningSdk(args.hubUrl, args.anchor, args.seed, async (sdk) => {
+    const s = await sdk.waitForBallotStatus(args.electionId, args.pkgDigest, { timeoutMs: args.timeoutMs ?? 600_000 })
+    if (s.status === 'refused') return { state: 'refused', reason: s.refused?.reason ?? 'unknown' }
+    if (s.status === 'rejected') return { state: 'refused', reason: 'rejected' }
+    return { state: 'stored' }
+  })
+
+/** A refusal in plain words, for the voter. */
+export const refusalText = (reason: string): string =>
+  ({
+    ElectionClosed: 'the vote closed before the wardens could store it',
+    CustodyRefused: 'the wardens could not accept it',
+    QuarantineFull: 'the service had no room to hold it for a check',
+    CastAtBehind: 'a newer vote of yours was already stored',
+    VoterQueueFull: 'too many of your votes were waiting at once',
+    rejected: 'a warden showed that it was not valid',
+  })[reason] ?? 'the service refused it'
 
 /**
  * The key and pass of an open election's voter: this browser's own key, made on the first vote,

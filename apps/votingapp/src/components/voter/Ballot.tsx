@@ -2,7 +2,7 @@ import { Box, Button, Heading, Stack, Text } from '@chakra-ui/react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { ElectionDetail, MetadataDocument } from '@vocdoni/wardens-sdk'
 import { Notice, useHub } from '@vocdoni/wardens-ui'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { LuCheck, LuSend } from 'react-icons/lu'
 import { actionErrorText } from '~api/actionErrors'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
@@ -12,7 +12,7 @@ import { answerLabels, ballotProblem, emptyAnswers, rememberedAnswers, type Answ
 import { localTime } from '~lib/format'
 import { defaultHub } from '~sdk/defaultHub'
 import type { Anchor } from '~sdk/signers'
-import { castAnswers, openVoterKey, phasesFor, type VotePhase } from '~sdk/vote'
+import { castAnswers, openVoterKey, phasesFor, refusalText, waitStored, type VotePhase } from '~sdk/vote'
 import { voteLink } from '~store/elections'
 import { forgetChoices, loadLastVote, loadOpenKey, saveLastVote, saveOpenKey, type LastVote } from '~store/voter'
 import { CodeCard } from './CodeCard'
@@ -76,6 +76,30 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
   const [sent, setSent] = useState<Answer[]>()
   const [forgotten, setForgotten] = useState(false)
 
+  // A queued ballot is followed until the wardens store it or the hub refuses it, also after a reload.
+  const waiting = last?.state === 'queued' ? last.pkgDigest : undefined
+  const linkSeed = voter.mode === 'link' ? voter.seed : undefined
+  const linkId = voter.mode === 'link' ? voter.voterId : undefined
+  useEffect(() => {
+    const openKey = linkSeed ? undefined : loadOpenKey(storage(), hubUrl, electionId)
+    const seed = linkSeed ?? openKey?.seed
+    const id = linkId ?? openKey?.voterId
+    if (!waiting || !seed || !id) return
+    let live = true
+    waitStored({ hubUrl, anchor, electionId, pkgDigest: waiting, seed })
+      .then((end) => {
+        const now = loadLastVote(storage(), hubUrl, electionId, id)
+        if (!live || now?.pkgDigest !== waiting) return
+        const vote: LastVote = { ...now, state: end.state, ...(end.state === 'refused' ? { reason: end.reason } : {}) }
+        saveLastVote(storage(), hubUrl, electionId, id, vote)
+        setLast(vote)
+      })
+      .catch(() => undefined) // Still queued, or the hub is away: the next visit resumes the wait.
+    return () => {
+      live = false
+    }
+  }, [waiting, linkSeed, linkId, hubUrl, anchor, electionId])
+
   const problem = ballotProblem(questions, answers)
   const query = hubQuery(hubUrl, defaultHub())
   const explorer = explorerLinks(readExplorerUrl(), query)
@@ -101,9 +125,9 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
       } else {
         ;({ seed, voterId: id } = voter)
       }
-      let code: string
+      let sent: { code: string; pkgDigest: string }
       try {
-        code = await castAnswers({ hubUrl, anchor, electionId, paramsHex: election.paramsHex, doc, answers, seed, credential, onPhase: setPhase })
+        sent = await castAnswers({ hubUrl, anchor, electionId, paramsHex: election.paramsHex, doc, answers, seed, credential, onPhase: setPhase })
       } catch (err) {
         // A pass the hub refused is dropped, so the next try asks the gate for a new one.
         const stored = open ? loadOpenKey(storage(), hubUrl, electionId) : undefined
@@ -111,7 +135,14 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
         throw err
       }
       // The choices stay in this browser's storage only: they show and pre-fill a later change of vote.
-      const vote: LastVote = { code, at: Date.now(), answers, ...(last ? { replaced: true } : {}) }
+      const vote: LastVote = {
+        code: sent.code,
+        at: Date.now(),
+        answers,
+        ...(last ? { replaced: true } : {}),
+        pkgDigest: sent.pkgDigest,
+        state: 'queued',
+      }
       saveLastVote(storage(), hubUrl, electionId, id, vote)
       setLast(vote)
       setSent(answers)
@@ -210,7 +241,13 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
           </Text>
         )}
 
-        <CodeCard code={last.code} href={explorer.verify(last.code)} replaced={last.replaced} />
+        <CodeCard
+          code={last.code}
+          href={explorer.verify(last.code)}
+          replaced={last.replaced}
+          state={last.state}
+          refusal={last.reason ? refusalText(last.reason) : undefined}
+        />
 
         <Box>
           <Text data-testid='revote-note'>

@@ -17,6 +17,12 @@ export interface LastVote {
   answers?: number[][]
   /** This ballot replaced an earlier one, whose code now reads as replaced. */
   replaced?: boolean
+  /** Its package digest, to follow it after a reload. */
+  pkgDigest?: string
+  /** queued: sent, not stored by the wardens yet. Missing: stored (votes kept before the queue). */
+  state?: 'queued' | 'stored' | 'refused'
+  /** The hub's refusal reason, for `refused`. */
+  reason?: string
 }
 
 interface VoterState {
@@ -72,7 +78,16 @@ export const loadLastVote = (
   if (!isRecord(vote) || typeof vote.code !== 'string' || typeof vote.at !== 'number') return undefined
   const { answers } = vote
   const listed = Array.isArray(answers) && answers.every((a) => Array.isArray(a) && a.every((i) => Number.isInteger(i)))
-  return { code: vote.code, at: vote.at, ...(listed ? { answers: answers as number[][] } : {}), ...(vote.replaced === true ? { replaced: true } : {}) }
+  const state = vote.state === 'queued' || vote.state === 'stored' || vote.state === 'refused' ? vote.state : undefined
+  return {
+    code: vote.code,
+    at: vote.at,
+    ...(listed ? { answers: answers as number[][] } : {}),
+    ...(vote.replaced === true ? { replaced: true } : {}),
+    ...(typeof vote.pkgDigest === 'string' ? { pkgDigest: vote.pkgDigest } : {}),
+    ...(state ? { state } : {}),
+    ...(typeof vote.reason === 'string' ? { reason: vote.reason } : {}),
+  }
 }
 
 export const saveLastVote = (
@@ -90,7 +105,8 @@ export const saveLastVote = (
 export const forgetChoices = (storage: StorageLike | undefined, hubUrl: string, electionId: string, voterId: string): LastVote | undefined => {
   const vote = loadLastVote(storage, hubUrl, electionId, voterId)
   if (!vote) return undefined
-  const kept: LastVote = { code: vote.code, at: vote.at, ...(vote.replaced ? { replaced: true } : {}) }
+  const kept: LastVote = { ...vote }
+  delete kept.answers
   saveLastVote(storage, hubUrl, electionId, voterId, kept)
   return kept
 }

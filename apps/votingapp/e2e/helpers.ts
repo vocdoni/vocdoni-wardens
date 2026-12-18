@@ -98,6 +98,8 @@ export const revote = async (page: Page, pick: Pick) => {
 
 const sentCode = async (page: Page) => {
   await expect(page.getByTestId('voted')).toBeVisible({ timeout: 180_000 })
+  // The code shows at once, while the ballot waits in the hub's queue; then the wardens store it.
+  await expect(page.getByTestId('code-state')).toHaveAttribute('data-state', 'stored', { timeout: 180_000 })
   const code = (await page.getByTestId('verification-code').textContent())?.trim() ?? ''
   expect(code.length).toBeGreaterThan(40)
   await expect(page.getByTestId('check-code')).toHaveAttribute('href', new RegExp(`/verify#${code}$`))

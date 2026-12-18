@@ -15,10 +15,16 @@ interface Props {
   href: string
   /** The ballot of this code replaced an earlier one of the same voter. */
   replaced?: boolean
+  /** queued: not stored by the wardens yet; refused: never stored, with `refusal` in plain words. */
+  state?: 'queued' | 'stored' | 'refused'
+  refusal?: string
 }
 
+export const QUEUED_NOTE = 'Not stored yet. Waiting for the wardens to store your ballot; keep this code.'
+export const STORED_NOTE = 'Stored by the wardens.'
+
 /** The verification code of a sent ballot: one string to copy, or to open on the explorer. */
-export const CodeCard = ({ code, href, replaced }: Props) => {
+export const CodeCard = ({ code, href, replaced, state, refusal }: Props) => {
   // `false` when the browser refused: the code can still be selected by hand.
   const [copied, setCopied] = useState<boolean>()
   const copy = async () => {
@@ -33,6 +39,9 @@ export const CodeCard = ({ code, href, replaced }: Props) => {
   return (
   // `ph-no-capture`: a session replay must never record a voter's code.
   <Box className='ph-no-capture' border='1px solid' borderColor='border' borderRadius='lg' bg='bg.subtle' p={4} data-testid='code-card'>
+    <Text role='status' aria-live='polite' fontSize='sm' fontWeight='medium' mb={2} data-testid='code-state' data-state={state ?? 'stored'}>
+      {state === 'queued' ? QUEUED_NOTE : state === 'refused' ? `Not stored: ${refusal ?? 'the service refused it'}. You can vote again.` : STORED_NOTE}
+    </Text>
     <Text fontSize='sm' fontWeight='medium' mb={2}>
       Your {replaced ? 'new ' : ''}
       <Plain id='code'>verification code</Plain>

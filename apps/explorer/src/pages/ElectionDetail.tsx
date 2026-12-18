@@ -117,7 +117,11 @@ const ElectionDetailPage = () => {
           icon={<LuInbox />}
           label='Ballots received'
           value={count(election.ballotCount)}
-          help={ballotsHelp(election.ballotCount, election.voterCount)}
+          help={
+            election.queuedCount > 0
+              ? `${ballotsHelp(election.ballotCount, election.voterCount)}. ${count(election.queuedCount)} more waiting for the wardens`
+              : ballotsHelp(election.ballotCount, election.voterCount)
+          }
           data-testid='head-ballots'
         />
         <Figure
