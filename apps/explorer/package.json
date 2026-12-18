@@ -36,6 +36,7 @@
     "react-router": "^7.18.5"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.10.0",
     "@chakra-ui/cli": "^3.36.1",
     "@playwright/test": "^1.49.0",
     "@testing-library/react": "^16.1.0",
