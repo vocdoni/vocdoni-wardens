@@ -796,6 +796,17 @@ describe('ballot statuses', () => {
     expect(fake.log).not.toContain('batch_certified');
   });
 
+  it('refuses a served batch other than the one the status names, and caches nothing', async () => {
+    const { voter, hub: h } = setup(at([fate({ fate: 'logged', batchNo: 7, position: 0 })]));
+    for (let i = 0; i < 2; i++) {
+      expect(await failure(voter.getBallotStatus(EID, FIRST))).toMatchObject({
+        name: 'VerificationError',
+        reason: 'certificate',
+      });
+    }
+    expect(h.count('GET', `${ELECTION}/batches/7/digests`)).toBe(2);
+  });
+
   it('watch yields each change and ends at the target or a final fate', async () => {
     const unknown = fate({ fate: 'unknown' });
     const held = fate({ fate: 'quarantined', nackedBy: [1] });
@@ -872,6 +883,24 @@ describe('ballot statuses', () => {
     const err = await failure(stuck.voter.waitForBallotStatus(EID, FIRST));
     expect(err).toBeInstanceOf(WaitTimeoutError);
     expect(err).toMatchObject({ waitedMs: 120_000 });
+
+    // A hint as large as it gets extends the wait 40 s past the last move, no more.
+    let clock = 0;
+    const huge = recordingSleep(ms => {
+      clock += ms;
+      if (clock > 10_000_000) throw new Error('the wait never ended');
+    });
+    const hinted = (ahead: number) =>
+      fate({
+        fate: 'queued',
+        queued: { seq: 9, ahead, sinceMs: 1, retryAfterMs: Number.MAX_SAFE_INTEGER, blocked: null },
+      });
+    const lastMove = 150_000;
+    const steps = Array.from({ length: 16 }, (_, i) => hinted(1_000 - i));
+    const far = setup(at(steps), { sleep: huge.sleep, nowMs: () => clock });
+    const late = await failure(far.voter.waitForBallotStatus(EID, FIRST));
+    expect(late).toBeInstanceOf(WaitTimeoutError);
+    expect((late as WaitTimeoutError).waitedMs).toBeLessThanOrEqual(lastMove + 40_000);
   });
 
   it('polls from 1 s doubling to 10 s, never sooner than the hub asks, until refused', async () => {

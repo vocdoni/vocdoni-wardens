@@ -1,4 +1,10 @@
-import { ExplorerApiError, HubDecodeError, InvalidInputError, WaitTimeoutError } from '../errors';
+import {
+  ExplorerApiError,
+  HubDecodeError,
+  InvalidInputError,
+  VerificationError,
+  WaitTimeoutError,
+} from '../errors';
 import { isAdmissionErrorCode } from '../protocol/codes';
 import { sleep as realSleep } from '../hub/http';
 import { requireSafeUint } from '../integers';
@@ -37,6 +43,13 @@ export class CertifyCache {
         route,
       })
     ) as CertifiedJson;
+    // The route's number is the hub's word; only the certified entry says which batch it is.
+    if (certified.batchNo !== batchNo) {
+      throw new VerificationError(
+        'certificate',
+        'the hub served another batch than its status names'
+      );
+    }
     const key = `${id}:${batchNo}`;
     const entries = this.batches.get(key) ?? new Map<string, CertifiedJson>();
     entries.set(pkgDigest, certified);
@@ -166,7 +179,8 @@ export async function* watchStatus(
     const t = now();
     const queue = status.status === 'queued' ? status.queue : null;
     if (queue && lastAhead !== undefined && queue.ahead < lastAhead) {
-      deadline = Math.max(deadline, t + 4 * Math.max(queue.retryAfterMs, MOVING_MIN_MS));
+      const hint = Math.min(Math.max(queue.retryAfterMs, MOVING_MIN_MS), POLL_MAX_MS);
+      deadline = Math.max(deadline, t + 4 * hint);
     }
     lastAhead = queue?.ahead;
     if (t >= deadline) throw new WaitTimeoutError(`the ballot to be ${target}`, t - started);
