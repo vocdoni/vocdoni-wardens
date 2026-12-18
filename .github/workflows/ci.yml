@@ -99,14 +99,9 @@ jobs:
       # A hub test file in neither hub leg would silently never run.
       - name: every hub test file is in a matrix leg
         run: |
-          python3 - <<'EOF'
-          import glob, os, re, yaml
-          legs = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["test"]["strategy"]["matrix"]["include"]
-          listed = sorted(t for l in legs if l["id"].startswith("hub-") for t in re.findall(r"--test (\w+)", l["packages"]))
-          disk = sorted(os.path.basename(f)[:-3] for f in glob.glob("crates/wardens-hub/tests/*.rs"))
-          if listed != disk:
-              raise SystemExit(f"hub tests differ: on disk {disk}, in the matrix {listed}")
-          EOF
+          listed=$(grep -E '^ +(-p wardens-hub|--test )' .github/workflows/ci.yml | grep -oE -- '--test [a-z_]+' | cut -d' ' -f2 | sort -u)
+          disk=$(find crates/wardens-hub/tests -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//' | sort)
+          [ "$listed" = "$disk" ] || { echo "hub tests differ: on disk [$disk], in the matrix [$listed]"; exit 1; }
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
