@@ -3066,9 +3066,10 @@ nothing. A live election whose
 seed is missing or does not match its key gets no custody ack and no new freeze ack.
 
 Both databases hold delivery ciphertexts until a deletion point ([Custody](#25-custody)): the hub
-every `ct_i` of each logged or held package, a warden its own `ct_i`. The hub deletes an election's
-in the transaction that records `Finished` or any `Failed` state, a held package's when it is dropped
-or rejected, and at start-up those of every election already terminal; a warden deletes its own in
+every `ct_i` of each queued, logged or held package, a warden its own `ct_i`. The hub deletes an
+election's in the transaction that records `Finished` or any `Failed` state, a held package's when
+it is dropped or rejected, a queued package's when it is refused ([Ingest queue](#65-ingest-queue)),
+and at start-up those of every election already terminal; a warden deletes its own in
 the transaction that records the seed destruction, and at start-up those of every election already
 destroyed. The terminal and the destruction transaction run with `PRAGMA secure_delete = ON`,
 followed by `PRAGMA wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off. A reader open
@@ -3076,7 +3077,8 @@ at that moment keeps the checkpoint from truncating: the truncation is then skip
 and the WAL MAY hold the deleted ciphertexts until a later checkpoint overwrites them. A failed
 checkpoint is logged the same way; neither undoes nor fails the committed transaction, and the
 warden goes on to erase the seed file. The deletion of a held package's ciphertexts when it is
-dropped or rejected, and of a pending batch that is replaced, run with `secure_delete` off.
+dropped or rejected, of a refused queued package, and of a pending batch that is replaced, run
+with `secure_delete` off.
 Erasure is logical: SQLite zeroes only what that one transaction frees.
 Ciphertext bytes MAY remain in the database file afterwards, in the unallocated space of pages
 still in use and in pages freed by earlier transactions, and nobody can verify that a party erased
