@@ -39,6 +39,11 @@ pub enum Cmd {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Offline, warden stopped: switches warden.db to incremental auto-vacuum and rewrites it.
+    Vacuum {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
 }
 
 #[derive(Args, Debug, Clone)]

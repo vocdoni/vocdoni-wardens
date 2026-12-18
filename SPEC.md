@@ -549,11 +549,13 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `HUB_SCHEMA_VERSION` | 18 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`) |
-| `NODE_SCHEMA_VERSION` | 14 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`) |
+| `NODE_SCHEMA_VERSION` | 15 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`) |
 
-A binary refuses a database of any other schema version, so a new release starts from a new data
-directory, except that the hub migrates a version 16 or 17 file to 18
-([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
+A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
+a version 16 or 17 file to 18 and the warden a version 14 file to 15, each in the transaction that
+reads the version ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)). A
+warden's database MUST NOT be replaced while it holds a live election: at start-up a seed without
+an election row is destroyed.
 
 ### 4.2 Hashing and domain separation
 
@@ -2378,9 +2380,11 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 18 for the hub, 14 for a warden),
-and a binary refuses any other version: a new release starts from a new data directory. The
-exceptions are the hub's versions 16 and 17, which both hub binaries migrate on open, in the
+Both databases carry a schema version (`PRAGMA user_version`: 18 for the hub, 15 for a warden),
+and a binary refuses any other version and leaves the file as it is. Both warden binaries migrate
+a version 14 file on open, in the transaction that reads the version, by adding the `elections`
+column `purged` (version 15); a warden's database is never replaced by a new one while it serves a
+live election. The hub's versions 16 and 17 are migrated by both hub binaries on open, in the
 transaction that reads the version. From 16 they add the tables `election_metadata`,
 `election_events`, `election_wardens` and `warden_seen` and the index `log_packages(election_id,
 cast_at)` and fill `election_wardens` from each stored election's params (version 17); from 17
@@ -3128,6 +3132,14 @@ buffers (traces, LDEs) are not cleared. A page SHOULD drop the WASM module after
 This is logical erasure on an ordinary filesystem, plus the best effort of `secure_delete`. SSD
 remapping, filesystem snapshots, freed WAL blocks and backups are out of scope, so **`secrets/`
 MUST be excluded from backups**, and nobody can verify that a party erased what it held.
+
+New databases are created with `PRAGMA auto_vacuum = INCREMENTAL` (set before the journal mode;
+the store reads it back and logs a warning when a file lacks it), and both bound their WAL to
+256 MiB after a checkpoint (`journal_size_limit`). An existing file created without incremental
+auto-vacuum is switched once, offline, by `warden vacuum --data-dir DIR`: it refuses while an
+election holds a seed, since the copy would hold its own ciphertexts, and unless the data volume
+has twice the file size free; it then sets the mode, runs `VACUUM` with its temporary copy in the
+data directory and truncates the WAL.
 
 **A warden database MUST NOT be restored from a backup during a live election.** The publish-once rule
 relies on the database, and a restored one can sign a second partial sum over a different counted

@@ -1,5 +1,6 @@
 //! `warden keygen --data-dir DIR` prints the SLH-DSA public key (hex) for the hub registry.
 //! `warden run --data-dir DIR --hub URL --trusted FILE` runs the warden until SIGINT or SIGTERM.
+//! `warden vacuum --data-dir DIR` rewrites a stopped warden's database (SPEC.md "Secrets and backups").
 #![forbid(unsafe_code)]
 use std::path::PathBuf;
 use std::time::Duration;
@@ -39,6 +40,11 @@ enum Cmd {
         #[arg(long)]
         http_timeout_secs: Option<u64>,
     },
+    /// Offline, warden stopped: switches warden.db to incremental auto-vacuum and rewrites it.
+    Vacuum {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
 }
 
 async fn stop_signal() {
@@ -74,6 +80,10 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Keygen { data_dir } => {
             let sk = identity::load_or_create(&data_dir).context("identity key")?;
             println!("{}", hex32(sk.public_key().as_bytes()));
+        }
+        Cmd::Vacuum { data_dir } => {
+            let v = wardens_node::vacuum(&data_dir).context("vacuum")?;
+            println!("warden.db: {} -> {} bytes", v.before, v.after);
         }
         Cmd::Run {
             data_dir,

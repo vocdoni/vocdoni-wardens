@@ -1,4 +1,4 @@
-//! `warden-verified keygen|run|policy`: the warden node with the verified-election proof systems
+//! `warden-verified keygen|run|policy|vacuum`: the warden node with the verified-election proof systems
 //! injected.
 #![forbid(unsafe_code)]
 use anyhow::Context;
@@ -21,6 +21,10 @@ async fn main() -> anyhow::Result<()> {
             warden.shutdown().await;
         }
         Cmd::Policy { file } => print!("{}", describe_policy(&file)?),
+        Cmd::Vacuum { data_dir } => {
+            let v = wardens_node::vacuum(&data_dir).context("vacuum")?;
+            println!("warden.db: {} -> {} bytes", v.before, v.after);
+        }
     }
     Ok(())
 }

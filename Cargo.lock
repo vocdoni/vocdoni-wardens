@@ -3182,6 +3182,7 @@ dependencies = [
  "rand 0.10.4",
  "reqwest",
  "rusqlite",
+ "rustix",
  "thiserror",
  "tokio",
  "tokio-tungstenite",

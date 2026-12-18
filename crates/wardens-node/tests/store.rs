@@ -332,7 +332,8 @@ fn any_other_schema_version_is_refused() {
     let current = dir.join("current.db");
     assert_eq!(user_version(&open(&current).unwrap()), NODE_SCHEMA_VERSION);
     assert_eq!(user_version(&open(&current).unwrap()), NODE_SCHEMA_VERSION);
-    for v in [NODE_SCHEMA_VERSION - 1, NODE_SCHEMA_VERSION + 1] {
+    // 14 migrates (tests/retention.rs); the newest refused version is 13.
+    for v in [13, NODE_SCHEMA_VERSION + 1] {
         let path = dir.join(format!("v{v}.db"));
         drop(open(&path).unwrap());
         rusqlite::Connection::open(&path)
@@ -375,10 +376,10 @@ fn any_other_schema_version_is_refused() {
 }
 
 /// Version 7 to 13 databases are refused and left untouched; 14 stores the public form of each
-/// package and this warden's own ciphertexts apart.
+/// package and this warden's own ciphertexts apart, and 15 adds the purge flag.
 #[test]
 fn schema_7_to_13_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 14);
+    assert_eq!(NODE_SCHEMA_VERSION, 15);
     for old in [7i64, 8, 9, 10, 11, 12, 13] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");

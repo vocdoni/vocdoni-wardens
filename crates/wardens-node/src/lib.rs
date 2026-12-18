@@ -74,6 +74,11 @@ use crate::store::{ElectionRow, Status, StoreError};
 
 /// The warden DB file inside the data dir.
 pub const DB_FILE: &str = "warden.db";
+
+/// `warden vacuum`: [`store::vacuum`] on the data dir's database; the warden must be stopped.
+pub fn vacuum(data_dir: &std::path::Path) -> Result<store::Vacuumed, NodeError> {
+    Ok(store::vacuum(&data_dir.join(DB_FILE))?)
+}
 /// Packages opened per DB round trip.
 const OPEN_CHUNK: u32 = 256;
 
