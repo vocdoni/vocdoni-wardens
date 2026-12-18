@@ -24,7 +24,8 @@ import { SharePanel } from '~components/manage/SharePanel'
 import { ResultsBlock } from '~components/results/ResultsBlock'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
 import { hubQuery } from '~config/hubParam'
-import { localTime } from '~lib/format'
+import { committeeText, localTime } from '~lib/format'
+import { ruleText } from '~lib/answers'
 import { DESCRIPTION_MISMATCH, shortName } from '~lib/results'
 import { DESCRIPTION_NOT_STORED, retryDescription, shareState } from '~lib/sharing'
 import { defaultHub } from '~sdk/defaultHub'
@@ -228,7 +229,7 @@ const ManagePage = () => {
                 <Stack gap={3}>
                   <Text fontSize='sm' color='fg.muted'>
                     Voting closes by itself on {localTime(stored.end)}. You can close it now instead: the{' '}
-                    <Plain id='guardians'>independent guardians</Plain> then count and the result is published.
+                    <Plain id='wardens'>wardens</Plain> then count and the result is published.
                   </Text>
                   <Box>
                     <Button size='sm' variant='outline' onClick={() => setConfirm(true)} disabled={state !== 'ready' || !anchor || closing} loading={closing} data-testid='close-voting'>
@@ -258,7 +259,7 @@ const ManagePage = () => {
                         {question.title}
                       </Heading>
                       <Text fontSize='xs' color='fg.muted' mb={1}>
-                        {question.type === 'single' ? 'Single choice' : question.type === 'multiple' ? 'Multiple choice' : 'Ranking'}
+                        {question.type === 'single' ? 'Single choice' : question.type === 'multiple' ? `Multiple choice: ${ruleText(question).toLowerCase().replace(/\.$/, '')}` : 'Ranking'}
                         {question.blank ? ', with a blank vote' : ''}
                       </Text>
                       <Text fontSize='sm' color='fg.muted' overflowWrap='anywhere'>
@@ -270,7 +271,10 @@ const ManagePage = () => {
               </PageSection>
             )}
 
-            <Detail summary='Advanced: the guardians this site trusts'>
+            <Text fontSize='sm' color='fg.muted' data-testid='committee-summary'>
+              <Plain id='wardens'>{committeeText(election.theta, election.nu)}</Plain>.
+            </Text>
+            <Detail summary='Advanced: the wardens this site trusts'>
               <TrustBlock />
             </Detail>
           </Stack>

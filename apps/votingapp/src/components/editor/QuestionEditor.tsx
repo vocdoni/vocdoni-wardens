@@ -2,22 +2,24 @@ import { Box, Button, chakra, Flex, IconButton, Input, SimpleGrid, Stack, Switch
 import type { QuestionType } from '@vocdoni/wardens-sdk'
 import type { ReactNode } from 'react'
 import { LuCircleDot, LuListOrdered, LuPlus, LuSquareCheck, LuTrash2, LuX } from 'react-icons/lu'
-import { clampLimits, MAX_OPTIONS, MIN_OPTIONS, newOption, type QuestionDraft } from '~pages/draft'
+import { addOption, clampLimits, MAX_OPTIONS, MIN_OPTIONS, removeOption, setLimit, type QuestionDraft } from '~pages/draft'
 
 const TYPES: { type: QuestionType; label: string; hint: string; icon: ReactNode }[] = [
   { type: 'single', label: 'Single choice', hint: 'Each voter picks one option.', icon: <LuCircleDot /> },
-  { type: 'multiple', label: 'Multiple choice', hint: 'Each voter picks several options.', icon: <LuSquareCheck /> },
+  { type: 'multiple', label: 'Multiple choice', hint: 'Each voter picks several options, for example 1 to 2 of 4.', icon: <LuSquareCheck /> },
   { type: 'ranked', label: 'Ranking', hint: 'Each voter puts all the options in order.', icon: <LuListOrdered /> },
 ]
 
-const NumberSelect = ({ value, from, to, label, onChange }: { value: number; from: number; to: number; label: string; onChange: (n: number) => void }) => (
+const NumberSelect = ({ value, from, to, label, testId, onChange }: { value: number; from: number; to: number; label: string; testId: string; onChange: (n: number) => void }) => (
   <chakra.select
     aria-label={label}
+    data-testid={testId}
     value={value}
     onChange={(e) => onChange(Number(e.target.value))}
     mx={1.5}
     px={2}
     h='32px'
+    w='64px'
     borderRadius='xs'
     border='1px solid'
     borderColor='border.emphasized'
@@ -127,6 +129,29 @@ export const QuestionEditor = ({ index, total, question: q, onChange, onRemove }
         })}
       </SimpleGrid>
 
+      {q.type === 'multiple' && (
+        // Above the options, so that adding or removing one never moves these controls.
+        <Box mt={3} p={3} borderRadius='md' bg='bg.subtle' data-testid='limits'>
+          <Text fontSize='sm' fontWeight='medium' mb={1.5}>
+            How many options can a voter choose?
+          </Text>
+          <Text fontSize='sm' lineHeight='40px'>
+            Voters choose at least
+            <NumberSelect label='Fewest options' testId='limit-min' value={limits.min} from={1} to={q.options.length} onChange={(n) => onChange(setLimit(q, 'min', n))} />
+            and at most
+            <NumberSelect label='Most options' testId='limit-max' value={limits.max} from={1} to={q.options.length} onChange={(n) => onChange(setLimit(q, 'max', n))} />
+            of the{' '}
+            <Text as='span' fontFamily='mono'>
+              {q.options.length}
+            </Text>{' '}
+            options.
+          </Text>
+          <Text fontSize='xs' color='fg.muted' data-testid='limits-note'>
+            These two numbers stay as you set them when you add options. Check them before you create the vote.
+          </Text>
+        </Box>
+      )}
+
       <Text fontSize='sm' fontWeight='medium' mt={5} mb={2}>
         Options
       </Text>
@@ -161,7 +186,7 @@ export const QuestionEditor = ({ index, total, question: q, onChange, onRemove }
               aria-label={`Remove option ${i + 1} of question ${index + 1}`}
               disabled={q.options.length <= MIN_OPTIONS}
               title={q.options.length <= MIN_OPTIONS ? 'A question needs at least 2 options' : undefined}
-              onClick={() => set({ options: q.options.filter((_, n) => n !== i) })}
+              onClick={() => onChange(removeOption(q, i))}
             >
               <LuX />
             </IconButton>
@@ -173,7 +198,7 @@ export const QuestionEditor = ({ index, total, question: q, onChange, onRemove }
           size='sm'
           variant='outline'
           disabled={q.options.length >= MAX_OPTIONS}
-          onClick={() => set({ options: [...q.options, newOption()], max: q.max >= q.options.length ? q.options.length + 1 : q.max })}
+          onClick={() => onChange(addOption(q))}
           data-testid='add-option'
         >
           <LuPlus /> Add an option
@@ -187,26 +212,14 @@ export const QuestionEditor = ({ index, total, question: q, onChange, onRemove }
 
       {q.type !== 'ranked' && (
         <Stack gap={3} mt={5} pt={4} borderTop='1px solid' borderColor='border.muted'>
-          {q.type === 'multiple' && (
-            <Text fontSize='sm' data-testid='limits'>
-              Voters choose at least
-              <NumberSelect label='Fewest options' value={limits.min} from={1} to={limits.max} onChange={(min) => set({ min })} />
-              and at most
-              <NumberSelect
-                label='Most options'
-                value={limits.max}
-                from={1}
-                to={q.options.length}
-                onChange={(max) => set({ max, min: Math.min(q.min, max) })}
-              />
-              options.
-            </Text>
-          )}
           <Switch.Root checked={q.blank} onCheckedChange={(e) => set({ blank: e.checked })} size='sm'>
             <Switch.HiddenInput aria-label={`Question ${index + 1}: allow a blank vote`} />
             <Switch.Control />
             <Switch.Label fontWeight='normal'>Add a “Blank vote” option, so voters can take part without choosing</Switch.Label>
           </Switch.Root>
+          <Text fontSize='xs' color='fg.muted' mt={-1.5} data-testid='blank-note'>
+            A blank vote counts as taking part. The result shows how many there were on a line of its own, and it never wins.
+          </Text>
         </Stack>
       )}
       {q.type === 'ranked' && (

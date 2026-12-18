@@ -7,7 +7,7 @@ const refused = (hubCode: string) =>
 
 describe('actionErrorText', () => {
   it('names the common failures', () => {
-    expect(actionErrorText(new TrustAnchorError('missing', 'no list'))).toMatch(/trusted-wardens list/)
+    expect(actionErrorText(new TrustAnchorError('missing', 'no list'))).toMatch(/list of trusted wardens/)
     expect(actionErrorText(new HubNetworkError('/v1/elections', false))).toMatch(/cors-write-origin/)
     expect(actionErrorText(refused('Unauthorized'))).toMatch(/organizer allowlist/)
   })

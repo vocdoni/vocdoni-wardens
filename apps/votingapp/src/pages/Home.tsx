@@ -5,7 +5,7 @@ import type { ReactNode } from 'react'
 import { LuChevronRight, LuGlobe, LuLink, LuMail, LuPencilLine, LuPlus, LuSend, LuShieldCheck, LuVote } from 'react-icons/lu'
 import { Link as RouterLink } from 'react-router'
 import { POLL_MS } from '~api/hooks'
-import { StateBadge } from '~components/help/Plain'
+import { Plain, StateBadge } from '~components/help/Plain'
 import { localTime } from '~lib/format'
 import { electionsOfHub, type StoredElection } from '~store/elections'
 import { useStoredElections } from '~store/ElectionsContext'
@@ -140,7 +140,7 @@ const HomePage = () => {
             change their vote until it closes.
           </Step>
           <Step icon={<LuShieldCheck />} title='Count'>
-            Each ballot is sealed on the voter’s device. Independent guardians add them up without opening any, every voter gets
+            Each ballot is sealed on the voter’s device. Independent guardians, the <Plain id='wardens'>wardens</Plain>, add them up without opening any, every voter gets
             a code to check that theirs arrived, and the result page checks the totals by itself.
           </Step>
         </SimpleGrid>

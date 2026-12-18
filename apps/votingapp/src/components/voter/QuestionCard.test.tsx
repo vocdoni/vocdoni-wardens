@@ -57,9 +57,12 @@ describe('QuestionCard', () => {
 
   it('ranking: a tap gives the next position, a second tap takes it back', () => {
     renderUi(<Harness q={question('ranked')} />)
+    const badges = () => screen.getAllByTestId('rank-badge').map((b) => b.textContent)
+    expect(badges()).toEqual(['', '', ''])
     fireEvent.click(screen.getByRole('button', { name: /^Gamma, not ranked/ }))
     fireEvent.click(screen.getByRole('button', { name: /^Alpha, not ranked/ }))
     expect(answer()).toBe('[2,0]')
+    expect(badges()).toEqual(['2', '', '1'])
     expect(screen.getByTestId('question-status').textContent).toBe('Rank 1 more option.')
     fireEvent.click(screen.getByRole('button', { name: /^Gamma, position 1/ }))
     expect(answer()).toBe('[0]')

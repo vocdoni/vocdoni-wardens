@@ -11,7 +11,7 @@ export const limits = (q: MetadataQuestion) => ({ min: q.min ?? 1, max: q.max ??
 /** The rule of a question in a voter's words. */
 export const ruleText = (q: MetadataQuestion): string => {
   if (q.type === 'single') return 'Choose one option.'
-  if (q.type === 'ranked') return 'Rank every option: tap them in your order of preference, your favourite first.'
+  if (q.type === 'ranked') return 'Rank every option: tap your favourite first, then the next, until each has a number.'
   const { min, max } = limits(q)
   if (min === max) return `Choose ${min} ${min === 1 ? 'option' : 'options'}.`
   return `Choose from ${min} to ${max} options.`

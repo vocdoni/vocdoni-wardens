@@ -98,10 +98,26 @@ export const fieldCount = (questions: readonly QuestionDraft[]) =>
   questions.reduce((sum, q) => sum + q.options.length + (q.blank && q.type !== 'ranked' ? 1 : 0), 0)
 
 /** The limits of a multiple choice question, kept inside `1 ≤ min ≤ max ≤ options`. */
-export const clampLimits = (q: QuestionDraft): { min: number; max: number } => {
+export const clampLimits = (q: Pick<QuestionDraft, 'min' | 'max' | 'options'>): { min: number; max: number } => {
   const n = q.options.length
   const max = Math.min(Math.max(q.max, 1), n)
   return { min: Math.min(Math.max(q.min, 1), max), max }
+}
+
+/** The question with one option more. The limits stay as the organizer set them. */
+export const addOption = (q: QuestionDraft): QuestionDraft => ({ ...q, options: [...q.options, newOption()] })
+
+/** The question without option `index`, its limits pulled back inside the options that are left. */
+export const removeOption = (q: QuestionDraft, index: number): QuestionDraft => {
+  const options = q.options.filter((_, n) => n !== index)
+  return { ...q, options, ...clampLimits({ ...q, options }) }
+}
+
+/** A new lower or upper limit; the other one follows when they would cross. */
+export const setLimit = (q: QuestionDraft, which: 'min' | 'max', value: number): QuestionDraft => {
+  const n = q.options.length
+  const v = Math.min(Math.max(value, 1), n)
+  return which === 'min' ? { ...q, min: v, max: Math.max(clampLimits(q).max, v) } : { ...q, max: v, min: Math.min(clampLimits(q).min, v) }
 }
 
 /** What is wrong with the draft in the organizer's words, or nothing. The SDK checks it again. */
@@ -150,7 +166,7 @@ export const checkDraft = (d: Draft, now = Date.now()): string | undefined => {
   const theta = int(d.theta)
   const q = int(d.quorumQ)
   if (!(nu >= 1 && nu <= 16 && theta >= 2 && theta <= nu && q >= theta && q <= nu)) {
-    return 'Advanced: “Needed to count” must be at least 2 and no more than the number of guardians, and “Needed to store” between the two.'
+    return 'Advanced: “Needed to open the totals” must be at least 2 and no more than the number of wardens, and “Needed to store a ballot” between the two.'
   }
   return undefined
 }

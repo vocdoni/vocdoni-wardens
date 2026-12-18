@@ -43,13 +43,13 @@ export const gateErrorText = (err: GateError): string =>
 
 export const actionErrorText = (err: unknown): string => {
   if (err instanceof GateError) return gateErrorText(err)
-  if (err instanceof TrustAnchorError) return 'This site has no list of trusted guardians (a trusted-wardens list), which this needs. Set one in the menu at the top right.'
+  if (err instanceof TrustAnchorError) return 'This site has no list of trusted wardens, which this needs. Set one in the menu at the top right.'
   if (err instanceof HubNetworkError) {
     return 'The voting service did not answer. It may be down for a moment: try again. For the site’s operator: the hub did not answer, or does not allow this page to write (--cors-write-origin).'
   }
   if (err instanceof HubApiError) {
     if (err.hubCode === 'Unauthorized') return 'The voting service does not let this browser create votes: its key is not in the hub’s organizer allowlist.'
-    if (err.hubCode === 'CommitteeNotConnected') return 'Not enough trusted guardians are connected to the voting service right now. Try again later, or ask for fewer under Advanced.'
+    if (err.hubCode === 'CommitteeNotConnected') return 'Not enough trusted wardens are connected to the voting service right now. Try again later, or ask for fewer under Advanced.'
     if (err.hubCode === 'NotOpen') return 'This vote is not open for voting.'
     return `The voting service refused the request (${err.hubCode}). ${err.message}`
   }

@@ -152,7 +152,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
             <Text color='fg.muted'>
               {sent ? (
                 <>
-                  The <Plain id='guardians'>independent guardians</Plain> confirmed they stored your sealed ballot.
+                  The <Plain id='wardens'>wardens</Plain> confirmed they stored your sealed ballot.
                 </>
               ) : (
                 `Sent from this browser on ${localTime(last.at)}.`
@@ -193,6 +193,11 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
             You can change your vote until {until} {open ? 'from this browser' : 'with this same link'}. Only your last vote{' '}
             <Plain id='counts'>counts</Plain>.
           </Text>
+          {!open && (
+            <Text fontSize='sm' color='fg.muted' mt={2} data-testid='keep-link-note'>
+              Keep the e-mail or message your link came in: the address of this page no longer holds it.
+            </Text>
+          )}
           {openKey && (
             <Box mt={4}>
               <Text fontSize='sm' color='fg.muted' mb={2}>
