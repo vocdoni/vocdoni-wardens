@@ -50,8 +50,8 @@ jobs:
         run: |
           dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/quick"
           mkdir -p "$dir"
-          # Incremental artifacts only grow; start over past 40 GB.
-          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          # Incremental artifacts only grow; start over past 20 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -96,6 +96,17 @@ jobs:
               -p wardens-gate -p wardens-sim
     steps:
       - uses: actions/checkout@v7
+      # A hub test file in neither hub leg would silently never run.
+      - name: every hub test file is in a matrix leg
+        run: |
+          python3 - <<'EOF'
+          import glob, os, re, yaml
+          legs = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["test"]["strategy"]["matrix"]["include"]
+          listed = sorted(t for l in legs if l["id"].startswith("hub-") for t in re.findall(r"--test (\w+)", l["packages"]))
+          disk = sorted(os.path.basename(f)[:-3] for f in glob.glob("crates/wardens-hub/tests/*.rs"))
+          if listed != disk:
+              raise SystemExit(f"hub tests differ: on disk {disk}, in the matrix {listed}")
+          EOF
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
@@ -104,8 +115,8 @@ jobs:
         run: |
           dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/test-${{ matrix.id }}"
           mkdir -p "$dir"
-          # Incremental artifacts only grow; start over past 40 GB.
-          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          # Incremental artifacts only grow; start over past 20 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       # SLH-DSA-heavy tests (ceremonies, custody acks) run one at a time so their real-time timeouts measure the protocol, not CPU contention.
       # Release because the timing-scaled admission tests sign many times and debug SLH-DSA is far slower.
@@ -126,8 +137,8 @@ jobs:
         run: |
           dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/e2e"
           mkdir -p "$dir"
-          # Incremental artifacts only grow; start over past 40 GB.
-          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          # Incremental artifacts only grow; start over past 20 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       # Real hub and wardens over localhost; SLH-DSA signing is CPU-heavy, so one test at a time.
       - run: cargo test --release -p wardens-e2e --locked -- --test-threads=1
@@ -147,10 +158,10 @@ jobs:
         run: |
           dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/stark"
           mkdir -p "$dir"
-          # Incremental artifacts only grow; start over past 40 GB.
-          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          # Incremental artifacts only grow; start over past 20 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
-      # Proving tests are CPU and memory heavy on 4-vCPU runners: two test threads at a time.
+      # Proving tests are CPU and memory heavy: two test threads at a time keep concurrent jobs on one host from starving.
       - run: >-
           cargo test --release --locked
           -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-verified -p wardens-e2e-verified -p wardens-wasm
@@ -181,8 +192,8 @@ jobs:
         run: |
           dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/sdk-js"
           mkdir -p "$dir"
-          # Incremental artifacts only grow; start over past 40 GB.
-          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          # Incremental artifacts only grow; start over past 20 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@v4
         with:
@@ -238,8 +249,8 @@ jobs:
         run: |
           dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/release"
           mkdir -p "$dir"
-          # Incremental artifacts only grow; start over past 40 GB.
-          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          # Incremental artifacts only grow; start over past 20 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified -p wardens-cli -p wardens-gate
       - name: release binaries contain no test hooks
@@ -278,8 +289,8 @@ jobs:
         run: |
           dir="$HOME/.cache/wardens-ci/$RUNNER_NAME/explorer"
           mkdir -p "$dir"
-          # Incremental artifacts only grow; start over past 40 GB.
-          if [ "$(du -sk "$dir" | cut -f1)" -gt 41943040 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
+          # Incremental artifacts only grow; start over past 20 GB.
+          if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@v4
         with:
@@ -326,7 +337,6 @@ jobs:
           docker buildx inspect wardens-ci >/dev/null 2>&1 \
             || docker buildx create --name wardens-ci --driver docker-container --buildkitd-config "$conf" \
             || docker buildx inspect wardens-ci >/dev/null
-          docker buildx use wardens-ci
       - name: disk before the e2e
         run: df -h
       # Self-hosted runners share a docker host: free ports and a project name of this run.
@@ -345,6 +355,8 @@ jobs:
           } >> "$GITHUB_ENV"
       - run: docker/e2e.sh
         env:
+          # Only this step uses the builder: the runners' docker config is shared with other repositories.
+          BUILDX_BUILDER: wardens-ci
           E2E_OUT_DIR: ${{ runner.temp }}/e2e-out
       - name: disk after the e2e
         if: always()
