@@ -484,7 +484,7 @@ async fn invitations_are_mailed_with_the_fixed_template() {
     assert_eq!(r.1["results"][0]["email"], "ana@example.org");
     let mails = g.mails();
     assert_eq!(mails.len(), 2);
-    assert_eq!(mails[0]["subject"], "You are invited to vote");
+    assert_eq!(mails[0]["subject"], "You are invited to vote: Board 2027");
     assert_eq!(mails[0]["to"], json!(["ana@example.org"]));
     let text = mails[0]["text"].as_str().unwrap();
     let link = format!(
@@ -509,6 +509,7 @@ async fn invitations_are_mailed_with_the_fixed_template() {
         .unwrap();
     assert!(last["text"].as_str().unwrap().contains("in an election."));
     assert!(!last["text"].as_str().unwrap().contains("evil"));
+    assert_eq!(last["subject"], "You are invited to vote");
     g.h.shutdown().await;
 }
 

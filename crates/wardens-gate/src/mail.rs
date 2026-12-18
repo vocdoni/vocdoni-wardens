@@ -24,7 +24,7 @@ pub enum Mailer {
 
 impl Mailer {
     /// Sends one mail; the error is the provider's status or the IO error, never the body.
-    pub async fn send(&self, to: &str, text: &str) -> Result<(), String> {
+    pub async fn send(&self, to: &str, subject: &str, text: &str) -> Result<(), String> {
         match self {
             Mailer::Resend {
                 client,
@@ -32,7 +32,7 @@ impl Mailer {
                 key,
                 from,
             } => {
-                let body = serde_json::json!({ "from": from, "to": [to], "subject": SUBJECT, "text": text });
+                let body = serde_json::json!({ "from": from, "to": [to], "subject": subject, "text": text });
                 let resp = client
                     .post(url)
                     .bearer_auth(key.as_str())
@@ -49,7 +49,7 @@ impl Mailer {
                 }
             }
             Mailer::Outbox { dir, seq } => {
-                let mail = serde_json::json!({ "to": [to], "subject": SUBJECT, "text": text });
+                let mail = serde_json::json!({ "to": [to], "subject": subject, "text": text });
                 let n = seq.fetch_add(1, Ordering::Relaxed);
                 let path = dir.join(format!("{}-{n}.json", crate::now_ms()));
                 write_private(&path, mail.to_string().as_bytes())
@@ -88,6 +88,15 @@ pub fn quotable_title(title: &str) -> Option<&str> {
     (!lower.contains("://") && !lower.contains("www.") && !dotted).then_some(title)
 }
 
+/// The subject names the vote when the title is quotable; a control character (already refused
+/// by metadata validation) falls back to the fixed subject, so no header can be injected.
+pub fn invitation_subject(title: &str) -> String {
+    match quotable_title(title) {
+        Some(t) if !t.chars().any(char::is_control) => format!("{SUBJECT}: {t}"),
+        _ => SUBJECT.to_string(),
+    }
+}
+
 /// The fixed invitation body: the quoted title or "an election", the link, when voting closes, why the mail came
 /// and where to report abuse.
 pub fn invitation_text(title: &str, link: &str, closes: &str, abuse: &str) -> String {
@@ -109,6 +118,17 @@ pub fn invitation_text(title: &str, link: &str, closes: &str, abuse: &str) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subject_names_a_quotable_title_only() {
+        assert_eq!(
+            invitation_subject("Board 2027"),
+            "You are invited to vote: Board 2027"
+        );
+        assert_eq!(invitation_subject("evil.com"), SUBJECT);
+        assert_eq!(invitation_subject("http://x"), SUBJECT);
+        assert_eq!(invitation_subject("a\r\nBcc: x"), SUBJECT);
+    }
 
     #[test]
     fn a_title_a_mail_client_could_link_is_not_quoted() {

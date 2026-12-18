@@ -2179,7 +2179,8 @@ is open to the `--cors-origin` origins only.
   `{results: [{email, status: sent | limit | failed, error?}]}`.
 
 The gate builds the link itself, `<--vote-url>/vote/<electionId>#<seed hex>`, and accepts no URL
-or free text. The subject is fixed, and the body is a fixed template that quotes the title only
+or free text. The subject is `You are invited to vote`, followed by `: <title>` when the title is quotable, and the
+body is a fixed template that quotes the title only
 when it holds no `://`, no `www.` and no `.` before a letter (else it says "an election"), and
 ends with why the mail came and the `MAIL_ABUSE_CONTACT`. Mail goes through Resend
 (`RESEND_API_KEY` and `MAIL_FROM`, a `text` part only, so click tracking rewrites no link) or, for

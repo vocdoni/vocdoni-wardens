@@ -444,7 +444,8 @@ async fn invitations(
                     hex::encode(i.seed)
                 );
                 let text = mail::invitation_text(&meta.title, &link, &closes, &s.abuse_contact);
-                match mailer.send(&email, &text).await {
+                let subject = mail::invitation_subject(&meta.title);
+                match mailer.send(&email, &subject, &text).await {
                     Ok(()) => results.push(InvitationResult {
                         email,
                         status: "sent",
