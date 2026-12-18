@@ -184,7 +184,7 @@ describe.skipIf(!E2E)('descriptions, access modes and codes on the docker networ
     const voters = [];
     for (const inv of invitations) {
       const mail = mails.find(m => m.to[0] === inv.email && m.text.includes(id));
-      expect(mail?.subject).toBe('You are invited to vote');
+      expect(mail?.subject).toBe('You are invited to vote: E2E email');
       const seedHex = /#([0-9a-f]{64})/.exec(mail?.text ?? '')?.[1] ?? '';
       expect(seedHex).toHaveLength(64);
       voters.push({ sdk: await sdkFor(await key(hexToBytes(seedHex))) });
