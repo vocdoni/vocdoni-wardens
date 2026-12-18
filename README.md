@@ -139,8 +139,9 @@ an election it serves is live ([versions](SPEC.md#132-signals-timeouts-and-versi
 exception is a hub database of schema 16 or 17, which this hub migrates to 18 on start. The
 previous release cannot open schema 18: to go back, stop the hub once its ingest queue is empty
 and run `wardens-hub --downgrade-schema 17 --data-dir ...`, which refuses a queue with rows. The
-hub, every warden, the SDKs and the web apps speak protocol 11 together: stop the hub, upgrade
-every warden, start the hub, then deploy the web apps.
+hub, every warden, the SDKs and the web apps speak protocol 11 together. Upgrade only while no
+election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
+`end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
 The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
 hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
 not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).
