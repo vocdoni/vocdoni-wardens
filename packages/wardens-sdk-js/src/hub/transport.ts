@@ -22,6 +22,7 @@ import {
   type AdmissionErrorCode,
   type HubErrorCode,
 } from '../protocol/codes';
+import { PROTOCOL_VERSIONS } from '../protocol/versions';
 import { normalizeHubUrl } from '../utils/url';
 import { exchange, getWithRetry, retryAfterMs, sleep as realSleep, type Sleep } from './http';
 import { randomJitter, withRetry, type Jitter } from './retry';
@@ -32,6 +33,8 @@ export const MAX_BODY_BYTES = 64 * 1024 * 1024;
 export const MAX_POLICY_BYTES = 8192;
 
 const OCTETS = 'application/octet-stream';
+/** `wire::PROTOCOL_HEADER`: every POST names the protocol it speaks. */
+const PROTOCOL_HEADER = 'wardens-protocol';
 
 /** A decoded `wire::ApiError`, as the WASM `decode_api_error` returns it (u64 as decimal). */
 export interface DecodedApiError {
@@ -129,7 +132,11 @@ export class HubTransport {
         route,
         {
           method: 'POST',
-          headers: { Accept: OCTETS, 'Content-Type': options.contentType ?? OCTETS },
+          headers: {
+            Accept: OCTETS,
+            'Content-Type': options.contentType ?? OCTETS,
+            [PROTOCOL_HEADER]: String(PROTOCOL_VERSIONS.protocol),
+          },
           body: body as BodyInit,
         },
         {

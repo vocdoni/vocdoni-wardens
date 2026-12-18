@@ -14,7 +14,6 @@ use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
 use wardens_circuit::circuit::{ElectionCircuit, ProveError};
 use wardens_circuit::voter::build_unsigned;
 use wardens_complaint::wardens::WardensComplaintVerifier;
-use wardens_protocol::batch::{log_head_next, package_digests};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::Credential;
 use wardens_protocol::crypto::lattice::Matrix;
@@ -26,8 +25,7 @@ use wardens_protocol::package::{
 use wardens_protocol::params::{ElectionParams, voter_id as voter_id_of};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, BatchPackagesResponse, CensusResponse, ElectionInfo, decode,
-    encode,
+    ApiError, BatchDigestsResponse, CensusResponse, ElectionInfo, decode, encode,
 };
 use wardens_protocol::{Digest, VoterId};
 use wardens_sdk::flow::{self, VoterPolicy};
@@ -97,8 +95,6 @@ export interface EnvelopeJson {
   proofBytes: number;
   credential: boolean;
 }
-/** `JSON.parse(submit_response(...))`: a 200 of `POST /batches` with a verified certificate. */
-export interface SubmittedJson { pkgDigest: string; batchNo: number; logHead: string; signers: number[] }
 /** `JSON.parse(batch_certified(...))`: the digest's place in a batch with a verified certificate. */
 export interface CertifiedJson { batchNo: number; position: number; logHead: string; signers: number[] }
 /** `JSON.parse(verify_rejection(...))`: the complaint that rejected the package verified. */
@@ -840,40 +836,6 @@ pub fn submit_request(election_id_hex: &str, envelope: &[u8]) -> Result<Vec<u8>,
     encoded(&flow::batch_request(id, envs))
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SubmittedJson {
-    pkg_digest: String,
-    batch_no: u32,
-    log_head: String,
-    signers: Vec<u8>,
-}
-
-/// A 200 of `POST /batches` for `envelope` alone: the certificate verified against `trusted`
-/// over the package and the log head it chains to, as `Sequencer::check` does. A lone package
-/// the hub holds is a `BatchRejected` answer, never a 200: a certificate covers no empty batch.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub fn submit_response(
-    keys: &KeySet,
-    envelope: &[u8],
-    response: &[u8],
-    trusted: &TrustedSet,
-) -> Result<String, Error> {
-    let env: BallotEnvelope = decode(envelope).map_err(envelope_err)?;
-    let digest = full_pkg_digest(&keys.keys.params, &env.package).map_err(envelope_err)?;
-    let resp: BatchCommittedResponse = decode(response).map_err(Error::decode)?;
-    let packages = std::slice::from_ref(&env.package);
-    flow::check_committed(&keys.keys, trusted.trusted(), packages, &resp)
-        .map_err(|e| verification("certificate", e.to_string()))?;
-    let c = &resp.certificate;
-    json(&SubmittedJson {
-        pkg_digest: hex::encode(digest),
-        batch_no: c.batch_no,
-        log_head: hex::encode(resp.log_head),
-        signers: c.acks.iter().map(|a| a.index).collect(),
-    })
-}
-
 /// The `min` of a `CastAtBehind` refusal in an `ApiError` body, if it holds one.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn cast_at_behind(api_error: &[u8]) -> Result<Option<u64>, Error> {
@@ -890,39 +852,28 @@ struct CertifiedJson {
     signers: Vec<u8>,
 }
 
-/// `pkg_digest_hex` in a `GET /batches/{n}/packages` body whose log entry is its certificate's
-/// and whose certificate `trusted` wardens signed over exactly the served packages.
+/// `pkg_digest_hex` in a `GET /batches/{n}/digests` body whose certificate `trusted` wardens
+/// signed over exactly those digests (`flow::check_logged`, SPEC.md "Ingest queue").
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn batch_certified(
     keys: &KeySet,
-    batch_packages_response: &[u8],
+    batch_digests_response: &[u8],
     pkg_digest_hex: &str,
     trusted: &TrustedSet,
 ) -> Result<String, Error> {
     let d = hex32(pkg_digest_hex, "pkg_digest")?;
-    let r: BatchPackagesResponse = decode(batch_packages_response).map_err(Error::decode)?;
-    let params = &keys.keys.params;
-    let (e, c) = (&r.entry, &r.entry.cert);
-    let consistent = c.election_id == params.election_id
-        && (c.batch_no, c.prev_head, c.d_b, c.k) == (e.batch_no, e.prev_head, e.d_b, e.k)
-        && log_head_next(&e.prev_head, e.batch_no, &e.d_b) == e.log_head;
-    if !consistent {
-        return Err(verification(
-            "certificate",
-            "the log entry is not its certificate's",
-        ));
-    }
-    let packages: Vec<Vec<u8>> = r.envelopes.iter().map(|x| x.package.clone()).collect();
-    (c.verify_with_packages(params, trusted.trusted(), &packages))
-        .map_err(|e| verification("certificate", e.to_string()))?;
-    let position = (package_digests(&packages).iter().position(|x| *x == d))
-        .and_then(|p| u32::try_from(p).ok())
-        .ok_or_else(|| verification("not_in_batch", "the package is not in this batch"))?;
+    let r: BatchDigestsResponse = decode(batch_digests_response).map_err(Error::decode)?;
+    let position =
+        flow::check_logged(&keys.keys.params, trusted.trusted(), &d, &r).map_err(|e| match e {
+            SdkError::InvalidInput(m) => verification("not_in_batch", m),
+            e => verification("certificate", e.to_string()),
+        })?;
+    let e = &r.entry;
     json(&CertifiedJson {
         batch_no: e.batch_no,
         position,
         log_head: hex::encode(e.log_head),
-        signers: c.acks.iter().map(|a| a.index).collect(),
+        signers: e.cert.acks.iter().map(|a| a.index).collect(),
     })
 }
 

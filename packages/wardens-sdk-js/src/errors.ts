@@ -197,7 +197,9 @@ export class HubHttpError extends HubError {
 
   constructor(route: string, status: number, body: string, retryAfterMs?: number) {
     super('HUB_HTTP', route, `the hub answered HTTP ${status} on ${route}`, {
-      retryable: status >= 502 && status <= 504,
+      // A timeout or a proxy's gateway error (Cloudflare's 520-524 included).
+      retryable:
+        status === 408 || (status >= 502 && status <= 504) || (status >= 520 && status <= 524),
     });
     this.status = status;
     this.body = cutHubText(body);

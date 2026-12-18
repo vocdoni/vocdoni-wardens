@@ -22,18 +22,18 @@ use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::tally::{Consistency, ElectionResult};
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, CloseResponse, CreateElectionResponse,
-    ElectionInfo, ErrorCode, ExtendResponse, PackageStatus, QueueBlock, ResultResponse, WardenInfo,
-    WardensResponse, decode, encode,
+    AdmissionError, ApiError, BatchDigestsResponse, CloseResponse, CreateElectionResponse,
+    ElectionInfo, ErrorCode, ExtendResponse, PackageStatus, QueueBlock, ResultResponse,
+    SubmitOutcome, SubmitResponse, WardenInfo, WardensResponse, decode, encode,
 };
 use wardens_sdk::flow::{self, Signing};
 use wardens_sdk_wasm::{
-    TrustedSet, ballot_prepare_with, cast_at, close_request, close_response, close_signing,
-    credential_assemble, credential_signing, decode_api_error, decode_election_state,
-    decode_package_status, decode_result, decode_wardens, election_create_request,
-    election_create_response, election_create_signing, election_draft, extend_request,
-    extend_response, extend_signing, keyset_open, receipt_check, submit_request, submit_response,
-    trusted_parse, versions,
+    TrustedSet, ballot_prepare_with, batch_certified, cast_at, close_request, close_response,
+    close_signing, credential_assemble, credential_signing, decode_api_error,
+    decode_election_state, decode_package_status, decode_result, decode_submit_response,
+    decode_wardens, election_create_request, election_create_response, election_create_signing,
+    election_draft, extend_request, extend_response, extend_signing, keyset_open, receipt_check,
+    submit_request, trusted_parse, versions,
 };
 
 const SEED: &str = "wardens-sdk-vectors-v1";
@@ -376,12 +376,18 @@ fn election(c: &Ctx, s: Shape) -> Res<Value> {
             &public,
             &[1, 2],
         )?;
-        let committed = encode(&BatchCommittedResponse {
-            certificate: entry.cert.clone(),
-            log_head: entry.log_head,
-            quarantined: Vec::new(),
-            refused: Vec::new(),
-            already_logged: Vec::new(),
+        let queued = encode(&SubmitResponse {
+            outcomes: vec![SubmitOutcome::Queued { seq: 0 }],
+        })
+        .map_err(d)?;
+        let status = encode(&PackageStatus::Logged {
+            batch_no: 0,
+            position: 0,
+        })
+        .map_err(d)?;
+        let digests = encode(&BatchDigestsResponse {
+            entry: entry.clone(),
+            digests: vec![digest],
         })
         .map_err(d)?;
         v["ballot"] = json!({
@@ -390,8 +396,13 @@ fn election(c: &Ctx, s: Shape) -> Res<Value> {
             "signing": signing, "signatureHex": hex(&sig), "envelopeHex": hex(&env),
             "pkgDigestHex": hex(digest), "publicPackageHex": hex(&public),
             "requestHex": hex(submit_request(&id_hex, &env).map_err(d)?),
-            "committedHex": hex(&committed),
-            "submitted": parse(&submit_response(&ks, &env, &committed, &c.trusted).map_err(d)?)?,
+            "queuedHex": hex(&queued),
+            "submitted": parse(&decode_submit_response(&queued).map_err(d)?)?,
+            "statusHex": hex(&status),
+            "digestsHex": hex(&digests),
+            "certified": parse(
+                &batch_certified(&ks, &digests, &hex(digest), &c.trusted).map_err(d)?
+            )?,
         });
     }
     Ok(v)

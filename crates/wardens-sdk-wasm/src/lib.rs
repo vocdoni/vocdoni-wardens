@@ -34,8 +34,8 @@ pub use keys::{
 // Core: decoders of single hub responses and the receipt parse.
 pub mod decode;
 pub use decode::{
-    decode_api_error, decode_election_state, decode_package_status, decode_result, decode_wardens,
-    receipt_check,
+    decode_api_error, decode_election_state, decode_package_status, decode_result,
+    decode_submit_response, decode_wardens, receipt_check,
 };
 
 // Organizer: prepare and check drafts, the create, close and extend requests and answers.
@@ -57,7 +57,7 @@ pub use voter::envelope_ciphertexts;
 pub use voter::{
     KeySet, PendingBallot, Policy, ballot_prepare, ballot_prepare_verified, ballot_prepare_with,
     batch_certified, cast_at, cast_at_behind, census_weight, credential_open, envelope_describe,
-    keyset_open, policy_open, policy_view, submit_request, submit_response, verify_rejection,
+    keyset_open, policy_open, policy_view, submit_request, verify_rejection,
 };
 
 // Election descriptions, ballots by question, verification codes and gate invitations.

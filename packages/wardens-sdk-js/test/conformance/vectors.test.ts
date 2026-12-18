@@ -46,6 +46,11 @@ afterAll(() => runtime.destroy());
 const hubFor =
   (v: Vector) =>
   (req: { method: string; path: string }): HubAnswer => {
+    if (req.path.startsWith('/explorer/')) {
+      // No explorer here: the status stays the protocol route's.
+      const body = new TextEncoder().encode(JSON.stringify({ error: 'not found', code: 4044 }));
+      return { status: 404, body, headers: { 'content-type': 'application/json' } };
+    }
     requested.add(req.path);
     const id = `/v1/elections/${v.electionId}`;
     const ok = (hex: string) => ({ body: bytes(hex) });
@@ -53,9 +58,13 @@ const hubFor =
       if (req.path === '/v1/elections') return ok(v.createdHex);
       if (req.path === `${id}/close`) return ok(v.closedHex);
       if (req.path === `${id}/extend`) return ok(v.extendedHex);
-      if (req.path === `${id}/batches` && v.ballot) return ok(v.ballot.committedHex);
+      if (req.path === `${id}/batches` && v.ballot) return ok(v.ballot.queuedHex);
     } else if (req.path === id) {
       return ok(v.infoHex);
+    } else if (v.ballot && req.path === `${id}/packages/${v.ballot.pkgDigestHex}`) {
+      return ok(v.ballot.statusHex);
+    } else if (v.ballot && req.path === `${id}/batches/0/digests`) {
+      return ok(v.ballot.digestsHex);
     } else if (req.path === `${id}/policy` && v.policyHex) {
       return ok(v.policyHex);
     }
@@ -259,7 +268,7 @@ describe.each(SHAPES)('%s', shape => {
   });
 
   it.runIf(!v.verified)(
-    'submits the Rust envelope as the Rust request and reads its certificate',
+    'submits the Rust envelope as the Rust request, then certifies it from the batch digests',
     async () => {
       const b = v.ballot;
       if (!b) throw new Error('the vector has no ballot');
@@ -288,12 +297,14 @@ describe.each(SHAPES)('%s', shape => {
         if (r.method === 'POST' && r.body) sent.push(bytesToHex(r.body));
       }
       expect(sent).toEqual([b.requestHex]);
-      expect(result).toMatchObject({
+      expect(b.submitted.outcomes).toMatchObject([{ outcome: 'queued', seq: 0 }]);
+      expect(result).toMatchObject({ status: 'queued', pkgDigest: b.pkgDigestHex, batchNo: null });
+      const status = await env.voter.getBallotStatus(v.electionId, b.pkgDigestHex);
+      expect(status).toMatchObject({
         status: 'logged',
-        pkgDigest: b.submitted.pkgDigest,
-        batchNo: b.submitted.batchNo,
-        logHead: b.submitted.logHead,
-        signers: b.submitted.signers,
+        batchNo: b.certified.batchNo,
+        position: b.certified.position,
+        certified: true,
       });
       env.close();
     }
@@ -311,7 +322,16 @@ describe('routes', () => {
       expect(match.length, path).toBeGreaterThan(0);
       match.forEach(([name]) => hit.add(name));
     }
-    for (const name of ['elections', 'election', 'close', 'extend', 'batches', 'policy']) {
+    for (const name of [
+      'elections',
+      'election',
+      'close',
+      'extend',
+      'batches',
+      'policy',
+      'package',
+      'batchDigests',
+    ]) {
       expect(hit, name).toContain(name);
     }
   });

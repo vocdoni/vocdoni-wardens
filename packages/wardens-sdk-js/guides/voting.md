@@ -1,6 +1,6 @@
 # Voting
 
-A voter builds a ballot, signs it with the voter key and sends it to the hub, which has the wardens acknowledge it in a batch. The SDK does all of it in `castBallot`. It needs a signer (the voter's ML-DSA-65 key) and the [trusted-wardens list](trust.md); the key set, the policy and the census weight are checked against the list and the organizer's signature before anything is built.
+A voter builds a ballot, signs it with the voter key and sends it to the hub, which stores it in its queue and later has the wardens acknowledge it in a batch. The SDK does the first part in `castBallot` and follows the rest with `waitForBallotStatus`. It needs a signer (the voter's ML-DSA-65 key) and the [trusted-wardens list](trust.md); the key set, the policy and the census weight are checked against the list and the organizer's signature before anything is built.
 
 ```typescript
 import { LocalSigner, WardensSDK } from '@vocdoni/wardens-sdk';
@@ -15,7 +15,9 @@ const cast = await sdk.castBallot(
   { electionId, votes: [1, 0] },
   { onProgress: p => console.log(p.stage) }
 );
-console.log(cast.status, cast.batchNo, cast.receipt);
+console.log(cast.status, cast.receipt); // 'queued' { electionId, pkgDigest, paramsHex }
+const logged = await sdk.waitForBallotStatus(electionId, cast.pkgDigest);
+console.log(logged.status, logged.batchNo, logged.certified); // 'logged' 3 true
 ```
 
 `votes` has one value per ballot field. Values are integers (`number` or `bigint`); one out of range, or the wrong count, is a `BallotRuleError` before anything is sent. A verified election takes the same call: the SDK fetches the policy from the hub, checks it against the signed params, reads the voter's weight from the served census (or from `weight` in the config) and proves the ballot in the `work` worker, which is much slower than a stock ballot.
@@ -28,7 +30,7 @@ console.log(cast.status, cast.batchNo, cast.receipt);
 | `expectedParamsHex`, `expectedOrganizerKey` | Pin the election: refuse params or an organizer other than these |
 | `allowThetaOne` | Accept a committee threshold of 1 |
 
-`status` of the result is `logged` (q trusted wardens signed a custody certificate over it, which the SDK checked) or `quarantined` (the hub holds it while it settles a warden's objection). The receipt is `{ electionId, pkgDigest, paramsHex }`; keep it, since it is how the voter checks the ballot later ([Verify](verify.md#checking-a-receipt)).
+`status` of the result is `queued` (the hub stored it; nothing is certified yet), or `logged` when the hub already logged the same ballot (q trusted wardens signed a custody certificate over it, which the SDK checked). Until `waitForBallotStatus` reports `logged` with `certified: true`, show the voter that the ballot is not stored by the wardens yet. A queued ballot can still be `refused` (the election closed before it was logged, or the wardens refused it): the status says why in `refused.reason`. The receipt is `{ electionId, pkgDigest, paramsHex }`; keep it, since it is how the voter checks the ballot later ([Verify](verify.md#checking-a-receipt)).
 
 ## Recovery with `onBuilt`
 
@@ -149,6 +151,8 @@ The credential signs the election id, the voter id and the weight. The service d
 | `status` | Meaning |
 |---|---|
 | `unknown` | The hub has not seen the package |
+| `queued` | Stored in the hub's queue; `queue.ahead` bounds the ballots before it, `queue.blocked` says what holds it up (`committee`, `heldCaps`) |
+| `refused` | Dropped from the queue without being logged; `refused.reason` says why (`ElectionClosed`, `CustodyRefused`, `QuarantineFull`, `CastAtBehind`, ...) |
 | `quarantined` | Held by the hub while a warden's objection is settled |
 | `rejected` | Refused; `rejectedBy` is the index of the warden that rejected it |
 | `logged` | In the log under a custody certificate |
@@ -169,4 +173,4 @@ const info = await sdk.waitForBallotStatus(electionId, pkgDigest, {
 console.log(info.status, info.certified, info.trust); // 'counted' true 'hub'
 ```
 
-The fate comes from the hub. `certified` is true when the SDK checked the batch's custody certificate for this digest against your list; `certify: false` skips that and the list. `trust` stays `hub`: `counted` is the hub's statement. To check it, use `checkReceipt` or `verifyElection` with the receipt.
+The wait polls from `pollIntervalMs` (default 1 s), doubling up to 10 s, never sooner than the hub's `queue.retryAfterMs`, and ends at the target or a final fate (`rejected`, `refused`, `superseded`, `excluded`). The fate comes from the hub. `certified` is true when the SDK checked the batch's custody certificate for this digest against your list; `certify: false` skips that and the list. `trust` stays `hub`: `counted` is the hub's statement. To check it, use `checkReceipt` or `verifyElection` with the receipt.

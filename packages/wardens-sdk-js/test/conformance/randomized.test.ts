@@ -113,17 +113,15 @@ describe.each(SHAPES)('%s', (shape: ShapeName) => {
     const voter = c.voters[index];
     const key = await LocalSigner.fromSeed(voter.seedHex, { runtime });
     const signer = recording(key, voter.pkHex, voter.seedHex);
-    const quarantined = {
-      status: 422,
-      bytes: apiError('BatchRejected', '', [{ position: 0, error: 'Quarantined' }]),
-    };
+    // A postcard `SubmitResponse` of one `Queued { seq: 0 }`.
+    const queued = { bytes: new Uint8Array([1, 0, 0]) };
     const answers = new Map<string, string | null>([
       [`/v1/elections/${v.electionId}`, v.infoHex],
       [`/v1/elections/${v.electionId}/policy`, v.policyHex],
       [`/v1/elections/${v.electionId}/census`, v.csp ? null : v.censusHex],
     ]);
     const env = voterOn(runtime, c.trustedList, signer, v.now + 7, req => {
-      if (req.method === 'POST') return quarantined;
+      if (req.method === 'POST') return queued;
       const hex = answers.get(req.path);
       return hex ? { bytes: hexToBytes(hex) } : { status: 404, bytes: apiError('NotFound') };
     });
@@ -140,7 +138,7 @@ describe.each(SHAPES)('%s', (shape: ShapeName) => {
         },
       }
     );
-    expect(result.status).toBe('quarantined');
+    expect(result.status).toBe('queued');
     const post = env.seen.filter(r => r.method === 'POST');
     expect(post).toHaveLength(1);
     if (!envelope || !post[0].body) throw new Error('no ballot was built or sent');

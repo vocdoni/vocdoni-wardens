@@ -1,5 +1,6 @@
 import type { CallOptions, WaitOptions } from '../config';
 import type { Receipt } from '../receipt/receipt';
+import type { AdmissionErrorCode } from '../protocol/codes';
 import type { Hex, UnixSeconds } from '../types';
 
 /** One ballot to build (SDK spec §5). */
@@ -67,8 +68,11 @@ export interface CastResult {
   receipt: Receipt;
   pkgDigest: Hex;
   castAt: UnixSeconds;
-  /** logged: a custody certificate of q trusted wardens covers it. quarantined: held by the hub. */
-  status: 'logged' | 'quarantined';
+  /**
+   * queued: stored by the hub, not yet logged (follow it with `waitForBallotStatus`). logged: a
+   * custody certificate of q trusted wardens covers it. quarantined: held by the hub.
+   */
+  status: 'queued' | 'logged' | 'quarantined';
   batchNo: number | null;
   logHead: Hex | null;
   signers: number[];
@@ -80,7 +84,15 @@ export interface CastResult {
 
 /** A ballot's fate (SDK spec §5 "Statuses"); the explorer DTO's `BallotLookupStatus` is a subset. */
 export type BallotStatus =
-  'unknown' | 'quarantined' | 'rejected' | 'logged' | 'superseded' | 'excluded' | 'counted';
+  | 'unknown'
+  | 'queued'
+  | 'refused'
+  | 'quarantined'
+  | 'rejected'
+  | 'logged'
+  | 'superseded'
+  | 'excluded'
+  | 'counted';
 
 export interface BallotStatusInfo {
   electionId: Hex;
@@ -89,6 +101,10 @@ export interface BallotStatusInfo {
   batchNo: number | null;
   position: number | null;
   rejectedBy: number | null;
+  /** queued: an upper bound of the ballots ahead, the hub's poll hint and what holds it up. */
+  queue: { ahead: number; retryAfterMs: number; blocked: 'heldCaps' | 'committee' | null } | null;
+  /** refused: why the hub dropped it from its queue (`min` for `CastAtBehind`, unix seconds). */
+  refused: { reason: AdmissionErrorCode; min: UnixSeconds | null } | null;
   /** True when the SDK verified the batch's custody certificate for this digest. */
   certified: boolean;
   /** Everything else here is the hub's statement. */

@@ -71,12 +71,15 @@ export interface EnvelopeJson {
   credential: boolean;
 }
 
-/** `JSON.parse(submit_response(...))`. */
-export interface SubmittedJson {
-  pkgDigest: string;
-  batchNo: number;
-  logHead: string;
-  signers: number[];
+/** One outcome of `JSON.parse(decode_submit_response(...))`, the hub's word. */
+export interface SubmitOutcomeJson {
+  outcome: 'queued' | 'alreadyQueued' | 'alreadyLogged' | 'refused';
+  seq: number | null;
+  batchNo: number | null;
+  position: number | null;
+  error: string | null;
+  /** `CastAtBehind` only, a decimal string. */
+  min?: string;
 }
 
 /** `JSON.parse(batch_certified(...))`. */
@@ -89,11 +92,20 @@ export interface CertifiedJson {
 
 /** `JSON.parse(decode_package_status(...))`. */
 export interface PackageStatusJson {
-  fate: 'unknown' | 'logged' | 'quarantined' | 'rejected';
+  fate: 'unknown' | 'logged' | 'quarantined' | 'rejected' | 'queued' | 'refused';
   batchNo: number | null;
   position: number | null;
   nackedBy: number[] | null;
   rejectedBy: number | null;
+  queued: {
+    seq: number;
+    ahead: number;
+    sinceMs: number;
+    retryAfterMs: number;
+    blocked: 'heldCaps' | 'committee' | null;
+  } | null;
+  /** `min`: `CastAtBehind` only, a decimal string. */
+  refused: { error: string; min?: string; atMs: number } | null;
 }
 
 /** `JSON.parse(credential_signing(...))`. */

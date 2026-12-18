@@ -82,7 +82,9 @@ describe.skipIf(!E2E)('descriptions, access modes and codes on the docker networ
     const first = await Promise.all(voters.map(v => cast(v, [[0], [0, 1, 2]])));
     // The first voter changes its vote; the final ballot is the counted one.
     const revote = await cast(voters[0], [[3], [2, 1, 0]]);
-    expect(revote.status).toBe('logged');
+    expect(revote.status).toBe('queued');
+    const logged = await voters[0].sdk.waitForBallotStatus(id, revote.pkgDigest);
+    expect(logged).toMatchObject({ status: 'logged', certified: true });
     await organizer.closeElection(id);
     const result = await organizer.waitForResult(id, { timeoutMs: 300_000 });
     expect(result.state).toBe('finished');

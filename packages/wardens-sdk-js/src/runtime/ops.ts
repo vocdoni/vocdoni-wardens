@@ -144,6 +144,9 @@ export const OPS = {
     glue.decode_election_state(bytes)
   ),
   decode_result: def(UNTRUSTED, ({ glue }, bytes: Bytes) => glue.decode_result(bytes)),
+  decode_submit_response: def(UNTRUSTED, ({ glue }, bytes: Bytes) =>
+    glue.decode_submit_response(bytes)
+  ),
   decode_package_status: def(UNTRUSTED, ({ glue }, bytes: Bytes) =>
     glue.decode_package_status(bytes)
   ),
@@ -303,11 +306,6 @@ export const OPS = {
   ),
   submit_request: def(UNTRUSTED, ({ glue }, electionId: string, envelope: Bytes) =>
     glue.submit_request(electionId, envelope)
-  ),
-  submit_response: def(
-    UNTRUSTED,
-    (ctx, keys: KeySetRef, envelope: Bytes, response: Bytes, set: Trusted) =>
-      ctx.glue.submit_response(keySet(ctx, keys), envelope, response, trusted(ctx, set))
   ),
   batch_certified: def(
     UNTRUSTED,

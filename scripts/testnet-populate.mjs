@@ -65,14 +65,20 @@ const randomAnswers = questions =>
     return shuffle([...Array(n).keys()]).slice(0, k);
   });
 
+/** Casts one ballot and waits until it is logged and certified (the hub queues it first). */
+const castLogged = async (v, ballot) => {
+  const c = await v.sdk.castBallot({ electionId: v.electionId, ...ballot });
+  const s = await v.sdk.waitForBallotStatus(v.electionId, c.pkgDigest, { timeoutMs: 300_000 });
+  if (s.status !== 'logged' || !s.certified) throw new Error(`a ballot ended ${s.status}`);
+  return c;
+};
+
 /** Casts ballots in parallel groups, so the hub logs them over several batches. */
 const castAll = async (voters, ballots, groups) => {
   const out = [];
   const size = Math.ceil(voters.length / groups);
   for (let g = 0; g < voters.length; g += size) {
-    const part = await Promise.all(
-      voters.slice(g, g + size).map((v, i) => v.sdk.castBallot({ electionId: v.electionId, ...ballots[g + i] }))
-    );
+    const part = await Promise.all(voters.slice(g, g + size).map((v, i) => castLogged(v, ballots[g + i])));
     out.push(...part);
   }
   return out;
@@ -253,11 +259,8 @@ try {
     });
     const ballots = await Promise.all(voters.map(ballotFor));
     const casts = await castAll(voters, ballots, sc.groups ?? 2);
-    for (const c of casts) if (c.status !== 'logged') throw new Error(`a ballot ended ${c.status}`);
     for (let i = 0; i < (sc.revotes ?? 0); i++) {
-      const r = await voters[i].sdk.castBallot({ electionId, ...(await ballotFor(voters[i])) });
-      if (r.status !== 'logged') throw new Error(`a revote ended ${r.status}`);
-      casts.push(r);
+      casts.push(await castLogged(voters[i], await ballotFor(voters[i])));
     }
     log(`${casts.length} ballots logged (${sc.revotes ?? 0} revotes)`);
     const codes = await Promise.all(casts.map(c => S.encodeReceiptCode(c.receipt, { runtime })));

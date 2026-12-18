@@ -126,16 +126,42 @@ export const packageStatus = (
   }
 };
 
+/** A postcard `wire::SubmitResponse` of one envelope's outcome. */
+export const submitResponse = (
+  outcome:
+    | { outcome: 'queued'; seq: number }
+    | { outcome: 'alreadyLogged'; batchNo: number; position: number }
+    | { outcome: 'refused'; error: (typeof ADMISSION_ERROR_CODES)[number]; min?: number }
+): Uint8Array => {
+  switch (outcome.outcome) {
+    case 'queued':
+      return new Uint8Array([1, 0, ...encodeVarint(outcome.seq)]);
+    case 'alreadyLogged':
+      return new Uint8Array([
+        1,
+        2,
+        ...encodeVarint(outcome.batchNo),
+        ...encodeVarint(outcome.position),
+      ]);
+    case 'refused':
+      return new Uint8Array([
+        1,
+        3,
+        ...encodeVarint(ADMISSION_ERROR_CODES.indexOf(outcome.error)),
+        ...(outcome.error === 'CastAtBehind' ? encodeVarint(outcome.min ?? 0) : []),
+      ]);
+  }
+};
+
 /**
- * A `BatchCommittedResponse` built from a served batch's certificate and log head: a real
- * certificate, over other packages than any new ballot's.
+ * A `BatchDigestsResponse` built from a served `GET /batches/{n}/packages`: its log entry and
+ * `digests` (hex), as `GET /batches/{n}/digests` serves them.
  */
-export const committedFromBatch = (batchPackages: Uint8Array): Uint8Array => {
+export const digestsFromBatch = (batchPackages: Uint8Array, digests: string[]): Uint8Array => {
   const at = { o: 0 };
   varint(batchPackages, at); // entry.batch_no
   at.o += 64; // prev_head, d_b
   varint(batchPackages, at); // k
-  const certStart = at.o;
   at.o += 32; // cert.election_id
   varint(batchPackages, at);
   at.o += 64;
@@ -150,7 +176,15 @@ export const committedFromBatch = (batchPackages: Uint8Array): Uint8Array => {
     const sig = varint(batchPackages, at);
     at.o += sig;
   }
-  const cert = batchPackages.subarray(certStart, at.o);
-  const logHead = batchPackages.subarray(at.o, at.o + 32);
-  return new Uint8Array([...cert, ...logHead, 0, 0, 0]);
+  const entry = batchPackages.subarray(0, at.o + 32); // ... log_head
+  const hex = digests.flatMap(d => [...Buffer.from(d, 'hex')]);
+  return new Uint8Array([...entry, ...encodeVarint(digests.length), ...hex]);
 };
+
+// The recording predates `GET /batches/{n}/digests`; batch 1 holds the counted package alone.
+VERIFIED.routes.set(
+  `${electionPath}/batches/1/digests`,
+  digestsFromBatch(VERIFIED.routes.get(`${electionPath}/batches/1/packages`) as Uint8Array, [
+    VERIFIED.counted,
+  ])
+);

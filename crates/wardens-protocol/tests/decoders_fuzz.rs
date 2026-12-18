@@ -45,7 +45,7 @@ proptest! {
     fn fuzz_postcard_wire_decoders(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
         fuzz_decode!(&bytes,
             Frame<HubToWarden>, Frame<WardenToHub>, CreateElection, CreateElectionResponse,
-            ElectionInfo, CensusResponse, SubmitBatch, BatchCommittedResponse, CloseElection,
+            ElectionInfo, CensusResponse, SubmitBatch, CloseElection,
             CloseResponse, LogResponse, BatchResponse, ManifestResponse, ExclusionsResponse,
             ResultResponse, WardensResponse, ApiError, SubmitResponse, PackageStatus,
             QueueStatus, BatchDigestsResponse);

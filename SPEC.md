@@ -3363,6 +3363,12 @@ receipts. No protocol or verification logic is written in TypeScript. Its limits
 - Recovery after a lost answer is the caller's: `onPrepared` and `onBuilt` hand over the draft
   election or the signed ballot before the first POST. A ballot whose outcome is unknown can be
   followed by its receipt but is not retried with a new signature.
+- `castBallot` returns once the hub queued the ballot (`status: 'queued'`), which certifies
+  nothing; `waitForBallotStatus` follows it to `logged`, with the certificate checked from
+  `GET /batches/{n}/digests`, or to `refused` with the reason ([Ingest queue](#65-ingest-queue)).
+  It polls from 1 s, doubling to 10 s and never sooner than the hub's `retryAfterMs`. Every POST
+  carries `wardens-protocol`; a 408 and a proxy's 502-504 or 520-524 are retried, since a resend
+  of the same envelope is answered as already queued or logged.
 - Writes from a page need `--cors-write-origin` on the hub; a page that reads needs
   `--cors-origin` ([CORS](#cors)).
 - A stored election description is returned by `api.elections.metadata` only after WASM binds it

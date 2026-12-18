@@ -78,7 +78,7 @@ const { electionId } = await organizer.createElection({
 await organizer.waitForReady(electionId);
 
 let saved = ''; // keep the receipt somewhere durable
-await voter.castBallot(
+const cast = await voter.castBallot(
   { electionId, votes: [1, 0] },
   {
     onBuilt: ballot => {
@@ -86,6 +86,7 @@ await voter.castBallot(
     },
   }
 );
+await voter.waitForBallotStatus(electionId, cast.pkgDigest); // queued -> logged, certified
 
 await organizer.closeElection(electionId);
 const result = await organizer.waitForResult(electionId, { verify: true });
@@ -138,7 +139,7 @@ A verified election also needs its policy file installed on the hub and the ward
 | `sdk.api.elections.batches(id, { page, limit })` | Log entries |
 | `sdk.api.elections.batch(id, batchNo)` | One entry with its signer indices |
 | `sdk.api.elections.batchBallots(id, batchNo, { page, limit })` | The packages of a batch |
-| `sdk.api.elections.ballot(id, pkgDigest)` | Status of one package, a union on `status`: `logged` (with its header), `quarantined`, `rejected` or `unknown` |
+| `sdk.api.elections.ballot(id, pkgDigest)` | Status of one package, a union on `status`: `logged` (with its header), `queued`, `refused`, `quarantined`, `rejected` or `unknown` |
 | `sdk.api.elections.result(id)` | Tally, partial sums, freeze data |
 | `sdk.api.elections.exclusions(id, { page, limit })` | Excluded packages, `{ pkgDigest }` each |
 | `sdk.api.elections.complaints(id, { page, limit })` | Complaints about logged packages |
@@ -149,7 +150,7 @@ Pages are 0-based; `limit` is 1 to 100. Ids are lowercase hex; an optional `0x` 
 
 Tallies, sums, weights and `maxValue` are u64 values served as decimal strings, because a JSON number loses precision above 2^53. They stay strings in `sdk.api`; `parseDecimal` gives the exact `bigint`, `formatDecimal` groups digits for display, and a hub that sends such a value as a number gets a `HubDecodeError` instead of a silently wrong figure. The organizer and voter services return `bigint`.
 
-Two status types exist. `BallotStatus` is a ballot's fate as the voter service follows it (`unknown`, `quarantined`, `rejected`, `logged`, `superseded`, `excluded`, `counted`). `BallotLookupStatus` is the explorer API's own word on a package (`unknown`, `logged`, `quarantined`, `rejected`), reported by the hub.
+Two status types exist. `BallotStatus` is a ballot's fate as the voter service follows it (`unknown`, `queued`, `refused`, `quarantined`, `rejected`, `logged`, `superseded`, `excluded`, `counted`). `BallotLookupStatus` is the explorer API's own word on a package (`unknown`, `queued`, `refused`, `logged`, `quarantined`, `rejected`), reported by the hub.
 
 ## The WASM runtime
 

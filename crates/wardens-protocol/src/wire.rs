@@ -5,7 +5,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::batch::{CustodyAck, CustodyCertificate, CustodyNack, LogEntryInfo};
+use crate::batch::{CustodyAck, CustodyNack, LogEntryInfo};
 use crate::ceremony::{ElectionKeySet, WardenElectionKey};
 use crate::complaint::{Ready, ReadyProgress};
 use crate::counted::CountedProof;
@@ -644,22 +644,6 @@ pub struct QueueStatus {
 pub struct BatchDigestsResponse {
     pub entry: LogEntryInfo,
     pub digests: Vec<Digest>,
-}
-
-/// 200 response of `POST /batches`: the batch is in the log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchCommittedResponse {
-    pub certificate: CustodyCertificate,
-    pub log_head: Digest,
-    /// Verified elections: submitted packages a warden could not open, held in quarantine and
-    /// not in this batch (the certificate covers the others, in submission order).
-    pub quarantined: Vec<Digest>,
-    /// Verified elections: submitted packages a warden could not open that the quarantine had
-    /// no room for; not in this batch and not held.
-    pub refused: Vec<Digest>,
-    /// Submitted packages found logged by an earlier batch, verified against the log. Only the
-    /// SDK fills it, on a retry; the hub sends it empty.
-    pub already_logged: Vec<Digest>,
 }
 
 /// `GET /v1/elections/{id}/packages/{digest}`: what became of a submitted package.

@@ -1,15 +1,9 @@
-import {
-  BallotError,
-  BallotSubmissionError,
-  HubApiError,
-  HubDecodeError,
-  VerificationError,
-  type BatchErrorEntry,
-} from '../errors';
+import { BallotError, BallotSubmissionError, HubApiError, HubDecodeError } from '../errors';
+import { isAdmissionErrorCode } from '../protocol/codes';
 import { withRetry } from '../hub/retry';
 import type { Lease } from '../runtime/work';
 import { electionRoute, type OpenedKeySet } from './build';
-import type { CertifiedJson, PackageStatusJson, SubmittedJson, VoterContext } from './context';
+import type { CertifiedJson, PackageStatusJson, SubmitOutcomeJson, VoterContext } from './context';
 import type { BuiltBallot, CastOptions, CastProgress, CastResult } from './types';
 
 /** The public recovery information of the latest signed ballot of a call (SDK spec §5 step 6). */
@@ -42,15 +36,10 @@ export type Certify = (
 /** The outcome of one ballot's submission: a result, or a `CastAtBehind` asking for a recast. */
 export type Submitted = { result: CastResult } | { behind: number };
 
-const admissionOf = (err: unknown): BatchErrorEntry | undefined =>
-  err instanceof HubApiError && err.hubCode === 'BatchRejected'
-    ? (err.batchErrors.find(e => e.position === 0) ?? err.batchErrors[0])
-    : undefined;
-
 /**
- * Steps 6 to 8 and 10 for one signed ballot: `onBuilt`, then the POST under the retry policy,
- * the certificate checked against the trusted list, `DuplicatePackage` resolved through the
- * package route and a `CastAtBehind` handed back for the caller to recast or refuse.
+ * Steps 6 to 8 and 10 for one signed ballot: `onBuilt`, then the POST under the retry policy.
+ * The hub queues it (`queued`; `waitForBallotStatus` follows it), finds it logged (certified
+ * here), refuses it, or hands back a `CastAtBehind` for the caller to recast or refuse.
  */
 export const submitBallotIn = async (
   ctx: VoterContext,
@@ -80,7 +69,7 @@ export const submitBallotIn = async (
       receipt: built.receipt,
       pkgDigest: built.pkgDigest,
       castAt: built.castAt,
-      status: 'logged',
+      status: 'queued',
       batchNo: null,
       logHead: null,
       signers: [],
@@ -90,63 +79,68 @@ export const submitBallotIn = async (
     },
   });
 
-  let answer: Uint8Array;
   let tries = 0;
-  try {
-    answer = await withRetry(
-      n => {
-        lease.signal.throwIfAborted();
-        tries = n;
-        recovery.attempts += 1;
-        current.sent = true;
-        progress({ stage: 'submitting', attempt: n });
-        return ctx.transport.post(route, body, { signal: lease.signal, timeoutMs: ctx.submitMs });
+  const answer = await withRetry(
+    n => {
+      lease.signal.throwIfAborted();
+      tries = n;
+      recovery.attempts += 1;
+      current.sent = true;
+      progress({ stage: 'submitting', attempt: n });
+      return ctx.transport.post(route, body, { signal: lease.signal, timeoutMs: ctx.submitMs });
+    },
+    {
+      ...ctx.retry,
+      signal: lease.signal,
+      sleep: ctx.sleep,
+      jitter: ctx.jitter,
+      onRetry: (err, waitMs, attempt) => {
+        const hubCode = err instanceof HubApiError ? err.hubCode : '';
+        ctx.logger.warn('ballot retry', { ...log, attempt, waitMs: Math.round(waitMs), hubCode });
+        progress({ stage: 'retrying', attempt, waitMs });
       },
-      {
-        ...ctx.retry,
-        signal: lease.signal,
-        sleep: ctx.sleep,
-        jitter: ctx.jitter,
-        onRetry: (err, waitMs, attempt) => {
-          const hubCode = err instanceof HubApiError ? err.hubCode : '';
-          ctx.logger.warn('ballot retry', { ...log, attempt, waitMs: Math.round(waitMs), hubCode });
-          progress({ stage: 'retrying', attempt, waitMs });
-        },
-      }
-    );
-  } catch (err) {
-    const refused = admissionOf(err);
-    if (!refused) throw err;
-    ctx.logger.info('ballot refused', { ...log, attempt: tries, hubCode: refused.error });
-    switch (refused.error) {
-      case 'Quarantined':
-        return outcome({ status: 'quarantined' });
-      case 'CastAtBehind':
-        if (refused.min === undefined) throw new BallotError('CastAtBehind');
-        return { behind: refused.min };
-      case 'DuplicatePackage':
-        // The same envelope can only repeat itself: its fate is read back, never assumed.
-        return outcome(await resolveDuplicate(ctx, lease, opened, built, step));
-      default:
-        throw new BallotError(refused.error, { min: refused.min });
     }
+  );
+  const decoded = JSON.parse(await lease.call('decode_submit_response', [answer], { route })) as {
+    outcomes: SubmitOutcomeJson[];
+  };
+  if (decoded.outcomes.length !== 1) {
+    throw new HubDecodeError(route, 'not one outcome for one envelope');
   }
-
-  progress({ stage: 'certifying' });
-  const submitted = JSON.parse(
-    await lease.call('submit_response', [opened.keys, built.envelope, answer, opened.trusted], {
-      route,
-    })
-  ) as SubmittedJson;
-  if (submitted.pkgDigest !== built.pkgDigest) {
-    throw new VerificationError('certificate', 'the certificate is not for this ballot');
+  const o = decoded.outcomes[0];
+  switch (o.outcome) {
+    case 'queued':
+    case 'alreadyQueued':
+      ctx.logger.info('ballot queued', { ...log, attempt: tries });
+      return outcome({ status: 'queued' });
+    case 'alreadyLogged': {
+      if (o.batchNo === null) throw new HubDecodeError(route, 'a logged package without batch');
+      progress({ stage: 'certifying' });
+      const c = await step.certify(lease, opened, o.batchNo, built.pkgDigest);
+      return outcome({
+        status: 'logged',
+        batchNo: c.batchNo,
+        logHead: c.logHead,
+        signers: c.signers,
+      });
+    }
+    default:
+      break;
   }
-  ctx.logger.info('ballot logged', { ...log, batchNo: submitted.batchNo });
-  return outcome({
-    batchNo: submitted.batchNo,
-    logHead: submitted.logHead,
-    signers: submitted.signers,
-  });
+  const error = o.error ?? '';
+  ctx.logger.info('ballot refused', { ...log, attempt: tries, hubCode: error });
+  const min = o.min === undefined ? undefined : Number(o.min);
+  switch (error) {
+    case 'CastAtBehind':
+      if (min === undefined) throw new BallotError('CastAtBehind');
+      return { behind: min };
+    case 'DuplicatePackage':
+      // The same envelope can only repeat itself: its fate is read back, never assumed.
+      return outcome(await resolveDuplicate(ctx, lease, opened, built, step));
+    default:
+      if (!isAdmissionErrorCode(error)) throw new HubDecodeError(route, 'an unknown refusal');
+      throw new BallotError(error, { min });
+  }
 };
 
 /** §5 step 8: the package route's fate; `logged` only with a certificate that verifies. */
@@ -172,8 +166,16 @@ const resolveDuplicate = async (
     }
     case 'quarantined':
       return { status: 'quarantined' };
+    case 'queued':
+      return { status: 'queued' };
     case 'rejected':
       throw new BallotError('rejected', { rejectedBy: status.rejectedBy ?? undefined });
+    case 'refused': {
+      const error = status.refused?.error ?? '';
+      if (!isAdmissionErrorCode(error)) throw new BallotError('DuplicatePackage');
+      const min = status.refused?.min;
+      throw new BallotError(error, { min: min === undefined ? undefined : Number(min) });
+    }
     default:
       throw new BallotError('DuplicatePackage');
   }

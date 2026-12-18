@@ -76,9 +76,12 @@ export interface Vector {
     envelopeHex: string;
     pkgDigestHex: string;
     requestHex: string;
-    committedHex: string;
+    queuedHex: string;
+    statusHex: string;
+    digestsHex: string;
     signing: SigningJson;
-    submitted: { pkgDigest: string; batchNo: number; logHead: string; signers: number[] };
+    submitted: { outcomes: { outcome: string; seq: number | null }[] };
+    certified: { batchNo: number; position: number; logHead: string; signers: number[] };
   };
 }
 

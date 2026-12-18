@@ -104,6 +104,18 @@ export interface PackageStatusJson {
   /** `min`: `CastAtBehind` only, a decimal string. */
   refused: { error: string; min?: string; atMs: number } | null;
 }
+/** `JSON.parse(decode_submit_response(bytes))`, unauthenticated: one outcome per envelope. */
+export interface SubmitResponseJson {
+  outcomes: {
+    outcome: "queued" | "alreadyQueued" | "alreadyLogged" | "refused";
+    seq: number | null;
+    batchNo: number | null;
+    position: number | null;
+    error: string | null;
+    /** `CastAtBehind` only, a decimal string. */
+    min?: string;
+  }[];
+}
 /** `JSON.parse(receipt_check(json))`. */
 export interface ReceiptJson { electionId: string; pkgDigest: string; paramsHex: string }
 export type Verdict = "verified" | "refuted" | "incomplete" | "notClosed" | "cancelled";

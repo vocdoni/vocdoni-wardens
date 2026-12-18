@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { verifiedHandler } from '../helpers/httpHub';
-import { VERIFIED, apiError, electionPath } from '../helpers/verifiedFixture';
+import { VERIFIED, apiError, electionPath, submitResponse } from '../helpers/verifiedFixture';
 import { serve, type Served } from '../loading/serve';
 import { FIXTURES, WORK, bin, launchChromium, node, prepare, type Browser } from '../loading/work';
 
@@ -49,7 +49,7 @@ const body = (req: IncomingMessage) =>
 
 /**
  * The recorded verified election as a CORS hub: its GETs, and `POST /batches` answering 503 with
- * `Retry-After: 1` once, then refusing the ballot as quarantined.
+ * `Retry-After: 1` once, then queuing the ballot.
  */
 const mockHub = async (appOrigin: string) => {
   const posts: number[] = [];
@@ -60,7 +60,7 @@ const mockHub = async (appOrigin: string) => {
       if (req.method === 'OPTIONS') {
         res.writeHead(204, {
           'access-control-allow-methods': 'GET, POST, OPTIONS',
-          'access-control-allow-headers': 'content-type, accept',
+          'access-control-allow-headers': 'content-type, accept, wardens-protocol',
           'access-control-max-age': '600',
         });
         res.end();
@@ -70,15 +70,11 @@ const mockHub = async (appOrigin: string) => {
       if (req.method === 'POST' && path === `${electionPath}/batches`) {
         posts.push(Date.now());
         const first = posts.length === 1;
-        res.writeHead(first ? 503 : 422, {
+        res.writeHead(first ? 503 : 202, {
           'content-type': 'application/octet-stream',
           ...(first ? { 'retry-after': '1' } : {}),
         });
-        res.end(
-          first
-            ? apiError('Unavailable')
-            : apiError('BatchRejected', '', [{ position: 0, error: 'Quarantined' }])
-        );
+        res.end(first ? apiError('Unavailable') : submitResponse({ outcome: 'queued', seq: 0 }));
         return;
       }
       const answer = verifiedHandler({ method: req.method ?? 'GET', path }) ?? {
@@ -174,7 +170,7 @@ describe('the voting page in Chromium (AC12)', () => {
 
   it('casts a verified ballot while a 50 ms timer keeps firing and honours Retry-After', async () => {
     const cast = await wardens('cast');
-    expect(cast.value.status).toBe('quarantined');
+    expect(cast.value.status).toBe('queued');
     expect(cast.value.attempts).toBe(2);
     const retry = cast.value.stages.find(s => s.stage === 'retrying');
     expect(retry?.waitMs).toBeGreaterThanOrEqual(1000);

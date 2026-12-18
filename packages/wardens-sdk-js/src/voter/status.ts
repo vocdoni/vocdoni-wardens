@@ -1,4 +1,5 @@
 import { ExplorerApiError, HubDecodeError, InvalidInputError, WaitTimeoutError } from '../errors';
+import { isAdmissionErrorCode } from '../protocol/codes';
 import { sleep as realSleep } from '../hub/http';
 import { requireSafeUint } from '../integers';
 import type { Lease } from '../runtime/work';
@@ -18,7 +19,7 @@ export class CertifyCache {
     return this.batches.get(`${electionId}:${batchNo}`)?.get(pkgDigest);
   }
 
-  /** `batch_certified` over `GET /batches/{n}/packages`, unless already done. */
+  /** `batch_certified` over `GET /batches/{n}/digests`, unless already done. */
   async certify(
     ctx: VoterContext,
     lease: Lease,
@@ -29,7 +30,7 @@ export class CertifyCache {
     const id = opened.info.electionId;
     const known = this.get(id, batchNo, pkgDigest);
     if (known) return known;
-    const route = `${electionRoute(id)}/batches/${batchNo}/packages`;
+    const route = `${electionRoute(id)}/batches/${batchNo}/digests`;
     const batch = await ctx.transport.get(route, { signal: lease.signal });
     const certified = JSON.parse(
       await lease.call('batch_certified', [opened.keys, batch, pkgDigest, opened.trusted], {
@@ -67,9 +68,21 @@ export const ballotStatus = async (
     batchNo: fate.batchNo,
     position: fate.position,
     rejectedBy: fate.rejectedBy,
+    queue: fate.queued && {
+      ahead: fate.queued.ahead,
+      retryAfterMs: fate.queued.retryAfterMs,
+      blocked: fate.queued.blocked,
+    },
+    refused: null,
     certified: false,
     trust: 'hub',
   };
+  if (fate.refused) {
+    const reason = fate.refused.error;
+    if (!isAdmissionErrorCode(reason)) throw new HubDecodeError(route, 'an unknown refusal');
+    const min = fate.refused.min;
+    info.refused = { reason, min: min === undefined ? null : Number(min) };
+  }
   if (fate.fate !== 'logged') return info;
   if (fate.batchNo === null) throw new HubDecodeError(route, 'a logged package without batch');
   const batchNo = fate.batchNo;
@@ -102,14 +115,18 @@ export const ballotStatus = async (
   return info;
 };
 
-const ENDS: readonly BallotStatus[] = ['rejected', 'superseded', 'excluded'];
+const ENDS: readonly BallotStatus[] = ['rejected', 'refused', 'superseded', 'excluded'];
 
 const reached = (status: BallotStatus, target: 'logged' | 'counted') =>
   ENDS.includes(status) || status === 'counted' || (target === 'logged' && status === 'logged');
 
+/** The longest wait between two polls (SPEC.md "Ingest queue"). */
+const POLL_MAX_MS = 10_000;
+
 /**
  * Polls {@link ballotStatus}, yielding each change, until the target, a final fate
- * (`rejected`, `superseded`, `excluded`) or the timeout (`WaitTimeoutError`).
+ * (`rejected`, `refused`, `superseded`, `excluded`) or the timeout (`WaitTimeoutError`). The
+ * wait starts at `pollIntervalMs`, doubles up to 10 s and is never shorter than the hub's hint.
  */
 export async function* watchStatus(
   ctx: VoterContext,
@@ -126,7 +143,7 @@ export async function* watchStatus(
     options.timeoutMs ?? (target === 'logged' ? 120_000 : 600_000),
     'timeoutMs'
   );
-  const pollMs = requireSafeUint(options.pollIntervalMs ?? 2_000, 'pollIntervalMs', { min: 1 });
+  let pollMs = requireSafeUint(options.pollIntervalMs ?? 1_000, 'pollIntervalMs', { min: 1 });
   const now = ctx.nowMs ?? Date.now;
   const wait = ctx.sleep ?? realSleep;
   const started = now();
@@ -141,6 +158,8 @@ export async function* watchStatus(
     if (reached(status.status, target)) return;
     const waited = now() - started;
     if (waited >= timeoutMs) throw new WaitTimeoutError(`the ballot to be ${target}`, waited);
-    await wait(Math.min(pollMs, timeoutMs - waited), options.signal);
+    const hint = Math.min(status.queue?.retryAfterMs ?? 0, POLL_MAX_MS);
+    await wait(Math.min(Math.max(pollMs, hint), timeoutMs - waited), options.signal);
+    pollMs = Math.max(pollMs, Math.min(pollMs * 2, POLL_MAX_MS));
   }
 }

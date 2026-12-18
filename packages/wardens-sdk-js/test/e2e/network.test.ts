@@ -267,15 +267,21 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       )
     );
     for (const c of casts) {
-      expect(c.status).toBe('logged');
+      expect(c.status).toBe('queued');
       expect(c.recast).toBe(false);
     }
     const revote = await voters[0].castBallot(
       { electionId: id, votes: VERIFIED_REVOTE },
       { onBuilt }
     );
-    expect(revote.status).toBe('logged');
+    expect(revote.status).toBe('queued');
     expect(revote.pkgDigest).not.toBe(casts[0].pkgDigest);
+    // Queued, then logged under a certificate the SDK checks (SPEC.md "Ingest queue").
+    for (const c of [...casts, revote]) {
+      const logged = await voters[0].waitForBallotStatus(id, c.pkgDigest);
+      expect(logged).toMatchObject({ certified: true });
+      expect(['logged', 'superseded']).toContain(logged.status);
+    }
 
     // A ballot built and never sent: its receipt must not be counted (ruling R30).
     const unsent = await voters[1].voter.buildBallot({ electionId: id, votes: [1, 1, 1] });
@@ -288,7 +294,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       electionId: id,
       votes: BROWSER_VOTES,
     });
-    expect(fromBrowser.status).toBe('logged');
+    expect(fromBrowser.status).toBe('queued');
     expect(fromBrowser.secureContext).toBe(false);
     expect(browser.pageErrors).toEqual([]);
     envelopes.push(hexToBytes(fromBrowser.envelope));
@@ -430,7 +436,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       { electionId: id, votes: STOCK_VOTES[0], credential: credentials[0] },
       { onBuilt }
     );
-    expect(early).toMatchObject({ status: 'logged', recast: false });
+    expect(early).toMatchObject({ status: 'queued', recast: false });
     const casts = await Promise.all(
       voters
         .slice(1)
@@ -445,7 +451,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       { electionId: id, votes: STOCK_RECAST, credential: credentials[0] },
       { onBuilt }
     );
-    expect(recast).toMatchObject({ status: 'logged', recast: true });
+    expect(recast).toMatchObject({ status: 'queued', recast: true });
     expect(recast.castAt).toBeGreaterThanOrEqual(early.castAt);
     // Two envelopes for the recast call: the refused one and the one signed again.
     expect(envelopes).toHaveLength(STOCK_VOTES.length + 2);

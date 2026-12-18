@@ -98,16 +98,7 @@ export const fakeOps = (election: FakeElection = {}, log: string[] = []) => {
       });
     },
     submit_request: (_id, envelope) => envelope,
-    submit_response: (_k, envelope, response) => {
-      const at = BigInt(new TextDecoder().decode(envelope).split('@')[1]);
-      const r = JSON.parse(new TextDecoder().decode(response)) as { batchNo: number };
-      return JSON.stringify({
-        pkgDigest: digestAt(at),
-        batchNo: r.batchNo,
-        logHead: 'cc'.repeat(32),
-        signers: [1, 2],
-      });
-    },
+    decode_submit_response: bytes => new TextDecoder().decode(bytes),
     decode_package_status: bytes => new TextDecoder().decode(bytes),
     batch_certified: () =>
       JSON.stringify({ batchNo: 3, position: 0, logHead: 'dd'.repeat(32), signers: [1, 2] }),

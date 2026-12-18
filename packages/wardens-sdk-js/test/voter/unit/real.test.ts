@@ -30,10 +30,10 @@ import { REAL, REAL_WASM, REAL_WORKER } from '../../helpers/runtimeEnv';
 import {
   VERIFIED,
   apiError,
-  committedFromBatch,
   electionPath,
   flip,
   packageStatus,
+  submitResponse,
 } from '../../helpers/verifiedFixture';
 import { voterHub, type Answer, type Seen } from '../../helpers/voterHub';
 
@@ -42,6 +42,7 @@ const BATCHES = `${electionPath}/batches`;
 const NOW = VERIFIED.start + 60;
 const WRONG_LIST = [1, 2, 3].map(i => `${bytesToHex(randomBytes(32))} warden-${i}`).join('\n');
 const PREPARED = ['ballot_prepare', 'ballot_prepare_verified'];
+const BATCH1 = `${electionPath}/batches/1/digests`;
 
 const failure = (promise: Promise<unknown>) =>
   promise.then(
@@ -254,17 +255,18 @@ describe.skipIf(!REAL)('the voter on the real WASM, over a recorded verified ele
     }
   });
 
-  it('throws VerificationError for a 200 whose certificate does not verify', async () => {
-    const batch = VERIFIED.routes.get(`${electionPath}/batches/0/packages`) as Uint8Array;
+  it('throws VerificationError for an already logged ballot its batch does not hold', async () => {
     const { voter, hub } = voterFor(req =>
-      req.method === 'POST' ? { bytes: committedFromBatch(batch) } : undefined
+      req.method === 'POST'
+        ? { bytes: submitResponse({ outcome: 'alreadyLogged', batchNo: 1, position: 0 }) }
+        : undefined
     );
     const err = await failure(voter.castBallot(BALLOT));
     expect(err).toBeInstanceOf(BallotSubmissionError);
     expect(err).toMatchObject({ outcome: 'unknown', castAt: NOW, recast: false });
     expect((err as BallotSubmissionError).cause).toMatchObject({
       name: 'VerificationError',
-      reason: 'certificate',
+      reason: 'not_in_batch',
     });
     expect(hub.count('POST', BATCHES)).toBe(1);
   });
@@ -272,8 +274,7 @@ describe.skipIf(!REAL)('the voter on the real WASM, over a recorded verified ele
   it('recasts once at a bounded min and refuses one past end + CLOCK_SKEW unsigned', async () => {
     const min = NOW + 100;
     const behind = (m: number): Answer => ({
-      status: 422,
-      bytes: apiError('BatchRejected', 'behind', [{ position: 0, error: 'CastAtBehind', min: m }]),
+      bytes: submitResponse({ outcome: 'refused', error: 'CastAtBehind', min: m }),
     });
     const twice = voterFor(req => (req.method === 'POST' ? behind(min) : undefined));
     const casts: number[] = [];
@@ -303,10 +304,7 @@ describe.skipIf(!REAL)('the voter on the real WASM, over a recorded verified ele
       if (req.method === 'POST') {
         return posts++ === 0
           ? { drop: true }
-          : {
-              status: 422,
-              bytes: apiError('BatchRejected', '', [{ position: 0, error: 'DuplicatePackage' }]),
-            };
+          : { bytes: submitResponse({ outcome: 'refused', error: 'DuplicatePackage' }) };
       }
       if (req.path.startsWith(`${electionPath}/packages/`)) {
         return { bytes: packageStatus({ fate: 'logged', batchNo: 1, position: 0 }) };
@@ -320,17 +318,12 @@ describe.skipIf(!REAL)('the voter on the real WASM, over a recorded verified ele
     });
   });
 
-  it('submits a built ballot pinned to its receipt: quarantined, or refused for other params', async () => {
+  it('submits a built ballot pinned to its receipt: queued, or refused for other params', async () => {
     const held = voterFor(req =>
-      req.method === 'POST'
-        ? {
-            status: 422,
-            bytes: apiError('BatchRejected', '', [{ position: 0, error: 'Quarantined' }]),
-          }
-        : undefined
+      req.method === 'POST' ? { bytes: submitResponse({ outcome: 'queued', seq: 3 }) } : undefined
     );
     expect(await held.voter.submitBallot(built)).toMatchObject({
-      status: 'quarantined',
+      status: 'queued',
       pkgDigest: built.pkgDigest,
       receipt: built.receipt,
     });
@@ -351,7 +344,7 @@ describe.skipIf(!REAL)('the voter on the real WASM, over a recorded verified ele
 
   it('certifies a logged ballot once per batch and refuses a tampered batch', async () => {
     const counted = `${electionPath}/packages/${VERIFIED.counted}`;
-    const batch1 = `${electionPath}/batches/1/packages`;
+    const batch1 = BATCH1;
     const env = voterFor(req => {
       if (req.path === counted)
         return { bytes: packageStatus({ fate: 'logged', batchNo: 1, position: 0 }) };
@@ -383,13 +376,15 @@ describe.skipIf(!REAL)('the voter on the real WASM, over a recorded verified ele
         batchNo: 1,
         position: 0,
         rejectedBy: null,
+        queue: null,
+        refused: null,
         certified: true,
         trust: 'hub',
       });
     }
     expect(env.hub.count('GET', batch1)).toBe(1);
 
-    const bytes = VERIFIED.routes.get(batch1) as Uint8Array;
+    const bytes = VERIFIED.routes.get(BATCH1) as Uint8Array;
     const tampered = voterFor(req => {
       if (req.path === counted)
         return { bytes: packageStatus({ fate: 'logged', batchNo: 1, position: 0 }) };

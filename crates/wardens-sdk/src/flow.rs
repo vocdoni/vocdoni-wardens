@@ -4,20 +4,19 @@
 use rand_core::CryptoRng;
 use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{CryptoError, UserPublicKey, UserSigningKey};
-use wardens_protocol::batch::{log_head_next, package_digests};
+use wardens_protocol::batch::log_head_next;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::{Credential, credential_tuple};
 use wardens_protocol::error::CustodyError;
-use wardens_protocol::package::{BallotEnvelope, build_package, full_pkg_digest, public_form};
+use wardens_protocol::package::{BallotEnvelope, build_package, full_pkg_digest};
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
     SignedClose, TrustedWardens, census_root, close_body, compute_election_id, extend_body,
 };
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::wire::{
-    BatchCommittedResponse, BatchDigestsResponse, CloseElection, CreateElection,
-    CreateElectionResponse, ElectionInfo, ExtendTallyDeadline, MAX_BATCH_BYTES, SubmitBatch,
-    WardensResponse, batch_bytes,
+    BatchDigestsResponse, CloseElection, CreateElection, CreateElectionResponse, ElectionInfo,
+    ExtendTallyDeadline, MAX_BATCH_BYTES, SubmitBatch, WardensResponse, batch_bytes,
 };
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
@@ -404,7 +403,7 @@ pub fn prepare_ballot<R: CryptoRng + ?Sized>(
 pub fn check_batch_size(envelopes: &[BallotEnvelope]) -> Result<(), SdkError> {
     if batch_bytes(envelopes) > MAX_BATCH_BYTES {
         return Err(SdkError::InvalidInput(
-            "batch over MAX_BATCH_BYTES; use submit_batches",
+            "batch over MAX_BATCH_BYTES; use enqueue_batches",
         ));
     }
     Ok(())
@@ -416,38 +415,6 @@ pub fn batch_request(election_id: ElectionId, envelopes: Vec<BallotEnvelope>) ->
         election_id,
         envelopes,
     }
-}
-
-/// A `POST /batches` answer against the full-form `packages` sent, in order: the certificate
-/// against `trusted` over the logged ones, and the log head it chains to.
-pub fn check_committed(
-    keys: &VerifiedKeySet,
-    trusted: &TrustedWardens,
-    packages: &[Vec<u8>],
-    resp: &BatchCommittedResponse,
-) -> Result<(), SdkError> {
-    let c = &resp.certificate;
-    let public = public_forms(keys, packages)?;
-    // Quarantined or refused packages (verified elections) are left out, order kept.
-    let digests = package_digests(&public);
-    let out = || resp.quarantined.iter().chain(&resp.refused);
-    if out().any(|q| !digests.contains(q)) {
-        return Err(SdkError::InvalidInput(
-            "hub left out a package it was not sent",
-        ));
-    }
-    let logged: Vec<Vec<u8>> = public
-        .iter()
-        .zip(&digests)
-        .filter(|(_, d)| !out().any(|q| q == *d))
-        .map(|(p, _)| p.clone())
-        .collect();
-    c.verify_with_packages(&keys.params, trusted, &logged)
-        .map_err(VerifyError::Custody)?;
-    if log_head_next(&c.prev_head, c.batch_no, &c.d_b) != resp.log_head {
-        return Err(VerifyError::CertHead.into());
-    }
-    Ok(())
 }
 
 /// Where a ballot is logged, from `GET /batches/{n}/digests` (SPEC.md "Ingest queue"): the
@@ -477,17 +444,6 @@ pub fn check_logged(
             "the ballot is not in the batch the hub names",
         ))?;
     u32::try_from(at).map_err(|_| SdkError::InvalidInput("position"))
-}
-
-/// The public forms of submitted (full-form) packages: what the log holds and `D_b` covers
-/// (SPEC.md "Ballot package").
-pub(crate) fn public_forms(
-    keys: &VerifiedKeySet,
-    packages: &[Vec<u8>],
-) -> Result<Vec<Vec<u8>>, SdkError> {
-    (packages.iter())
-        .map(|p| Ok(public_form(&keys.params, p)?))
-        .collect()
 }
 
 #[cfg(test)]

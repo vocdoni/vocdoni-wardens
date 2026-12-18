@@ -71,6 +71,7 @@ export function decode_wardens(bytes: Uint8Array): string;
 export function decode_election_state(bytes: Uint8Array): string;
 export function decode_result(bytes: Uint8Array): string;
 export function decode_package_status(bytes: Uint8Array): string;
+export function decode_submit_response(bytes: Uint8Array): string;
 export function receipt_check(receipt_json: string): string;
 export function verify_election(
   hub_url: string,
@@ -193,15 +194,9 @@ export function ballot_prepare_verified(
 ): PendingBallot;
 export function envelope_describe(envelope: Uint8Array, keys: KeySet): string;
 export function submit_request(election_id_hex: string, envelope: Uint8Array): Uint8Array;
-export function submit_response(
-  keys: KeySet,
-  envelope: Uint8Array,
-  response: Uint8Array,
-  trusted: TrustedSet
-): string;
 export function batch_certified(
   keys: KeySet,
-  batch_packages_response: Uint8Array,
+  batch_digests_response: Uint8Array,
   pkg_digest_hex: string,
   trusted: TrustedSet
 ): string;

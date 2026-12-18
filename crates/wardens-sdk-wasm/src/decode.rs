@@ -9,7 +9,7 @@ use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::Consistency;
 use wardens_protocol::wire::{
     AdmissionError, ApiError, ElectionInfo, PackageStatus, QueueBlock, ResultResponse,
-    WardensResponse, decode,
+    SubmitOutcome, SubmitResponse, WardensResponse, decode,
 };
 
 use crate::errors::{Error, json};
@@ -256,6 +256,67 @@ pub fn decode_package_status(bytes: &[u8]) -> Result<String, Error> {
         }
     }
     json(&d)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutcomeDto {
+    outcome: &'static str,
+    seq: Option<u64>,
+    batch_no: Option<u32>,
+    position: Option<u32>,
+    error: Option<String>,
+    /// `CastAtBehind`: unix seconds, a decimal string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SubmitDto {
+    outcomes: Vec<OutcomeDto>,
+}
+
+/// A 202 of `POST /v1/elections/{id}/batches`, the hub's word: `{ outcomes: [{ outcome, seq,
+/// batchNo, position, error, min? }] }`, one per envelope in request order.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn decode_submit_response(bytes: &[u8]) -> Result<String, Error> {
+    let r: SubmitResponse = decode(bytes).map_err(Error::decode)?;
+    let dto = |outcome| OutcomeDto {
+        outcome,
+        seq: None,
+        batch_no: None,
+        position: None,
+        error: None,
+        min: None,
+    };
+    let outcomes = (r.outcomes.into_iter())
+        .map(|o| {
+            Ok(match o {
+                SubmitOutcome::Queued { seq } => OutcomeDto {
+                    seq: Some(seq.min(MAX_SAFE)),
+                    ..dto("queued")
+                },
+                SubmitOutcome::AlreadyQueued { seq } => OutcomeDto {
+                    seq: Some(seq.min(MAX_SAFE)),
+                    ..dto("alreadyQueued")
+                },
+                SubmitOutcome::AlreadyLogged { batch_no, position } => OutcomeDto {
+                    batch_no: Some(batch_no),
+                    position: Some(position),
+                    ..dto("alreadyLogged")
+                },
+                SubmitOutcome::Refused { error } => OutcomeDto {
+                    error: Some(name(&error)?),
+                    min: match error {
+                        AdmissionError::CastAtBehind { min } => Some(min.to_string()),
+                        _ => None,
+                    },
+                    ..dto("refused")
+                },
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    json(&SubmitDto { outcomes })
 }
 
 /// A voter's receipt file (SDK spec §2): exactly these keys.

@@ -59,11 +59,16 @@ try {
   step('ready: the key ceremony finished');
 
   const voters = await Promise.all(voterKeys.map(signer => sdkFor({ signer })));
+  // castBallot returns once the hub queued the ballot; the wait follows it until it is logged.
+  const logged = async (v, c) => {
+    const s = await v.waitForBallotStatus(electionId, c.pkgDigest, { timeoutMs: 300_000 });
+    if (s.status !== 'logged' || !s.certified) fail(`a ballot ended ${s.status}`);
+  };
   const casts = await Promise.all(voters.map((v, i) => v.castBallot({ electionId, votes: VOTES[i] })));
-  for (const c of casts) if (c.status !== 'logged') fail(`a ballot ended ${c.status}`);
+  await Promise.all(casts.map((c, i) => logged(voters[i], c)));
   step(`cast ${casts.length} ballots, all logged and certified`);
   const revote = await voters[0].castBallot({ electionId, votes: REVOTE });
-  if (revote.status !== 'logged') fail('the revote was not logged');
+  await logged(voters[0], revote);
   step('voter 0 voted again');
 
   await organizer.closeElection(electionId);

@@ -56,8 +56,22 @@ const logged = (over: Record<string, unknown> = {}) => ({
 });
 
 const fate = (value: Record<string, unknown>): Answer => ({
-  json: { batchNo: null, position: null, nackedBy: null, rejectedBy: null, ...value },
+  json: {
+    batchNo: null,
+    position: null,
+    nackedBy: null,
+    rejectedBy: null,
+    queued: null,
+    refused: null,
+    ...value,
+  },
 });
+
+/** A 202 of `POST /batches` with one outcome (the JSON of `decode_submit_response`). */
+const outcome = (value: Record<string, unknown>): Answer => ({
+  json: { outcomes: [{ seq: null, batchNo: null, position: null, error: null, ...value }] },
+});
+const QUEUED = outcome({ outcome: 'queued', seq: 0 });
 
 /** A hub serving the election and accepting ballots; `over` answers first. */
 const hub =
@@ -66,7 +80,7 @@ const hub =
     const a = over(req);
     if (a) return a;
     if (req.method === 'GET' && req.path === ELECTION) return { bytes: new Uint8Array([1]) };
-    if (req.method === 'POST' && req.path === BATCHES) return { json: { batchNo: 4 } };
+    if (req.method === 'POST' && req.path === BATCHES) return QUEUED;
     if (
       req.method === 'GET' &&
       (req.path === `${ELECTION}/policy` || req.path === `${ELECTION}/census`)
@@ -80,9 +94,7 @@ const hub =
   };
 
 const rejected = (error: string, min?: number): Answer =>
-  apiErrorJson(422, 'BatchRejected', [
-    { position: 0, error: error as never, ...(min === undefined ? {} : { min: String(min) }) },
-  ]);
+  outcome({ outcome: 'refused', error, ...(min === undefined ? {} : { min: String(min) }) });
 
 const setup = (over?: (req: Seen) => Answer | undefined, options?: FakeVoterOptions) => {
   const env = fakeVoter(hub(over), options);
@@ -94,7 +106,7 @@ const BALLOT = { electionId: EID, votes: [1, 0] };
 const SKEW_PLUS = 301;
 
 describe('castBallot', () => {
-  it('signs once, hands the ballot to onBuilt before its POST and returns the certified result', async () => {
+  it('signs once, hands the ballot to onBuilt before its POST and returns it queued', async () => {
     const { voter, hub: h, double } = setup();
     const order: string[] = [];
     const stages: CastProgress[] = [];
@@ -111,10 +123,10 @@ describe('castBallot', () => {
       receipt: { electionId: EID, pkgDigest: FIRST, paramsHex: PARAMS_HEX },
       pkgDigest: FIRST,
       castAt: 1_500,
-      status: 'logged',
-      batchNo: 4,
-      logHead: 'cc'.repeat(32),
-      signers: [1, 2],
+      status: 'queued',
+      batchNo: null,
+      logHead: null,
+      signers: [],
       recast: false,
       attempts: 1,
     });
@@ -127,7 +139,6 @@ describe('castBallot', () => {
       'building',
       'signing',
       'submitting',
-      'certifying',
     ]);
   });
 
@@ -374,16 +385,18 @@ describe('castBallot', () => {
     }
   });
 
-  it('gives quarantined for a held ballot and throws QuarantineFull without retrying it', async () => {
-    const held = setup(req => (req.method === 'POST' ? rejected('Quarantined') : undefined));
-    expect(await held.voter.castBallot(BALLOT)).toMatchObject({
-      status: 'quarantined',
+  it('gives queued for an already queued ballot and throws a refusal without retrying it', async () => {
+    const again = setup(req =>
+      req.method === 'POST' ? outcome({ outcome: 'alreadyQueued', seq: 7 }) : undefined
+    );
+    expect(await again.voter.castBallot(BALLOT)).toMatchObject({
+      status: 'queued',
       batchNo: null,
       logHead: null,
       signers: [],
     });
 
-    for (const code of ['QuarantineFull', 'NotInCensus', 'ReusedNonce']) {
+    for (const code of ['QuarantineFull', 'NotInCensus', 'ReusedNonce', 'VoterQueueFull']) {
       const full = setup(req => (req.method === 'POST' ? rejected(code) : undefined));
       const err = await failure(full.voter.castBallot(BALLOT));
       expect(err).toBeInstanceOf(BallotSubmissionError);
@@ -425,7 +438,7 @@ describe('castBallot', () => {
         attempts: 2,
       });
       expect(fake.log).toContain('batch_certified');
-      expect(h.count('GET', `${ELECTION}/batches/3/packages`)).toBe(1);
+      expect(h.count('GET', `${ELECTION}/batches/3/digests`)).toBe(1);
     });
 
     it('Logged with a certificate that fails: VerificationError, never logged', async () => {
@@ -444,6 +457,22 @@ describe('castBallot', () => {
     it('Quarantined: quarantined', async () => {
       const { voter } = setup(resend(fate({ fate: 'quarantined', nackedBy: [2] })));
       expect(await voter.castBallot(BALLOT)).toMatchObject({ status: 'quarantined' });
+    });
+
+    it('Queued: queued', async () => {
+      const queued = { seq: 4, ahead: 2, sinceMs: 1, retryAfterMs: 1_000, blocked: null };
+      const { voter } = setup(resend(fate({ fate: 'queued', queued })));
+      expect(await voter.castBallot(BALLOT)).toMatchObject({ status: 'queued' });
+    });
+
+    it('Refused: BallotError with the reason', async () => {
+      const refused = { error: 'ElectionClosed', atMs: 1 };
+      const { voter } = setup(resend(fate({ fate: 'refused', refused })));
+      const err = await failure(voter.castBallot(BALLOT));
+      expect((err as BallotSubmissionError).cause).toMatchObject({
+        name: 'BallotError',
+        reason: 'ElectionClosed',
+      });
     });
 
     it('Rejected: BallotError rejected with the warden index', async () => {
@@ -466,9 +495,19 @@ describe('castBallot', () => {
     });
   });
 
-  it('throws VerificationError for a 200 whose certificate does not verify', async () => {
-    const { voter, fake } = setup();
-    fake.ops.submit_response = () => {
+  it('certifies an already logged ballot, and throws VerificationError when that fails', async () => {
+    const answer = outcome({ outcome: 'alreadyLogged', batchNo: 3, position: 0 });
+    const ok = setup(req => (req.method === 'POST' ? answer : undefined));
+    expect(await ok.voter.castBallot(BALLOT)).toMatchObject({
+      status: 'logged',
+      batchNo: 3,
+      logHead: 'dd'.repeat(32),
+      signers: [1, 2],
+    });
+    expect(ok.hub.count('GET', `${ELECTION}/batches/3/digests`)).toBe(1);
+
+    const { voter, fake } = setup(req => (req.method === 'POST' ? answer : undefined));
+    fake.ops.batch_certified = () => {
       throw new VerificationError('certificate', 'not the package sent');
     };
     const err = await failure(voter.castBallot(BALLOT));
@@ -628,7 +667,7 @@ describe('submitBallot', () => {
     };
     let seen: BuiltBallot | undefined;
     const result = await voter.submitBallot(ballot(), { onBuilt: b => void (seen = b) });
-    expect(result).toMatchObject({ status: 'logged', pkgDigest: FIRST, recast: false });
+    expect(result).toMatchObject({ status: 'queued', pkgDigest: FIRST, recast: false });
     expect(seen?.pkgDigest).toBe(FIRST);
     expect(opened[0][3]).toBe(false);
     expect(opened[0][5]).toEqual(new Uint8Array([5, ...new Array<number>(32).fill(0xe1)]));
@@ -679,6 +718,23 @@ describe('ballot statuses', () => {
       ],
       [fate({ fate: 'rejected', rejectedBy: 3 }), undefined, { status: 'rejected', rejectedBy: 3 }],
       [
+        fate({
+          fate: 'queued',
+          queued: { seq: 9, ahead: 4, sinceMs: 1, retryAfterMs: 2_000, blocked: 'committee' },
+        }),
+        undefined,
+        {
+          status: 'queued',
+          queue: { ahead: 4, retryAfterMs: 2_000, blocked: 'committee' },
+          refused: null,
+        },
+      ],
+      [
+        fate({ fate: 'refused', refused: { error: 'CastAtBehind', min: '1700', atMs: 1 } }),
+        undefined,
+        { status: 'refused', queue: null, refused: { reason: 'CastAtBehind', min: 1_700 } },
+      ],
+      [
         fate({ fate: 'logged', batchNo: 3, position: 9 }),
         undefined,
         { status: 'logged', batchNo: 3, position: 0, certified: true },
@@ -708,7 +764,7 @@ describe('ballot statuses', () => {
   it('certifies a batch once and reuses it on later polls', async () => {
     const { voter, hub: h, fake } = setup(at([fate({ fate: 'logged', batchNo: 3, position: 0 })]));
     for (let i = 0; i < 3; i++) await voter.getBallotStatus(EID, FIRST);
-    expect(h.count('GET', `${ELECTION}/batches/3/packages`)).toBe(1);
+    expect(h.count('GET', `${ELECTION}/batches/3/digests`)).toBe(1);
     expect(h.count('GET', ELECTION)).toBe(1);
     expect(fake.log.filter(op => op === 'batch_certified')).toHaveLength(1);
   });
@@ -724,7 +780,7 @@ describe('ballot statuses', () => {
       status: 'logged',
       certified: false,
     });
-    expect(h.count('GET', `${ELECTION}/batches/3/packages`)).toBe(0);
+    expect(h.count('GET', `${ELECTION}/batches/3/digests`)).toBe(0);
 
     const strict = setup(at([fate({ fate: 'logged', batchNo: 3, position: 0 })]));
     strict.fake.ops.batch_certified = () => {
@@ -788,8 +844,32 @@ describe('ballot statuses', () => {
       const err = await failure(voter.waitForBallotStatus(EID, FIRST, { target }));
       expect(err).toBeInstanceOf(WaitTimeoutError);
       expect(err).toMatchObject({ waitedMs: limit });
-      expect(waits.waits.every(ms => ms <= 2_000)).toBe(true);
+      expect(waits.waits.every(ms => ms <= 10_000)).toBe(true);
     }
+  });
+
+  it('polls from 1 s doubling to 10 s, never sooner than the hub asks, until refused', async () => {
+    let now = 0;
+    const waits = recordingSleep(ms => (now += ms));
+    const queued = (retryAfterMs: number) =>
+      fate({
+        fate: 'queued',
+        queued: { seq: 1, ahead: retryAfterMs, sinceMs: 1, retryAfterMs, blocked: null },
+      });
+    const refused = fate({ fate: 'refused', refused: { error: 'ElectionClosed', atMs: 1 } });
+    const answers = [1, 1, 1, 1, 1, 1, 3_000, 60_000].map(queued);
+    const { voter } = setup(at([...answers, refused]), { sleep: waits.sleep, nowMs: () => now });
+    const last = await voter.waitForBallotStatus(EID, FIRST);
+    expect(last).toMatchObject({ status: 'refused', refused: { reason: 'ElectionClosed' } });
+    expect(waits.waits).toEqual([1_000, 2_000, 4_000, 8_000, 10_000, 10_000, 10_000, 10_000]);
+
+    const hints = recordingSleep(ms => (now += ms));
+    const hinted = setup(at([queued(3_000), queued(1), refused]), {
+      sleep: hints.sleep,
+      nowMs: () => now,
+    });
+    await hinted.voter.waitForBallotStatus(EID, FIRST);
+    expect(hints.waits).toEqual([3_000, 2_000]);
   });
 });
 

@@ -35,8 +35,8 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, BatchPackagesResponse, CensusResponse,
-    ElectionInfo, ErrorCode, SubmitBatch, decode, encode, routes,
+    AdmissionError, ApiError, BatchDigestsResponse, CensusResponse, ElectionInfo, ErrorCode,
+    SubmitBatch, SubmitOutcome, SubmitResponse, decode, encode, routes,
 };
 use wardens_sdk::flow;
 use wardens_sdk::{HubClient, Voter};
@@ -44,8 +44,8 @@ use wardens_sdk_wasm::{
     Error, KeySet, Kind, PendingBallot, Policy, TrustedSet, ballot_prepare,
     ballot_prepare_verified, ballot_prepare_with, batch_certified, cast_at, cast_at_behind,
     census_weight, credential_assemble, credential_open, credential_signing, credential_verify,
-    envelope_describe, key_from_seed, keyset_open, policy_open, policy_view, submit_request,
-    submit_response, trusted_parse, verify_rejection,
+    decode_submit_response, envelope_describe, key_from_seed, keyset_open, policy_open,
+    policy_view, submit_request, trusted_parse, verify_rejection,
 };
 
 const START: u64 = 1_000;
@@ -953,7 +953,7 @@ fn certify(
 }
 
 #[test]
-fn submit_and_batch_answers_are_certified_against_the_trusted_list() {
+fn submit_outcomes_decode_and_batch_digests_are_certified_against_the_trusted_list() {
     let f = fx(Shape::StockCensus);
     let ks = f.open();
     let params = f.params();
@@ -965,64 +965,50 @@ fn submit_and_batch_answers_are_certified_against_the_trusted_list() {
     let public = |e: &[u8]| public_form(params, &pkg(e)).unwrap();
     let digest = |e: &[u8]| full_pkg_digest(params, &pkg(e)).unwrap();
 
-    let committed = |entry: &LogEntryInfo| BatchCommittedResponse {
-        certificate: entry.cert.clone(),
-        log_head: entry.log_head,
-        quarantined: Vec::new(),
-        refused: Vec::new(),
-        already_logged: Vec::new(),
+    // A 202: one outcome per envelope, the hub's word.
+    let answer = SubmitResponse {
+        outcomes: vec![
+            SubmitOutcome::Queued { seq: 7 },
+            SubmitOutcome::AlreadyQueued { seq: u64::MAX },
+            SubmitOutcome::AlreadyLogged {
+                batch_no: 2,
+                position: 5,
+            },
+            SubmitOutcome::Refused {
+                error: AdmissionError::CastAtBehind { min: 99 },
+            },
+            SubmitOutcome::Refused {
+                error: AdmissionError::VoterQueueFull,
+            },
+        ],
     };
-    let entry = certify(params, genesis, 0, &[public(&a)], &[1, 2]);
-    let ok = parse(&submit_response(&ks, &a, &encode(&committed(&entry)).unwrap(), &t).unwrap());
+    let none = json!({ "seq": null, "batchNo": null, "position": null, "error": null });
+    let with = |o: &str, extra: serde_json::Value| {
+        let mut v = none.clone();
+        v["outcome"] = json!(o);
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
     assert_eq!(
-        ok,
-        json!({ "pkgDigest": hex(digest(&a)), "batchNo": 0, "logHead": hex(entry.log_head),
-                "signers": [1, 2] })
+        parse(&decode_submit_response(&encode(&answer).unwrap()).unwrap()),
+        json!({ "outcomes": [
+            with("queued", json!({ "seq": 7 })),
+            with("alreadyQueued", json!({ "seq": 9007199254740991u64 })),
+            with("alreadyLogged", json!({ "batchNo": 2, "position": 5 })),
+            with("refused", json!({ "error": "CastAtBehind", "min": "99" })),
+            with("refused", json!({ "error": "VoterQueueFull" })),
+        ] })
     );
-    let check = |r: &BatchCommittedResponse, env: &[u8], t: &TrustedSet| {
-        submit_response(&ks, env, &encode(r).unwrap(), t)
-    };
-    // Another package, a broken head, one ack short of q, or a signer outside the list.
-    assert_err(
-        check(&committed(&entry), &b, &t),
-        Kind::Verification,
-        "certificate",
-    );
-    let mut r = committed(&entry);
-    r.log_head[0] ^= 1;
-    assert_err(check(&r, &a, &t), Kind::Verification, "certificate");
-    let mut r = committed(&entry);
-    r.certificate.acks.truncate(1);
-    assert_err(check(&r, &a, &t), Kind::Verification, "certificate");
-    let without_1 = trusted_parse(&list([1, 2, 3, 4])).unwrap();
-    assert_err(
-        check(&committed(&entry), &a, &without_1),
-        Kind::Verification,
-        "certificate",
-    );
-    assert_err(
-        submit_response(&ks, &a, b"\x01", &t),
-        Kind::HubDecode,
-        "decode",
-    );
-    // A 200 claiming to hold the lone package has no certificate to show.
-    let mut held = committed(&certify(params, genesis, 0, &[], &[1, 2]));
-    held.quarantined = vec![digest(&a)];
-    assert_err(check(&held, &a, &t), Kind::Verification, "certificate");
+    assert_err(decode_submit_response(b"\x01"), Kind::HubDecode, "decode");
 
-    // `GET /batches/0/packages`: the digest's position under a verified certificate.
+    // `GET /batches/0/digests`: the digest's position under a verified certificate.
     let entry = certify(params, genesis, 0, &[public(&a), public(&b)], &[1, 2, 3]);
     let served = |entry: &LogEntryInfo, envs: [&[u8]; 2]| {
-        let envelopes = (envs.iter())
-            .map(|e| {
-                let mut x: BallotEnvelope = decode(e).unwrap();
-                x.package = public(e);
-                x
-            })
-            .collect();
-        encode(&BatchPackagesResponse {
+        encode(&BatchDigestsResponse {
             entry: entry.clone(),
-            envelopes,
+            digests: envs.iter().map(|e| digest(e)).collect(),
         })
         .unwrap()
     };
@@ -1040,16 +1026,31 @@ fn submit_and_batch_answers_are_certified_against_the_trusted_list() {
         Kind::Verification,
         "not_in_batch",
     );
+    // Digests the certificate does not cover, swapped, short, a signer outside the list.
+    for bad in [[&a[..], &c[..]], [&b[..], &a[..]]] {
+        assert_err(
+            certified(&served(&entry, bad), digest(&a), &t),
+            Kind::Verification,
+            "certificate",
+        );
+    }
+    let short = encode(&BatchDigestsResponse {
+        entry: entry.clone(),
+        digests: vec![digest(&a)],
+    })
+    .unwrap();
     assert_err(
-        certified(&served(&entry, [&a, &c]), digest(&a), &t),
+        certified(&short, digest(&a), &t),
         Kind::Verification,
         "certificate",
     );
+    let without_1 = trusted_parse(&list([1, 2, 3, 4])).unwrap();
     assert_err(
         certified(&served(&entry, [&a, &b]), digest(&a), &without_1),
         Kind::Verification,
         "certificate",
     );
+    // An entry that is not its certificate's, or a head that does not follow from it.
     let mut e2 = entry.clone();
     e2.log_head[3] ^= 1;
     assert_err(
@@ -1064,11 +1065,23 @@ fn submit_and_batch_answers_are_certified_against_the_trusted_list() {
         Kind::Verification,
         "certificate",
     );
+    let mut e2 = entry.clone();
+    e2.cert.acks.truncate(1);
+    assert_err(
+        certified(&served(&e2, [&a, &b]), digest(&a), &t),
+        Kind::Verification,
+        "certificate",
+    );
     let other = fx(Shape::StockCsp).open();
     assert_err(
         batch_certified(&other, &served(&entry, [&a, &b]), &hex(digest(&a)), &t),
         Kind::Verification,
         "certificate",
+    );
+    assert_err(
+        certified(b"\x01", digest(&a), &t),
+        Kind::HubDecode,
+        "decode",
     );
 }
 
