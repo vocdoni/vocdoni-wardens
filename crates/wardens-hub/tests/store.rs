@@ -1667,3 +1667,28 @@ fn package_cts_refuse_a_gap_and_a_held_package_with_one_is_not_loaded() {
     let none = hub_store::load_held(&conn, &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
     assert!(none.is_empty(), "damaged packages are not offered");
 }
+
+/// The latest-`cast_at` lookup runs per package on the batch path: it must search by voter,
+/// not walk `log_packages_by_cast_at` over the whole election.
+#[test]
+fn logged_latest_uses_the_voter_index() {
+    let conn = wardens_hub::store::open(&tmpdir("plan-latest").join("hub.db")).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            wardens_hub::store::LOGGED_LATEST_SQL
+        ))
+        .unwrap()
+        .query_map(
+            rusqlite::params![[7u8; 32].as_slice(), [1u8; 32].as_slice()],
+            |r| r.get(3),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(plan.iter().any(|p| p.contains("voter_id=?")), "{plan:?}");
+    assert!(
+        !plan.iter().any(|p| p.contains("log_packages_by_cast_at")),
+        "{plan:?}"
+    );
+}

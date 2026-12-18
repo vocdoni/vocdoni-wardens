@@ -2099,6 +2099,12 @@ fn stored_cast_at(cast_at: u64) -> i64 {
     i64::try_from(cast_at).unwrap_or(i64::MAX)
 }
 
+/// The latest `cast_at` of a voter's logged packages. The `+` keeps SQLite on the
+/// `(election_id, voter_id, nonce)` index: with `log_packages_by_cast_at` its min/max shortcut
+/// walks every logged package of the election for a first-time voter.
+pub const LOGGED_LATEST_SQL: &str =
+    "SELECT max(+cast_at) FROM log_packages WHERE election_id = ?1 AND voter_id = ?2";
+
 /// The latest `cast_at` of the voter's logged packages.
 fn logged_cast_at(
     conn: &Connection,
@@ -2106,9 +2112,7 @@ fn logged_cast_at(
     voter: &VoterId,
 ) -> Result<Option<i64>, HubStoreError> {
     Ok(conn
-        .prepare_cached(
-            "SELECT max(cast_at) FROM log_packages WHERE election_id = ?1 AND voter_id = ?2",
-        )?
+        .prepare_cached(LOGGED_LATEST_SQL)?
         .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
 }
 
@@ -2290,9 +2294,7 @@ pub fn commit_batch(
         let mut logged_voter = tx.prepare(
             "SELECT 1 FROM log_packages WHERE election_id = ?1 AND voter_id = ?2 LIMIT 1",
         )?;
-        let mut logged_latest = tx.prepare(
-            "SELECT max(cast_at) FROM log_packages WHERE election_id = ?1 AND voter_id = ?2",
-        )?;
+        let mut logged_latest = tx.prepare(LOGGED_LATEST_SQL)?;
         let mut new_voters: i64 = 0;
         let logged_voters: i64 = tx.query_row(
             "SELECT voter_count FROM elections WHERE election_id = ?1",

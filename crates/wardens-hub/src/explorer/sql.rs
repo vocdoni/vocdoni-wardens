@@ -514,10 +514,11 @@ pub fn batch(c: &Connection, eid: &ElectionId, n: u32) -> Result<BatchDetail, Ex
 }
 
 /// Another logged package of the same voter ranks higher by `(cast_at, batch_no, position)`
-/// (SPEC.md "Ballot order"), through the `(election_id, voter_id, nonce)` index.
-const SUPERSEDED: &str = "EXISTS (SELECT 1 FROM log_packages o
+/// (SPEC.md "Ballot order"), through the `(election_id, voter_id, nonce)` index (the `+` keeps
+/// SQLite off `log_packages_by_cast_at`).
+pub(crate) const SUPERSEDED: &str = "EXISTS (SELECT 1 FROM log_packages o
     WHERE o.election_id = p.election_id AND o.voter_id = p.voter_id
-    AND (o.cast_at, o.batch_no, o.position) > (p.cast_at, p.batch_no, p.position))";
+    AND (+o.cast_at, o.batch_no, o.position) > (p.cast_at, p.batch_no, p.position))";
 
 /// What the ballot flags need: the state and the exclusion set, read once per request.
 pub struct Flags {
@@ -853,4 +854,33 @@ pub fn complaints(
         complaints,
         pagination,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// `SUPERSEDED` runs per listed ballot: it must search by voter, not by `cast_at`.
+    #[test]
+    fn superseded_uses_the_voter_index() {
+        let dir = std::env::temp_dir().join(format!("wardens-hub-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::store::open(&dir.join("hub.db")).unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM log_packages p WHERE p.election_id = ?1 AND {}",
+            super::SUPERSEDED
+        );
+        let plan: Vec<String> = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([[7u8; 32].as_slice()], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        let inner: Vec<_> = plan.iter().filter(|p| p.contains(" o ")).collect();
+        assert!(inner.iter().any(|p| p.contains("voter_id=?")), "{plan:?}");
+        assert!(
+            !inner.iter().any(|p| p.contains("log_packages_by_cast_at")),
+            "{plan:?}"
+        );
+    }
 }
