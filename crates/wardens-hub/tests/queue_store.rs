@@ -671,6 +671,35 @@ fn refusals_and_the_sweep_zero_the_ciphertexts_they_free() {
     }
 }
 
+/// F11: a job whose transaction fails is retried alone, so it cannot fail the rest of its group.
+#[test]
+fn a_failing_job_does_not_fail_its_group() {
+    let mut conn = store("group");
+    conn.execute_batch(&format!(
+        "CREATE TEMP TRIGGER poison BEFORE INSERT ON main.ingest_queue
+         WHEN NEW.voter_id = x'{}' BEGIN SELECT RAISE(ABORT, 'poison'); END;",
+        "05".repeat(32)
+    ))
+    .unwrap();
+    let jobs = [
+        job(vec![row(1, 1, 1, 10)]),
+        job(vec![row(5, 5, 5, 10)]),
+        job(vec![row(3, 3, 3, 10)]),
+    ];
+    let out = hub_store::enqueue_each(&mut conn, &jobs, NOW, ROOMY);
+    assert_eq!(out.len(), 3);
+    assert_eq!(
+        out[0].as_ref().unwrap(),
+        &Enqueued::Done(vec![O::Queued { seq: 0 }])
+    );
+    assert!(out[1].is_err());
+    assert_eq!(
+        out[2].as_ref().unwrap(),
+        &Enqueued::Done(vec![O::Queued { seq: 1 }])
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 2);
+}
+
 /// Package `i` of its own voter, with no ciphertext.
 fn row_n(i: u32) -> QueueIn {
     let mut r = row(0, 0, 0, 10);

@@ -971,7 +971,10 @@ envelopes and the header `wardens-protocol: 11`; without it, or with another val
 nothing. The hub then checks, cheapest first: the election takes ballots now (`ready`, no
 organizer close, `start <= now < end`), the election's and the hub's queue caps from counts it
 keeps in memory (503 `Busy` with a random 2-5 s `Retry-After` over a cap, before the body is
-decoded), the body caps of [Limits](#155-limits), and the envelope count. Each envelope whose
+decoded), the body caps of [Limits](#155-limits), the envelope count, and the election's queue
+cap again with that count, so a request the queue has no room for costs no signature check. The
+counts follow every enqueue and every worker transaction that takes rows out of the queue, and are
+read again every second while a queue is at a cap. Each envelope whose
 header names this election and whose key matches its voter id is looked up by its package digest
 and `(voter_id, nonce)`, with no signature check: the same package logged is `AlreadyLogged
 {batch_no, position}`, the same package queued is `AlreadyQueued {seq}`, a package ever
@@ -982,7 +985,11 @@ check](#52-eligibility-check), and in a verified election the ballot proof) unde
 `available_parallelism` hub-wide admission seats, waited for at most `--admission-wait-ms` (5 s)
 before `Busy`; a repeat within the request is `DuplicatePackage` or `ReusedNonce`. The admitted
 envelopes go to one enqueue writer, which commits up to 1,024 rows, 64 MiB or 5 ms of arrivals
-from all requests in one IMMEDIATE transaction. That transaction decides every outcome: it repeats
+from all requests in one IMMEDIATE transaction; if it fails, each request's envelopes are committed
+in a transaction of their own, so one request cannot fail the others. Once a minute the writer
+logs at `info` its group commits (`enqueue_groups`, one fsynced transaction each), their rows
+(`enqueue_rows`) and the p95 and the maximum of their wait for the writer mutex
+(`writer_wait_ms_p95`, `writer_wait_ms_max`). The enqueue transaction decides every outcome: it repeats
 the lookups above against the log, the quarantine and the queue, refuses a voter with
 `max_rejected_per_voter` rejected packages (`TooManyRejected`, verified elections), a `cast_at`
 below the voter's latest held or queued one (`CastAtBehind`), a voter with
@@ -1015,20 +1022,24 @@ leaves it with its ciphertexts and a refusal record (`ingest_refused`). A row wh
 deletes the ciphertexts of a digest that the log or the quarantine holds. While a batch is in custody
 the worker reads the next window; it re-reads the rows' state before the offer, so a refusal or a
 terminal state in between wins. A commit (`commit_batch`) takes its rows out of the queue in its
-transaction. A verified NACK moves a row to the quarantine in the transaction that holds or parks
+transaction, and the worker forms the next batch at once, without waiting for a tick; so it does
+after an offer whose rows all left the queue. A verified NACK moves a row to the quarantine in the transaction that holds or parks
 it (its ciphertexts stay, the quarantine owns them); a NACKed row the quarantine has no room for is
 refused `QuarantineFull`. Re-admission of held packages alternates with queue batches. While the
 held packages fill the bound of [Admission-time complaints](#721-admission-time-complaints) no
 queue batch is formed, and a queued ballot's status says so (`blocked: HeldCaps`).
 
-A timeout, a quorum out of reach or a failed commit leaves the rows `offered`: the election backs
-off 1 s, doubling to 30 s, and the backoff resets on a commit. A stock warden that refuses the
-whole offer answers it with an `Error`; the offer ends as soon as the refusals leave q acks out of
-reach. After three failed offers of one batch only its first half is offered, the second going back
-to `queued`, down to one envelope; one envelope that fails three offers alone while q members are
-connected is refused `CustodyRefused` and logged at `error` with the wardens' last refusal. So an
-envelope the committee refuses never keeps the others out for longer than about nine failed offers
-and their backoff.
+A timeout, a quorum out of reach, a failed ack round or a failed commit leaves the rows `offered`:
+the election backs off 1 s, doubling to 30 s, and the backoff resets on a commit. A stock warden
+that refuses the whole offer answers it with an `Error`; the offer ends as soon as the refusals
+leave q acks out of reach. Only an offer that more than ν − q members refused, with an `Error` or a
+NACK, counts towards isolating an envelope: wardens that stay silent and failures of the hub only
+back off, and never cost a ballot. After three refused offers of one batch only its first half is
+offered, the second going back to `queued`, down to one envelope; one envelope refused three times
+alone is refused `CustodyRefused` and logged at `error` with the wardens' last refusal. Each new
+composition backs off from 1 s again. So an envelope the committee refuses keeps the others out
+for at most `3 × (ceil(log2 max_batch) + 1)` failed offers (30 at 512), each composition backing
+off from 1 s.
 
 **Close.** The election stops taking ballots at the first of: the organizer's close accepted, `now
 >= end`. From then the enqueue transaction refuses every request (`NotOpen`), and the trigger
@@ -1067,8 +1078,11 @@ failed offers of the batch being offered, the wardens' last refusal of an offer,
 **Limits.** An election queues at most `--max-queued-ballots` (1,000,000) envelopes and
 `--max-queued-bytes` (64 GiB of `bytes`; the ciphertexts add ν × 1,088 bytes per envelope); all
 elections together at most `--max-queue-bytes-total`, by default 80 % of the free bytes of the
-data directory's filesystem plus the bytes queued, recomputed every minute. Below 2 GiB free every
-submission is `Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
+data directory's filesystem plus the bytes queued, read every 5 s. If the free space cannot be
+read, the hub-wide cap is `--max-queue-bytes-total` if set, else there is none, logged at `error`.
+The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the log's copy of each
+ballot take more on disk, so the disk guard is the floor: below 2 GiB free every submission is
+`Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
 
 **Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 17` refuses while any row is queued,
 then drops what schema 18 added and sets version 17, for a hub of protocol 10 with wardens of

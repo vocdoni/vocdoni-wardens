@@ -403,12 +403,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         tokio::time::sleep(d).await;
     }
     // The queue caps hold from the first request on.
-    let dir = app.config.data_dir.clone();
-    let free = tokio::task::spawn_blocking(move || ingest::free_bytes(&dir))
-        .await
-        .map_err(|e| HubError::Join(e.to_string()))??;
     ingest::refresh(&app).await;
-    app.gauge.set_disk(&app, free);
+    ingest::read_disk(&app).await;
     app.track(tokio::spawn(ingest::run(app.clone())));
     let eids = app.db.read(store::non_terminal_elections).await?;
     for eid in eids {

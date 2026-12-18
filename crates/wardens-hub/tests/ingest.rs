@@ -261,6 +261,103 @@ async fn an_envelope_the_committee_refuses_is_isolated_and_refused() {
     c.kill().await;
 }
 
+/// F2: offers that end because the wardens stay silent only back off; they never count towards
+/// isolating an envelope, so no ballot is refused for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_wardens_never_cost_a_ballot() {
+    let mut c = Cluster::start("ingest_silent", 3, |cfg| {
+        cfg.timeouts.ack_timeout = Duration::from_millis(200);
+        cfg.timeouts.offer_backoff_max = Duration::from_millis(300);
+    })
+    .await;
+    let mut org = Org::new(209, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let envs = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1])];
+    let digests: Vec<_> = envs.iter().map(|e| org.digest(e)).collect();
+    assert!(queued(&c.http.submit(&org.batch(envs)).await));
+    for i in 0..12 {
+        c.wardens[0]
+            .wait_push(Duration::from_secs(10), |m| {
+                matches!(m, HubToWarden::CustodyOffer { .. })
+            })
+            .await
+            .unwrap_or_else(|| panic!("offer {i}"));
+    }
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = true);
+    }
+    let s = c.http.settle(&org.eid(), &digests, T).await;
+    assert!(
+        s.iter().all(|s| matches!(s, PackageStatus::Logged { .. })),
+        "{s:?}"
+    );
+    c.kill().await;
+}
+
+/// F3: after a commit the worker forms the next batch at once, so a backlog is logged batch after
+/// batch without waiting for the scheduler's ticks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_is_logged_without_waiting_for_ticks() {
+    let c = Cluster::start("ingest_backlog", 3, |cfg| {
+        cfg.timeouts.tick = Duration::from_secs(120);
+        cfg.max_batch = 2;
+    })
+    .await;
+    let mut org = Org::new(213, &ElectionSpec::new(3, 2, 2, 1, 6));
+    let vks = c.ready(&mut org).await;
+    let envs: Vec<_> = (0..6).map(|v| org.ballot(&vks, v, &[1])).collect();
+    let digests: Vec<_> = envs.iter().map(|e| org.digest(e)).collect();
+    let batches: Vec<_> = envs.chunks(2).map(|ch| org.batch(ch.to_vec())).collect();
+    for out in futures_util::future::join_all(batches.iter().map(|b| c.http.submit(b))).await {
+        assert!(queued(&out), "{out:?}");
+    }
+    let bound = sc(Duration::from_secs(20)).min(Duration::from_secs(100));
+    let s = c.http.settle(&org.eid(), &digests, bound).await;
+    assert!(
+        s.iter().all(|s| matches!(s, PackageStatus::Logged { .. })),
+        "{s:?}"
+    );
+    assert_eq!(batch_sizes(&c, &org.eid()).await, [2, 2, 2]);
+    c.kill().await;
+}
+
+/// F4: each composition of a split batch backs off from `offer_backoff` again, so isolating an
+/// envelope the committee refuses takes `3 × (ceil(log2 k) + 1)` offers at short waits, not the
+/// growing backoff of all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_composition_backs_off_from_the_start() {
+    let c = Cluster::start("ingest_isolate_backoff", 3, |cfg| {
+        cfg.timeouts.offer_backoff_max = Duration::from_secs(30);
+    })
+    .await;
+    let mut org = Org::new(211, &ElectionSpec::new(3, 2, 2, 1, 10));
+    let vks = c.ready(&mut org).await;
+    let envs: Vec<_> = (0..8).map(|v| org.ballot(&vks, v, &[1])).collect();
+    let bad = org.digest(&envs[0]);
+    for w in &c.wardens {
+        w.set_behavior(|b| b.refuse_for = vec![bad]);
+    }
+    let t = std::time::Instant::now();
+    assert!(queued(&c.http.submit(&org.batch(envs)).await));
+    let s = c.http.settle(&org.eid(), &[bad], T).await;
+    assert!(
+        matches!(
+            s[0],
+            PackageStatus::Refused {
+                error: AdmissionError::CustodyRefused,
+                ..
+            }
+        ),
+        "{s:?}"
+    );
+    // About 5 s of backoff over 12 offers; without the reset about 45 s.
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    c.kill().await;
+}
+
 /// F8: a queued ballot whose ciphertexts are damaged is refused `CustodyRefused` instead of
 /// staying at the head of the queue; the others are logged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

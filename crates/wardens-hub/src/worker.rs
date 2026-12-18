@@ -207,8 +207,8 @@ enum OfferEnd {
     /// Nothing was offered, or NACKs took every package out.
     Refused,
     /// Timeout, no quorum, or the ack round or the commit failed: the packages are where they
-    /// were before the offer.
-    Failed,
+    /// were before the offer. `refused`: more than `nu - q` members refused it (NACK or `Error`).
+    Failed { refused: bool },
 }
 
 /// What became of a NACKed package taken out of an offer.
@@ -309,7 +309,7 @@ struct Worker {
     /// Failed offers of the queue batch being offered (one composition).
     offer_fails: u32,
     /// Steps of the per-election backoff after failed queue offers, and the earliest next
-    /// offer; a commit resets both.
+    /// offer; a commit resets both, a new composition of the batch the steps.
     backoff_step: u32,
     next_offer_at: Option<Instant>,
     /// A batch below `batch_fill` waits until then for more envelopes.
@@ -718,7 +718,7 @@ impl Worker {
             Ok((_, head)) => head,
             Err(e) => {
                 self.db_failed("batch pre-check", &e)?;
-                return Ok((OfferEnd::Failed, Vec::new()));
+                return Ok((OfferEnd::Failed { refused: false }, Vec::new()));
             }
         };
         #[cfg(feature = "test-hooks")]
@@ -760,7 +760,7 @@ impl Worker {
         loop {
             let Ok(k) = u32::try_from(batch.len()) else {
                 tracing::error!(election = %self.eid_hex(), "batch over u32 packages");
-                return Ok((OfferEnd::Failed, Vec::new()));
+                return Ok((OfferEnd::Failed { refused: false }, Vec::new()));
             };
             if k == 0 {
                 return Ok((OfferEnd::Refused, isolated(&removed)));
@@ -794,7 +794,7 @@ impl Worker {
             .await
             else {
                 tracing::error!(election = %self.eid_hex(), "offer encoding failed");
-                return Ok((OfferEnd::Failed, Vec::new()));
+                return Ok((OfferEnd::Failed { refused: false }, Vec::new()));
             };
             batch.cts = batch_cts;
             if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
@@ -843,14 +843,14 @@ impl Worker {
             match end {
                 BatchEnd::Quorum => {
                     let Some(inf) = self.inflight.take() else {
-                        return Ok((OfferEnd::Failed, isolated(&removed)));
+                        return Ok((OfferEnd::Failed { refused: false }, isolated(&removed)));
                     };
                     let end = self.commit(inf).await?;
                     return Ok((end, isolated(&removed)));
                 }
                 BatchEnd::Removed(out) => {
                     let Some(inf) = self.inflight.take() else {
-                        return Ok((OfferEnd::Failed, isolated(&removed)));
+                        return Ok((OfferEnd::Failed { refused: false }, isolated(&removed)));
                     };
                     spent = inf.spent;
                     let mut b = Arc::try_unwrap(inf.batch).unwrap_or_else(|a| (*a).clone());
@@ -862,17 +862,30 @@ impl Worker {
                     batch = b;
                 }
                 end @ (BatchEnd::Timeout | BatchEnd::NoQuorum) => {
+                    let refused = matches!(end, BatchEnd::NoQuorum) && self.refused_by_committee();
                     self.inflight = None;
-                    tracing::warn!(election = %self.eid_hex(), batch_no = n, no_quorum = matches!(end, BatchEnd::NoQuorum), "insufficient custody");
-                    return Ok((OfferEnd::Failed, isolated(&removed)));
+                    tracing::warn!(election = %self.eid_hex(), batch_no = n, no_quorum = matches!(end, BatchEnd::NoQuorum), refused, "insufficient custody");
+                    return Ok((OfferEnd::Failed { refused }, isolated(&removed)));
                 }
                 BatchEnd::Failed => {
                     self.inflight = None;
                     tracing::error!(election = %self.eid_hex(), batch_no = n, "ack processing failed");
-                    return Ok((OfferEnd::Failed, isolated(&removed)));
+                    return Ok((OfferEnd::Failed { refused: false }, isolated(&removed)));
                 }
             }
         }
+    }
+
+    /// True if more than `nu - q` members answered the offer in flight with a NACK or an `Error`:
+    /// the committee refused it, as opposed to staying silent.
+    fn refused_by_committee(&self) -> bool {
+        let Some(inf) = self.inflight.as_ref() else {
+            return false;
+        };
+        let refusers = (1..=self.params.nu)
+            .filter(|i| inf.nacked.contains(i) || self.refused_offer.contains(i))
+            .count();
+        refusers > usize::from(self.params.nu.saturating_sub(self.params.quorum_q))
     }
 
     /// Holds the parked packages of `out` (SPEC.md "Admission-time complaints"), due at once and
@@ -928,6 +941,7 @@ impl Worker {
                     self.backoff.insert(d, (0, 0, true));
                     self.solo_queue.push_back(d);
                 }
+                crate::ingest::refresh(&self.app).await;
                 Ok(())
             }
             Err(e) => self.db_failed("park packages", &e),
@@ -989,6 +1003,7 @@ impl Worker {
             {
                 Ok(n) => {
                     tracing::warn!(election = %self.eid_hex(), refused = n, "close drain over: queued ballots refused");
+                    crate::ingest::refresh(&self.app).await;
                 }
                 Err(e) => return self.db_failed("refuse the queue at the close", &e),
             }
@@ -1153,6 +1168,7 @@ impl Worker {
             tracing::error!(election = %self.eid_hex(), seqs = ?damaged, "queued packages with damaged ciphertexts: CustodyRefused");
             refused.extend(damaged.iter().map(|s| (*s, AdmissionError::CustodyRefused)));
         }
+        let left = !logged.is_empty() || !refused.is_empty();
         let (k2, now) = (keep.clone(), now_ms());
         let marked = match self
             .app
@@ -1163,7 +1179,14 @@ impl Worker {
             Ok(m) => m,
             Err(e) => return self.db_failed("mark queued packages offered", &e),
         };
+        if left {
+            crate::ingest::refresh(&self.app).await;
+        }
         if marked.is_empty() {
+            // Rows left the queue: the next batch is formed at once, not at the next tick.
+            if left {
+                self.handle.queued.notify_one();
+            }
             return Ok(());
         }
         let mut by_seq: std::collections::HashMap<u64, store::Queued> =
@@ -1176,14 +1199,18 @@ impl Worker {
         }
         self.start_prefetch();
         let (end, _) = self.submit_inner(batch, false).await?;
+        // A commit, a hold or a refusal took rows out of the queue: the gauge follows.
+        crate::ingest::refresh(&self.app).await;
         match end {
             OfferEnd::Logged => {
                 self.offer_fails = 0;
                 self.backoff_step = 0;
                 self.handle.set_stats(|s| s.failed_offers = 0);
+                // SPEC.md "Ingest queue": the next batch goes out right after the commit.
+                self.handle.queued.notify_one();
             }
-            OfferEnd::Failed => self.offer_failed().await?,
-            OfferEnd::Refused => {}
+            OfferEnd::Failed { refused } => self.offer_failed(refused).await?,
+            OfferEnd::Refused => self.handle.queued.notify_one(),
         }
         Ok(())
     }
@@ -1302,11 +1329,9 @@ impl Worker {
     }
 
     /// A queue offer failed: the election backs off, doubling from `offer_backoff` up to
-    /// `offer_backoff_max`. After
-    /// [`ISOLATE_AFTER`] failures of one batch only its first half is offered, down to one
-    /// envelope, which failing alone is refused `CustodyRefused` (SPEC.md "Ingest queue").
-    async fn offer_failed(&mut self) -> Step {
-        self.offer_fails += 1;
+    /// `offer_backoff_max`. Only an offer the committee `refused` counts towards isolation (SPEC.md
+    /// "Ingest queue"): silence or a hub failure never costs a ballot.
+    async fn offer_failed(&mut self, refused: bool) -> Step {
         self.backoff_step = (self.backoff_step + 1).min(6);
         let t = self.app.config.timeouts;
         let wait = t
@@ -1314,8 +1339,12 @@ impl Worker {
             .saturating_mul(1 << (self.backoff_step - 1))
             .min(t.offer_backoff_max);
         self.next_offer_at = Some(Instant::now() + wait);
-        let fails = self.offer_fails;
-        self.handle.set_stats(|s| s.failed_offers = fails);
+        self.handle
+            .set_stats(|s| s.failed_offers = s.failed_offers.saturating_add(1));
+        if !refused {
+            return Ok(());
+        }
+        self.offer_fails += 1;
         if self.offer_fails < ISOLATE_AFTER {
             return Ok(());
         }
@@ -1346,10 +1375,15 @@ impl Worker {
                 })
                 .await
         };
+        // A new composition backs off from `offer_backoff` again.
         self.offer_fails = 0;
+        self.backoff_step = 0;
         self.handle.set_stats(|s| s.failed_offers = 0);
         match r {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                crate::ingest::refresh(&self.app).await;
+                Ok(())
+            }
             Err(e) => self.db_failed("split a refused batch", &e),
         }
     }
@@ -1984,25 +2018,25 @@ impl Worker {
             }
             Err(HubError::Store(HubStoreError::InvalidState(s))) => {
                 tracing::error!(election = %self.eid_hex(), state = ?s, "batch not committed: the election is not open");
-                Ok(OfferEnd::Failed)
+                Ok(OfferEnd::Failed { refused: false })
             }
             // Unreachable while `check_rows` holds (one batch in flight per election).
             Err(HubError::Store(HubStoreError::CastAtBehind { digest, min })) => {
                 tracing::error!(election = %self.eid_hex(), "package cast before its voter's logged one at commit");
                 self.refuse_digest(digest, AdmissionError::CastAtBehind { min })
                     .await?;
-                Ok(OfferEnd::Failed)
+                Ok(OfferEnd::Failed { refused: false })
             }
             // Unreachable while `check_rows` holds (one batch in flight per election).
             Err(HubError::Store(HubStoreError::VoterCap(d))) => {
                 tracing::error!(election = %self.eid_hex(), "voter cap reached at commit");
                 self.refuse_digest(d, AdmissionError::VoterCapReached)
                     .await?;
-                Ok(OfferEnd::Failed)
+                Ok(OfferEnd::Failed { refused: false })
             }
             Err(e) => {
                 self.db_failed("commit batch", &e)?;
-                Ok(OfferEnd::Failed)
+                Ok(OfferEnd::Failed { refused: false })
             }
         }
     }

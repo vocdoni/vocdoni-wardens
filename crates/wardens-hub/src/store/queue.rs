@@ -199,6 +199,29 @@ pub fn enqueue(
     Ok(out)
 }
 
+/// [`enqueue`] of `jobs` as one group commit; if it fails, each job in its own transaction, so
+/// a job that fails cannot fail the others. One result per job.
+pub fn enqueue_each(
+    conn: &mut Connection,
+    jobs: &[EnqueueJob],
+    now_ms: i64,
+    limits: QueueLimits,
+) -> Vec<Result<Enqueued, HubStoreError>> {
+    match enqueue(conn, jobs, now_ms, limits) {
+        Ok(out) => out.into_iter().map(Ok).collect(),
+        Err(e) if jobs.len() < 2 => vec![Err(e)],
+        Err(e) => {
+            tracing::warn!(error = %e, jobs = jobs.len(), "group enqueue failed: one job at a time");
+            (jobs.iter())
+                .map(|j| {
+                    let mut one = enqueue(conn, std::slice::from_ref(j), now_ms, limits)?;
+                    one.pop().ok_or(HubStoreError::Corrupt("enqueue answer"))
+                })
+                .collect()
+        }
+    }
+}
+
 fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }

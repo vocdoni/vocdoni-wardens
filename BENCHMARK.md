@@ -52,6 +52,9 @@ Method:
   measures something, a small throwaway harness did (not committed); the section names it and what
   it calls.
 - Raw outputs (JSON lines, CSV samples, logs) were kept outside the repository.
+- Runs against a hub with the ingest queue also record, from its once-a-minute writer log, the
+  enqueue transactions per second (`enqueue_groups` / 60, one fsync each) and `writer_wait_ms_p95`
+  (`writer_wait_ms_max` beside it): together they show whether the single writer limits ingest.
 
 ## Lattice primitives and per-ballot crypto
 

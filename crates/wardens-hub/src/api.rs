@@ -634,7 +634,7 @@ async fn submit_batch(
     if !app.db.query(move |c| store::takes_ballots(c, &eid)).await? {
         return Err(err(ErrorCode::NotOpen, "election is not open"));
     }
-    app.gauge.check(&app, &eid)?;
+    app.gauge.check(&app, &eid, 1)?;
     let (bytes, budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
     if bytes.get(..32) != Some(eid.as_slice()) {
         return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
@@ -650,6 +650,8 @@ async fn submit_batch(
             format!("{count} envelopes, max_batch is {}", app.config.max_batch),
         ));
     }
+    // A request the queue has no room for costs no signature check.
+    app.gauge.check(&app, &eid, count)?;
     let req: SubmitBatch = decode_body(bytes).await?;
     // Every batch is served back with keys, signatures and a certificate: cap a request by
     // bytes so that no batch formed from the queue is refused for its size, in both modes.

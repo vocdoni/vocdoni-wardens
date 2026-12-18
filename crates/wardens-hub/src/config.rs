@@ -120,8 +120,8 @@ pub struct HubTimeouts {
     /// this.
     pub progress_stall: Duration,
     /// After a failed offer of a queue batch, the election waits this long before the next
-    /// offer, doubling after each failure up to `offer_backoff_max`; a commit resets it
-    /// (SPEC.md "Ingest queue").
+    /// offer, doubling after each failure up to `offer_backoff_max`; a commit or a new
+    /// composition of the batch resets it (SPEC.md "Ingest queue").
     pub offer_backoff: Duration,
     pub offer_backoff_max: Duration,
 }

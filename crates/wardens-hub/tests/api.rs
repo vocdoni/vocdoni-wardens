@@ -884,6 +884,89 @@ async fn queue_full_returns_busy_before_admission() {
     c.kill().await;
 }
 
+/// F1: a queue that was full takes ballots again once the worker drained it, with no other
+/// election on the hub to refresh what the API reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_queue_takes_ballots_again_once_it_drains() {
+    let c = Cluster::start("api_busy_drain", 3, |cfg| {
+        cfg.max_queued_ballots = 2;
+        cfg.timeouts.ack_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let mut org = Org::new(44, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let eid = org.eid();
+    let path = routes::batches(&eid);
+    let mut bodies = batches(&mut org, &vks, 0..3);
+    for body in bodies.drain(..2) {
+        let (s, b) = c.http.post(&path, body).await;
+        assert_eq!(s, 202, "{:?}", decode::<ApiError>(&b));
+    }
+    let third = bodies.remove(0);
+    let (s, b) = c.http.post(&path, third.clone()).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (503, ErrorCode::Busy)
+    );
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = true);
+    }
+    let http = c.http.clone();
+    let logged = wait_for(sc(Duration::from_secs(60)), || {
+        let http = http.clone();
+        async move {
+            let log: wardens_protocol::wire::LogResponse = http.get_ok(&routes::log(&eid)).await;
+            (log.entries.iter().map(|e| e.k).sum::<u32>() == 2).then_some(())
+        }
+    })
+    .await;
+    assert!(logged.is_some(), "the two queued ballots are logged");
+    let (s, b) = c.http.post(&path, third).await;
+    assert_eq!(s, 202, "{:?}", decode::<ApiError>(&b));
+    let out: wardens_protocol::wire::SubmitResponse = decode(&b).unwrap();
+    assert!(
+        matches!(out.outcomes[..], [SubmitOutcome::Queued { .. }]),
+        "{:?}",
+        out.outcomes
+    );
+    c.kill().await;
+}
+
+/// F10: a request with more envelopes than its election's queue has room for is `Busy` before
+/// any of them is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_over_the_room_left_is_busy_before_admission() {
+    let counter = Arc::new(CountingValidator::default());
+    let v = counter.clone();
+    let c = Cluster::start("api_busy_room", 3, |cfg| {
+        cfg.max_queued_ballots = 3;
+        cfg.timeouts.ack_timeout = Duration::from_secs(4);
+        cfg.validator = Some(v);
+    })
+    .await;
+    let mut org = Org::new(45, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let path = routes::batches(&org.eid());
+    let first = batches(&mut org, &vks, 0..1).remove(0);
+    let (s, b) = c.http.post(&path, first).await;
+    assert_eq!(s, 202, "{:?}", decode::<ApiError>(&b));
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    let three: Vec<_> = (1..4).map(|v| org.ballot(&vks, v, &[1])).collect();
+    let (s, b) = c.http.post(&path, encode(&org.batch(three)).unwrap()).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (503, ErrorCode::Busy)
+    );
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1, "no envelope admitted");
+    c.kill().await;
+}
+
 /// Blocks every admission while `held` is set, and says when one waits.
 #[derive(Default)]
 struct GatedValidator {
