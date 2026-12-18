@@ -54,14 +54,40 @@ pub struct HubArgs {
     /// Maximum envelopes per batch.
     #[arg(long)]
     pub max_batch: Option<u32>,
-    /// Batches queued or in admission per election before a submission waits (default 16).
+    /// Longest wait for room for a request body, an admission seat or a large-read seat before
+    /// `Busy`, in milliseconds (default 5000).
     #[arg(long)]
+    pub admission_wait_ms: Option<u64>,
+    /// Envelopes queued per election before submissions get `Busy` (default 1000000).
+    #[arg(long)]
+    pub max_queued_ballots: Option<u64>,
+    /// Queued bytes per election before submissions get `Busy` (default 64 GiB).
+    #[arg(long)]
+    pub max_queued_bytes: Option<u64>,
+    /// Queued bytes of all elections (default 80 % of the free space plus the bytes queued).
+    #[arg(long)]
+    pub max_queue_bytes_total: Option<u64>,
+    /// Envelopes one voter may have queued at once (default 2).
+    #[arg(long)]
+    pub max_queued_per_voter: Option<u64>,
+    /// How long a batch below --batch-fill waits for more envelopes, in milliseconds (default 250).
+    #[arg(long)]
+    pub batch_linger_ms: Option<u64>,
+    /// Envelopes that form a batch without waiting (default --max-batch).
+    #[arg(long)]
+    pub batch_fill: Option<u32>,
+    /// After the close, how long queued envelopes are still offered, in seconds (default 45, at
+    /// most 50).
+    #[arg(long)]
+    pub close_drain_secs: Option<u64>,
+    /// Ignored (the queue replaced it); removed in the next release.
+    #[arg(long, hide = true)]
     pub max_queued_batches: Option<usize>,
-    /// Longest wait for a queue slot before `Busy`, in milliseconds (default 5000).
-    #[arg(long)]
+    /// Ignored (the queue replaced it; see --admission-wait-ms); removed in the next release.
+    #[arg(long, hide = true)]
     pub batch_queue_wait_ms: Option<u64>,
-    /// Submissions per election waiting for a queue slot before `Busy` (default 16).
-    #[arg(long)]
+    /// Ignored (the queue replaced it); removed in the next release.
+    #[arg(long, hide = true)]
     pub max_batch_waiters: Option<usize>,
     /// Packages held in quarantine at once per election (default 10000).
     #[arg(long)]
@@ -158,14 +184,36 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     if let Some(n) = args.max_batch {
         cfg.max_batch = n;
     }
-    if let Some(n) = args.max_queued_batches {
-        cfg.max_queued_batches = n;
+    for (flag, set) in [
+        ("--max-queued-batches", args.max_queued_batches.is_some()),
+        ("--batch-queue-wait-ms", args.batch_queue_wait_ms.is_some()),
+        ("--max-batch-waiters", args.max_batch_waiters.is_some()),
+    ] {
+        if set {
+            tracing::warn!(
+                "{flag} is ignored: submissions are queued (SPEC.md \"Ingest queue\"); it goes in the next release"
+            );
+        }
     }
-    if let Some(ms) = args.batch_queue_wait_ms {
-        cfg.batch_queue_wait = Duration::from_millis(ms);
+    if let Some(ms) = args.admission_wait_ms {
+        cfg.admission_wait = Duration::from_millis(ms);
     }
-    if let Some(n) = args.max_batch_waiters {
-        cfg.max_batch_waiters = n;
+    if let Some(n) = args.max_queued_ballots {
+        cfg.max_queued_ballots = n;
+    }
+    if let Some(n) = args.max_queued_bytes {
+        cfg.max_queued_bytes = n;
+    }
+    cfg.max_queue_bytes_total = args.max_queue_bytes_total;
+    if let Some(n) = args.max_queued_per_voter {
+        cfg.max_queued_per_voter = n;
+    }
+    if let Some(ms) = args.batch_linger_ms {
+        cfg.batch_linger = Duration::from_millis(ms);
+    }
+    cfg.batch_fill = args.batch_fill;
+    if let Some(s) = args.close_drain_secs {
+        cfg.close_drain = Duration::from_secs(s);
     }
     cfg.organizers = args.organizers.clone();
     cfg.allow_any_organizer = args.allow_any_organizer;

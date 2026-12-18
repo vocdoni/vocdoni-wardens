@@ -1,23 +1,49 @@
-//! Batch admission: parallel signature checks keep per-envelope results, order and duplicate
+//! Admission: parallel signature checks keep per-envelope results, order and duplicate
 //! detection identical to a sequential pass.
 mod common;
 
 use common::*;
-use wardens_hub::admission::{AdmittedBatch, admit_owned};
+use wardens_hub::admission::admit_each;
+use wardens_hub::store::QueueIn;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::Census;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::validator::{BallotValidator, NoProofValidator};
 use wardens_protocol::wire::AdmissionError;
 
-/// [`admit_owned`] on a copy, so one batch can be checked several ways.
+/// [`admit_each`] at `now`: the admitted envelopes in order, or every refusal by position.
+fn admit_at(
+    params: &ElectionParams,
+    census: &Census,
+    validator: &dyn BallotValidator,
+    envelopes: Vec<BallotEnvelope>,
+    now: u64,
+) -> Result<Vec<QueueIn>, Vec<(u32, AdmissionError)>> {
+    let (mut ok, mut errors) = (Vec::new(), Vec::new());
+    for (pos, r) in admit_each(params, Some(census), validator, envelopes, now)
+        .into_iter()
+        .enumerate()
+    {
+        match r {
+            Ok(row) => ok.push(row),
+            Err(e) => errors.push((pos as u32, e)),
+        }
+    }
+    if errors.is_empty() {
+        Ok(ok)
+    } else {
+        Err(errors)
+    }
+}
+
+/// [`admit_at`] now, on a copy, so one batch can be checked several ways.
 fn admit(
     params: &ElectionParams,
     census: &Census,
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
-) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
-    admit_owned(params, Some(census), validator, envelopes.to_vec(), now_s())
+) -> Result<Vec<QueueIn>, Vec<(u32, AdmissionError)>> {
+    admit_at(params, census, validator, envelopes.to_vec(), now_s())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -43,9 +69,9 @@ async fn mixed_batch_keeps_order_and_duplicates() {
     let errs = run(&envs).unwrap_err();
     assert_eq!(errs, expected);
     assert_eq!(
-        admit_owned(
+        admit_at(
             &org.params,
-            Some(&census),
+            &census,
             &NoProofValidator,
             envs.clone(),
             now_s()
@@ -71,8 +97,11 @@ async fn mixed_batch_keeps_order_and_duplicates() {
     let admitted = run(&good).unwrap();
     // Each goes on in the public form, nothing else changed; the hub keeps the ciphertexts.
     let public: Vec<_> = good.iter().map(|e| org.public(e)).collect();
-    assert_eq!(admitted.envelopes, public);
-    for (e, cts) in good.iter().zip(&admitted.cts) {
+    let queued: Vec<_> = admitted.iter().map(|r| r.envelope.clone()).collect();
+    assert_eq!(queued, public);
+    for (e, row) in good.iter().zip(&admitted) {
+        assert_eq!(row.digest, org.digest(e));
+        let cts = &row.cts;
         let want: Vec<Vec<u8>> = (1..=org.params.nu)
             .map(|i| org.ct(e, i).as_bytes().to_vec())
             .collect();
@@ -86,18 +115,18 @@ async fn mixed_batch_keeps_order_and_duplicates() {
     let ahead = org.ballot_at(&vks, 0, &[1, 2], now + CLOCK_SKEW + 1);
     let at_bound = org.ballot_at(&vks, 1, &[1, 2], now + CLOCK_SKEW);
     let batch = vec![at_bound.clone(), ahead.clone()];
-    let errs = admit_owned(&org.params, Some(&census), &NoProofValidator, batch, now);
+    let errs = admit_at(&org.params, &census, &NoProofValidator, batch, now);
     assert_eq!(
         errs.unwrap_err(),
         vec![(1, AdmissionError::CastAtOutOfWindow)]
     );
-    let later = admit_owned(
+    let later = admit_at(
         &org.params,
-        Some(&census),
+        &census,
         &NoProofValidator,
         vec![ahead],
         now + 1,
     );
-    assert_eq!(later.unwrap().envelopes.len(), 1);
+    assert_eq!(later.unwrap().len(), 1);
     c.kill().await;
 }

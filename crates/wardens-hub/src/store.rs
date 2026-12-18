@@ -671,7 +671,7 @@ pub fn stored_exclusion_set(
 }
 
 /// `Ready -> Closing` (D7.0, D7.1): in one transaction, store the manifest built from the current
-/// log head and move to `Closing`. If a manifest already exists it is returned unchanged. The
+/// log head and move to `Closing`; refused while the ingest queue holds a row. If a manifest already exists it is returned unchanged. The
 /// caller pushes `TallyStart` with the returned manifest only after this commits.
 pub fn close_and_store_manifest(
     conn: &mut Connection,
@@ -685,6 +685,10 @@ pub fn close_and_store_manifest(
     let state = state_of(&tx, eid)?;
     if state != ElectionState::Ready {
         return Err(HubStoreError::InvalidState(state));
+    }
+    // SPEC.md "Ingest queue": the close drain empties the queue first.
+    if queue_nonempty(&tx, eid)? {
+        return Err(HubStoreError::Conflict("the ingest queue is not empty"));
     }
     let (count, head) = last_entry(&tx, eid)?;
     let head = match head {

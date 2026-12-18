@@ -38,7 +38,8 @@ pub struct ClusterConfig {
     pub hub: HubTimeouts,
     pub node: NodeTimeouts,
     pub max_batch: u32,
-    pub max_queued_batches: usize,
+    /// How long a batch smaller than `max_batch` waits for more envelopes.
+    pub batch_linger: Duration,
     pub hub_hooks: HubHooks,
     /// Per warden (index 0 is warden 1); missing entries are the default hooks.
     pub node_hooks: Vec<NodeHooks>,
@@ -88,7 +89,7 @@ impl ClusterConfig {
             hub,
             node: node_timeouts(),
             max_batch: 512,
-            max_queued_batches: 4,
+            batch_linger: Duration::from_millis(50),
             hub_hooks: HubHooks::default(),
             node_hooks: Vec::new(),
             hub_validator: None,
@@ -229,7 +230,7 @@ impl Cluster {
         hub_config.timeouts = cfg.hub;
         hub_config.allow_any_organizer = true;
         hub_config.max_batch = cfg.max_batch;
-        hub_config.max_queued_batches = cfg.max_queued_batches;
+        hub_config.batch_linger = cfg.batch_linger;
         hub_config.hooks = cfg.hub_hooks.clone();
         hub_config.validator = cfg.hub_validator.clone();
         hub_config.alter_offered_ct = cfg.alter_offered_ct;

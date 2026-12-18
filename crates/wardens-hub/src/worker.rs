@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, CustodyNack, batch_digest, log_head_next,
@@ -21,13 +21,13 @@ use wardens_protocol::tally::{
     LoggedPackage, PartialResult, final_digests,
 };
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32,
+    AdmissionError, ApiError, ErrorCode, HubToWarden, MAX_BATCH_BYTES, QueueBlock, hex32,
 };
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
 use crate::admission::AdmittedBatch;
 use crate::custody::{AckOutcome, InFlight};
-use crate::error::{HubError, api_error, batch_rejected};
+use crate::error::{HubError, api_error};
 use crate::sessions::{EncodedOffer, EncodedPush};
 use crate::store::{self, HubStoreError};
 use crate::{AppState, now_ms, now_secs};
@@ -37,10 +37,6 @@ pub enum ElectionCmd {
         from: WardenId,
         key: WardenElectionKey,
         reply: oneshot::Sender<HubToWarden>,
-    },
-    SubmitBatch {
-        batch: AdmittedBatch,
-        reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
     },
     Ack {
         from: WardenId,
@@ -104,36 +100,72 @@ pub enum ElectionCmd {
         id: WardenId,
     },
     Tick,
+    /// A warden's `Error` answer to push `frame`: a refused custody offer, say.
+    Refusal {
+        from: WardenId,
+        frame: u64,
+        code: ErrorCode,
+        detail: String,
+    },
 }
 
-/// Commands queued for one worker besides batches. Senders never wait (`try_send`): a full queue
-/// answers `Busy` to a warden, drops a tick, and makes a close wait (backpressure).
+/// Commands queued for one worker. Senders never wait (`try_send`): a full queue answers `Busy`
+/// to a warden, drops a tick, and makes a close wait (backpressure).
 pub const WORKER_QUEUE: usize = 1024;
 
-/// The two inboxes of a worker. The batch queue is bounded (`max_queued_batches`: the API reserves
-/// a slot before admission, see `api::reserve_slot`); every other command uses the second
-/// channel, so a full batch queue never blocks acks, ticks or close.
+/// What the worker shows of its queue (`GET /queue`, `PackageStatus::Queued`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueueStats {
+    /// The batch number in custody now.
+    pub in_custody: Option<u32>,
+    /// Failed offers of the batch being offered.
+    pub failed_offers: u32,
+    /// The last refusal a warden sent for an offer, as it sent it.
+    pub last_refusal: Option<String>,
+    pub blocked: Option<QueueBlock>,
+}
+
+/// A worker's inbox, the enqueue writer's wake-up and the worker's queue stats.
 #[derive(Clone)]
 pub struct WorkerHandle {
-    pub batches: mpsc::Sender<ElectionCmd>,
     pub cmds: mpsc::Sender<ElectionCmd>,
-    /// Seats for submissions waiting on a full batch queue (`max_batch_waiters`).
-    pub batch_waiters: Arc<Semaphore>,
+    /// Notified after envelopes of this election are queued.
+    pub queued: Arc<Notify>,
+    stats: Arc<std::sync::Mutex<QueueStats>>,
 }
+
+impl WorkerHandle {
+    pub fn stats(&self) -> QueueStats {
+        self.stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_stats(&self, f: impl FnOnce(&mut QueueStats)) {
+        f(&mut self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
+}
+
+/// Failed offers of one queue batch before it is split (SPEC.md "Ingest queue").
+const ISOLATE_AFTER: u32 = 3;
 
 /// Spawns the worker of `eid` and registers its handle in the app.
 pub fn spawn_worker(app: AppState, eid: ElectionId) -> WorkerHandle {
-    let (btx, brx) = mpsc::channel(app.config.max_queued_batches.max(1));
     let (ctx, crx) = mpsc::channel(WORKER_QUEUE);
     let handle = WorkerHandle {
-        batches: btx,
         cmds: ctx,
-        batch_waiters: Arc::new(Semaphore::new(app.config.max_batch_waiters)),
+        queued: Arc::new(Notify::new()),
+        stats: Default::default(),
     };
     app.insert_worker(eid, handle.clone());
     let task_app = app.clone();
+    let h = handle.clone();
     let task = tokio::spawn(async move {
-        match Worker::load(task_app.clone(), eid, brx, crx).await {
+        match Worker::load(task_app.clone(), eid, h, crx).await {
             Ok(Some(mut w)) => w.run().await,
             Ok(None) => {}
             Err(e) => tracing::error!(election = %hex32(&eid), error = %e, "worker failed to load"),
@@ -165,6 +197,18 @@ enum BatchEnd {
     Failed,
     /// Verified elections: NACKed packages taken out of the offer; the rest is offered again.
     Removed(Vec<(Digest, Fate)>),
+}
+
+/// How an offer of a batch ended, for its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfferEnd {
+    /// The batch is in the log.
+    Logged,
+    /// Nothing was offered, or NACKs took every package out.
+    Refused,
+    /// Timeout, no quorum, or the ack round or the commit failed: the packages are where they
+    /// were before the offer.
+    Failed,
 }
 
 /// What became of a NACKed package taken out of an offer.
@@ -211,6 +255,14 @@ fn own_cts(nu: u8, batch_cts: &[Vec<Vec<u8>>]) -> Vec<Vec<Vec<u8>>> {
         .collect()
 }
 
+/// Sleeps until `at`, or forever without one.
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
 fn ms(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
@@ -236,8 +288,22 @@ struct Worker {
     inflight: Option<InFlight>,
     close_pending: bool,
     close_waiters: Vec<oneshot::Sender<Result<ElectionState, ApiError>>>,
-    batches: mpsc::Receiver<ElectionCmd>,
+    handle: WorkerHandle,
     cmds: mpsc::Receiver<ElectionCmd>,
+    /// Failed offers of the queue batch being offered (one composition).
+    offer_fails: u32,
+    /// Steps of the per-election backoff after failed queue offers, and the earliest next
+    /// offer; a commit resets both.
+    backoff_step: u32,
+    next_offer_at: Option<Instant>,
+    /// A batch below `batch_fill` waits until then for more envelopes.
+    linger_until: Option<Instant>,
+    /// The next window of the queue, read while a batch is in custody.
+    prefetch: Option<tokio::task::JoinHandle<Result<Vec<store::Queued>, HubError>>>,
+    /// Per committee index, the frame of its push of the offer in flight, and the indices that
+    /// answered it with an `Error` (a stock warden's refusal of the whole offer).
+    offer_frames: BTreeMap<u8, u64>,
+    refused_offer: std::collections::BTreeSet<u8>,
     /// Verified elections after the close: manifest, final packages and keys, loaded once.
     close_ctx: Option<Arc<CloseCtx>>,
     /// Last Ready, complaint or progress from each committee index (ms), for the freeze rule.
@@ -263,8 +329,6 @@ struct Worker {
     /// Held packages due for re-admission, offered in windows; and those offered alone.
     readmit_queue: std::collections::VecDeque<Digest>,
     solo_queue: std::collections::VecDeque<Digest>,
-    /// The last step offered held packages: the next one serves a queued batch first.
-    readmit_turn: bool,
     /// Per index: committed batches in a row it did not answer before commit.
     silent: BTreeMap<u8, u32>,
     /// A complaint just rejected this held package (it may be in the offer).
@@ -291,6 +355,13 @@ struct Worker {
     running: Option<CommitmentSums>,
 }
 
+/// The rows of the next queue batch: those offered before, in order, or a window of queued
+/// rows with the count of queued rows.
+enum Pick {
+    Again(Vec<u64>),
+    Fresh(Vec<(u64, i64)>, u64),
+}
+
 /// What every Ready and complaint of a verified election is checked against.
 struct CloseCtx {
     manifest: FinalManifest,
@@ -301,7 +372,7 @@ impl Worker {
     async fn load(
         app: AppState,
         eid: ElectionId,
-        batches: mpsc::Receiver<ElectionCmd>,
+        handle: WorkerHandle,
         cmds: mpsc::Receiver<ElectionCmd>,
     ) -> Result<Option<Worker>, HubError> {
         let Some((e, flags)) = app
@@ -341,8 +412,15 @@ impl Worker {
             inflight: None,
             close_pending: close_request.is_some() && e.state == ElectionState::Ready,
             close_waiters: Vec::new(),
-            batches,
+            handle,
             cmds,
+            offer_fails: 0,
+            backoff_step: 0,
+            next_offer_at: None,
+            linger_until: None,
+            prefetch: None,
+            offer_frames: BTreeMap::new(),
+            refused_offer: Default::default(),
             close_ctx: None,
             last_heard: BTreeMap::new(),
             last_seen: BTreeMap::new(),
@@ -356,7 +434,6 @@ impl Worker {
             backoff: Default::default(),
             readmit_queue: Default::default(),
             solo_queue: Default::default(),
-            readmit_turn: false,
             silent: BTreeMap::new(),
             just_rejected: None,
             recent: Default::default(),
@@ -371,7 +448,12 @@ impl Worker {
     }
 
     async fn run(&mut self) {
+        let queued = self.handle.queued.clone();
         while !self.state.is_terminal() {
+            let wake = [self.linger_until, self.next_offer_at]
+                .into_iter()
+                .flatten()
+                .min();
             let step = tokio::select! {
                 biased;
                 _ = self.app.dead.wait() => Err(Stop),
@@ -379,23 +461,14 @@ impl Worker {
                     Some(c) => self.handle(c).await,
                     None => Err(Stop),
                 },
-                cmd = self.batches.recv() => match cmd {
-                    Some(ElectionCmd::SubmitBatch { batch, reply }) => self.submit(batch, reply).await,
-                    Some(other) => self.handle(other).await,
-                    None => Err(Stop),
-                },
+                _ = queued.notified() => Ok(()),
+                _ = sleep_until(wake) => Ok(()),
             };
             if step.is_err() {
                 return;
             }
             if self.after_step().await.is_err() {
                 return;
-            }
-        }
-        // Terminal: answer whatever is still queued for this election.
-        while let Ok(cmd) = self.batches.try_recv() {
-            if let ElectionCmd::SubmitBatch { reply, .. } = cmd {
-                let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is terminal")));
             }
         }
     }
@@ -443,13 +516,8 @@ impl Worker {
                 let r = self.on_key(from, key).await?;
                 let _ = reply.send(r);
             }
-            ElectionCmd::SubmitBatch { reply, .. } => {
-                let _ = reply.send(Err(api_error(
-                    ErrorCode::Internal,
-                    "batch on the command channel",
-                )));
-            }
-            // No batch in flight: a late or stray ack or NACK.
+            // No batch in flight: a late or stray ack, NACK or refusal.
+            ElectionCmd::Refusal { .. } => {}
             ElectionCmd::Ack { from, ack } => self.late_ack(&from, &ack).await,
             ElectionCmd::Nack { from, nack } => self.late_nack(&from, &nack).await,
             ElectionCmd::Extend { deadline_ms, reply } => {
@@ -580,35 +648,16 @@ impl Worker {
 
     // ------------------------------------------------------------ batches
 
-    fn is_open(&self, now_s: u64) -> bool {
-        self.state == ElectionState::Ready
-            && !self.close_pending
-            && self.params.start <= now_s
-            && now_s < self.params.end
-    }
-
-    async fn submit(
-        &mut self,
-        batch: AdmittedBatch,
-        reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
-    ) -> Step {
-        if !self.is_open(now_secs()) {
-            let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is not open")));
-            return Ok(());
-        }
-        self.readmit_turn = false;
-        self.submit_inner(batch, reply, false).await.map(drop)
-    }
-
     /// Offers `batch` until it commits, times out, or is emptied by NACKs; NACKed packages are
-    /// taken out (SPEC.md "Admission-time complaints"). Returns the packages of a re-admission
-    /// batch NACKed again, which stay held and are offered alone.
+    /// taken out (SPEC.md "Admission-time complaints"). A queue batch is checked before (see
+    /// [`Self::check_rows`]); a re-admission batch is checked here and refused whole. Returns how
+    /// the offer ended and the packages of a re-admission batch NACKed again, which stay held and
+    /// are offered alone.
     async fn submit_inner(
         &mut self,
-        mut batch: AdmittedBatch,
-        reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
+        #[allow(unused_mut)] mut batch: AdmittedBatch,
         readmission: bool,
-    ) -> Result<Vec<Digest>, Stop> {
+    ) -> Result<(OfferEnd, Vec<Digest>), Stop> {
         let eid = self.eid;
         let digests = batch.digests.clone();
         let voter_nonces: Vec<_> = batch
@@ -617,35 +666,14 @@ impl Worker {
             .copied()
             .zip(batch.nonces.iter().copied())
             .collect();
-        let verified = self.params.verified() && !readmission;
-        let (voters, max_rejected, cap) = (
-            batch.voter_ids.clone(),
-            self.app.config.max_rejected_per_voter,
-            self.params.voter_cap(),
-        );
-        let cast_ats: Vec<u64> = batch
-            .envelopes
-            .iter()
-            .map(|e| header_cast_at(&e.package).unwrap_or(0))
-            .collect();
-        let held_bound = verified.then(|| {
-            let c = &self.app.config;
-            (
-                c.max_quarantine.saturating_add(c.max_parked),
-                c.max_held_bytes,
-            )
-        });
+        let (voters, cap) = (batch.voter_ids.clone(), self.params.voter_cap());
         let pre = self
             .app
             .db
             .read(move |c| {
-                // SPEC.md "Admission-time complaints": parked packages pass every hold cap, so
-                // what the quarantine retains is bounded here, before anything is offered.
-                if let Some((count, bytes)) = held_bound {
-                    let (n, b) = store::held_retained(c, &eid)?;
-                    if n >= count as u64 || b >= bytes {
-                        return Ok(Err(()));
-                    }
+                let head = store::log_len_and_head(c, &eid)?;
+                if !readmission {
+                    return Ok((Vec::new(), head));
                 }
                 let mut dups = store::digest_or_nonce_in_log(c, &eid, &digests, &voter_nonces)?;
                 // Nor is a package reusing the nonce of one ever quarantined (SPEC.md "Seed and
@@ -658,58 +686,23 @@ impl Worker {
                         dups.push((p, AdmissionError::ReusedNonce));
                     }
                 }
-                // A package ever quarantined is not submitted again (re-admission is the hub's).
-                if verified {
-                    for (pos, d) in digests.iter().enumerate() {
-                        let p = u32::try_from(pos).unwrap_or(u32::MAX);
-                        if dups.iter().any(|(q, _)| *q == p) {
-                            continue;
-                        }
-                        if store::in_quarantine(c, &eid, d)? {
-                            dups.push((p, AdmissionError::DuplicatePackage));
-                        } else if let Some(v) = voters.get(pos)
-                            && store::rejected_count(c, &eid, v)? >= max_rejected
-                        {
-                            dups.push((p, AdmissionError::TooManyRejected));
-                        }
-                    }
-                }
-                // SPEC.md "Ballot order": no package its voter's logged or held ones outrank.
-                // Re-admission offers held packages, which no logged package outranks.
-                if !readmission {
-                    for r in store::cast_at_refusals(c, &eid, &voters, &cast_ats)? {
-                        if !dups.iter().any(|(q, _)| *q == r.0) {
-                            dups.push(r);
-                        }
-                    }
-                }
                 // The voter cap, here only: this worker offers one batch at a time, so the log
                 // and the held packages it counts cannot change under it.
-                dups.sort_by_key(|(p, _)| *p);
                 if dups.is_empty() {
                     dups = store::cap_refusals(c, &eid, &voters, cap)?;
                 }
-                let head = store::log_len_and_head(c, &eid)?;
-                Ok(Ok((dups, head)))
+                Ok((dups, head))
             })
             .await;
         let (n, prev_head) = match pre {
-            Ok(Err(())) => {
-                let _ = reply.send(Err(api_error(
-                    ErrorCode::Busy,
-                    "the quarantine retains its bound of held packages",
-                )));
-                return Ok(Vec::new());
+            Ok((dups, _)) if !dups.is_empty() => {
+                tracing::warn!(election = %self.eid_hex(), refused = dups.len(), "re-admission batch refused before its offer");
+                return Ok((OfferEnd::Refused, Vec::new()));
             }
-            Ok(Ok((dups, _))) if !dups.is_empty() => {
-                let _ = reply.send(Err(batch_rejected(dups)));
-                return Ok(Vec::new());
-            }
-            Ok(Ok((_, head))) => head,
+            Ok((_, head)) => head,
             Err(e) => {
                 self.db_failed("batch pre-check", &e)?;
-                let _ = reply.send(Err(ApiError::from(&e)));
-                return Ok(Vec::new());
+                return Ok((OfferEnd::Failed, Vec::new()));
             }
         };
         #[cfg(feature = "test-hooks")]
@@ -746,31 +739,15 @@ impl Worker {
             *b ^= 1;
             *d = wardens_protocol::package::pkg_digest(&e.package);
         }
-        let submitted = batch.digests.clone();
         let mut removed: Vec<(Digest, Fate)> = Vec::new();
         let mut spent = std::collections::BTreeSet::new();
         loop {
             let Ok(k) = u32::try_from(batch.len()) else {
-                let _ = reply.send(Err(api_error(
-                    ErrorCode::BatchTooLarge,
-                    "too many packages",
-                )));
-                return Ok(Vec::new());
+                tracing::error!(election = %self.eid_hex(), "batch over u32 packages");
+                return Ok((OfferEnd::Failed, Vec::new()));
             };
             if k == 0 {
-                let errors = removed
-                    .iter()
-                    .filter_map(|(d, f)| {
-                        let pos = u32::try_from(submitted.iter().position(|x| x == d)?).ok()?;
-                        let e = match f {
-                            Fate::Refused => AdmissionError::QuarantineFull,
-                            _ => AdmissionError::Quarantined,
-                        };
-                        Some((pos, e))
-                    })
-                    .collect();
-                let _ = reply.send(Err(batch_rejected(errors)));
-                return Ok(isolated(&removed));
+                return Ok((OfferEnd::Refused, isolated(&removed)));
             }
             let d_b = batch_digest(&self.eid, &batch.digests);
             // The offer owns the envelopes and ciphertexts while they are split per member and
@@ -800,16 +777,20 @@ impl Worker {
             })
             .await
             else {
-                let _ = reply.send(Err(api_error(ErrorCode::Internal, "offer encoding failed")));
-                return Ok(Vec::new());
+                tracing::error!(election = %self.eid_hex(), "offer encoding failed");
+                return Ok((OfferEnd::Failed, Vec::new()));
             };
             batch.cts = batch_cts;
             if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
                 batch.envelopes = envelopes;
             }
+            self.offer_frames.clear();
+            self.refused_offer.clear();
             if let Some(push) = &push {
                 for (i, m) in (1..=self.params.nu).zip(&self.params.committee) {
-                    self.app.sessions.push_offer(m, push, i);
+                    if let Some(frame) = self.app.sessions.push_offer(m, push, i) {
+                        self.offer_frames.insert(i, frame);
+                    }
                 }
             }
             let t = self.app.config.timeouts;
@@ -836,26 +817,24 @@ impl Worker {
             });
             crash_point!(self, AfterCustodyOffer);
 
-            let end = self.await_quorum().await?;
+            self.handle.set_stats(|s| s.in_custody = Some(n));
+            let end = self.await_quorum().await;
+            self.handle.set_stats(|s| s.in_custody = None);
+            let end = end?;
             if readmission {
                 self.note_offer(n, d_b, Instant::now());
             }
             match end {
                 BatchEnd::Quorum => {
-                    if let Some(inf) = self.inflight.take() {
-                        let pick = |f: Fate| removed.iter().filter(move |r| r.1 == f).map(|r| r.0);
-                        let held = pick(Fate::Held).chain(pick(Fate::Parked)).collect();
-                        let refused = pick(Fate::Refused).collect();
-                        self.commit(inf, reply, held, refused, &submitted).await?;
-                    } else {
-                        let _ = reply.send(Err(api_error(ErrorCode::Internal, "batch lost")));
-                    }
-                    return Ok(isolated(&removed));
+                    let Some(inf) = self.inflight.take() else {
+                        return Ok((OfferEnd::Failed, isolated(&removed)));
+                    };
+                    let end = self.commit(inf).await?;
+                    return Ok((end, isolated(&removed)));
                 }
                 BatchEnd::Removed(out) => {
                     let Some(inf) = self.inflight.take() else {
-                        let _ = reply.send(Err(api_error(ErrorCode::Internal, "batch lost")));
-                        return Ok(isolated(&removed));
+                        return Ok((OfferEnd::Failed, isolated(&removed)));
                     };
                     spent = inf.spent;
                     let mut b = Arc::try_unwrap(inf.batch).unwrap_or_else(|a| (*a).clone());
@@ -869,17 +848,12 @@ impl Worker {
                 end @ (BatchEnd::Timeout | BatchEnd::NoQuorum) => {
                     self.inflight = None;
                     tracing::warn!(election = %self.eid_hex(), batch_no = n, no_quorum = matches!(end, BatchEnd::NoQuorum), "insufficient custody");
-                    let _ = reply.send(Err(api_error(
-                        ErrorCode::InsufficientCustody,
-                        "fewer than quorum_q custody acks before ack_timeout",
-                    )));
-                    return Ok(isolated(&removed));
+                    return Ok((OfferEnd::Failed, isolated(&removed)));
                 }
                 BatchEnd::Failed => {
                     self.inflight = None;
-                    let _ =
-                        reply.send(Err(api_error(ErrorCode::Internal, "ack processing failed")));
-                    return Ok(isolated(&removed));
+                    tracing::error!(election = %self.eid_hex(), batch_no = n, "ack processing failed");
+                    return Ok((OfferEnd::Failed, isolated(&removed)));
                 }
             }
         }
@@ -950,7 +924,9 @@ impl Worker {
 
     /// After every command of the run loop, once no batch is in flight: on a tick, queue the
     /// held packages due for re-admission; offer one window or one package of that queue,
-    /// time-shared with queued batches; run a pending close once no package is held.
+    /// time-shared with the ingest queue's batches; offer the next queue batch; once the
+    /// election stopped taking ballots, end the close drain and run the close once no package
+    /// is held.
     async fn after_step(&mut self) -> Step {
         if self.state != ElectionState::Ready || self.inflight.is_some() {
             return Ok(());
@@ -960,27 +936,54 @@ impl Worker {
                 self.readmit_due = false;
                 self.queue_due().await?;
             }
-            let queued = !self.readmit_queue.is_empty() || !self.solo_queue.is_empty();
-            if queued && (self.batches.is_empty() || !self.readmit_turn) {
-                self.readmit_turn = true;
+            // One re-admission offer, then one queue batch: the two take turns, and a queue that
+            // can offer nothing (blocked by these held packages, say) holds no turn.
+            if !self.readmit_queue.is_empty() || !self.solo_queue.is_empty() {
                 self.readmit_step().await?;
             }
         }
-        if !self.close_pending || self.state != ElectionState::Ready {
+        self.queue_step().await?;
+        if !self.close_pending || self.state != ElectionState::Ready || self.inflight.is_some() {
             return Ok(());
         }
+        let eid = self.eid;
+        let waiting = match self
+            .app
+            .db
+            .read(move |c| store::queue_nonempty(c, &eid))
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => return self.db_failed("read the queue", &e),
+        };
+        if waiting {
+            if now_ms() < self.drain_end() {
+                // Answered now; the close runs once the queue is empty or the drain is over.
+                for w in self.close_waiters.drain(..) {
+                    let _ = w.send(Ok(self.state));
+                }
+                return Ok(());
+            }
+            let now = now_ms();
+            match self
+                .app
+                .db
+                .write(move |c| store::sweep(c, &eid, AdmissionError::ElectionClosed, now))
+                .await
+            {
+                Ok(n) => {
+                    tracing::warn!(election = %self.eid_hex(), refused = n, "close drain over: queued ballots refused");
+                }
+                Err(e) => return self.db_failed("refuse the queue at the close", &e),
+            }
+            crash_point!(self, AfterQueueSweep);
+        }
         if self.params.verified() {
-            let eid = self.eid;
             let held = match self.app.db.read(move |c| store::any_held(c, &eid)).await {
                 Ok(h) => h,
                 Err(e) => return self.db_failed("count held packages", &e),
             };
-            let end_ms = i64::try_from(self.params.end.saturating_mul(1000)).unwrap_or(i64::MAX);
-            let from = self
-                .close_request
-                .as_ref()
-                .map_or(end_ms, |(r, _)| (*r).min(end_ms));
-            let bound = drain_bound(from, self.app.config.timeouts.tally_deadline);
+            let bound = drain_bound(self.closed_from(), self.app.config.timeouts.tally_deadline);
             if held && now_ms() < bound {
                 // Answered now; the close runs from a later tick.
                 for w in self.close_waiters.drain(..) {
@@ -998,6 +1001,335 @@ impl Worker {
             let _ = w.send(Ok(self.state));
         }
         Ok(())
+    }
+
+    /// When the election stopped taking ballots (unix ms): the organizer close or `end`,
+    /// whichever is first.
+    fn closed_from(&self) -> i64 {
+        let end_ms = i64::try_from(self.params.end.saturating_mul(1000)).unwrap_or(i64::MAX);
+        self.close_request
+            .as_ref()
+            .map_or(end_ms, |(r, _)| (*r).min(end_ms))
+    }
+
+    /// The end of the close drain (unix ms): queued envelopes are offered until then.
+    fn drain_end(&self) -> i64 {
+        self.closed_from()
+            .saturating_add(ms(self.app.config.close_drain))
+    }
+
+    /// Forms the next batch from the ingest queue and offers it (SPEC.md "Ingest queue"): the
+    /// offered rows again in the same order after a failed offer or a restart, so `D_b` is the
+    /// same; else the oldest queued rows up to `max_batch` and `MAX_BATCH_BYTES`, waiting
+    /// `batch_linger` for a batch below `batch_fill`. Only with `quorum_q` members connected,
+    /// the held caps not full and the backoff over, and not after the close drain.
+    async fn queue_step(&mut self) -> Step {
+        self.linger_until = None;
+        if let Some(t) = self.next_offer_at {
+            if Instant::now() < t {
+                return Ok(());
+            }
+            self.next_offer_at = None;
+        }
+        if self.close_pending && now_ms() >= self.drain_end() {
+            return Ok(());
+        }
+        let c = &self.app.config;
+        let (eid, max, nu) = (self.eid, c.max_batch as usize, self.params.nu);
+        let held_bound = self.params.verified().then(|| {
+            (
+                c.max_quarantine.saturating_add(c.max_parked) as u64,
+                c.max_held_bytes,
+            )
+        });
+        let picked = self
+            .app
+            .db
+            .read(move |c| {
+                // SPEC.md "Admission-time complaints": parked packages pass every hold cap, so
+                // what the quarantine retains is bounded here, before anything is offered.
+                let full = match held_bound {
+                    Some((count, bytes)) => {
+                        let (n, b) = store::held_retained(c, &eid)?;
+                        n >= count || b >= bytes
+                    }
+                    None => false,
+                };
+                let again = store::offered_seqs(c, &eid)?;
+                if !again.is_empty() {
+                    return Ok((full, Pick::Again(again)));
+                }
+                let window = store::queue_window(c, &eid, max, MAX_BATCH_BYTES)?;
+                Ok((full, Pick::Fresh(window, store::queued_rows(c, &eid)?)))
+            })
+            .await;
+        let (held_full, pick) = match picked {
+            Ok(p) => p,
+            Err(e) => return self.db_failed("read the queue", &e),
+        };
+        if matches!(&pick, Pick::Fresh(w, _) if w.is_empty()) {
+            self.handle.set_stats(|s| s.blocked = None);
+            return Ok(());
+        }
+        let connected = (self.params.committee.iter())
+            .filter(|m| self.app.sessions.is_connected(m))
+            .count();
+        let blocked = if connected < usize::from(self.params.quorum_q) {
+            Some(QueueBlock::Committee)
+        } else if held_full {
+            Some(QueueBlock::HeldCaps)
+        } else {
+            None
+        };
+        self.handle.set_stats(|s| s.blocked = blocked);
+        if blocked.is_some() {
+            return Ok(());
+        }
+        let seqs = match pick {
+            Pick::Again(seqs) => seqs,
+            Pick::Fresh(window, queued) => {
+                // Cut by bytes, or as large as `batch_fill`: full. Else it waits for more, until
+                // its oldest envelope is `batch_linger` old; the close drain does not wait.
+                let full = (window.len() as u64) < queued
+                    || window.len() >= self.app.config.fill() as usize;
+                let oldest = window.first().map_or(0, |w| w.1);
+                let due = oldest.saturating_add(ms(self.app.config.batch_linger));
+                let now = now_ms();
+                if !full && !self.close_pending && now < due {
+                    let wait =
+                        std::time::Duration::from_millis(u64::try_from(due - now).unwrap_or(0));
+                    self.linger_until = Some(Instant::now() + wait);
+                    return Ok(());
+                }
+                self.offer_fails = 0;
+                window.into_iter().map(|w| w.0).collect()
+            }
+        };
+        let prefetched = match self.prefetch.take() {
+            Some(h) => match h.await {
+                Ok(Ok(rows)) if rows.iter().map(|r| r.seq).eq(seqs.iter().copied()) => Some(rows),
+                _ => None,
+            },
+            None => None,
+        };
+        let rows = match prefetched {
+            Some(rows) => rows,
+            None => {
+                let s2 = seqs.clone();
+                match self
+                    .app
+                    .db
+                    .query(move |c| store::load_queued(c, &eid, &s2, nu))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return self.db_failed("load queued packages", &e),
+                }
+            }
+        };
+        let (logged, refused, keep) = match self.check_rows(&rows).await {
+            Ok(r) => r,
+            Err(e) => return self.db_failed("check queued packages", &e),
+        };
+        let (k2, now) = (keep.clone(), now_ms());
+        let marked = match self
+            .app
+            .db
+            .write(move |c| store::offer(c, &eid, &k2, &logged, &refused, now))
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return self.db_failed("mark queued packages offered", &e),
+        };
+        if marked.is_empty() {
+            return Ok(());
+        }
+        let mut by_seq: std::collections::HashMap<u64, store::Queued> =
+            rows.into_iter().map(|r| (r.seq, r)).collect();
+        let mut batch = AdmittedBatch::with_capacity(marked.len());
+        for seq in &marked {
+            if let Some(r) = by_seq.remove(seq) {
+                batch.push(r.envelope, r.digest, r.voter_id, r.nonce, r.cts);
+            }
+        }
+        self.start_prefetch();
+        let (end, _) = self.submit_inner(batch, false).await?;
+        match end {
+            OfferEnd::Logged => {
+                self.offer_fails = 0;
+                self.backoff_step = 0;
+                self.handle.set_stats(|s| s.failed_offers = 0);
+            }
+            OfferEnd::Failed => self.offer_failed().await?,
+            OfferEnd::Refused => {}
+        }
+        Ok(())
+    }
+
+    /// Reads the window after the batch just marked offered, while it is in custody.
+    fn start_prefetch(&mut self) {
+        let (db, eid, max, nu) = (
+            self.app.db.clone(),
+            self.eid,
+            self.app.config.max_batch as usize,
+            self.params.nu,
+        );
+        self.prefetch = Some(tokio::spawn(async move {
+            db.query(move |c| {
+                let seqs: Vec<u64> = store::queue_window(c, &eid, max, MAX_BATCH_BYTES)?
+                    .into_iter()
+                    .map(|w| w.0)
+                    .collect();
+                store::load_queued(c, &eid, &seqs, nu)
+            })
+            .await
+        }));
+    }
+
+    /// The order-dependent checks of queued rows about to be offered, against the log and the
+    /// quarantine as they are now: the rows already logged, the rows refused with their error,
+    /// and the rows to offer, in order.
+    async fn check_rows(
+        &self,
+        rows: &[store::Queued],
+    ) -> Result<(Vec<u64>, Vec<(u64, AdmissionError)>, Vec<u64>), HubError> {
+        let eid = self.eid;
+        let verified = self.params.verified();
+        let (max_rejected, cap) = (
+            self.app.config.max_rejected_per_voter,
+            self.params.voter_cap(),
+        );
+        let keys: Vec<(u64, Digest, wardens_protocol::VoterId, [u8; 32], u64)> = rows
+            .iter()
+            .map(|r| {
+                let cast_at = header_cast_at(&r.envelope.package).unwrap_or(0);
+                (r.seq, r.digest, r.voter_id, r.nonce, cast_at)
+            })
+            .collect();
+        self.app
+            .db
+            .read(move |c| {
+                let digests: Vec<Digest> = keys.iter().map(|k| k.1).collect();
+                let nonces: Vec<_> = keys.iter().map(|k| (k.2, k.3)).collect();
+                let in_log = store::digest_or_nonce_in_log(c, &eid, &digests, &nonces)?;
+                let (mut logged, mut refused, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+                for (pos, k) in keys.iter().enumerate() {
+                    let found = in_log
+                        .iter()
+                        .find(|(p, _)| *p as usize == pos)
+                        .map(|(_, e)| *e);
+                    let error = match found {
+                        Some(AdmissionError::DuplicatePackage) => {
+                            logged.push(k.0);
+                            continue;
+                        }
+                        Some(e) => Some(e),
+                        // SPEC.md "Seed and malformed claims": no nonce of a package ever held.
+                        None if store::nonce_in_quarantine(c, &eid, &k.2, &k.3, &k.1)? => {
+                            Some(AdmissionError::ReusedNonce)
+                        }
+                        None if verified && store::in_quarantine(c, &eid, &k.1)? => {
+                            Some(AdmissionError::DuplicatePackage)
+                        }
+                        None if verified
+                            && store::rejected_count(c, &eid, &k.2)? >= max_rejected =>
+                        {
+                            Some(AdmissionError::TooManyRejected)
+                        }
+                        None => None,
+                    };
+                    match error {
+                        Some(e) => refused.push((k.0, e)),
+                        None => rest.push(k),
+                    }
+                }
+                // SPEC.md "Ballot order", then the voter cap, over the rows still in.
+                let voters: Vec<_> = rest.iter().map(|k| k.2).collect();
+                let cast_ats: Vec<u64> = rest.iter().map(|k| k.4).collect();
+                let behind = store::cast_at_refusals(c, &eid, &voters, &cast_ats)?;
+                let mut out: Vec<Option<AdmissionError>> = vec![None; rest.len()];
+                for (p, e) in behind {
+                    if let Some(o) = out.get_mut(p as usize) {
+                        *o = Some(e);
+                    }
+                }
+                let left: Vec<usize> = (out.iter().enumerate())
+                    .filter(|(_, o)| o.is_none())
+                    .map(|(i, _)| i)
+                    .collect();
+                let left_voters: Vec<_> = left
+                    .iter()
+                    .filter_map(|i| voters.get(*i))
+                    .copied()
+                    .collect();
+                for (p, e) in store::cap_refusals(c, &eid, &left_voters, cap)? {
+                    if let Some(o) = left.get(p as usize).and_then(|i| out.get_mut(*i)) {
+                        *o = Some(e);
+                    }
+                }
+                let mut keep = Vec::new();
+                for (k, o) in rest.iter().zip(out) {
+                    match o {
+                        Some(e) => refused.push((k.0, e)),
+                        None => keep.push(k.0),
+                    }
+                }
+                Ok((logged, refused, keep))
+            })
+            .await
+    }
+
+    /// A queue offer failed: the election backs off, doubling from `offer_backoff` up to
+    /// `offer_backoff_max`. After
+    /// [`ISOLATE_AFTER`] failures of one batch only its first half is offered, down to one
+    /// envelope, which failing alone is refused `CustodyRefused` (SPEC.md "Ingest queue").
+    async fn offer_failed(&mut self) -> Step {
+        self.offer_fails += 1;
+        self.backoff_step = (self.backoff_step + 1).min(6);
+        let t = self.app.config.timeouts;
+        let wait = t
+            .offer_backoff
+            .saturating_mul(1 << (self.backoff_step - 1))
+            .min(t.offer_backoff_max);
+        self.next_offer_at = Some(Instant::now() + wait);
+        let fails = self.offer_fails;
+        self.handle.set_stats(|s| s.failed_offers = fails);
+        if self.offer_fails < ISOLATE_AFTER {
+            return Ok(());
+        }
+        let (eid, now) = (self.eid, now_ms());
+        let seqs = match self
+            .app
+            .db
+            .read(move |c| store::offered_seqs(c, &eid))
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => return self.db_failed("read the offered batch", &e),
+        };
+        let r = if seqs.len() > 1 {
+            let half: Vec<u64> = seqs.iter().take(seqs.len().div_ceil(2)).copied().collect();
+            tracing::warn!(election = %self.eid_hex(), offered = seqs.len(), kept = half.len(), "batch refused 3 times: offering its first half");
+            self.app
+                .db
+                .write(move |c| store::offer(c, &eid, &half, &[], &[], now).map(drop))
+                .await
+        } else {
+            let refusal = self.handle.stats().last_refusal;
+            tracing::error!(election = %self.eid_hex(), ?refusal, "an envelope refused alone by the committee: CustodyRefused");
+            self.app
+                .db
+                .write(move |c| {
+                    store::refuse(c, &eid, &seqs, AdmissionError::CustodyRefused, now).map(drop)
+                })
+                .await
+        };
+        self.offer_fails = 0;
+        self.handle.set_stats(|s| s.failed_offers = 0);
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) => self.db_failed("split a refused batch", &e),
+        }
     }
 
     /// Queues the packages held for `quarantine_timeout` whose backoff has passed and that are
@@ -1121,9 +1453,8 @@ impl Worker {
         for h in held {
             batch.push(h.envelope, h.digest, h.voter_id, h.nonce, h.cts);
         }
-        let (tx, rx) = oneshot::channel();
-        let isolated = self.submit_inner(batch, tx, true).await?;
-        let logged = matches!(rx.await, Ok(Ok(_)));
+        let (end, isolated) = self.submit_inner(batch, true).await?;
+        let logged = end == OfferEnd::Logged;
         let (now, base) = (now_ms(), self.quarantine_ms());
         for d in &digests {
             if isolated.contains(d) {
@@ -1161,6 +1492,7 @@ impl Worker {
                 let i = u8::try_from(pos + 1).unwrap_or(0);
                 inf.acks.contains_key(&i)
                     || (!inf.nacked.contains(&i)
+                        && !self.refused_offer.contains(&i)
                         && !mute(i)
                         && self.app.sessions.connected_within(m, grace))
             })
@@ -1348,6 +1680,14 @@ impl Worker {
                             self.on_close(sig, reply).await?;
                         }
                     }
+                    Some(ElectionCmd::Refusal { from, frame, code, detail }) => {
+                        if self.on_refusal(&from, frame, code, detail)
+                            && quorum_at.is_none()
+                            && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i))
+                        {
+                            return Ok(self.no_quorum());
+                        }
+                    }
                     Some(ElectionCmd::Tick) => {
                         if self.state == ElectionState::Ready && now_secs() >= self.params.end {
                             self.close_pending = true;
@@ -1506,6 +1846,25 @@ impl Worker {
         }
     }
 
+    /// A member's `Error` answer to its push of the offer in flight: it will not ack it. Returns
+    /// whether it was that push.
+    fn on_refusal(&mut self, from: &WardenId, frame: u64, code: ErrorCode, detail: String) -> bool {
+        let Some(index) = self.params.index_of(from) else {
+            return false;
+        };
+        if self.offer_frames.get(&index) != Some(&frame) {
+            return false;
+        }
+        self.refused_offer.insert(index);
+        tracing::warn!(election = %self.eid_hex(), index, ?code, %detail, "custody offer refused");
+        let text: String = format!("warden {index}: {code:?}: {detail}")
+            .chars()
+            .take(512)
+            .collect();
+        self.handle.set_stats(|s| s.last_refusal = Some(text));
+        true
+    }
+
     /// A refused warden's NACKs, or those of one with `max_unproven_nacks` unreversed strikes,
     /// hold nothing.
     fn nacks_ignored(&self, index: u8) -> bool {
@@ -1555,14 +1914,8 @@ impl Worker {
         .map_err(HubError::from)
     }
 
-    async fn commit(
-        &mut self,
-        inf: InFlight,
-        reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
-        quarantined: Vec<Digest>,
-        refused: Vec<Digest>,
-        submitted: &[Digest],
-    ) -> Step {
+    /// Logs the batch in flight; its packages leave the queue in the same transaction.
+    async fn commit(&mut self, inf: InFlight) -> Result<OfferEnd, Stop> {
         let cert = CustodyCertificate {
             election_id: self.eid,
             batch_no: inf.batch_no,
@@ -1598,13 +1951,6 @@ impl Worker {
                 self.running = Some(running);
                 self.strikes = flags.into_iter().map(|(i, f)| (i, f.0)).collect();
                 tracing::info!(election = %self.eid_hex(), batch_no, k = cert.k, "batch committed");
-                let _ = reply.send(Ok(BatchCommittedResponse {
-                    certificate: cert,
-                    log_head,
-                    quarantined,
-                    refused,
-                    already_logged: Vec::new(),
-                }));
                 self.push_committee(&HubToWarden::BatchCommitted {
                     election_id: self.eid,
                     batch_no,
@@ -1612,36 +1958,45 @@ impl Worker {
                     log_head,
                 });
                 self.push_resolved(dropped);
+                Ok(OfferEnd::Logged)
             }
-            Err(HubError::Store(HubStoreError::InvalidState(_))) => {
-                let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is not open")));
+            Err(HubError::Store(HubStoreError::InvalidState(s))) => {
+                tracing::error!(election = %self.eid_hex(), state = ?s, "batch not committed: the election is not open");
+                Ok(OfferEnd::Failed)
             }
-            // Unreachable while `cast_at_refusals` holds (one batch in flight per election).
+            // Unreachable while `check_rows` holds (one batch in flight per election).
             Err(HubError::Store(HubStoreError::CastAtBehind { digest, min })) => {
                 tracing::error!(election = %self.eid_hex(), "package cast before its voter's logged one at commit");
-                let pos = submitted.iter().position(|x| *x == digest).unwrap_or(0);
-                let pos = u32::try_from(pos).unwrap_or(u32::MAX);
-                let _ = reply.send(Err(batch_rejected(vec![(
-                    pos,
-                    AdmissionError::CastAtBehind { min },
-                )])));
+                self.refuse_digest(digest, AdmissionError::CastAtBehind { min })
+                    .await?;
+                Ok(OfferEnd::Failed)
             }
-            // Unreachable while `cap_refusals` holds (one batch in flight per election).
+            // Unreachable while `check_rows` holds (one batch in flight per election).
             Err(HubError::Store(HubStoreError::VoterCap(d))) => {
                 tracing::error!(election = %self.eid_hex(), "voter cap reached at commit");
-                let pos = submitted.iter().position(|x| *x == d).unwrap_or(0);
-                let pos = u32::try_from(pos).unwrap_or(u32::MAX);
-                let _ = reply.send(Err(batch_rejected(vec![(
-                    pos,
-                    AdmissionError::VoterCapReached,
-                )])));
+                self.refuse_digest(d, AdmissionError::VoterCapReached)
+                    .await?;
+                Ok(OfferEnd::Failed)
             }
             Err(e) => {
                 self.db_failed("commit batch", &e)?;
-                let _ = reply.send(Err(ApiError::from(&e)));
+                Ok(OfferEnd::Failed)
             }
         }
-        Ok(())
+    }
+
+    /// The queued envelope of `digest`, if any, out of the queue as `error`.
+    async fn refuse_digest(&mut self, digest: Digest, error: AdmissionError) -> Step {
+        let (eid, now) = (self.eid, now_ms());
+        match self
+            .app
+            .db
+            .write(move |c| store::refuse_digest(c, &eid, &digest, error, now))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) => self.db_failed("refuse a queued package", &e),
+        }
     }
 
     // ------------------------------------------------------------ close and freeze
@@ -1696,8 +2051,8 @@ impl Worker {
         self.close_request.as_ref().map(|(_, sig)| sig.clone())
     }
 
-    /// `Ready -> Closing`: reject queued batches, store the manifest, push `TallyStart` from the
-    /// stored bytes.
+    /// `Ready -> Closing`: store the manifest (refused while the queue holds a row), push
+    /// `TallyStart` from the stored bytes.
     async fn do_close(&mut self) -> Step {
         let (eid, now) = (self.eid, now_ms());
         let r = self
@@ -1715,11 +2070,6 @@ impl Worker {
         self.state = ElectionState::Closing;
         self.closing_at = Some(now);
         tracing::info!(election = %self.eid_hex(), batch_count = manifest.batch_count, "Closing");
-        while let Ok(cmd) = self.batches.try_recv() {
-            if let ElectionCmd::SubmitBatch { reply, .. } = cmd {
-                let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is closing")));
-            }
-        }
         self.push_committee(&HubToWarden::TallyStart {
             manifest,
             close_sig: self.close_sig(),
@@ -2958,8 +3308,10 @@ impl Worker {
                     .as_ref()
                     .filter(|inf| !inf.acks.contains_key(&index))
                     .and_then(|inf| inf.offer.as_ref())
+                    && let Some(frame) = self.app.sessions.push_offer(&id, push, index)
                 {
-                    self.app.sessions.push_offer(&id, push, index);
+                    self.offer_frames.insert(index, frame);
+                    self.refused_offer.remove(&index);
                 }
             }
             ElectionState::Closing | ElectionState::Tallying => {

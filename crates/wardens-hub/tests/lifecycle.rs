@@ -17,9 +17,9 @@ use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, ExclusionSet};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, BatchResponse, CloseResponse, CreateElectionResponse,
-    ErrorCode, ExclusionsResponse, HubToWarden, LogResponse, ManifestResponse, ResultResponse,
-    WardenToHub, decode, encode, routes,
+    BatchResponse, CloseResponse, CreateElectionResponse, ErrorCode, ExclusionsResponse,
+    HubToWarden, LogResponse, ManifestResponse, PackageStatus, ResultResponse, SubmitOutcome,
+    WardenToHub, encode, routes,
 };
 
 const T: Duration = Duration::from_secs(30);
@@ -70,12 +70,12 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
         org.ballot(&vks, 2, &[1, 1]),
     ];
     let packages: Vec<Vec<u8>> = envs.iter().map(|e| e.package.clone()).collect();
-    let r: BatchCommittedResponse = c
+    let r = c
         .http
-        .post_ok(&routes::batches(&org.eid()), &batch_of(org.eid(), envs))
+        .submit_logged(&org.params, &batch_of(org.eid(), envs))
         .await;
     let trusted = trusted(3);
-    let cert = &r.certificate;
+    let cert = r.cert();
     assert_eq!((cert.batch_no, cert.k, cert.prev_head), (0, 3, vks.genesis));
     assert_eq!(
         cert.acks.iter().map(|a| a.index).collect::<Vec<_>>(),
@@ -93,7 +93,7 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
     let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
     assert_eq!(
         verify_log(&org.params, &trusted, &vks.genesis, &log.entries).unwrap(),
-        r.log_head
+        r.head()
     );
     verify_cert_in_log(cert, &log.entries).unwrap();
     for w in &mut c.wardens {
@@ -109,27 +109,26 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
                 election_id: org.eid(),
                 batch_no: 0,
                 d_b: cert.d_b,
-                log_head: r.log_head,
+                log_head: r.head(),
             }
         );
     }
     // The next batch chains on the head.
     let e = org.ballot(&vks, 3, &[1, 1]);
-    let r2: BatchCommittedResponse = c
+    let r2 = c
         .http
-        .post_ok(&routes::batches(&org.eid()), &batch_of(org.eid(), vec![e]))
+        .submit_logged(&org.params, &batch_of(org.eid(), vec![e]))
         .await;
-    assert_eq!(
-        (r2.certificate.batch_no, r2.certificate.prev_head),
-        (1, r.log_head)
-    );
+    assert_eq!((r2.cert().batch_no, r2.cert().prev_head), (1, r.head()));
     let info = c.http.info(&org.eid()).await;
-    assert_eq!((info.batch_count, info.log_head), (2, Some(r2.log_head)));
+    assert_eq!((info.batch_count, info.log_head), (2, r2.log_head));
     c.kill().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn insufficient_custody_leaves_log_unchanged() {
+async fn insufficient_custody_leaves_log_unchanged_and_the_batch_is_logged_later() {
+    // AC13: a batch that times out stays queued, the log unchanged, and is logged once the
+    // wardens ack, with no client call.
     let c = Cluster::start("life_custody", 3, |cfg| {
         cfg.timeouts.ack_timeout = Duration::from_secs(8);
     })
@@ -137,20 +136,32 @@ async fn insufficient_custody_leaves_log_unchanged() {
     let mut org = Org::new(110, &ElectionSpec::new(3, 2, 3, 1, 2));
     let vks = c.ready(&mut org).await;
     c.wardens[2].set_behavior(|b| b.ack = false);
-    let batch = {
-        let e = org_ballot(&mut org, &vks, 0);
-        batch_of(org.eid(), vec![e])
-    };
-    let (s, e) = c.http.post_err(&routes::batches(&org.eid()), &batch).await;
-    assert_eq!((s, e.code), (503, ErrorCode::InsufficientCustody));
+    let e = org_ballot(&mut org, &vks, 0);
+    let d = org.digest(&e);
+    let out = c.http.submit(&batch_of(org.eid(), vec![e])).await;
+    assert!(matches!(out[..], [SubmitOutcome::Queued { .. }]), "{out:?}");
+    // One whole offer round times out (8 s), then the backoff; the ballot stays queued.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(matches!(
+        c.http.status(&org.eid(), &d).await,
+        PackageStatus::Queued { .. }
+    ));
     let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
     assert!(log.entries.is_empty());
     let info = c.http.info(&org.eid()).await;
     assert_eq!((info.batch_count, info.log_head), (0, Some(vks.genesis)));
-    // The rejected batch consumed no index and left no package in the log.
+    // The failed offers consumed no index and left no package in the log.
     c.wardens[2].set_behavior(|b| b.ack = true);
-    let r: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
-    assert_eq!((r.certificate.batch_no, r.certificate.acks.len()), (0, 3));
+    let s = c.http.settle(&org.eid(), &[d], T).await;
+    assert_eq!(
+        s,
+        [PackageStatus::Logged {
+            batch_no: 0,
+            position: 0
+        }]
+    );
+    let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
+    assert_eq!(log.entries[0].cert.acks.len(), 3);
     c.kill().await;
 }
 
@@ -217,7 +228,7 @@ async fn scheduler_closes_at_end_and_rejects_later_batches() {
         org.eid(),
         vec![org.ballot(&vks, 0, &[3]), org.ballot(&vks, 1, &[4])],
     );
-    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    let _ = c.http.submit_logged(&org.params, &batch).await;
     let late = batch_of(org.eid(), vec![org.ballot(&vks, 2, &[5])]);
     for w in &mut c.wardens {
         let m = w
@@ -267,7 +278,7 @@ async fn exclusion_freeze_ignores_late_reports_after_restart() {
     let e0 = org.ballot(&vks, 0, &[2]);
     let d0 = org.digest(&e0);
     let batch = batch_of(org.eid(), vec![e0, org.ballot(&vks, 1, &[5])]);
-    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    let _ = c.http.submit_logged(&org.params, &batch).await;
     c.wardens[2].set_behavior(|b| b.report = false);
     let _: CloseResponse = c
         .http
@@ -354,7 +365,7 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
         org.eid(),
         vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[2])],
     );
-    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    let _ = c.http.submit_logged(&org.params, &batch).await;
     let close = encode(&org.close()).unwrap();
     let _ = c.http.post(&routes::close(&org.eid()), close).await;
     await_crash(&c).await;
@@ -551,7 +562,7 @@ async fn tally_scenario(
             third,
         ],
     );
-    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    let _ = c.http.submit_logged(&org.params, &batch).await;
     for (w, t) in c.wardens.iter().zip(tallies) {
         w.set_behavior(|b| b.tally = t);
     }
@@ -776,9 +787,8 @@ async fn vote_and_close(
     for e in &mut envs {
         e.validity_proof = Some(vec![1]);
     }
-    let _: BatchCommittedResponse = c
-        .http
-        .post_ok(&routes::batches(&org.eid()), &batch_of(org.eid(), envs))
+    c.http
+        .submit_logged(&org.params, &batch_of(org.eid(), envs))
         .await;
     let _: CloseResponse = c
         .http
@@ -959,7 +969,7 @@ async fn tally_deadline_fails_election() {
     let mut org = Org::new(170, &ElectionSpec::new(3, 2, 2, 1, 2));
     let vks = c.ready(&mut org).await;
     let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[1])]);
-    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    let _ = c.http.submit_logged(&org.params, &batch).await;
     for w in &c.wardens {
         w.set_behavior(|b| b.report = false);
     }
@@ -1023,7 +1033,7 @@ async fn too_few_partials_after_abstains_fail_without_tally() {
     let mut org = Org::new(180, &ElectionSpec::new(3, 2, 2, 1, 2));
     let vks = c.ready(&mut org).await;
     let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[1])]);
-    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    let _ = c.http.submit_logged(&org.params, &batch).await;
     // theta wardens report an empty list, X freezes at report_timeout, then nu - theta + 1
     // wardens abstain: one partial is below theta.
     c.wardens[2].set_behavior(|b| b.report = false);
@@ -1066,41 +1076,39 @@ async fn end_time_during_in_flight_batch_closes_after_commit() {
     for w in &c.wardens {
         w.set_behavior(|b| b.ack_delay = Duration::from_millis(delay));
     }
-    let b1 = encode(&batch_of(org.eid(), vec![org.ballot(&vks, 0, &[2])])).unwrap();
-    let b2 = encode(&batch_of(org.eid(), vec![org.ballot(&vks, 1, &[3])])).unwrap();
-    let path = routes::batches(&org.eid());
-    let (h, p) = (c.http.clone(), path.clone());
-    let t1 = tokio::spawn(async move { h.post(&p, b1).await });
+    let first = org.ballot(&vks, 0, &[2]);
+    let d1 = org.digest(&first);
+    let out = c.http.submit(&batch_of(org.eid(), vec![first])).await;
+    assert!(matches!(out[..], [SubmitOutcome::Queued { .. }]), "{out:?}");
     let end = org.params.end;
     wait_for(Duration::from_secs(30), || async move {
         (now_s() >= end).then_some(())
     })
     .await
     .unwrap();
-    // Queued behind the in-flight batch after `end`: rejected when the close runs.
-    let (h, p) = (c.http.clone(), path.clone());
-    let t2 = tokio::spawn(async move { h.post(&p, b2).await });
+    // After `end` the election takes no ballot; the one in custody is still logged.
+    let late = batch_of(org.eid(), vec![org.ballot(&vks, 1, &[3])]);
+    let (s, e) = c.http.submit_err(&late).await;
+    assert_eq!((s, e.code), (409, ErrorCode::NotOpen));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Ready);
-
-    let (s, b) = t1.await.unwrap();
-    assert_eq!(s, 200, "{:?}", decode::<ApiError>(&b));
-    let r: BatchCommittedResponse = decode(&b).unwrap();
-    assert_eq!(r.certificate.batch_no, 0);
-    let (s, b) = t2.await.unwrap();
-    assert_eq!(
-        (s, decode::<ApiError>(&b).unwrap().code),
-        (409, ErrorCode::NotOpen)
-    );
     let info = c
         .http
         .wait_state(&org.eid(), T, |s| s != ElectionState::Ready)
         .await;
     assert_ne!(info.state, ElectionState::Ready);
+    assert_eq!(
+        c.http.status(&org.eid(), &d1).await,
+        PackageStatus::Logged {
+            batch_no: 0,
+            position: 0
+        }
+    );
+    let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
     let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
     assert_eq!(
         (m.manifest.batch_count, m.manifest.manifest_head),
-        (1, r.log_head)
+        (1, log.entries[0].log_head)
     );
     c.kill().await;
 }
@@ -1116,7 +1124,7 @@ async fn lone_tally(name: &str, seed: u64, first: Tally) -> (Cluster, Org, Exclu
     let mut org = Org::new(seed, &ElectionSpec::new(3, 2, 2, 1, 2));
     let vks = c.ready(&mut org).await;
     let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[1])]);
-    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    let _ = c.http.submit_logged(&org.params, &batch).await;
     c.wardens[0].set_behavior(|b| b.tally = first);
     c.wardens[1].set_behavior(|b| b.tally = Tally::Silent);
     c.wardens[2].set_behavior(|b| b.tally = Tally::Silent);
@@ -1201,14 +1209,11 @@ async fn a_member_fetches_only_its_own_ciphertexts_over_its_session() {
     let mut org = Org::new(150, &ElectionSpec::new(3, 2, 2, 1, 3));
     let vks = c.ready(&mut org).await;
     let envs = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[0])];
-    let r: BatchCommittedResponse = c
+    let r = c
         .http
-        .post_ok(
-            &routes::batches(&org.eid()),
-            &batch_of(org.eid(), envs.clone()),
-        )
+        .submit_logged(&org.params, &batch_of(org.eid(), envs.clone()))
         .await;
-    let (eid, d_b) = (org.eid(), r.certificate.d_b);
+    let (eid, d_b) = (org.eid(), r.cert().d_b);
     let fetch = |election_id, n, d_b| WardenToHub::FetchCiphertexts {
         election_id,
         batch_no: n,

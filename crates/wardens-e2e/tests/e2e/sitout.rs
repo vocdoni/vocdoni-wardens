@@ -41,6 +41,8 @@ async fn unverified_warden_that_cannot_open_abstains() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
@@ -124,6 +126,8 @@ async fn ac_e14_too_many_sit_outs_fail_without_tally() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )

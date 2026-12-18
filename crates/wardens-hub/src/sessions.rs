@@ -1227,16 +1227,28 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
         | WardenToHub::Chunk(_)
         | WardenToHub::Complaint { .. }
         | WardenToHub::FetchCiphertexts { .. } => {}
-        WardenToHub::Error { code, detail } => match code {
-            ErrorCode::ConflictingTallyInput => tracing::error!(
-                warden = %hex32(&from), election = %hex32(&push_eid), ?code, %detail,
-                "warden refused a push"
-            ),
-            _ => tracing::warn!(
-                warden = %hex32(&from), election = %hex32(&push_eid), ?code, %detail,
-                "warden refused a push"
-            ),
-        },
+        WardenToHub::Error { code, detail } => {
+            match code {
+                ErrorCode::ConflictingTallyInput => tracing::error!(
+                    warden = %hex32(&from), election = %hex32(&push_eid), ?code, %detail,
+                    "warden refused a push"
+                ),
+                _ => tracing::warn!(
+                    warden = %hex32(&from), election = %hex32(&push_eid), ?code, %detail,
+                    "warden refused a push"
+                ),
+            }
+            // A refused custody offer ends early once no quorum can ack it (SPEC.md "Ingest queue").
+            route(
+                &push_eid,
+                ElectionCmd::Refusal {
+                    from,
+                    frame: id,
+                    code,
+                    detail,
+                },
+            );
+        }
         WardenToHub::SessionAuth { .. } => {}
     }
 }

@@ -1,5 +1,5 @@
 //! Hub errors and the mapping to wire `ApiError`s.
-use wardens_protocol::wire::{AdmissionError, ApiError, ErrorCode};
+use wardens_protocol::wire::{ApiError, ErrorCode};
 
 use crate::store::HubStoreError;
 
@@ -25,15 +25,6 @@ pub fn api_error(code: ErrorCode, detail: impl Into<String>) -> ApiError {
         code,
         detail: detail.into(),
         batch_errors: Vec::new(),
-    }
-}
-
-/// `BatchRejected` with its per-envelope errors.
-pub fn batch_rejected(errors: Vec<(u32, AdmissionError)>) -> ApiError {
-    ApiError {
-        code: ErrorCode::BatchRejected,
-        detail: format!("{} envelope(s) rejected", errors.len()),
-        batch_errors: errors,
     }
 }
 

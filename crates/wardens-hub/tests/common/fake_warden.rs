@@ -72,6 +72,9 @@ pub struct Behavior {
     pub nack_extra: Vec<Digest>,
     /// Answers nothing to an offer holding any of these packages.
     pub silent_for: Vec<Digest>,
+    /// Refuses an offer holding any of these packages with an `Error`, as a stock warden
+    /// refuses one whose package fails its checks.
+    pub refuse_for: Vec<Digest>,
     pub ack_tamper: AckTamper,
     /// Verified elections: answers `TallyStart` with an empty Ready, acks the freeze request
     /// and publishes per `tally` on the certificate.
@@ -92,6 +95,7 @@ impl Default for Behavior {
             nack_bogus: false,
             nack_extra: Vec::new(),
             silent_for: Vec::new(),
+            refuse_for: Vec::new(),
             ack_tamper: AckTamper::None,
             verified_tally: false,
         }
@@ -241,6 +245,8 @@ impl FakeWarden {
         let r2 = replies.clone();
         let obs = self.shared.clone();
         let reader = tokio::spawn(async move {
+            // A push over CHUNK_BYTES (a large custody offer) arrives in chunks.
+            let mut chunks = wardens_protocol::transfer::Reassembler::default();
             while let Some(msg) = stream.next().await {
                 let Ok(Message::Binary(b)) = msg else {
                     if matches!(msg, Ok(Message::Ping(_) | Message::Pong(_))) {
@@ -250,6 +256,20 @@ impl FakeWarden {
                 };
                 let Ok(Frame { id, msg }) = decode::<Frame<HubToWarden>>(&b) else {
                     break;
+                };
+                let msg = match msg {
+                    HubToWarden::Chunk(c) => match chunks.push(id, c) {
+                        Ok(None) => continue,
+                        Ok(Some((whole, digest))) => {
+                            match wardens_protocol::transfer::finish::<HubToWarden>(&whole, &digest)
+                            {
+                                Ok(m) => m,
+                                Err(_) => break,
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    m => m,
                 };
                 if id & INITIATED != 0 {
                     if let Some(tx) = r2.lock().unwrap().remove(&id) {
@@ -474,6 +494,12 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 (els.get(&election_id)?.index, packages.len() as u32)
             };
             let digest = |p: &[u8]| pkg_digest(p);
+            if packages.iter().any(|p| b.refuse_for.contains(&digest(p))) {
+                return Some(WardenToHub::Error {
+                    code: wardens_protocol::wire::ErrorCode::BadSignature,
+                    detail: "a package of the offer fails its checks".into(),
+                });
+            }
             let mut bad: Vec<Digest> = packages
                 .iter()
                 .map(|p| digest(p))

@@ -97,6 +97,8 @@ async fn ac_e17_bad_sessions_get_no_election_data() {
                     nack_grace: Duration::from_millis(300),
                     reconnect_grace: Duration::from_secs(2),
                     progress_stall: Duration::from_secs(60),
+                    offer_backoff: Duration::from_millis(500),
+                    offer_backoff_max: Duration::from_secs(5),
                 },
             )
         },

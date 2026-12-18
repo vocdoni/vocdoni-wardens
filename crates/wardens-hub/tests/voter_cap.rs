@@ -1,6 +1,6 @@
 //! CSP elections at the hub (SPEC.md "Census and CSP modes", "Voter cap"): creation without a
 //! census, credentials checked at admission, stored and served with each logged package, and the
-//! voter cap checked by the election worker when a batch is offered.
+//! voter cap checked when an envelope is queued and by the election worker when it is offered.
 mod common;
 
 use std::sync::Arc;
@@ -8,35 +8,26 @@ use std::time::Duration;
 
 use common::*;
 use wardens_crypto::{Ciphertext, Digest};
-use wardens_protocol::ElectionId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier};
 use wardens_protocol::package::{BallotEnvelope, Package};
 use wardens_protocol::params::{CensusEntry, ElectionParams};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
-    AdmissionError, BatchCommittedResponse, BatchPackagesResponse, ErrorCode, decode, encode,
-    routes,
+    AdmissionError, BatchPackagesResponse, ErrorCode, LogResponse, PackageStatus, routes,
 };
 
+/// Each envelope's fate once settled: `Ok` if logged, else the error that refused it.
 async fn submit(
     c: &Cluster,
-    eid: ElectionId,
+    params: &ElectionParams,
     envs: Vec<BallotEnvelope>,
-) -> Result<BatchCommittedResponse, Vec<(u32, AdmissionError)>> {
-    let (s, b) = c
-        .http
-        .post(
-            &routes::batches(&eid),
-            encode(&batch_of(eid, envs)).unwrap(),
-        )
-        .await;
-    if s == 200 {
-        return Ok(decode(&b).unwrap());
-    }
-    let e: wardens_protocol::wire::ApiError = decode(&b).unwrap();
-    assert_eq!(e.code, ErrorCode::BatchRejected, "{e:?}");
-    Err(e.batch_errors)
+) -> Vec<Result<(), AdmissionError>> {
+    let batch = batch_of(params.election_id, envs);
+    let each = c.http.submit_each(params, &batch).await;
+    each.into_iter()
+        .map(|r| r.map(|s| assert!(matches!(s, PackageStatus::Logged { .. }), "{s:?}")))
+        .collect()
 }
 
 async fn csp_cluster(name: &str, voters: usize, max_voters: u32) -> (Cluster, Org, VerifiedKeySet) {
@@ -46,7 +37,7 @@ async fn csp_cluster(name: &str, voters: usize, max_voters: u32) -> (Cluster, Or
     (c, org, vks)
 }
 
-const CAP: [(u32, AdmissionError); 1] = [(0, AdmissionError::VoterCapReached)];
+const CAP: [Result<(), AdmissionError>; 1] = [Err(AdmissionError::VoterCapReached)];
 
 /// A CSP election is created without a census and serves none; a census sent with it is
 /// refused.
@@ -72,70 +63,63 @@ async fn credentials_are_checked_stored_and_served() {
     let (c, mut org, vks) = csp_cluster("csp-credentials", 3, 10).await;
     let mut bare = org.ballot(&vks, 0, &[1]);
     bare.csp_sig = None;
-    let none = submit(&c, org.eid(), vec![bare]).await.unwrap_err();
-    assert_eq!(none, vec![(0, AdmissionError::NoCredential)]);
+    let none = submit(&c, &org.params, vec![bare]).await;
+    assert_eq!(none, [Err(AdmissionError::NoCredential)]);
     let mut short = org.ballot(&vks, 0, &[1]);
     short.csp_sig.as_mut().unwrap().pop();
-    let bad = submit(&c, org.eid(), vec![short]).await.unwrap_err();
-    assert_eq!(bad, vec![(0, AdmissionError::BadCredential)]);
+    let bad = submit(&c, &org.params, vec![short]).await;
+    assert_eq!(bad, [Err(AdmissionError::BadCredential)]);
     let b = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1])];
-    submit(&c, org.eid(), b.clone()).await.unwrap();
+    assert_eq!(submit(&c, &org.params, b.clone()).await, [Ok(()), Ok(())]);
     let served: BatchPackagesResponse = c.http.get_ok(&routes::batch_packages(&org.eid(), 0)).await;
     let public: Vec<_> = b.iter().map(|e| org.public(e)).collect();
     assert_eq!(served.envelopes, public);
     c.kill().await;
 }
 
-/// `N = 3`. An invalid submission reserves nothing; in one batch the first new voter ids in
-/// position order take the free slots and the next one is refused; a revote at the cap is
+/// `N = 3`. An invalid submission reserves nothing; in one request the first new voter ids in
+/// position order take the free slots and the next one alone is refused; a revote at the cap is
 /// admitted, a new voter is not, and a hub restart keeps the count and the credentials.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_worker_refuses_the_voter_over_the_cap() {
+async fn the_voter_over_the_cap_is_refused_alone() {
     let (mut c, mut org, vks) = csp_cluster("csp-cap", 5, 3).await;
     let mut forged = org.ballot(&vks, 3, &[1]);
     forged.voter_sig[9] ^= 1;
-    assert!(submit(&c, org.eid(), vec![forged]).await.is_err());
-    submit(&c, org.eid(), vec![org.ballot(&vks, 0, &[1])])
-        .await
-        .unwrap();
+    assert_eq!(
+        submit(&c, &org.params, vec![forged]).await,
+        [Err(AdmissionError::BadVoterSignature)]
+    );
+    let first = org.ballot(&vks, 0, &[1]);
+    assert_eq!(submit(&c, &org.params, vec![first]).await, [Ok(())]);
     let b = vec![
         org.ballot(&vks, 1, &[1]),
         org.ballot(&vks, 0, &[0]),
         org.ballot(&vks, 2, &[1]),
         org.ballot(&vks, 3, &[1]),
     ];
-    let refused = submit(&c, org.eid(), b.clone()).await.unwrap_err();
-    assert_eq!(refused, vec![(3, AdmissionError::VoterCapReached)]);
-    submit(&c, org.eid(), b[..3].to_vec()).await.unwrap();
     assert_eq!(
-        submit(&c, org.eid(), vec![org.ballot(&vks, 3, &[1])])
-            .await
-            .unwrap_err(),
-        CAP
+        submit(&c, &org.params, b.clone()).await,
+        [Ok(()), Ok(()), Ok(()), CAP[0]]
     );
-    submit(&c, org.eid(), vec![org.ballot(&vks, 2, &[0])])
-        .await
-        .unwrap();
+    let new = org.ballot(&vks, 3, &[1]);
+    assert_eq!(submit(&c, &org.params, vec![new]).await, CAP);
+    let revote = org.ballot(&vks, 2, &[0]);
+    assert_eq!(submit(&c, &org.params, vec![revote]).await, [Ok(())]);
     c.restart(|_| {}).await;
-    assert_eq!(
-        submit(&c, org.eid(), vec![org.ballot(&vks, 4, &[1])])
-            .await
-            .unwrap_err(),
-        CAP
-    );
-    submit(&c, org.eid(), vec![org.ballot(&vks, 1, &[0])])
-        .await
-        .unwrap();
+    let new = org.ballot(&vks, 4, &[1]);
+    assert_eq!(submit(&c, &org.params, vec![new]).await, CAP);
+    let revote = org.ballot(&vks, 1, &[0]);
+    assert_eq!(submit(&c, &org.params, vec![revote]).await, [Ok(())]);
     let served: BatchPackagesResponse = c.http.get_ok(&routes::batch_packages(&org.eid(), 1)).await;
     let public: Vec<_> = b[..3].iter().map(|e| org.public(e)).collect();
     assert_eq!(served.envelopes, public);
     c.kill().await;
 }
 
-/// Three batches of one new voter each, at `N = 2`, submitted at once: exactly two voter ids
-/// are logged and the third batch is refused at the cap.
+/// Three submissions of one new voter each, at `N = 2`, at once: exactly two voter ids are
+/// logged and the third is refused at the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_batches_log_exactly_the_cap() {
+async fn concurrent_submissions_log_exactly_the_cap() {
     let (c, mut org, vks) = csp_cluster("csp-cap-race", 3, 2).await;
     let batches: Vec<Vec<BallotEnvelope>> =
         (0..3).map(|v| vec![org.ballot(&vks, v, &[1])]).collect();
@@ -144,23 +128,17 @@ async fn concurrent_batches_log_exactly_the_cap() {
         .into_iter()
         .map(|b| {
             let (c, org) = (c.clone(), org.clone());
-            tokio::spawn(async move { submit(&c, org.eid(), b).await })
+            tokio::spawn(async move { submit(&c, &org.params, b).await })
         })
         .collect();
     let mut results = Vec::new();
     for t in tasks {
         results.push(t.await.unwrap());
     }
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 2);
-    assert_eq!(
-        results
-            .iter()
-            .filter(|r| r.as_ref().err() == Some(&CAP.to_vec()))
-            .count(),
-        1
-    );
-    let info = c.http.info(&org.eid()).await;
-    assert_eq!(info.batch_count, 2);
+    assert_eq!(results.iter().filter(|r| *r == &[Ok(())]).count(), 2);
+    assert_eq!(results.iter().filter(|r| *r == &CAP).count(), 1);
+    let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
+    assert_eq!(log.entries.iter().map(|e| e.k).sum::<u32>(), 2);
     Arc::try_unwrap(c).ok().unwrap().kill().await;
 }
 

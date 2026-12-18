@@ -17,6 +17,8 @@ pub enum HubCrashPoint {
     AfterThetaValidPartial,
     /// Verified: the Ready messages are frozen (`Tallying`), the freeze is not stored yet.
     AfterFreezeReadys,
+    /// The close drain ended and the queue's rows are refused; the close has not run yet.
+    AfterQueueSweep,
 }
 
 #[derive(Clone, Default, Debug)]

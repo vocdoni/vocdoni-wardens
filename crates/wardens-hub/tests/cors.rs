@@ -10,7 +10,9 @@ use common::*;
 use reqwest::Method;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use wardens_hub::HubConfig;
-use wardens_protocol::wire::{ApiError, ErrorCode, MAX_BODY_BYTES, decode, encode, routes};
+use wardens_protocol::wire::{
+    ApiError, ErrorCode, MAX_BODY_BYTES, PROTOCOL_HEADER, PROTOCOL_VERSION, decode, encode, routes,
+};
 
 const ORIGIN: &str = "http://explorer.test";
 
@@ -188,14 +190,24 @@ async fn post_with_origin(
     path: &str,
     body: Vec<u8>,
 ) -> (u16, reqwest::header::HeaderMap) {
-    let r = reqwest::Client::new()
+    post_with_origin_as(addr, path, body, true).await
+}
+
+/// [`post_with_origin`], with or without the protocol header a browser SDK sends.
+async fn post_with_origin_as(
+    addr: std::net::SocketAddr,
+    path: &str,
+    body: Vec<u8>,
+    protocol: bool,
+) -> (u16, reqwest::header::HeaderMap) {
+    let mut req = reqwest::Client::new()
         .post(format!("http://{addr}{path}"))
         .header("origin", ORIGIN)
-        .header("content-type", "application/octet-stream")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
+        .header("content-type", "application/octet-stream");
+    if protocol {
+        req = req.header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string());
+    }
+    let r = req.body(body).send().await.unwrap();
     (r.status().as_u16(), r.headers().clone())
 }
 
@@ -206,7 +218,7 @@ async fn oversized_post(addr: std::net::SocketAddr, path: &str) -> (u16, String)
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let len = MAX_BODY_BYTES + 1;
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {ORIGIN}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {ORIGIN}\r\nwardens-protocol: 11\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut out = Vec::new();
@@ -218,16 +230,16 @@ async fn oversized_post(addr: std::net::SocketAddr, path: &str) -> (u16, String)
     (head[9..12].parse().unwrap(), head)
 }
 
-/// The write router (R15): the POSTs carry the write headers on 200, handler errors (422, 503),
-/// a body-limit refusal (413) and preflights; the WebSocket upgrade and the GETs never get them,
-/// and the read origins do not open the POSTs.
+/// The write router (R15): the POSTs carry the write headers on 202, handler errors (400, 503),
+/// a body-limit refusal (413) and preflights, which allow the protocol header; the WebSocket
+/// upgrade and the GETs never get them, and the read origins do not open the POSTs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_routes_carry_cors_headers_for_the_write_origin_only() {
     use tokio::io::AsyncWriteExt;
     let c = Cluster::start("cors_write", 3, |cfg| {
         cfg.cors_write_origins = vec![ORIGIN.into()];
         cfg.body_budget = MAX_BODY_BYTES;
-        cfg.batch_queue_wait = Duration::from_millis(500);
+        cfg.admission_wait = Duration::from_millis(500);
     })
     .await;
     let a = c.addr();
@@ -247,13 +259,12 @@ async fn write_routes_carry_cors_headers_for_the_write_origin_only() {
 
     let first = org.ballot(&vks, 0, &[1]);
     let (s, h) = post_with_origin(a, &path, encode(&org.batch(vec![first])).unwrap()).await;
-    assert_eq!(s, 200);
+    assert_eq!(s, 202);
     allowed(&h);
 
-    let mut bad = org.ballot(&vks, 1, &[1]);
-    bad.voter_pk.truncate(100);
-    let (s, h) = post_with_origin(a, &path, encode(&org.batch(vec![bad])).unwrap()).await;
-    assert_eq!(s, 422);
+    let bad = org.ballot(&vks, 1, &[1]);
+    let (s, h) = post_with_origin_as(a, &path, encode(&org.batch(vec![bad])).unwrap(), false).await;
+    assert_eq!(s, 400);
     allowed(&h);
 
     let (s, head) = oversized_post(a, &path).await;
@@ -266,7 +277,7 @@ async fn write_routes_carry_cors_headers_for_the_write_origin_only() {
     // A stalled upload holds the whole body budget, so the next batch is Busy.
     let mut head = tokio::net::TcpStream::connect(a).await.unwrap();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {a}\r\nContent-Length: {MAX_BODY_BYTES}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {a}\r\nwardens-protocol: 11\r\nContent-Length: {MAX_BODY_BYTES}\r\nConnection: close\r\n\r\n"
     );
     head.write_all(req.as_bytes()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -278,7 +289,10 @@ async fn write_routes_carry_cors_headers_for_the_write_origin_only() {
 
     let preflight = [
         ("access-control-request-method", "POST"),
-        ("access-control-request-headers", "content-type"),
+        (
+            "access-control-request-headers",
+            "content-type,wardens-protocol",
+        ),
     ];
     for p in [routes::ELECTIONS.to_string(), path.clone()] {
         let (s, acao, h) = cors_of(a, Method::OPTIONS, &p, ORIGIN, &preflight).await;
@@ -289,11 +303,10 @@ async fn write_routes_carry_cors_headers_for_the_write_origin_only() {
             methods.contains("POST") && !methods.contains("GET"),
             "{methods}"
         );
+        let allow = h["access-control-allow-headers"].to_str().unwrap();
         assert!(
-            h["access-control-allow-headers"]
-                .to_str()
-                .unwrap()
-                .contains("content-type")
+            allow.contains("content-type") && allow.contains("wardens-protocol"),
+            "{allow}"
         );
     }
     // Another origin gets nothing; the read side stays closed (no read origins) and so does the session.
@@ -325,11 +338,10 @@ async fn write_routes_without_the_flag_carry_no_cors_headers() {
     let path = routes::batches(&org.eid());
     let first = org.ballot(&vks, 0, &[1]);
     let ok = encode(&org.batch(vec![first])).unwrap();
-    let mut bad = org.ballot(&vks, 1, &[1]);
-    bad.voter_pk.truncate(100);
-    let bad = encode(&org.batch(vec![bad])).unwrap();
-    for (want, body) in [(200, ok), (422, bad)] {
-        let (s, h) = post_with_origin(a, &path, body).await;
+    let second = org.ballot(&vks, 1, &[1]);
+    let bad = encode(&org.batch(vec![second])).unwrap();
+    for (want, body, protocol) in [(202, ok, true), (400, bad, false)] {
+        let (s, h) = post_with_origin_as(a, &path, body, protocol).await;
         assert_eq!(s, want);
         assert!(
             !h.keys().any(|k| k.as_str().starts_with("access-control-")),

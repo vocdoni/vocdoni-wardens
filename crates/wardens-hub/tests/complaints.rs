@@ -20,8 +20,8 @@ use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, CloseResponse, ErrorCode, HubToWarden, ManifestResponse,
-    PackageStatus, ReadyStatus, WardenToHub, decode, encode, routes,
+    CloseResponse, ErrorCode, HubToWarden, ManifestResponse, PackageStatus, ReadyStatus,
+    WardenToHub, routes,
 };
 
 struct AnyProof;
@@ -113,17 +113,19 @@ impl Setup {
         e
     }
 
-    async fn submit(&self, envs: &[BallotEnvelope]) -> Result<BatchCommittedResponse, ApiError> {
-        let body = encode(&self.org.batch(envs.to_vec())).unwrap();
-        let (s, b) = self
-            .c
-            .http
-            .post(&routes::batches(&self.org.eid()), body)
+    /// Submits `envs` and waits until each left the queue: `Ok` once all are logged, else the
+    /// statuses (SPEC.md "Ingest queue").
+    async fn submit(&self, envs: &[BallotEnvelope]) -> Result<(), Vec<PackageStatus>> {
+        let r = (self.c.http)
+            .submit_settled(&self.org.params, &self.org.batch(envs.to_vec()))
             .await;
-        if s == 200 {
-            Ok(decode(&b).unwrap())
+        if r.statuses
+            .iter()
+            .all(|s| matches!(s, PackageStatus::Logged { .. }))
+        {
+            Ok(())
         } else {
-            Err(decode(&b).unwrap())
+            Err(r.statuses)
         }
     }
 

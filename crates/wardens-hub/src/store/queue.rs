@@ -238,7 +238,8 @@ fn enqueue_job(
     let mut slots = None;
     let mut out = Vec::with_capacity(job.rows.len());
     for (i, row) in job.rows.iter().enumerate() {
-        let o = match existing(tx, eid, row)? {
+        let known = existing(tx, eid, &row.digest, &row.voter_id, &row.nonce, row.cast_at)?;
+        let o = match known {
             Some(o) => o,
             None => match refusal(tx, job, row, &mut slots, n - i as u64, limits)? {
                 Some(error) => SubmitOutcome::Refused { error },
@@ -260,9 +261,12 @@ fn enqueue_job(
 pub fn existing(
     conn: &Connection,
     eid: &ElectionId,
-    row: &QueueIn,
+    digest: &Digest,
+    voter: &VoterId,
+    nonce: &[u8; 32],
+    cast_at: u64,
 ) -> Result<Option<SubmitOutcome>, HubStoreError> {
-    let (e, d) = (eid.as_slice(), row.digest.as_slice());
+    let (e, d) = (eid.as_slice(), digest.as_slice());
     let logged: Option<(u32, u32)> = conn
         .prepare_cached(
             "SELECT batch_no, position FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
@@ -280,10 +284,10 @@ pub fn existing(
         return Ok(Some(SubmitOutcome::AlreadyQueued { seq: u(seq) }));
     }
     let refused = |error| Ok(Some(SubmitOutcome::Refused { error }));
-    if in_quarantine(conn, eid, &row.digest)? {
+    if in_quarantine(conn, eid, digest)? {
         return refused(AdmissionError::DuplicatePackage);
     }
-    let (v, n) = (row.voter_id.as_slice(), row.nonce.as_slice());
+    let (v, n) = (voter.as_slice(), nonce.as_slice());
     let nonce_used = conn
         .prepare_cached(
             "SELECT 1 FROM log_packages WHERE election_id = ?1 AND voter_id = ?2 AND nonce = ?3",
@@ -294,12 +298,12 @@ pub fn existing(
                 "SELECT 1 FROM ingest_queue WHERE election_id = ?1 AND voter_id = ?2 AND nonce = ?3",
             )?
             .exists(params![e, v, n])?
-        || nonce_in_quarantine(conn, eid, &row.voter_id, &row.nonce, &row.digest)?;
+        || nonce_in_quarantine(conn, eid, voter, nonce, digest)?;
     if nonce_used {
         return refused(AdmissionError::ReusedNonce);
     }
-    if let Some(min) = logged_cast_at(conn, eid, &row.voter_id)?
-        && stored_cast_at(row.cast_at) < min
+    if let Some(min) = logged_cast_at(conn, eid, voter)?
+        && stored_cast_at(cast_at) < min
     {
         return refused(behind(min));
     }
@@ -636,6 +640,20 @@ pub(super) fn refuse_digest_in(
     Ok(())
 }
 
+/// The queue row of `digest`, if there is one, out of the queue as `error`, in one transaction.
+pub fn refuse_digest(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    error: AdmissionError,
+    now_ms: i64,
+) -> Result<(), HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_digest_in(&tx, eid, digest, error, now_ms)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Rows `seqs` out of the queue, each recorded as `error`, in one transaction. Returns the
 /// digests taken out.
 pub fn refuse(
@@ -674,14 +692,19 @@ pub fn sweep(
     Ok(seqs.len() as u64)
 }
 
-/// True while the election has a queued or offered row.
-pub fn queue_nonempty(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreError> {
+/// Rows of the election in the queue, queued or offered.
+pub fn queued_rows(conn: &Connection, eid: &ElectionId) -> Result<u64, HubStoreError> {
     let rows: i64 = conn
         .prepare_cached("SELECT queued_rows FROM elections WHERE election_id = ?1")?
         .query_row(params![eid.as_slice()], |r| r.get(0))
         .optional()?
         .unwrap_or(0);
-    Ok(rows > 0)
+    Ok(u(rows))
+}
+
+/// True while the election has a queued or offered row.
+pub fn queue_nonempty(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreError> {
+    Ok(queued_rows(conn, eid)? > 0)
 }
 
 /// The queue's `PackageStatus` of `digest`: `Queued` (`retry_after_ms` and `blocked` left for

@@ -16,6 +16,7 @@ use wardens_crypto::Fp;
 use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{UserSigningKey, WardenPublicKey, WardenSigningKey};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
+use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{BallotEnvelope, build_package, build_package_from_shares};
@@ -26,7 +27,9 @@ use wardens_protocol::params::{
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags;
 use wardens_protocol::wire::{
-    ApiError, CloseElection, CreateElection, ElectionInfo, SubmitBatch, decode, encode, routes,
+    ApiError, CloseElection, CreateElection, ElectionInfo, LogResponse, PROTOCOL_HEADER,
+    PROTOCOL_VERSION, PackageStatus, SubmitBatch, SubmitOutcome, SubmitResponse, decode, encode,
+    routes,
 };
 use wardens_protocol::{ElectionId, VoterId, WardenId};
 
@@ -101,6 +104,8 @@ pub fn fast_timeouts() -> HubTimeouts {
         nack_grace: Duration::from_millis(300),
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
+        offer_backoff: Duration::from_millis(200),
+        offer_backoff_max: Duration::from_secs(2),
     }
 }
 
@@ -112,6 +117,8 @@ pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
     );
     c.timeouts = fast_timeouts();
     c.allow_any_organizer = true;
+    // A lone test ballot forms its batch soon; tests of the linger set their own.
+    c.batch_linger = Duration::from_millis(20);
     c
 }
 
@@ -178,7 +185,14 @@ impl Http {
         (s, r.bytes().await.unwrap().to_vec())
     }
 
+    /// POST with the protocol header, as the SDKs send it.
     pub async fn post(&self, path: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
+        let (s, _, b) = self.post_retry_after(path, body).await;
+        (s, b)
+    }
+
+    /// POST without the protocol header.
+    pub async fn post_bare(&self, path: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
         let r = self
             .client
             .post(format!("{}{path}", self.base))
@@ -191,7 +205,7 @@ impl Http {
         (s, r.bytes().await.unwrap().to_vec())
     }
 
-    /// POST returning `(status, Retry-After header, body)`.
+    /// POST (protocol header included) returning `(status, Retry-After header, body)`.
     pub async fn post_retry_after(
         &self,
         path: &str,
@@ -201,6 +215,7 @@ impl Http {
             .client
             .post(format!("{}{path}", self.base))
             .header("content-type", "application/octet-stream")
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
             .body(body)
             .send()
             .await
@@ -240,6 +255,110 @@ impl Http {
         self.get_ok(&routes::election(eid)).await
     }
 
+    /// `POST /batches`: the 202 outcomes, one per envelope.
+    pub async fn submit(&self, batch: &SubmitBatch) -> Vec<SubmitOutcome> {
+        let path = routes::batches(&batch.election_id);
+        let (s, b) = self.post(&path, encode(batch).unwrap()).await;
+        assert_eq!(s, 202, "POST {path}: {:?}", decode::<ApiError>(&b));
+        decode::<SubmitResponse>(&b).unwrap().outcomes
+    }
+
+    /// `POST /batches` refused as a whole: `(status, ApiError)`.
+    pub async fn submit_err(&self, batch: &SubmitBatch) -> (u16, ApiError) {
+        self.post_err(&routes::batches(&batch.election_id), batch)
+            .await
+    }
+
+    pub async fn status(&self, eid: &ElectionId, d: &wardens_protocol::Digest) -> PackageStatus {
+        self.get_ok(&routes::package(eid, d)).await
+    }
+
+    /// The status of each of `digests` once none is `Queued` any more.
+    pub async fn settle(
+        &self,
+        eid: &ElectionId,
+        digests: &[wardens_protocol::Digest],
+        timeout: Duration,
+    ) -> Vec<PackageStatus> {
+        let mut out = Vec::new();
+        for d in digests {
+            let s = wait_for(timeout, || async {
+                let s = self.status(eid, d).await;
+                (!matches!(s, PackageStatus::Queued { .. })).then_some(s)
+            })
+            .await;
+            out.push(s.unwrap_or_else(|| panic!("still queued after {timeout:?}")));
+        }
+        out
+    }
+
+    /// Submits `batch` and waits until each envelope left the queue (SPEC.md "Ingest queue"):
+    /// what the synchronous submission answered before, from the status and log routes.
+    pub async fn submit_settled(&self, params: &ElectionParams, batch: &SubmitBatch) -> Settled {
+        let outcomes = self.submit(batch).await;
+        let eid = batch.election_id;
+        let digests: Vec<_> = (batch.envelopes.iter())
+            .map(|e| wardens_protocol::package::full_pkg_digest(params, &e.package).unwrap())
+            .collect();
+        let statuses = self
+            .settle(&eid, &digests, sc(Duration::from_secs(60)))
+            .await;
+        let batches: std::collections::BTreeSet<u32> = (statuses.iter())
+            .filter_map(|s| match s {
+                PackageStatus::Logged { batch_no, .. } => Some(*batch_no),
+                _ => None,
+            })
+            .collect();
+        let entry = match batches.last() {
+            Some(n) => {
+                let log: LogResponse = self.get_ok(&routes::log(&eid)).await;
+                Some(log.entries[*n as usize].clone())
+            }
+            None => None,
+        };
+        Settled {
+            outcomes,
+            digests,
+            statuses,
+            batches: batches.into_iter().collect(),
+            certificate: entry.as_ref().map(|e| e.cert.clone()),
+            log_head: entry.map(|e| e.log_head),
+        }
+    }
+
+    /// Each envelope's fate once settled: its status, or the error that refused it at the
+    /// request or out of the queue.
+    pub async fn submit_each(
+        &self,
+        params: &ElectionParams,
+        batch: &SubmitBatch,
+    ) -> Vec<Result<PackageStatus, wardens_protocol::wire::AdmissionError>> {
+        let r = self.submit_settled(params, batch).await;
+        r.outcomes
+            .iter()
+            .zip(r.statuses)
+            .map(|(o, s)| match (o, s) {
+                (SubmitOutcome::Refused { error }, _) => Err(*error),
+                (_, PackageStatus::Refused { error, .. }) => Err(error),
+                (_, s) => Ok(s),
+            })
+            .collect()
+    }
+
+    /// [`Self::submit_settled`] of a batch whose envelopes are all logged, in one batch.
+    pub async fn submit_logged(&self, params: &ElectionParams, batch: &SubmitBatch) -> Settled {
+        let r = self.submit_settled(params, batch).await;
+        assert!(
+            r.statuses
+                .iter()
+                .all(|s| matches!(s, PackageStatus::Logged { .. })),
+            "{:?}",
+            r.statuses
+        );
+        assert_eq!(r.batches.len(), 1, "logged in one batch");
+        r
+    }
+
     pub async fn wait_state(
         &self,
         eid: &ElectionId,
@@ -264,6 +383,41 @@ impl Http {
                 self.info(&eid).await.state
             ),
         }
+    }
+}
+
+/// A submission whose envelopes all left the queue.
+#[derive(Clone, Debug)]
+pub struct Settled {
+    pub outcomes: Vec<SubmitOutcome>,
+    /// `pkgDigest` of each envelope, in request order.
+    pub digests: Vec<wardens_protocol::Digest>,
+    pub statuses: Vec<PackageStatus>,
+    /// The batches that logged them, ascending.
+    pub batches: Vec<u32>,
+    /// Of the last of those batches.
+    pub certificate: Option<CustodyCertificate>,
+    pub log_head: Option<wardens_protocol::Digest>,
+}
+
+impl Settled {
+    pub fn cert(&self) -> &CustodyCertificate {
+        self.certificate.as_ref().expect("a logged batch")
+    }
+
+    pub fn head(&self) -> wardens_protocol::Digest {
+        self.log_head.expect("a logged batch")
+    }
+
+    /// The digests whose status matches `f`, in request order.
+    pub fn digests_where(
+        &self,
+        f: impl Fn(&PackageStatus) -> bool,
+    ) -> Vec<wardens_protocol::Digest> {
+        (self.digests.iter().zip(&self.statuses))
+            .filter(|(_, s)| f(s))
+            .map(|(d, _)| *d)
+            .collect()
     }
 }
 

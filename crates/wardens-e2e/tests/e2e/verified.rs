@@ -27,6 +27,8 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
         nack_grace: sc(Duration::from_secs(10)),
         reconnect_grace: sc(Duration::from_secs(2)),
         progress_stall: sc(Duration::from_secs(60)),
+        offer_backoff: Duration::from_millis(500),
+        offer_backoff_max: Duration::from_secs(5),
     }
 }
 

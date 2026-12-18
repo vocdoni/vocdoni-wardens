@@ -20,8 +20,8 @@ use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
-    BatchCommittedResponse, CloseResponse, ExclusionsResponse, HubToWarden, LogResponse,
-    ManifestResponse, decode, encode, hex32, routes,
+    CloseResponse, ExclusionsResponse, HubToWarden, LogResponse, ManifestResponse, decode, hex32,
+    routes,
 };
 
 /// Every explorer route, as the OpenAPI document lists it.
@@ -77,9 +77,8 @@ async fn net(name: &str) -> Net {
         census.ballot(&vks, 1, &[0, 1]),
     ];
     let logged = [census.digest(&b[0]), census.digest(&b[1])];
-    let _: BatchCommittedResponse = c
-        .http
-        .post_ok(&routes::batches(&census.eid()), &census.batch(b.to_vec()))
+    c.http
+        .submit_logged(&census.params, &census.batch(b.to_vec()))
         .await;
     let ex = Explorer::new(c.addr()).await;
     Net {
@@ -611,9 +610,12 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
         org.ballot_at(&vks, 0, &[2, 0], start + 1),
         org.ballot(&vks, 2, &[1, 1]),
     ];
-    let path = routes::batches(&org.eid());
-    let _: BatchCommittedResponse = c.http.post_ok(&path, &org.batch(b0.to_vec())).await;
-    let _: BatchCommittedResponse = c.http.post_ok(&path, &org.batch(b1.to_vec())).await;
+    c.http
+        .submit_logged(&org.params, &org.batch(b0.to_vec()))
+        .await;
+    c.http
+        .submit_logged(&org.params, &org.batch(b1.to_vec()))
+        .await;
     let bad = org.digest(&b1[1]);
     c.wardens[0].set_behavior(|b| b.report_bad = vec![bad]);
     let _: CloseResponse = c
@@ -913,9 +915,8 @@ async fn the_description_activity_and_warden_routes_hold_no_ciphertext() {
         200
     );
     let b = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[0])];
-    let _: BatchCommittedResponse = c
-        .http
-        .post_ok(&routes::batches(&org.eid()), &org.batch(b.clone()))
+    c.http
+        .submit_logged(&org.params, &org.batch(b.clone()))
         .await;
     let ex = Explorer::new(c.addr()).await;
     let e = format!("/elections/{}", hex32(&org.eid()));
@@ -1058,18 +1059,25 @@ async fn no_explorer_answer_holds_a_ciphertext() {
         e
     };
     let b: Vec<BallotEnvelope> = (0..4).map(&mut ballot).collect();
-    let path = routes::batches(&org.eid());
-    let _: BatchCommittedResponse = c.http.post_ok(&path, &org.batch(b[..2].to_vec())).await;
+    c.http
+        .submit_logged(&org.params, &org.batch(b[..2].to_vec()))
+        .await;
     let held: Vec<Digest> = b[2..].iter().map(|e| org.digest(e)).collect();
     for w in &c.wardens[..2] {
         let held = held.clone();
         w.set_behavior(|x| x.nack = held);
     }
-    let (s, _) = c
+    let r = c
         .http
-        .post(&path, encode(&org.batch(b[2..].to_vec())).unwrap())
+        .submit_settled(&org.params, &org.batch(b[2..].to_vec()))
         .await;
-    assert_ne!(s, 200, "both held");
+    assert!(
+        r.statuses
+            .iter()
+            .all(|s| matches!(s, wardens_protocol::wire::PackageStatus::Quarantined { .. })),
+        "both held: {:?}",
+        r.statuses
+    );
     for w in &c.wardens[..2] {
         w.set_behavior(|x| x.nack = Vec::new());
     }

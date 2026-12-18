@@ -19,6 +19,7 @@ pub mod error;
 pub mod explorer;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
+pub mod ingest;
 pub mod registry;
 pub mod scheduler;
 pub mod sessions;
@@ -141,6 +142,11 @@ pub struct AppInner {
     pub control_budget: Arc<tokio::sync::Semaphore>,
     /// Seats for the HTTP reads that build large responses (census, log, batches).
     pub heavy_reads: api::HeavySeats,
+    /// Submissions whose envelopes are being checked at once, hub-wide: one per core.
+    pub admissions: Arc<tokio::sync::Semaphore>,
+    /// The enqueue writer's inbox and the queue counts the API checks first.
+    pub ingest: ingest::Ingest,
+    pub gauge: ingest::QueueGauge,
     /// The explorer API's own read-only connections and admission.
     pub explorer: explorer::reader::Readers,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -291,6 +297,18 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     if config.heavy_reads == 0 {
         return Err(HubError::Config("heavy_reads must be at least 1".into()));
     }
+    // SPEC.md "Ingest queue": the wardens accept the drain's offers only this long after `end`.
+    if config.close_drain > config::MAX_CLOSE_DRAIN {
+        return Err(HubError::Config(format!(
+            "close_drain must be at most {} s",
+            config::MAX_CLOSE_DRAIN.as_secs()
+        )));
+    }
+    if config.max_queued_per_voter == 0 {
+        return Err(HubError::Config(
+            "max_queued_per_voter must be at least 1".into(),
+        ));
+    }
     let cors = api::cors_layer(&config.cors_origins).map_err(HubError::Config)?;
     let write_cors = api::cors_write_layer(&config.cors_write_origins).map_err(HubError::Config)?;
     let organizers = organizers(&config)?;
@@ -345,7 +363,13 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let body_budget = Arc::new(tokio::sync::Semaphore::new(
         (config.body_budget / 1024).max(wardens_protocol::wire::MAX_BODY_BYTES / 1024),
     ));
+    let admissions = Arc::new(tokio::sync::Semaphore::new(
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+    ));
     let app = AppState(Arc::new(AppInner {
+        admissions,
+        ingest: Default::default(),
+        gauge: Default::default(),
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),
@@ -378,6 +402,14 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     if let Some(d) = app.config.recovery_delay {
         tokio::time::sleep(d).await;
     }
+    // The queue caps hold from the first request on.
+    let dir = app.config.data_dir.clone();
+    let free = tokio::task::spawn_blocking(move || ingest::free_bytes(&dir))
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))??;
+    ingest::refresh(&app).await;
+    app.gauge.set_disk(&app, free);
+    app.track(tokio::spawn(ingest::run(app.clone())));
     let eids = app.db.read(store::non_terminal_elections).await?;
     for eid in eids {
         let h = spawn_worker(app.clone(), eid);

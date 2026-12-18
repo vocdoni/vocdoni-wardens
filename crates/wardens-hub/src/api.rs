@@ -9,8 +9,6 @@ use rand::RngExt;
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::sync::mpsc::OwnedPermit;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use wardens_protocol::ceremony::ElectionKeySet;
@@ -27,14 +25,16 @@ use wardens_protocol::wire::{
     CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse, CreateElection,
     CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse,
     ExtendTallyDeadline, FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES,
-    ManifestResponse, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch,
+    ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus, RETRY_AFTER_SECS,
+    ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, SubmitOutcome, SubmitResponse,
     SumsResponse, WardenInfo, WardensResponse, batch_bytes, parse_hex32, peek_envelope_count,
     routes,
 };
 use wardens_protocol::{ElectionId, VoterId};
 
-use crate::error::{HubError, api_error, batch_rejected};
-use crate::worker::{ElectionCmd, WorkerHandle, spawn_worker};
+use crate::error::{HubError, api_error};
+use crate::store::{EnqueueJob, Enqueued, QueueIn};
+use crate::worker::{ElectionCmd, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
 
 /// The read router (every `GET` but the session, the explorer API included, under `cors`) merged
@@ -104,12 +104,15 @@ pub fn cors_layer(origins: &[String]) -> Result<Option<CorsLayer>, String> {
 }
 
 /// The CORS layer of the `POST` routes for `origins` (`--cors-write-origin`), validated as for
-/// [`cors_layer`]; browsers may send `content-type`.
+/// [`cors_layer`]; browsers may send `content-type` and the protocol header.
 pub fn cors_write_layer(origins: &[String]) -> Result<Option<CorsLayer>, String> {
     cors_for(
         origins,
         &[Method::POST, Method::OPTIONS],
-        &[header::CONTENT_TYPE],
+        &[
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static(PROTOCOL_HEADER),
+        ],
     )
 }
 
@@ -251,8 +254,9 @@ impl HeavySeats {
 pub const MAX_POLICY_BYTES: usize = 8192;
 
 /// Reads a POST body of at most `limit` bytes (`BodyTooLarge` over it, AC-E20), its declared or
-/// maximal length first reserved in `body_budget` (`Busy` without room within `batch_queue_wait`).
-/// A body not complete within `body_read_timeout` is refused, which frees it (SPEC.md "Limits").
+/// maximal length first reserved in `body_budget` (`Busy` without room within `admission_wait`).
+/// A body not complete within `body_read_timeout` is refused, which frees it (SPEC.md "Limits");
+/// a hub that stops answers both waits `Unavailable`.
 async fn read_body(
     app: &AppState,
     headers: &HeaderMap,
@@ -284,21 +288,30 @@ async fn read_body_from(
     let limit = declared_len(headers, limit)?.unwrap_or(limit);
     let kib = u32::try_from(limit.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
     let room = tokio::time::timeout(
-        app.config.batch_queue_wait,
+        app.config.admission_wait,
         budget.clone().acquire_many_owned(kib),
     );
-    let permit = match room.await {
-        Ok(Ok(p)) => p,
-        Ok(Err(_)) => return Err(unavailable()),
-        Err(_) => return Err(err(ErrorCode::Busy, "request bodies fill the hub's budget")),
+    let permit = tokio::select! {
+        biased;
+        _ = app.dead.wait() => return Err(unavailable()),
+        r = room => match r {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => return Err(unavailable()),
+            Err(_) => return Err(err(ErrorCode::Busy, "request bodies fill the hub's budget")),
+        },
     };
-    match tokio::time::timeout(deadline, axum::body::to_bytes(body, limit)).await {
-        Ok(Ok(bytes)) => Ok((bytes, permit)),
-        Ok(Err(_)) => Err(too_large()),
-        Err(_) => Err(err(
-            ErrorCode::BadRequest,
-            format!("body not received within {} s", deadline.as_secs()),
-        )),
+    let read = tokio::time::timeout(deadline, axum::body::to_bytes(body, limit));
+    tokio::select! {
+        biased;
+        _ = app.dead.wait() => Err(unavailable()),
+        r = read => match r {
+            Ok(Ok(bytes)) => Ok((bytes, permit)),
+            Ok(Err(_)) => Err(too_large()),
+            Err(_) => Err(err(
+                ErrorCode::BadRequest,
+                format!("body not received within {} s", deadline.as_secs()),
+            )),
+        },
     }
 }
 
@@ -406,7 +419,7 @@ where
     Body::from_stream(stream)
 }
 
-/// A seat for a large response; `Busy` if none frees within `batch_queue_wait`. A request with
+/// A seat for a large response; `Busy` if none frees within `admission_wait`. A request with
 /// an `Origin`, `Sec-Fetch-Site` or `Sec-Fetch-Mode` header (a browser) waits for an open seat
 /// only; best effort, since no-cors requests to a plain-http hub carry none of them.
 async fn heavy_read(app: &AppState, headers: &HeaderMap) -> Result<OwnedSemaphorePermit, ApiErr> {
@@ -424,7 +437,7 @@ async fn heavy_read(app: &AppState, headers: &HeaderMap) -> Result<OwnedSemaphor
             p = seats.open.clone().acquire_owned() => p,
         }
     };
-    match tokio::time::timeout(app.config.batch_queue_wait, seat).await {
+    match tokio::time::timeout(app.config.admission_wait, seat).await {
         Ok(Ok(p)) => Ok(p),
         Ok(Err(_)) => Err(unavailable()),
         Err(_) => Err(err(ErrorCode::Busy, "too many large reads at once")),
@@ -579,6 +592,9 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     })
 }
 
+/// `POST /batches` (SPEC.md "Ingest queue"): request checks, the queue caps before the body is
+/// read, a header-only lookup of known packages, admission of the rest under an admission seat,
+/// then the enqueue writer; 202 with one outcome per envelope once the rows are durable.
 async fn submit_batch(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -589,11 +605,22 @@ async fn submit_batch(
     if app.dead.is_dead() {
         return Err(unavailable());
     }
+    // A client of another protocol, which would expect another answer, stores nothing.
+    let version = headers
+        .get(PROTOCOL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u16>().ok());
+    if version != Some(PROTOCOL_VERSION) {
+        return Err(err(
+            ErrorCode::ProtocolVersion,
+            format!("send header {PROTOCOL_HEADER}: {PROTOCOL_VERSION}"),
+        ));
+    }
     declared_len(&headers, MAX_BODY_BYTES)?;
     // Only an election that takes ballots now gets its body read.
-    let Some(handle) = app.worker(&eid) else {
+    if app.worker(&eid).is_none() {
         return Err(not_open_or_missing(&app, eid).await);
-    };
+    }
     let Some(ctx) = app.ctx(&eid).await? else {
         return Err(not_open_or_missing(&app, eid).await);
     };
@@ -605,6 +632,7 @@ async fn submit_batch(
     if !app.db.query(move |c| store::takes_ballots(c, &eid)).await? {
         return Err(err(ErrorCode::NotOpen, "election is not open"));
     }
+    app.gauge.check(&app, &eid)?;
     let (bytes, budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
     if bytes.get(..32) != Some(eid.as_slice()) {
         return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
@@ -620,15 +648,9 @@ async fn submit_batch(
             format!("{count} envelopes, max_batch is {}", app.config.max_batch),
         ));
     }
-    // The queue slot is taken before decoding and admission, so a full queue costs no
-    // signature checks; dropping the permit on any rejection below frees it.
-    let permit = reserve_slot(&app, &handle).await?;
-    // A batch queued after the worker stopped is dropped (its reply too) only once no sender
-    // of that queue is left.
-    drop(handle);
     let req: SubmitBatch = decode_body(bytes).await?;
-    // Every batch is served back with keys, signatures and a certificate: cap it by bytes so
-    // that response stays under the clients' body limit, in both modes.
+    // Every batch is served back with keys, signatures and a certificate: cap a request by
+    // bytes so that no batch formed from the queue is refused for its size, in both modes.
     let bytes = batch_bytes(&req.envelopes);
     if bytes > MAX_BATCH_BYTES {
         return Err(err(
@@ -636,12 +658,14 @@ async fn submit_batch(
             format!("{bytes} bytes, a batch takes at most {MAX_BATCH_BYTES}"),
         ));
     }
-    // A replay of logged or quarantined packages costs a lookup, not a proof check
-    // (SPEC.md "Limits"); the worker's check before the offer stays authoritative.
     #[cfg(feature = "test-hooks")]
     let skip = app.config.skip_admission;
     #[cfg(not(feature = "test-hooks"))]
     let skip = false;
+    let n = req.envelopes.len();
+    let mut outcomes: Vec<Option<SubmitOutcome>> = vec![None; n];
+    // A replay of a logged, queued or quarantined package costs a lookup, not a signature or
+    // proof check (SPEC.md "Limits"); the enqueue transaction stays authoritative.
     let p = ctx.clone();
     let (req, keys) = blocking(move || {
         let keys = if skip {
@@ -652,49 +676,125 @@ async fn submit_batch(
         (req, keys)
     })
     .await?;
-    let refused = app
+    let known = app
         .db
-        .query(move |c| store::replay_refusals(c, &eid, &keys))
+        .query(move |c| {
+            let mut out = Vec::new();
+            for k in &keys {
+                if let Some(o) =
+                    store::existing(c, &eid, &k.digest, &k.voter_id, &k.nonce, k.cast_at)?
+                {
+                    out.push((k.position as usize, o));
+                }
+            }
+            Ok(out)
+        })
         .await?;
-    if !refused.is_empty() {
-        return Err(ApiErr(batch_rejected(refused)));
-    }
-    let validator = app.validator.clone();
-    let admitted = blocking(move || {
-        #[cfg(feature = "test-hooks")]
-        if skip {
-            return Ok(crate::admission::AdmittedBatch::unchecked(
-                &ctx.params,
-                req.envelopes,
-            ));
+    for (pos, o) in known {
+        if let Some(slot) = outcomes.get_mut(pos) {
+            *slot = Some(o);
         }
-        crate::admission::admit_owned(
-            &ctx.params,
-            ctx.census.as_deref(),
-            validator.as_ref(),
-            req.envelopes,
-            now_secs(),
-        )
-    })
-    .await?
-    .map_err(|errors| ApiErr(batch_rejected(errors)))?;
-    drop(budget);
-    let (tx, rx) = oneshot::channel();
-    permit.send(ElectionCmd::SubmitBatch {
-        batch: admitted,
-        reply: tx,
-    });
-    match rx.await {
-        Ok(Ok(resp)) => ok(&resp),
-        Ok(Err(e)) if e.code == ErrorCode::Internal => Err(unless_stopping(&app, ApiErr(e))),
-        Ok(Err(e)) => Err(ApiErr(e)),
-        Err(_) => Err(worker_dropped_batch(&app, eid).await),
     }
+    let unknown: Vec<(usize, BallotEnvelope)> = (req.envelopes.into_iter().enumerate())
+        .filter(|(i, _)| outcomes.get(*i).is_some_and(Option::is_none))
+        .collect();
+    let rows = if unknown.is_empty() {
+        Vec::new()
+    } else {
+        let seat = tokio::time::timeout(
+            app.config.admission_wait,
+            app.admissions.clone().acquire_owned(),
+        );
+        let _seat = tokio::select! {
+            biased;
+            _ = app.dead.wait() => return Err(unavailable()),
+            r = seat => match r {
+                Ok(Ok(s)) => s,
+                Ok(Err(_)) => return Err(unavailable()),
+                Err(_) => return Err(err(ErrorCode::Busy, "every admission seat is taken")),
+            },
+        };
+        let validator = app.validator.clone();
+        let c2 = ctx.clone();
+        blocking(move || {
+            let (at, envelopes): (Vec<usize>, Vec<BallotEnvelope>) = unknown.into_iter().unzip();
+            #[cfg(feature = "test-hooks")]
+            if skip {
+                let rows = crate::admission::AdmittedBatch::unchecked(&c2.params, envelopes);
+                return at.into_iter().zip(rows.into_iter().map(Ok)).collect();
+            }
+            let checked = crate::admission::admit_each(
+                &c2.params,
+                c2.census.as_deref(),
+                validator.as_ref(),
+                envelopes,
+                now_secs(),
+            );
+            at.into_iter().zip(checked).collect::<Vec<_>>()
+        })
+        .await?
+    };
+    let mut queued_at = Vec::new();
+    let mut job_rows: Vec<QueueIn> = Vec::new();
+    for (pos, r) in rows {
+        match r {
+            Ok(row) => {
+                queued_at.push(pos);
+                job_rows.push(row);
+            }
+            Err(error) => {
+                if let Some(slot) = outcomes.get_mut(pos) {
+                    *slot = Some(SubmitOutcome::Refused { error });
+                }
+            }
+        }
+    }
+    if !job_rows.is_empty() {
+        let params = &ctx.params;
+        let job = EnqueueJob {
+            eid,
+            start: params.start,
+            end: params.end,
+            voter_cap: params.voter_cap(),
+            max_rejected: params
+                .verified()
+                .then_some(app.config.max_rejected_per_voter),
+            rows: job_rows,
+        };
+        match app.ingest.enqueue(job).await {
+            Ok(Enqueued::Done(done)) => {
+                for (pos, o) in queued_at.into_iter().zip(done) {
+                    if let Some(slot) = outcomes.get_mut(pos) {
+                        *slot = Some(o);
+                    }
+                }
+            }
+            Ok(Enqueued::NotOpen) => return Err(err(ErrorCode::NotOpen, "election is not open")),
+            Ok(Enqueued::Full) => return Err(err(ErrorCode::Busy, "the ingest queue is full")),
+            Err(e) if e.code == ErrorCode::Internal => {
+                return Err(unless_stopping(&app, ApiErr(e)));
+            }
+            Err(e) => return Err(ApiErr(e)),
+        }
+    }
+    drop(budget);
+    let outcomes = outcomes
+        .into_iter()
+        .map(|o| o.ok_or_else(|| err(ErrorCode::Internal, "an envelope without an outcome")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let body = wire::encode(&SubmitResponse { outcomes })
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::CONTENT_TYPE, wire::CONTENT_TYPE)],
+        body,
+    )
+        .into_response())
 }
 
 /// Header fields of each envelope whose package claims this election and whose voter key
-/// matches its voter id, for [`store::replay_refusals`]; admission reports the rest first
-/// (a logged package in another voter's envelope stays `VoterIdMismatch`).
+/// matches its voter id, for [`store::existing`]; admission reports the rest (a logged package
+/// in another voter's envelope stays `VoterIdMismatch`).
 fn replay_keys(params: &ElectionParams, envelopes: &[BallotEnvelope]) -> Vec<store::ReplayKey> {
     let eid = &params.election_id;
     envelopes
@@ -718,49 +818,6 @@ fn replay_keys(params: &ElectionParams, envelopes: &[BallotEnvelope]) -> Vec<sto
             })
         })
         .collect()
-}
-
-/// The worker dropped a queued batch: it stopped because the election turned terminal during
-/// admission (`NotOpen`), or it failed on a live election (`Internal`).
-async fn worker_dropped_batch(app: &AppState, eid: ElectionId) -> ApiErr {
-    match app.db.query(move |c| store::election_state(c, &eid)).await {
-        Ok(Some(s)) if !s.is_terminal() => {
-            unless_stopping(app, err(ErrorCode::Internal, "election worker stopped"))
-        }
-        _ => not_open_or_missing(app, eid).await,
-    }
-}
-
-/// A batch queue slot, or a FIFO wait for one (mpsc `reserve` is fair; `try_reserve` does not
-/// overtake waiters) by at most `max_batch_waiters` requests for at most `batch_queue_wait`, then
-/// `Busy`. Bodies are read before this, so a slow upload holds no slot or waiter seat.
-async fn reserve_slot(
-    app: &AppState,
-    h: &WorkerHandle,
-) -> Result<OwnedPermit<ElectionCmd>, ApiErr> {
-    let closed = || unless_stopping(app, err(ErrorCode::NotOpen, "election is not open"));
-    let busy = || err(ErrorCode::Busy, "batch queue is full");
-    match h.batches.clone().try_reserve_owned() {
-        Ok(p) => return Ok(p),
-        Err(TrySendError::Closed(_)) => return Err(closed()),
-        Err(TrySendError::Full(_)) => {}
-    }
-    let Ok(_seat) = h.batch_waiters.try_acquire() else {
-        return Err(busy());
-    };
-    let wait = tokio::time::timeout(
-        app.config.batch_queue_wait,
-        h.batches.clone().reserve_owned(),
-    );
-    tokio::select! {
-        biased;
-        _ = app.dead.wait() => Err(unavailable()),
-        r = wait => match r {
-            Ok(Ok(p)) => Ok(p),
-            Ok(Err(_)) => Err(closed()),
-            Err(_) => Err(busy()),
-        },
-    }
 }
 
 async fn not_open_or_missing(app: &AppState, eid: ElectionId) -> ApiErr {
@@ -1123,8 +1180,8 @@ async fn get_ready_status(
     ok(&status)
 }
 
-/// What became of a submitted package: logged, held in quarantine, or rejected with the
-/// complaint that rejected it (checkable with the SDK).
+/// What became of a submitted package: logged, held in quarantine, rejected with the complaint
+/// that rejected it (checkable with the SDK), queued, or refused out of the queue.
 async fn get_package(
     State(app): State<AppState>,
     Path((id, digest)): Path<(String, String)>,
@@ -1142,7 +1199,28 @@ async fn get_package(
         })
         .await?
         .ok_or_else(not_found)?;
+    let status = match status {
+        PackageStatus::Queued {
+            seq,
+            ahead,
+            since_ms,
+            ..
+        } => PackageStatus::Queued {
+            seq,
+            ahead,
+            since_ms,
+            retry_after_ms: poll_after_ms(ahead, app.config.max_batch),
+            blocked: app.worker(&eid).and_then(|h| h.stats().blocked),
+        },
+        s => s,
+    };
     ok(&status)
+}
+
+/// The soonest a client should ask again about a queued package: a second per batch ahead of it,
+/// from 1 s to 10 s.
+fn poll_after_ms(ahead: u64, max_batch: u32) -> u64 {
+    (1 + ahead / u64::from(max_batch.max(1))).min(10) * 1000
 }
 
 /// An organizer-signed later tally deadline (SPEC.md "Election states").

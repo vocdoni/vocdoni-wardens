@@ -5,19 +5,19 @@
         "crates::wardens-hub::tests::cors::write_routes_carry_cors_headers_for_the_write_origin_only": {
           "file": "crates/wardens-hub/tests/cors.rs",
           "signature_hash": "5770350db1e876006bce09fcb68bf9bce50f7c956b84155c500996fc378796fb",
-          "body_hash": "50211393a18013cc31570da6d5211568c0063858d50e2d2751881ea1eb8d8fe6"
+          "body_hash": "7c19437b2fb617aa4ab23d0df3fc87d0021a532cfdcb50dafa283be2de1f75b6"
         },
         "crates::wardens-hub::tests::cors::write_routes_without_the_flag_carry_no_cors_headers": {
           "file": "crates/wardens-hub/tests/cors.rs",
           "signature_hash": "8758a8e82d1007a19ea00a5a1592808359745873651d77de37480527215a975f",
-          "body_hash": "37c8de20ee7f6254f25d5a6249f02e2c25d6cbac1e6d7ca56a11c2c2b35bd0b8"
+          "body_hash": "c54d98c41ad4e1806c3394233352e947df55d504dac4c2e3efca285d2ed1f1f9"
         }
       }
     },
     "invariant.no_test_hooks_shipped": {
       "verifier_files": {
         "scripts/no-test-hooks.sh": {
-          "content_hash": "6ffa799058ed6e3c09349bde1a516ae3541aaccf059a114082b7be05689a312f"
+          "content_hash": "e9af01891e5effd798b292f3abf62f23797de221ea54b3a862959bd1c18df4dd"
         }
       }
     },
@@ -26,12 +26,12 @@
         "crates::wardens-hub::tests::admission_nack::each_member_is_offered_only_its_own_ciphertexts": {
           "file": "crates/wardens-hub/tests/admission_nack.rs",
           "signature_hash": "a88e72d8cce8df56cc7ba75c9c04e554f8c46f30fc985326fdf0f9853efa9511",
-          "body_hash": "cc664de00b16530c2c7022d31bbcd5dbca830f7bae48f1c8f896d766c1f71e9f"
+          "body_hash": "3b4cd6e4f919964390964348f6d1104359f9cd83c9c631ca608ca0538510c46d"
         },
         "crates::wardens-hub::tests::explorer::no_explorer_answer_holds_a_ciphertext": {
           "file": "crates/wardens-hub/tests/explorer.rs",
           "signature_hash": "3df31db3538564a1defaaa17c1e7f6d45fe2918b23f42717e3b51df7a649e752",
-          "body_hash": "8a88e14819bc5d19686158be0985cae8d75b85e16967afdab3ce3eb16b67e090"
+          "body_hash": "c8f87e980a37fe9056f07ec6005ba0976a2b03fb2eb5a7550e5d4484e78b63d9"
         }
       }
     },
@@ -74,7 +74,7 @@
         "crates::wardens-hub::tests::explorer::no_explorer_answer_holds_a_ciphertext": {
           "file": "crates/wardens-hub/tests/explorer.rs",
           "signature_hash": "3df31db3538564a1defaaa17c1e7f6d45fe2918b23f42717e3b51df7a649e752",
-          "body_hash": "8a88e14819bc5d19686158be0985cae8d75b85e16967afdab3ce3eb16b67e090"
+          "body_hash": "c8f87e980a37fe9056f07ec6005ba0976a2b03fb2eb5a7550e5d4484e78b63d9"
         }
       }
     },

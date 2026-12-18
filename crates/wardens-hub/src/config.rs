@@ -9,10 +9,14 @@ use wardens_crypto::WardenPublicKey;
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::validator::BallotValidator;
-use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
+use wardens_protocol::wire::DEFAULT_MAX_BATCH;
 
-/// Default of [`HubConfig::batch_queue_wait`]: well inside the SDK's 60 s retry budget.
-pub const DEFAULT_BATCH_QUEUE_WAIT: Duration = Duration::from_secs(5);
+/// Default of [`HubConfig::admission_wait`]: well inside the SDK's 60 s retry budget.
+pub const DEFAULT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
+
+/// Longest [`HubConfig::close_drain`]: 10 s under the wardens' close skew (`CLOSE_SKEW`, 60 s),
+/// after which a warden refuses an offer of packages it never saw.
+pub const MAX_CLOSE_DRAIN: Duration = Duration::from_secs(50);
 
 /// Default of [`HubConfig::transfer_budget`]: three of the largest warden messages, as one
 /// session holds at most a third.
@@ -115,6 +119,11 @@ pub struct HubTimeouts {
     /// Verified close: progress keeps a warden waited for only if `remaining` went down within
     /// this.
     pub progress_stall: Duration,
+    /// After a failed offer of a queue batch, the election waits this long before the next
+    /// offer, doubling after each failure up to `offer_backoff_max`; a commit resets it
+    /// (SPEC.md "Ingest queue").
+    pub offer_backoff: Duration,
+    pub offer_backoff_max: Duration,
 }
 
 impl Default for HubTimeouts {
@@ -134,6 +143,8 @@ impl Default for HubTimeouts {
             nack_grace: Duration::from_secs(10),
             reconnect_grace: Duration::from_secs(30),
             progress_stall: Duration::from_secs(60),
+            offer_backoff: Duration::from_secs(1),
+            offer_backoff_max: Duration::from_secs(30),
         }
     }
 }
@@ -147,16 +158,30 @@ pub struct HubConfig {
     pub data_dir: PathBuf,
     pub wardens: Vec<RegisteredWarden>,
     pub max_batch: u32,
-    /// Batches per election queued or in admission before a submission has to wait (default 16).
-    pub max_queued_batches: usize,
-    /// Longest wait for a slot in a full batch queue before `Busy` (default 5 s, zero: no wait).
-    pub batch_queue_wait: Duration,
-    /// Submissions per election waiting for a queue slot; the next one gets `Busy` at once
-    /// (default 16). Each waiter holds its request body.
-    pub max_batch_waiters: usize,
+    /// Longest wait for room in `body_budget`, an admission seat or a heavy-read seat before
+    /// `Busy` (default 5 s).
+    pub admission_wait: Duration,
+    /// Envelopes queued per election (default 1,000,000); over it a submission is `Busy`.
+    pub max_queued_ballots: u64,
+    /// Queued bytes per election, `envelope_bytes` of the public form (default 64 GiB).
+    pub max_queued_bytes: u64,
+    /// Queued bytes of every election together; `None` (default): 80 % of the data directory's
+    /// free bytes plus the bytes queued, recomputed every minute.
+    pub max_queue_bytes_total: Option<u64>,
+    /// Envelopes one voter may have queued at once (default 2); beyond it `VoterQueueFull`.
+    pub max_queued_per_voter: u64,
+    /// A batch smaller than `batch_fill` waits until its oldest envelope is this old (default
+    /// 250 ms), so lone ballots share a custody round.
+    pub batch_linger: Duration,
+    /// Envelopes that form a batch at once (default `None`: `max_batch`).
+    pub batch_fill: Option<u32>,
+    /// After the election stops taking ballots, envelopes still queued are offered for at most
+    /// this long (default 45 s, at most [`MAX_CLOSE_DRAIN`]); the rest are refused
+    /// `ElectionClosed`.
+    pub close_drain: Duration,
     pub timeouts: HubTimeouts,
     /// Bytes of HTTP request bodies being read or admitted at once, hub-wide (default 256 MiB,
-    /// at least one 64 MiB body); a body that finds no room within `batch_queue_wait` is `Busy`.
+    /// at least one 64 MiB body); a body that finds no room within `admission_wait` is `Busy`.
     pub body_budget: usize,
     /// Longest time a request body may take to arrive, from its headers (default 120 s, a
     /// 64 MiB body at about 4.5 Mbit/s); a slower or stalled upload is refused and its share of
@@ -271,9 +296,14 @@ impl fmt::Debug for HubConfig {
             .field("data_dir", &self.data_dir)
             .field("wardens", &self.wardens)
             .field("max_batch", &self.max_batch)
-            .field("max_queued_batches", &self.max_queued_batches)
-            .field("batch_queue_wait", &self.batch_queue_wait)
-            .field("max_batch_waiters", &self.max_batch_waiters)
+            .field("admission_wait", &self.admission_wait)
+            .field("max_queued_ballots", &self.max_queued_ballots)
+            .field("max_queued_bytes", &self.max_queued_bytes)
+            .field("max_queue_bytes_total", &self.max_queue_bytes_total)
+            .field("max_queued_per_voter", &self.max_queued_per_voter)
+            .field("batch_linger", &self.batch_linger)
+            .field("batch_fill", &self.batch_fill)
+            .field("close_drain", &self.close_drain)
             .field("timeouts", &self.timeouts)
             .field("body_budget", &self.body_budget)
             .field("body_read_timeout", &self.body_read_timeout)
@@ -336,9 +366,14 @@ impl HubConfig {
             data_dir,
             wardens,
             max_batch: DEFAULT_MAX_BATCH,
-            max_queued_batches: DEFAULT_MAX_QUEUED_BATCHES,
-            batch_queue_wait: DEFAULT_BATCH_QUEUE_WAIT,
-            max_batch_waiters: DEFAULT_MAX_QUEUED_BATCHES,
+            admission_wait: DEFAULT_ADMISSION_WAIT,
+            max_queued_ballots: 1_000_000,
+            max_queued_bytes: 64 << 30,
+            max_queue_bytes_total: None,
+            max_queued_per_voter: 2,
+            batch_linger: Duration::from_millis(250),
+            batch_fill: None,
+            close_drain: Duration::from_secs(45),
             timeouts: HubTimeouts::default(),
             body_budget: DEFAULT_BODY_BUDGET,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
@@ -390,6 +425,13 @@ impl HubConfig {
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("hub.db")
     }
+
+    /// Envelopes that form a batch at once: `batch_fill`, at most `max_batch`.
+    pub fn fill(&self) -> u32 {
+        self.batch_fill
+            .unwrap_or(self.max_batch)
+            .clamp(1, self.max_batch.max(1))
+    }
 }
 
 #[cfg(test)]
@@ -406,9 +448,20 @@ mod tests {
             PathBuf::from("unused"),
             Vec::new(),
         );
-        assert_eq!(c.max_queued_batches, 16);
-        assert_eq!(c.max_batch_waiters, 16);
-        assert_eq!(c.batch_queue_wait, Duration::from_secs(5));
+        assert_eq!(c.admission_wait, Duration::from_secs(5));
+        assert_eq!(
+            (
+                c.max_queued_ballots,
+                c.max_queued_bytes,
+                c.max_queue_bytes_total
+            ),
+            (1_000_000, 64 << 30, None)
+        );
+        assert_eq!(c.max_queued_per_voter, 2);
+        assert_eq!(
+            (c.batch_linger, c.fill(), c.close_drain),
+            (Duration::from_millis(250), 512, Duration::from_secs(45))
+        );
         assert_eq!(c.timeouts, t);
         assert_eq!(
             (c.organizers.as_ref(), c.allow_any_organizer),

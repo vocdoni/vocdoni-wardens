@@ -54,13 +54,11 @@ pub const MAX_COMPLAINT_INNER_PROOF_BYTES: usize = 4 << 20;
 /// at most `MAX_COMPLAINT_INNER_PROOF_BYTES`; 4,195,425 bytes. Far below one chunk.
 pub const MAX_COMPLAINT_PROOF_BYTES: usize =
     1 + wardens_crypto::CT_LEN + 32 + MAX_COMPLAINT_INNER_PROOF_BYTES;
-/// Batches queued per election, admission in progress included, before a submission waits.
-pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
 /// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.
 pub const RETRY_AFTER_SECS: u64 = 1;
-/// Range of the random `Retry-After` (seconds) sent with `Busy`, so that refused sequencers
-/// do not all retry at the same moment.
-pub const BUSY_RETRY_AFTER_SECS: std::ops::RangeInclusive<u64> = 1..=3;
+/// Range of the random `Retry-After` (seconds) sent with `Busy`, so that refused clients do not
+/// all retry at the same moment.
+pub const BUSY_RETRY_AFTER_SECS: std::ops::RangeInclusive<u64> = 2..=5;
 pub const CONTENT_TYPE: &str = "application/octet-stream";
 
 /// Route templates (axum 0.8 `{param}` syntax) and client path builders.

@@ -82,6 +82,8 @@ async fn ac_e09_secrets_destroyed_after_finished() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
@@ -142,6 +144,8 @@ async fn ac_e15_ceremony_timeout_destroys_seeds_after_the_retention() {
                     nack_grace: Duration::from_millis(300),
                     reconnect_grace: Duration::from_secs(2),
                     progress_stall: Duration::from_secs(60),
+                    offer_backoff: Duration::from_millis(500),
+                    offer_backoff_max: Duration::from_secs(5),
                 },
             )
         },
@@ -201,6 +205,8 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
@@ -251,6 +257,8 @@ fn no_share_timeouts() -> HubTimeouts {
         nack_grace: Duration::from_millis(300),
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
+        offer_backoff: Duration::from_millis(500),
+        offer_backoff_max: Duration::from_secs(5),
     }
 }
 

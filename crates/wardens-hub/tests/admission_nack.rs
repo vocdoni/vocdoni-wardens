@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use common::fake_warden::AckTamper;
 use common::*;
 use wardens_crypto::{Ciphertext, Digest};
+use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::{
     ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest,
@@ -21,9 +22,8 @@ use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, BatchPackagesResponse, CloseResponse,
-    ErrorCode, FreezeResponse, HubToWarden, ManifestResponse, PackageStatus, WardenToHub, decode,
-    encode, routes,
+    AdmissionError, BatchPackagesResponse, CloseResponse, ErrorCode, FreezeResponse, HubToWarden,
+    ManifestResponse, PackageStatus, QueueBlock, SubmitOutcome, WardenToHub, routes,
 };
 
 /// Any validity proof passes; the fake wardens check none.
@@ -69,6 +69,17 @@ struct Setup {
     c: Cluster,
     org: Org,
     vks: VerifiedKeySet,
+}
+
+/// A submission once its envelopes left the queue, some of them logged (in one batch): its
+/// certificate, the envelopes held in quarantine (or dropped from it) and refused there for
+/// lack of room, and each other envelope's refusal by position.
+#[derive(Debug)]
+struct Logged {
+    certificate: CustodyCertificate,
+    quarantined: Vec<Digest>,
+    refused: Vec<Digest>,
+    errors: Vec<(u32, AdmissionError)>,
 }
 
 /// The verifiers and timeouts of every test hub (also after a restart).
@@ -130,17 +141,41 @@ impl Setup {
         e
     }
 
-    async fn submit(&self, envs: &[BallotEnvelope]) -> Result<BatchCommittedResponse, ApiError> {
-        let body = encode(&self.org.batch(envs.to_vec())).unwrap();
-        let (s, b) = self
-            .c
-            .http
-            .post(&routes::batches(&self.org.eid()), body)
+    /// Submits `envs` and waits until each left the queue (SPEC.md "Ingest queue"): `Ok` if
+    /// some were logged, else each envelope's error, `Quarantined` for one held.
+    async fn submit(&self, envs: &[BallotEnvelope]) -> Result<Logged, Vec<(u32, AdmissionError)>> {
+        let r = (self.c.http)
+            .submit_settled(&self.org.params, &self.org.batch(envs.to_vec()))
             .await;
-        if s == 200 {
-            Ok(decode(&b).unwrap())
-        } else {
-            Err(decode(&b).unwrap())
+        let (mut quarantined, mut refused, mut errors) = (vec![], vec![], vec![]);
+        for (pos, ((o, st), d)) in (r.outcomes.iter().zip(&r.statuses).zip(&r.digests)).enumerate()
+        {
+            let pos = u32::try_from(pos).unwrap();
+            match (o, st) {
+                (SubmitOutcome::Refused { error }, _) => errors.push((pos, *error)),
+                (_, PackageStatus::Logged { .. }) => {}
+                (_, PackageStatus::Refused { error, .. }) => {
+                    if *error == AdmissionError::QuarantineFull {
+                        refused.push(*d);
+                    }
+                    errors.push((pos, *error));
+                }
+                // Held, rejected, or dropped by a later held package of its voter.
+                (_, _) => {
+                    quarantined.push(*d);
+                    errors.push((pos, AdmissionError::Quarantined));
+                }
+            }
+        }
+        assert!(r.batches.len() <= 1, "logged in one batch: {:?}", r.batches);
+        match r.certificate {
+            Some(certificate) => Ok(Logged {
+                certificate,
+                quarantined,
+                refused,
+                errors,
+            }),
+            None => Err(errors),
         }
     }
 
@@ -224,15 +259,23 @@ async fn a_refused_hold_takes_the_package_out_and_never_times_the_batch_out() {
     let r = s.submit(&b[..2]).await.expect("the rest commits");
     assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert_eq!((r.refused, r.quarantined), (vec![s.d(&b[1])], vec![]));
-    assert_eq!(s.status(&b[1]).await, PackageStatus::Unknown);
-    // Alone in its batch: refused to the submitter, at once.
+    // AC17: refused out of the queue, the reason in its status.
+    assert!(matches!(
+        s.status(&b[1]).await,
+        PackageStatus::Refused {
+            error: AdmissionError::QuarantineFull,
+            ..
+        }
+    ));
+    // Alone in its batch: refused, at once.
     let e = s.submit(&b[2..]).await.unwrap_err();
-    assert_eq!(e.code, ErrorCode::BatchRejected);
-    assert_eq!(e.batch_errors, vec![(0, AdmissionError::QuarantineFull)]);
+    assert_eq!(e, vec![(0, AdmissionError::QuarantineFull)]);
     assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     s.c.kill().await;
 }
 
+/// The offer ends at once and is made again after the election's backoff, well before
+/// `ack_timeout`; the ballot stays queued meanwhile (SPEC.md "Ingest queue").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn more_than_nu_minus_q_nacks_end_the_offer_at_once() {
     let mut s = Setup::new("nack-no-quorum", |_| {}).await;
@@ -240,10 +283,17 @@ async fn more_than_nu_minus_q_nacks_end_the_offer_at_once() {
         s.c.wardens[w].set_behavior(|b| b.nack_bogus = true);
     }
     let b = s.ballot(0);
+    s.c.wardens[2].drain_pushes();
     let t = Instant::now();
-    let e = s.submit(&[b]).await.unwrap_err();
-    assert_eq!(e.code, ErrorCode::InsufficientCustody);
+    let out = s.c.http.submit(&s.org.batch(vec![b.clone()])).await;
+    assert!(matches!(out[..], [SubmitOutcome::Queued { .. }]), "{out:?}");
+    let offers = |m: &HubToWarden| matches!(m, HubToWarden::CustodyOffer { .. });
+    for n in 1..=2 {
+        let offer = s.c.wardens[2].wait_push(prompt(), offers).await;
+        assert!(offer.is_some(), "offer {n}");
+    }
     assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
+    assert!(matches!(s.status(&b).await, PackageStatus::Queued { .. }));
     s.c.kill().await;
 }
 
@@ -270,20 +320,8 @@ async fn resending_a_superseded_package_is_a_duplicate() {
     s.nack(0, &[&p1, &p2]);
     s.nack(1, &[&p1, &p2]);
     let held = vec![(0, AdmissionError::Quarantined)];
-    assert_eq!(
-        s.submit(std::slice::from_ref(&p1))
-            .await
-            .unwrap_err()
-            .batch_errors,
-        held
-    );
-    assert_eq!(
-        s.submit(std::slice::from_ref(&p2))
-            .await
-            .unwrap_err()
-            .batch_errors,
-        held
-    );
+    assert_eq!(s.submit(std::slice::from_ref(&p1)).await.unwrap_err(), held);
+    assert_eq!(s.submit(std::slice::from_ref(&p2)).await.unwrap_err(), held);
     // p2 cancelled p1 (the committee is told), and p1 sent again costs no offer.
     let d1 = s.d(&p1);
     let resolved = s.c.wardens[2]
@@ -295,7 +333,7 @@ async fn resending_a_superseded_package_is_a_duplicate() {
     assert!(resolved.is_some(), "QuarantineResolved pushed");
     assert_eq!(s.status(&p1).await, PackageStatus::Unknown);
     let e = s.submit(&[p1]).await.unwrap_err();
-    assert_eq!(e.batch_errors, vec![(0, AdmissionError::DuplicatePackage)]);
+    assert_eq!(e, vec![(0, AdmissionError::DuplicatePackage)]);
     s.c.kill().await;
 }
 
@@ -391,8 +429,9 @@ async fn the_close_waits_until_no_package_is_held() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (addr, path) = (s.c.addr(), routes::batches(&eid));
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let head =
-            format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1048576\r\n\r\n");
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 11\r\nContent-Length: 1048576\r\n\r\n"
+        );
         stream.write_all(head.as_bytes()).await.unwrap();
         let mut status = [0u8; 12];
         tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut status))
@@ -425,7 +464,7 @@ async fn a_warden_whose_nacks_go_unproven_is_ignored_for_good() {
     let b = [s.ballot(0), s.ballot(1), s.ballot(2)];
     s.nack(0, &[&b[0], &b[1], &b[2]]);
     assert_eq!(
-        s.submit(&b[..1]).await.unwrap_err().batch_errors[0].1,
+        s.submit(&b[..1]).await.unwrap_err()[0].1,
         AdmissionError::Quarantined
     );
     s.wait_status(&b[0], "re-admitted", logged).await;
@@ -527,7 +566,7 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
     s.nack(1, &[&l1, &l2, &z]);
     for e in [&a1, &a2, &l1, &l2] {
         let r = s.submit(std::slice::from_ref(e)).await.unwrap_err();
-        assert_eq!(r.batch_errors, vec![(0, AdmissionError::Quarantined)]);
+        assert_eq!(r, vec![(0, AdmissionError::Quarantined)]);
     }
     for e in [&a1, &a2, &l1, &l2] {
         s.wait_status(e, "re-admitted without a proof", logged)
@@ -549,11 +588,7 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
         assert_eq!(r, Some(HubToWarden::Ok));
     }
     let r = s.submit(std::slice::from_ref(&y)).await.unwrap_err();
-    assert_eq!(
-        r.batch_errors,
-        vec![(0, AdmissionError::Quarantined)],
-        "held again"
-    );
+    assert_eq!(r, vec![(0, AdmissionError::Quarantined)], "held again");
     assert_eq!(
         s.c.wardens[0].send_initiated(complaint(&y)).await,
         Some(HubToWarden::Ok)
@@ -829,7 +864,7 @@ async fn a_voter_with_rejected_packages_is_refused() {
         Some(HubToWarden::Ok)
     );
     let e = s.submit(std::slice::from_ref(&p2)).await.unwrap_err();
-    assert_eq!(e.batch_errors, vec![(0, AdmissionError::TooManyRejected)]);
+    assert_eq!(e, vec![(0, AdmissionError::TooManyRejected)]);
     s.c.kill().await;
 }
 
@@ -870,17 +905,12 @@ async fn a_warden_reconnecting_within_the_grace_still_acks_the_offer() {
     let e = s.ballot(0);
     s.c.wardens[3].disconnect();
     tokio::time::sleep(sc(Duration::from_millis(500))).await;
-    let (http, path) = (s.c.http.clone(), routes::batches(&s.org.eid()));
-    let body = encode(&s.org.batch(vec![e.clone()])).unwrap();
+    let out = s.c.http.submit(&s.org.batch(vec![e.clone()])).await;
+    assert!(matches!(out[..], [SubmitOutcome::Queued { .. }]), "{out:?}");
+    tokio::time::sleep(sc(Duration::from_secs(2))).await;
     let addr = s.c.addr();
-    let w4 = &mut s.c.wardens[3];
-    let back = async {
-        tokio::time::sleep(sc(Duration::from_secs(2))).await;
-        w4.reconnect(addr).await;
-    };
-    let ((status, body), ()) = tokio::join!(http.post(&path, body), back);
-    assert_eq!(status, 200, "{:?}", decode::<ApiError>(&body));
-    assert!(logged(&s.status(&e).await));
+    s.c.wardens[3].reconnect(addr).await;
+    s.wait_status(&e, "logged", logged).await;
     s.c.kill().await;
 }
 
@@ -903,16 +933,11 @@ async fn each_member_is_offered_only_its_own_ciphertexts() {
     }
     s.c.wardens[3].disconnect();
     tokio::time::sleep(sc(Duration::from_millis(500))).await;
-    let (http, path) = (s.c.http.clone(), routes::batches(&s.org.eid()));
-    let body = encode(&s.org.batch(b.to_vec())).unwrap();
+    s.c.http.submit(&s.org.batch(b.to_vec())).await;
+    tokio::time::sleep(sc(Duration::from_secs(2))).await;
     let addr = s.c.addr();
-    let w4 = &mut s.c.wardens[3];
-    let back = async {
-        tokio::time::sleep(sc(Duration::from_secs(2))).await;
-        w4.reconnect(addr).await;
-    };
-    let ((status, body), ()) = tokio::join!(http.post(&path, body), back);
-    assert_eq!(status, 200, "{:?}", decode::<ApiError>(&body));
+    s.c.wardens[3].reconnect(addr).await;
+    s.wait_status(&b[2], "logged", logged).await;
     // Each offered envelope is the public form of one submitted.
     let submitted = |offered: &BallotEnvelope| {
         let e = b.iter().find(|e| s.org.public(e) == *offered);
@@ -1268,7 +1293,7 @@ async fn a_held_package_keeps_its_slot_and_its_credential() {
     s.nack(0, &[]);
     s.nack(1, &[]);
     let cap = vec![(0, AdmissionError::VoterCapReached)];
-    assert_eq!(s.submit(&b[2..]).await.unwrap_err().batch_errors, cap);
+    assert_eq!(s.submit(&b[2..]).await.unwrap_err(), cap);
     s.wait_status(&b[1], "re-admitted", logged).await;
     let PackageStatus::Logged { batch_no, position } = s.status(&b[1]).await else {
         unreachable!()
@@ -1279,7 +1304,7 @@ async fn a_held_package_keeps_its_slot_and_its_credential() {
             .await;
     assert_eq!(served.envelopes[position as usize].csp_sig, b[1].csp_sig);
     assert!(b[1].csp_sig.is_some());
-    assert_eq!(s.submit(&b[2..]).await.unwrap_err().batch_errors, cap);
+    assert_eq!(s.submit(&b[2..]).await.unwrap_err(), cap);
     s.c.kill().await;
 }
 
@@ -1306,7 +1331,7 @@ async fn a_package_reusing_a_quarantined_nonce_is_refused() {
     s.nack(0, &[&p1]);
     s.nack(1, &[&p1]);
     let held = s.submit(std::slice::from_ref(&p1)).await.unwrap_err();
-    assert_eq!(held.batch_errors, vec![(0, AdmissionError::Quarantined)]);
+    assert_eq!(held, vec![(0, AdmissionError::Quarantined)]);
     // Same voter and nonce, other ciphertexts: its seed claims would open p1's share.
     let mut pkg = p1.package.clone();
     pkg[wardens_protocol::package::HEADER_LEN] ^= 1;
@@ -1314,7 +1339,7 @@ async fn a_package_reusing_a_quarantined_nonce_is_refused() {
     p2.validity_proof = Some(vec![1]);
     let reused = vec![(0, AdmissionError::ReusedNonce)];
     let e = s.submit(std::slice::from_ref(&p2)).await.unwrap_err();
-    assert_eq!(e.batch_errors, reused);
+    assert_eq!(e, reused);
     // Still refused once p1 is rejected by a complaint.
     let up = upload(s.org.eid(), 1, s.d(&p1), blob(&s.org.ct(&p1, 1), &[1]));
     assert_eq!(
@@ -1326,7 +1351,7 @@ async fn a_package_reusing_a_quarantined_nonce_is_refused() {
         PackageStatus::Rejected { .. }
     ));
     let e = s.submit(&[p2]).await.unwrap_err();
-    assert_eq!(e.batch_errors, reused);
+    assert_eq!(e, reused);
     s.c.kill().await;
 }
 
@@ -1344,20 +1369,24 @@ async fn a_revote_cast_before_the_voters_logged_or_held_ballot_is_refused() {
         .expect("logged");
     let early = s.ballot_at(0, 50);
     let e = s.submit(std::slice::from_ref(&early)).await.unwrap_err();
-    assert_eq!(e.batch_errors, vec![(0, behind(100))]);
+    assert_eq!(e, vec![(0, behind(100))]);
     // Held: the worker refuses with the held package's cast_at.
     let held = s.ballot_at(1, 100);
     s.nack(0, &[&held]);
     s.nack(1, &[&held]);
     let e = s.submit(std::slice::from_ref(&held)).await.unwrap_err();
-    assert_eq!(e.batch_errors, vec![(0, AdmissionError::Quarantined)]);
+    assert_eq!(e, vec![(0, AdmissionError::Quarantined)]);
     let early = s.ballot_at(1, 99);
     let e = s.submit(std::slice::from_ref(&early)).await.unwrap_err();
-    assert_eq!(e.batch_errors, vec![(0, behind(100))]);
-    // Within one batch: a position behind an earlier one of its voter.
+    assert_eq!(e, vec![(0, behind(100))]);
+    // Within one request: a position behind an earlier one of its voter, refused alone.
     let (a, b) = (s.ballot_at(2, 30), s.ballot_at(2, 20));
-    let e = s.submit(&[a, b]).await.unwrap_err();
-    assert_eq!(e.batch_errors, vec![(1, behind(30))]);
+    let r = s
+        .submit(&[a.clone(), b])
+        .await
+        .expect("the first is logged");
+    assert_eq!(r.errors, vec![(1, behind(30))]);
+    assert!(logged(&s.status(&a).await));
     // A tie passes, logs, and drops the held one.
     let tie = s.ballot_at(1, 100);
     s.submit(std::slice::from_ref(&tie))
@@ -1370,7 +1399,8 @@ async fn a_revote_cast_before_the_voters_logged_or_held_ballot_is_refused() {
 
 /// Parked packages pass every hold cap, yet a voter cannot pile up decreasing-cast_at packages
 /// through the parked path (each is behind its held one), a later one supersedes the held one,
-/// and once the quarantine retains its bound new batches get `Busy` until it drains.
+/// and once the quarantine retains its bound no batch is formed from the queue until it drains:
+/// a new ballot waits queued, `blocked: HeldCaps`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_parked_path_is_bounded_per_voter_and_in_total() {
     let mut s = Setup::new("parked-bound", |cfg| {
@@ -1392,38 +1422,43 @@ async fn the_parked_path_is_bounded_per_voter_and_in_total() {
     s.nack(1, &[&p, &q, &r]);
     let quarantined = vec![(0, AdmissionError::Quarantined)];
     let e = s.submit(std::slice::from_ref(&p)).await.unwrap_err();
-    assert_eq!(e.batch_errors, quarantined);
+    assert_eq!(e, quarantined);
     // The flood: every earlier package of voter 0 is refused before any offer.
     for after in [99, 60, 1] {
         let flood = s.ballot_at(0, after);
         let e = s.submit(std::slice::from_ref(&flood)).await.unwrap_err();
         let min = start + 100;
-        assert_eq!(
-            e.batch_errors,
-            vec![(0, AdmissionError::CastAtBehind { min })]
-        );
+        assert_eq!(e, vec![(0, AdmissionError::CastAtBehind { min })]);
     }
     // A later one parks and supersedes p: one held package for voter 0.
     let e = s.submit(std::slice::from_ref(&q)).await.unwrap_err();
-    assert_eq!(e.batch_errors, quarantined);
+    assert_eq!(e, quarantined);
     assert_eq!(s.status(&p).await, PackageStatus::Unknown);
     assert!(matches!(
         s.status(&q).await,
         PackageStatus::Quarantined { .. }
     ));
-    // Voter 1's parked package fills the bound of two: new batches get Busy.
+    // Voter 1's parked package fills the bound of two: a new ballot waits in the queue.
     let e = s.submit(std::slice::from_ref(&r)).await.unwrap_err();
-    assert_eq!(e.batch_errors, quarantined);
+    assert_eq!(e, quarantined);
     let other = s.ballot(5);
-    let e = s.submit(std::slice::from_ref(&other)).await.unwrap_err();
-    assert_eq!(e.code, ErrorCode::Busy);
-    // Once the wardens stop lying, re-admission drains it and batches pass again.
+    let out = s.c.http.submit(&s.org.batch(vec![other.clone()])).await;
+    assert!(matches!(out[..], [SubmitOutcome::Queued { .. }]), "{out:?}");
+    s.wait_status(&other, "blocked by the held caps", |st| {
+        matches!(
+            st,
+            PackageStatus::Queued {
+                blocked: Some(QueueBlock::HeldCaps),
+                ..
+            }
+        )
+    })
+    .await;
+    // Once the wardens stop lying, re-admission drains it and the queue moves again.
     s.nack(0, &[]);
     s.nack(1, &[]);
     s.wait_status(&q, "re-admitted", logged).await;
     s.wait_status(&r, "re-admitted", logged).await;
-    s.submit(std::slice::from_ref(&other))
-        .await
-        .expect("logged");
+    s.wait_status(&other, "logged", logged).await;
     s.c.kill().await;
 }
