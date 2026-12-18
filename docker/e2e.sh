@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The dockerized end-to-end test: builds the four images, starts the test network, runs the SDK
-# e2e (packages/wardens-sdk-js/test/e2e), the explorer's Playwright suite in strict mode and then
-# the SDK e2e of the gate's three access modes (reading its outbox read-only), and removes the
+# e2e (packages/wardens-sdk-js/test/e2e), the explorer's Playwright suite in strict mode, the SDK
+# e2e of the gate's three access modes (reading its outbox read-only), the voting app's Playwright
+# suite (one vote per access mode) and the explorer's project on those votes, and removes the
 # network and its volumes. Exits with the first failing step's status.
 #
 #   EXPLORER_PORT, STOCK_HUB_PORT, VERIFIED_HUB_PORT, VOTINGAPP_PORT, GATE_PORT
@@ -70,3 +71,5 @@ step "test network up" "${compose[@]}" up -d --wait --no-build
 step "sdk e2e" "${e2e[@]}" run --rm -T e2e-check
 step "explorer playwright (strict)" "${e2e[@]}" run --rm -T e2e-explorer
 step "sdk e2e of the gate" "${e2e[@]}" run --rm -T e2e-gate
+step "votingapp playwright (strict)" "${e2e[@]}" run --rm -T e2e-votingapp
+step "explorer playwright, described elections" "${e2e[@]}" run --rm -T e2e-explorer-described

@@ -252,6 +252,49 @@ services:
     depends_on:
       gate: { condition: service_healthy }
 
+  # The voting app's Playwright suite: one vote per access mode from the page, e-mail links read
+  # from the gate's outbox (read-only). It writes the elections it made for the explorer suite below.
+  e2e-votingapp:
+    <<: *e2e
+    network_mode: host
+    working_dir: /work/apps/votingapp
+    entrypoint: [node_modules/.bin/playwright, test]
+    environment:
+      CI: ${CI:-}
+      E2E_STRICT: "1"
+      VOTINGAPP_URL: http://localhost:${VOTINGAPP_PORT:-8090}
+      EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
+      STOCK_HUB_URL: http://localhost:${STOCK_HUB_PORT:-8700}
+      GATE_URL: http://localhost:${GATE_PORT:-8095}
+      GATE_OUTBOX: /outbox
+      VOTINGAPP_ELECTIONS_FILE: /e2e-out/votingapp-elections.json
+      E2E_OUTPUT_DIR: /e2e-out/playwright-votingapp
+    volumes: [e2e-out:/e2e-out, gate-outbox:/outbox:ro]
+    depends_on:
+      gate: { condition: service_healthy }
+      votingapp: { condition: service_started }
+
+  # The explorer's second Playwright project: the elections of the voting app's suite, read from
+  # its file in the e2e-out volume.
+  e2e-explorer-described:
+    <<: *e2e
+    network_mode: host
+    working_dir: /work/apps/explorer
+    entrypoint: [node_modules/.bin/playwright, test, --project=described]
+    environment:
+      CI: ${CI:-}
+      E2E_STRICT: "1"
+      EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
+      STOCK_HUB_URL: http://localhost:${STOCK_HUB_PORT:-8700}
+      VERIFIED_HUB_URL: http://localhost:${VERIFIED_HUB_PORT:-8701}
+      STOCK_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt
+      VERIFIED_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt
+      E2E_DEMO_FILE: /e2e-out/demo.json
+      VERIFIED_RECEIPT_FILE: /e2e-out/receipt-verified.json
+      E2E_DESCRIBED_FILE: /e2e-out/votingapp-elections.json
+      E2E_OUTPUT_DIR: /e2e-out/playwright-described
+    volumes: [e2e-out:/e2e-out]
+
 volumes:
   net:
   trusted:
