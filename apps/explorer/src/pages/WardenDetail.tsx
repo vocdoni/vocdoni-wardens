@@ -1,6 +1,6 @@
 import { Grid, Link, SimpleGrid, Skeleton, Stack, Text } from '@chakra-ui/react'
 import { isId, normalizeId } from '@vocdoni/wardens-sdk'
-import { count, EmptyState, HashDisplay, HubReported, PageHeader, PageSection, QueryError, RelativeTime, Term } from '@vocdoni/wardens-ui'
+import { count, EmptyState, HashDisplay, PageHeader, PageSection, QueryError, RelativeTime, Term } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
 import { LuActivity, LuClock, LuLandmark, LuListChecks } from 'react-icons/lu'
 import { Link as RouterLink, useParams } from 'react-router'
@@ -9,7 +9,8 @@ import { ElectionsTable } from '~components/election/ElectionsTable'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { Figure } from '~components/shared/Figure'
 import { PaginationControls } from '~components/shared/PaginationControls'
-import { wardenName } from '~components/warden/wardenStatus'
+import { HubSays } from '~components/shared/HubSays'
+import { OnlineNotice, wardenName, WardenWork } from '~components/warden/wardenStatus'
 import { TrustedTag, useTrustedKeys } from '~pages/Wardens'
 
 // Each row costs two requests, so the page is short.
@@ -19,7 +20,7 @@ const PAGE = 5
 export const partLabel = (part: WardenPart | undefined): string => {
   if (!part) return '…'
   if (part.abstained) return 'Abstained from the count'
-  if (part.published) return 'Published its sum'
+  if (part.published) return 'Published its piece of the result'
   switch (part.state) {
     case 'key_ceremony':
       return 'Preparing its key'
@@ -28,9 +29,9 @@ export const partLabel = (part: WardenPart | undefined): string => {
     case 'closing':
       return 'Agreeing on the counted ballots'
     case 'tallying':
-      return 'Sum not published yet'
+      return 'Its piece of the result is not published yet'
     case 'finished':
-      return 'Published no sum'
+      return 'Published no piece of the result'
     default:
       return 'Election failed'
   }
@@ -86,24 +87,24 @@ const WardenDetailPage = () => {
         title={<span data-testid='warden-name'>{wardenName(warden)}</span>}
         subtitle={
           <Text as='span'>
-            A <Term id='warden'>warden</Term>: it stores one share of every sealed ballot in the elections it guards, and
-            helps open the totals when voting closes.
+            A <Term id='warden'>warden</Term>: it keeps one piece of every locked ballot in the elections it guards, and
+            helps open the totals when voting closes. It can never open a ballot alone.
           </Text>
         }
-        actions={<HubReported />}
+        actions={<HubSays />}
       />
 
       <SimpleGrid columns={{ base: 2, lg: 4 }} gap={3} aria-label='Warden figures'>
         <Figure
           icon={<LuActivity />}
-          label='Connection'
-          value={warden.connected ? 'Connected' : 'Offline'}
-          help={warden.connected ? 'On the line with the hub now' : 'Not on the line with the hub now'}
+          label='Right now'
+          value={warden.connected ? 'Online' : 'Offline'}
+          help={warden.connected ? 'The hub can reach it at this moment' : 'The hub cannot reach it at this moment'}
           data-testid='warden-connected'
         />
         <Figure
           icon={<LuClock />}
-          label={warden.connected ? 'Connected since' : 'Last recorded'}
+          label={warden.connected ? 'Online since' : 'Last recorded'}
           value={seen === undefined ? 'not available' : seen === null ? '—' : <RelativeTime value={seen} />}
           help={
             seen === undefined
@@ -118,20 +119,26 @@ const WardenDetailPage = () => {
         />
         <Figure
           icon={<LuLandmark />}
-          label='Elections served'
+          label='Elections guarded'
           value={warden.electionCount === undefined ? 'not available' : count(warden.electionCount)}
-          help='Elections whose committee includes it'
+          help={<WardenWork wardenId={warden.wardenId} />}
           data-testid='warden-election-count'
         />
         <Figure
           icon={<LuListChecks />}
-          label='In your trusted list'
+          label='On the trusted list'
           value={<TrustedTag trusted={trusted} slhPk={warden.slhPk} />}
-          help='Whether your checks accept this warden'
+          help='Whether a check on this site accepts its signatures'
         />
       </SimpleGrid>
 
-      <PageSection title='Elections it guards' subtitle='Newest first, with what this warden did in each one.' right={<HubReported />}>
+      <OnlineNotice />
+
+      <PageSection
+        title='Elections it guards'
+        subtitle='Newest first, with what this warden did in each one. Each link opens that election’s Committee tab.'
+        right={<HubSays />}
+      >
         {elections.isError ? (
           <Text fontSize='sm' color='fg.muted' data-testid='warden-elections-unavailable'>
             Elections of this warden: not available on this hub.
@@ -147,9 +154,9 @@ const WardenDetailPage = () => {
               extra={{
                 label: 'Its part',
                 cell: (e) => (
-                  <Text fontSize='sm' data-testid='warden-part'>
-                    {partLabel(parts[ids.indexOf(e.electionId)]?.data)}
-                  </Text>
+                  <Link asChild variant='plain' fontSize='sm' data-testid='warden-part'>
+                    <RouterLink to={`/elections/${e.electionId}?tab=committee`}>{partLabel(parts[ids.indexOf(e.electionId)]?.data)}</RouterLink>
+                  </Link>
                 ),
               }}
             />

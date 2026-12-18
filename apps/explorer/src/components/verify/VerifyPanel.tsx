@@ -1,14 +1,14 @@
 import { Box, Button, Checkbox, Stack, Text } from '@chakra-ui/react'
-import { Notice, PageSection, Term } from '@vocdoni/wardens-ui'
+import { bytes, Notice, PageSection, Term } from '@vocdoni/wardens-ui'
 import { LuShieldCheck } from 'react-icons/lu'
 import { ReportView } from '~components/verify/ReportView'
 import { PlanNote, RunProgress, TrustBlock } from '~components/verify/RunParts'
 import type { ElectionDetail } from '~types/api'
 import { SELF_CONSISTENCY_LABEL } from '~verify/present'
-import type { ElectionCheck } from '~verify/useElectionCheck'
+import { AUTO_CHECK_MAX_BYTES, type ElectionCheck } from '~verify/useElectionCheck'
 
 interface Props {
-  election: Pick<ElectionDetail, 'verified'>
+  election: Pick<ElectionDetail, 'verified' | 'state'>
   check: ElectionCheck
   /** Whether the finished check's totals are the hub's; `undefined` until both are known. */
   matchesPublished?: boolean
@@ -28,6 +28,12 @@ export const VerifyPanel = ({ election, check, matchesPublished }: Props) => {
       subtitle='Your browser downloads the public log and adds up the counted ballots again. Nothing about you is sent.'
     >
       <Stack gap={4}>
+        {election.state !== 'finished' && election.state !== 'failed' && (
+          <Text fontSize='sm' data-testid='nothing-to-check'>
+            Nothing to add up yet: this election has not finished, so a check now only answers &ldquo;Not closed
+            yet&rdquo;. Come back once it has finished.
+          </Text>
+        )}
         <TrustBlock />
         {election.verified && (
           <Checkbox.Root checked={check.checkBallotProofs} disabled={running} onCheckedChange={(e) => check.setWantProofs(e.checked === true)}>
@@ -42,6 +48,18 @@ export const VerifyPanel = ({ election, check, matchesPublished }: Props) => {
           </Checkbox.Root>
         )}
         {plan && <PlanNote plan={plan} />}
+        {check.automatic && (
+          <Text fontSize='sm' color='fg.muted' data-testid='auto-check'>
+            Your browser started this check by itself when the page opened, because this election is small. You can run it
+            again.
+          </Text>
+        )}
+        {check.tooLargeForAuto && state.status === 'idle' && (
+          <Text fontSize='sm' data-testid='auto-check-skipped'>
+            Not checked yet: this election is {plan?.estimatedBytes == null ? 'of unknown size' : 'large'}, and only
+            downloads up to {bytes(AUTO_CHECK_MAX_BYTES)} start by themselves. Press the button to check it.
+          </Text>
+        )}
         {running ? (
           <RunProgress progress={state.progress} onCancel={check.cancel} />
         ) : (

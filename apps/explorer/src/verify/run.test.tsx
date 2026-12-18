@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { VerificationReport } from '~types/api'
 import { IDLE, sameRun, visibleRun, type RunKey, type RunState } from '~verify/run'
+import { AUTO_CHECK_MAX_BYTES, autoCheckable } from '~verify/useElectionCheck'
 import { useVerification } from '~verify/useVerification'
 
 const KEY: RunKey = {
@@ -103,5 +104,16 @@ describe('badge invalidation', () => {
     await waitFor(() => expect(result.current.state).toMatchObject({ status: 'error', message: 'over the limit' }))
     act(() => result.current.start(KEY, () => Promise.resolve(report({ verdict: 'refuted' }))))
     await waitFor(() => expect(result.current.state).toMatchObject({ status: 'done', report: { verdict: 'refuted' } }))
+  })
+})
+
+describe('the automatic check', () => {
+  it('starts only for a plan that is allowed, of known size and within the limit', () => {
+    expect(autoCheckable({ allowed: true, estimatedBytes: 425_500 })).toBe(true)
+    expect(autoCheckable({ allowed: true, estimatedBytes: AUTO_CHECK_MAX_BYTES })).toBe(true)
+    expect(autoCheckable({ allowed: true, estimatedBytes: AUTO_CHECK_MAX_BYTES + 1 })).toBe(false)
+    expect(autoCheckable({ allowed: true, estimatedBytes: null })).toBe(false)
+    expect(autoCheckable({ allowed: false, estimatedBytes: 10 })).toBe(false)
+    expect(autoCheckable(undefined)).toBe(false)
   })
 })

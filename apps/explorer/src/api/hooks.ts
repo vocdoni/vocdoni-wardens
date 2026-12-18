@@ -246,6 +246,54 @@ export const useWardenParts = (electionIds: string[], wardenId: string) => {
     })),
   })
 }
+/** A warden's latest finished elections, newest first, and whether its piece of each result is published. */
+export interface WardenWork {
+  /** `undefined` while loading; `null` on a hub that cannot list a warden's elections. */
+  elections?: { electionId: string; title: string | null; published: boolean; finishedAt?: number }[] | null
+}
+/** How many finished elections are read for a warden's recent work: two requests each, shared between wardens. */
+export const WORK_SAMPLE = 3
+/** What a warden did lately, as the hub reports it. Uses the keys of `useElection` and `useResult`. */
+export const useWardenWork = (wardenId: string, enabled = true): WardenWork => {
+  const { hubUrl, sdk } = useHub()
+  const list = useQuery({
+    queryKey: [hubUrl, 'warden-finished', wardenId],
+    queryFn: ({ signal }) => sdk.api.elections.list({ page: 0, limit: WORK_SAMPLE, state: 'finished', warden: wardenId }, { signal }),
+    enabled,
+    staleTime: POLL_MS,
+    retry: false,
+  })
+  const found = list.data?.elections ?? []
+  const details = useQueries({
+    queries: found.map((e) => ({
+      queryKey: [hubUrl, 'election', e.electionId],
+      queryFn: ({ signal }: { signal: AbortSignal }) => sdk.api.elections.get(e.electionId, { signal }),
+      staleTime: POLL_MS,
+      retry,
+    })),
+  })
+  const results = useQueries({
+    queries: found.map((e) => ({
+      queryKey: [hubUrl, 'result', e.electionId],
+      queryFn: ({ signal }: { signal: AbortSignal }) => sdk.api.elections.result(e.electionId, { signal }),
+      staleTime: POLL_MS,
+      retry,
+    })),
+  })
+  if (list.isError) return { elections: null }
+  if (!list.data || details.some((d) => !d.data) || results.some((r) => !r.data)) return {}
+  return {
+    elections: found.map((e, i) => {
+      const index = details[i].data?.committee.find((m) => m.wardenId === wardenId)?.index
+      return {
+        electionId: e.electionId,
+        title: e.title ?? null,
+        published: index !== undefined && Boolean(results[i].data?.partials.some((p) => p.index === index)),
+        finishedAt: details[i].data?.timeline?.find((s) => s.step === 'finished')?.at,
+      }
+    }),
+  }
+}
 export const useWardens = (page = 0, limit = 100) => {
   const { hubUrl, sdk } = useHub()
   return useQuery({

@@ -1,17 +1,19 @@
 import { ChakraProvider } from '@chakra-ui/react'
 import { render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
 import { WardensSDK } from '@vocdoni/wardens-sdk'
 import { system } from '@vocdoni/wardens-ui'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { memberStatus } from '~components/election/CommitteeTab'
-import { WardenSeen } from '~components/warden/wardenStatus'
-import { revotes, timelineSteps } from '~election/present'
+import { VoteJourney } from '~components/verify/VoteJourney'
+import { ONLINE_MEANS, WardenConnection, WardenSeen } from '~components/warden/wardenStatus'
+import { ballotsHelp, electionTell, revotes, sameTitleIds, timelineSteps } from '~election/present'
 import { hubParamOf } from '~hooks/useHubParam'
 import { MOCK_HUBS, mockCodeParts, mockElection, mockParamsDigest, mockReceiptCode, pkgDigestAt } from '~mocks/fixtures'
 import { installMockHubs } from '~mocks/install'
 import { partLabel } from '~pages/WardenDetail'
 import type { BallotDetail, WardenInfo } from '~types/api'
-import { journeySteps } from '~verify/journey'
+import { journeySteps, REPLACED_ADVICE } from '~verify/journey'
 
 const [stock, verified] = MOCK_HUBS
 
@@ -73,7 +75,7 @@ describe('participation and wardens', () => {
   }
   it('a disconnected warden’s time is "last recorded"; a hub without the times reads "not available"', () => {
     expect(seen(warden({ lastSeen: Date.now() - 3_600_000 }))).toMatch(/^last recorded 1 hour ago$/)
-    expect(seen(warden({ connected: true, connectedSince: Date.now() - 120_000 }))).toMatch(/^connected since 2 minutes ago$/)
+    expect(seen(warden({ connected: true, connectedSince: Date.now() - 120_000 }))).toMatch(/^online since 2 minutes ago$/)
     expect(seen(warden({ lastSeen: null }))).toBe('not seen since the hub started')
     expect(seen(warden({}))).toBe('not available')
     expect(seen(warden({ connected: true }))).toBe('not available')
@@ -86,9 +88,46 @@ describe('participation and wardens', () => {
     expect(memberStatus('ready', { ...facts, signed: 3 }).label).toBe('Storing ballots')
     expect(memberStatus('ready', { ...facts, signed: 0 }).status).toBe('offline')
     expect(memberStatus('tallying', facts).status).toBe('waiting')
-    expect(partLabel({ state: 'finished', published: true, abstained: false })).toBe('Published its sum')
+    expect(partLabel({ state: 'finished', published: true, abstained: false })).toBe('Published its piece of the result')
     expect(partLabel({ state: 'tallying', published: false, abstained: true })).toBe('Abstained from the count')
     expect(partLabel({ state: 'ready', published: false, abstained: false })).toBe('Storing ballots')
+  })
+})
+
+describe('telling elections apart', () => {
+  const a = { electionId: '00ef081d'.padEnd(64, '0'), start: '2026-12-18T00:33:44Z', title: 'Neighbourhood budget 2027' }
+  const b = { electionId: '4d349627'.padEnd(64, '0'), start: '2026-12-18T00:30:36Z', title: ' neighbourhood budget 2027' }
+  it('dates every election and gives its short id', () => {
+    const now = Date.parse('2026-12-18T01:00:00Z')
+    expect(electionTell(a, now).text).toBe('Voting started 18 Dec 2026, 00:33 UTC · id 00ef081d')
+    expect(electionTell(b, now).text).not.toBe(electionTell(a, now).text)
+    expect(electionTell(a, Date.parse('2026-12-17T00:00:00Z')).when).toBe('Voting starts 18 Dec 2026, 00:33 UTC')
+    // The hub's creation time, where an election's own page has it.
+    const created = { ...a, timeline: [{ step: 'created', at: Date.parse('2026-12-18T00:31:00Z') }] }
+    expect(electionTell(created, now).when).toBe('Created 18 Dec 2026, 00:31 UTC')
+  })
+  it('flags the elections of a list that share a title, and no other', () => {
+    const c = { electionId: 'c'.repeat(64), title: 'Board election' }
+    const untitled = [{ electionId: 'd'.repeat(64), title: null }, { electionId: 'e'.repeat(64), title: null }]
+    expect([...sameTitleIds([a, c, b, ...untitled])].sort()).toEqual([a.electionId, b.electionId].sort())
+  })
+  it('says why there are more ballots than people who voted', () => {
+    expect(ballotsHelp(14, 12)).toBe('12 people voted. 2 earlier ballots were replaced when the voter voted again: only the latest one counts')
+    expect(ballotsHelp(2, 1)).toMatch(/^1 person voted\. 1 earlier ballot was replaced/)
+    expect(ballotsHelp(6, 6)).toBe('One per person who voted: nobody voted again')
+    expect(ballotsHelp(0, 0)).toBe('No ballot has arrived yet')
+  })
+})
+
+describe('a warden’s status', () => {
+  it('reads "online now", which is said not to be a mark for its work', () => {
+    render(
+      <ChakraProvider value={system}>
+        <WardenConnection connected />
+      </ChakraProvider>
+    )
+    expect(screen.getByTestId('warden-connection').textContent).toBe('Online now')
+    expect(ONLINE_MEANS).toMatch(/does not show that the warden did its work correctly/)
   })
 })
 
@@ -98,16 +137,34 @@ describe('a ballot’s journey', () => {
   const statuses = (b: BallotDetail, state = 'finished' as const) => journeySteps(b, 'e'.repeat(64), 'd'.repeat(64), state).map((s) => s.status)
   it('goes sent, logged in a batch, counted', () => {
     const steps = journeySteps(logged({}), 'e'.repeat(64), 'd'.repeat(64), 'finished')
-    expect(steps.map((s) => s.title)).toEqual(['Sent', 'Logged in batch 2', 'Counted'])
+    expect(steps.map((s) => s.title)).toEqual(['Sent', 'Stored by the wardens and logged', 'Counted'])
     expect(steps.map((s) => s.status)).toEqual(['done', 'done', 'done'])
   })
   it('stops where the ballot stopped', () => {
-    expect(statuses(logged({ superseded: true, counted: false }))).toEqual(['done', 'done', 'failed'])
+    // The voter's own later ballot is no fault: its own state, never "failed".
+    expect(statuses(logged({ superseded: true, counted: false }))).toEqual(['done', 'done', 'replaced'])
     expect(statuses(logged({ excluded: true, counted: false }))).toEqual(['done', 'done', 'failed'])
     expect(statuses(logged({ counted: null }), 'ready' as never)).toEqual(['done', 'done', 'current'])
     expect(statuses({ status: 'quarantined' })).toEqual(['done', 'current', 'pending'])
     expect(statuses({ status: 'rejected', rejectedBy: 1, complaintProofDigest: null })).toEqual(['done', 'failed', 'pending'])
     expect(statuses({ status: 'unknown' })).toEqual(['failed', 'pending', 'pending'])
+  })
+  it('a replaced ballot is worded calmly, with what it means and what to do', () => {
+    const steps = journeySteps(logged({ superseded: true, counted: false }), 'e'.repeat(64), 'd'.repeat(64), 'finished')
+    expect(steps[2].title).toBe('Replaced by a newer vote from the same voter')
+    render(
+      <ChakraProvider value={system}>
+        <MemoryRouter>
+          <VoteJourney steps={steps} />
+        </MemoryRouter>
+      </ChakraProvider>
+    )
+    const journey = screen.getByTestId('vote-journey')
+    expect(journey.textContent).not.toMatch(/fail|reject/i)
+    expect(screen.getByTestId('replaced-advice').textContent).toBe(REPLACED_ADVICE)
+    expect(REPLACED_ADVICE).toBe('Nothing to do if you voted again: only the latest ballot counts. If you did not vote again, tell the organizer.')
+    // The batch is named in the explanation, behind its glossary term, not in the step's title.
+    expect(journey.textContent).toContain('in batch 2')
   })
 })
 

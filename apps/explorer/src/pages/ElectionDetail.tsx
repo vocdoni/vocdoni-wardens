@@ -1,6 +1,6 @@
 import { Box, Grid, SimpleGrid, Skeleton, Stack, Tabs, Text } from '@chakra-ui/react'
 import { isId } from '@vocdoni/wardens-sdk'
-import { count, describeError, HubReported, PageSection, percent, QueryError, Term, useHub } from '@vocdoni/wardens-ui'
+import { count, describeError, PageSection, percent, plural, QueryError, Term, useHub } from '@vocdoni/wardens-ui'
 import { LuInbox, LuPercent, LuShield, LuUsers } from 'react-icons/lu'
 import { useParams, useSearchParams } from 'react-router'
 import { useElection, useFieldTally, useMetadata, useQuestionResults, useResult } from '~api/hooks'
@@ -15,8 +15,9 @@ import { PartialsPanel } from '~components/election/PartialsPanel'
 import { ResultBlock } from '~components/election/ResultBlock'
 import { Figure } from '~components/shared/Figure'
 import { HubParamNotice } from '~components/shared/HubParamNotice'
+import { HubSays } from '~components/shared/HubSays'
 import { VerifyPanel } from '~components/verify/VerifyPanel'
-import { resultMark, sameTally } from '~election/present'
+import { ballotsHelp, resultMark, sameTally } from '~election/present'
 import { useHubParam } from '~hooks/useHubParam'
 import { useElectionCheck } from '~verify/useElectionCheck'
 
@@ -48,7 +49,8 @@ const ElectionDetailPage = () => {
   const election = q.data
   const metadata = useMetadata(election?.electionId)
   const result = useResult(election?.electionId)
-  const check = useElectionCheck(election)
+  // `?check=manual` opens the page as the hub reports it, for whoever wants to start the check by hand.
+  const check = useElectionCheck(election, search.get('check') !== 'manual')
 
   // After a passed check the block shows the check's totals: they are the ones the browser computed.
   const mark = resultMark(check.report)
@@ -87,27 +89,47 @@ const ElectionDetailPage = () => {
       <ElectionHeader election={election} metadata={metadata} />
 
       <SimpleGrid columns={{ base: 2, lg: 4 }} gap={3} aria-label='Election figures'>
-        <Figure icon={<LuUsers />} label='Voters' value={count(election.voterCount)} help='Different people who sent a ballot' />
-        <Figure icon={<LuInbox />} label='Ballots received' value={count(election.ballotCount)} help='A voter can vote again: the latest ballot counts' />
+        <Figure
+          icon={<LuUsers />}
+          label='People who voted'
+          value={count(election.voterCount)}
+          help='Each person counts once, however many times they voted'
+          data-testid='head-voters'
+        />
         {eligibility.type === 'census' ? (
           <Figure
             icon={<LuPercent />}
             label='Turnout'
             value={percent(election.voterCount, eligibility.size)}
-            help={`${count(election.voterCount)} of ${count(eligibility.size)} on the voter list`}
+            help={`${count(election.voterCount)} of the ${plural(eligibility.size, 'person', 'people')} on the voter list voted`}
+            data-testid='head-turnout'
           />
         ) : (
-          <Figure icon={<LuPercent />} label='Turnout' value='—' help={`No voter list: up to ${count(eligibility.maxVoters)} may take part`} />
+          <Figure
+            icon={<LuPercent />}
+            label='Turnout'
+            value='—'
+            help={`No voter list: up to ${count(eligibility.maxVoters)} may take part`}
+            data-testid='head-turnout'
+          />
         )}
+        <Figure
+          icon={<LuInbox />}
+          label='Ballots received'
+          value={count(election.ballotCount)}
+          help={ballotsHelp(election.ballotCount, election.voterCount)}
+          data-testid='head-ballots'
+        />
         <Figure
           icon={<LuShield />}
           label={
             <>
-              Guarded by <Term id='warden'>wardens</Term>
+              <Term id='warden'>Wardens</Term> needed to open the totals
             </>
           }
           value={`${election.theta} of ${election.nu}`}
-          help='needed together to open the totals'
+          help={`${election.nu} guard this election. Fewer than ${election.theta} together cannot open anything`}
+          data-testid='head-wardens'
         />
       </SimpleGrid>
 
@@ -136,6 +158,8 @@ const ElectionDetailPage = () => {
                 fields={fields}
                 counted={counted}
                 mark={mark}
+                checking={check.state.status === 'running'}
+                waitsForReader={check.tooLargeForAuto}
                 differs={matches === false}
               />
             )}
@@ -158,10 +182,10 @@ const ElectionDetailPage = () => {
           <PageSection
             title='Public log'
             subtitle='Every sealed ballot the hub accepted, in the order it was logged. Anyone can read it, and nobody can read a ballot.'
-            right={<HubReported />}
+            right={<HubSays />}
           >
             <Text fontSize='sm' color='fg.muted' mb={4} maxW='3xl'>
-              Ballots enter the log in <Term id='batch'>batches</Term>, each signed by a <Term id='quorum'>quorum</Term> of
+              Ballots enter the log in groups called <Term id='batch'>batches</Term>, each signed by a <Term id='quorum'>quorum</Term> of
               wardens. Each batch is chained to the one before it by the <Term id='log-head'>log head</Term>, so an old
               batch cannot be changed or removed unnoticed. <Term id='excluded'>Excluded</Term> ballots and{' '}
               <Term id='complaint'>complaints</Term> are listed too.

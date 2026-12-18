@@ -13,6 +13,7 @@ import {
   openTab,
   pasteTrustedList,
   runVerification,
+  withoutAutoCheck,
   switchHub,
   tallyIn,
   toggleProofs,
@@ -110,6 +111,8 @@ test.describe('browsing', () => {
       await switchHub(page, hub)
       const id = await openElection(page)
       if (hub.electionId) expect(id).toBe(hub.electionId)
+      // The hub's own word is what this test reads: the page would otherwise check a small election unasked.
+      await withoutAutoCheck(page)
       const tally = await tallyIn(page, 'Tally reported by the hub')
       expect(tally.length).toBeGreaterThan(0)
       for (const value of tally) expect(value).toMatch(/^(0|[1-9][0-9]*)$/)
@@ -162,7 +165,9 @@ test.describe('browsing', () => {
     const hit = page.getByTestId('search-hit')
     await expect(hit).toHaveCount(1)
     await expect(hit).toHaveAttribute('data-type', 'election')
-    await hit.getByRole('link').click()
+    // The hit is named and dated, so a reader can tell it from another election of the same title.
+    await expect(hit.getByTestId('election-tell')).toContainText(`id ${id.slice(0, 8)}`)
+    await hit.getByTestId('hit-election').getByRole('link').click()
     await expect(page).toHaveURL(new RegExp(`/elections/${id}$`))
 
     await page.goto('/search')
@@ -209,12 +214,13 @@ test.describe('verification', () => {
       const list = await trustedListText(page, request, hub)
       await pasteTrustedList(page, list)
       await openElection(page)
+      await withoutAutoCheck(page)
 
       // The source and SHA-256 of the list are on screen before the run.
       await expect(page.getByRole('main').getByTestId('trust-summary')).toHaveAttribute('data-trust-source', 'user')
       const sha = await page.getByRole('main').getByTestId('trust-sha256').textContent()
       expect(sha).toMatch(/^[0-9a-f]{64}$/)
-      await expect(page.getByTestId('verification-plan')).toContainText(/ballots in \d+ batch/)
+      await expect(page.getByTestId('verification-plan')).toContainText(/The check reads \d+ sealed ballots?/)
 
       const reported = await tallyIn(page, 'Tally reported by the hub')
       await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
@@ -241,7 +247,7 @@ test.describe('verification', () => {
       } else if (hub.tally) expect(checked).toEqual(hub.tally)
       await expect(page.getByTestId('check-match')).toHaveAttribute('data-match', 'true')
       await expect(page.getByLabel('What this check covers')).toContainText(
-        hub.verified ? 'ballot validity rests on the wardens' : 'weaker guarantees'
+        hub.verified ? 'ballot validity rests on the wardens' : 'Not covered: whether each ballot followed the ballot rules'
       )
 
       // A verdict belongs to its run: another trust anchor, or another hub, removes it.
@@ -336,7 +342,8 @@ test.describe('receipt check', () => {
     await expect(page.getByTestId('verdict-badge')).toHaveText('Verified')
     await expect(page.getByTestId('receipt-fate')).toHaveAttribute('data-counted', 'true')
     await expect(page.getByTestId('verification-report')).toContainText('Light receipt check')
-    await expect(page.getByLabel('What this check covers')).toContainText('fewer than r dishonest wardens')
+    await expect(page.getByLabel('What this check covers')).toContainText('cannot tell why a ballot is not counted')
+    await expect(page.getByLabel('Limits of this check, in protocol terms')).toContainText('fewer than r dishonest wardens')
 
     await page.getByRole('button', { name: 'Run the full check' }).click()
     await expect(page.getByTestId('verification-report')).toContainText('Whole election', { timeout: 150_000 })
@@ -360,10 +367,11 @@ test.describe('receipt check', () => {
     const steps = page.getByTestId('vote-journey-step')
     await expect(steps).toHaveCount(3)
     await expect(steps.nth(0)).toContainText('Sent')
-    await expect(steps.nth(1)).toContainText(/Logged in batch \d+/)
+    await expect(steps.nth(1)).toContainText(/Stored by the wardens and logged.*in batch \d+/)
     await expect(steps.nth(2)).toContainText(/ounted/)
-    await expect(page.getByRole('button', { name: 'Run the light check' })).toBeDisabled()
-    await expect(page.getByTestId('light-blocked')).toContainText('needs your verification code or receipt file')
+    // A stock election has one check, so the light one is not offered at all.
+    await expect(page.getByTestId('light-check')).toHaveCount(0)
+    await expect(page.getByTestId('full-check')).toContainText('Recount the whole election')
 
     await page.getByRole('button', { name: 'Run the full check' }).click()
     await expect(page.getByTestId('verification-report')).toHaveAttribute('data-verdict', 'verified', {

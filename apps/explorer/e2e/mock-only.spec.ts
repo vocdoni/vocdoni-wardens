@@ -108,7 +108,7 @@ test('a verified election whose policy the hub does not serve shows its tally as
 test('a running check shows progress and can be cancelled', async ({ page }) => {
   await open(page, verified, 'many-proofs')
   await page.getByRole('button', { name: /Verify this election/ }).click()
-  await expect(page.getByTestId('verification-progress')).toContainText(/Batch \d+ of 12/)
+  await expect(page.getByTestId('verification-progress')).toContainText(/group \d+ of 12/)
   await page.getByRole('button', { name: 'Cancel' }).click()
   await expect(page.getByTestId('verdict-badge')).toHaveText('Cancelled')
   // The worker was discarded; the next run starts a new one and completes.
@@ -181,11 +181,15 @@ test('ballot statuses and a superseded receipt', async ({ page }) => {
   await page.getByRole('button', { name: 'Check this code' }).click()
   // The light check proves the absence only; the full check tells why.
   await page.getByRole('button', { name: 'Run the light check' }).click()
-  await expect(page.getByTestId('verdict-badge')).toHaveText('Checked: not in the counted set')
+  await expect(page.getByTestId('verdict-badge')).toHaveText('Checked: this ballot is not counted')
   await expect(page.getByTestId('receipt-fate')).toHaveAttribute('data-counted', 'false')
   await expect(page.getByTestId('receipt-fate')).toContainText('The light check cannot tell why')
   await page.getByRole('button', { name: 'Run the full check' }).click()
   await expect(page.getByTestId('receipt-fate')).toContainText('the same voter cast a later ballot', { timeout: 15_000 })
+  // Replaced by the voter's own later vote: a neutral tag, never a red "Not counted", and what to do.
+  await expect(page.getByTestId('receipt-fate')).toHaveAttribute('data-tone', 'gray')
+  await expect(page.getByTestId('receipt-fate')).toContainText('Replaced by a newer vote from the same voter')
+  await expect(page.getByTestId('receipt-fate').getByTestId('replaced-advice')).toContainText('If you did not vote again, tell the organizer.')
 
   await page.getByLabel('Verification code or receipt').fill('{"electionId": "abc"}')
   await page.getByRole('button', { name: 'Check this code' }).click()

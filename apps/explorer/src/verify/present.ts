@@ -10,8 +10,10 @@ export interface VerdictView {
   label: string
   /** One sentence on what the verdict means. */
   summary: string
-  /** Caveats on what the check does and does not cover. */
+  /** What the check does and does not cover, in plain words. */
   notes: string[]
+  /** The same limits in the protocol's terms, for a reader who audits. */
+  auditorNotes: string[]
   /** Whether the report's tally may be shown as the outcome. */
   showTally: boolean
   /** The check was anchored on the hub's own warden list. */
@@ -28,7 +30,7 @@ const FAILURES: Record<string, string> = {
   failed_tally_timeout: 'no result was produced before the tally deadline',
 }
 
-export const NOT_COUNTED_LABEL = 'Checked: not in the counted set'
+export const NOT_COUNTED_LABEL = 'Checked: this ballot is not counted'
 
 export const RECEIPT_MISMATCH_LABEL = "This receipt does not match the election's signed parameters"
 
@@ -39,13 +41,18 @@ export const trustSourceLabel = (source: VerificationReport['trustSource']): str
       ? "the list supplied by this explorer's operator"
       : "the hub's own warden list"
 
+const SCOPE_PLAIN =
+  'A check covers what this hub published. It cannot show that the hub lists every election, or that it logged ' +
+  'every ballot sent to it: each voter can check their own ballot with their verification code.'
+
 const SCOPE_NOTE =
   'A pass covers the counted set this hub served and authenticated. It does not show that every election is ' +
   'listed here, or that every submitted ballot was admitted.'
 
 // The stock or verified caveat comes from the report's authenticated params, never the JSON API.
-const passNotes = (report: VerificationReport): string[] => {
+const passNotes = (report: VerificationReport): Pick<VerdictView, 'notes' | 'auditorNotes'> => {
   const notes: string[] = []
+  const auditorNotes: string[] = []
   if (report.trustSource === 'hub') {
     notes.push(
       'The warden keys came from the hub being checked. A hub that lies about its wardens passes this check, so it ' +
@@ -53,12 +60,14 @@ const passNotes = (report: VerificationReport): string[] => {
     )
   }
   if (report.checkKind === 'light') {
-    notes.push(
-      'The light check relies on fewer than r dishonest wardens, and it cannot tell why a receipt is not counted. ' +
-        'The full check can.'
-    )
+    notes.push('The quick check cannot tell why a ballot is not counted. The full check can.')
+    auditorNotes.push('The light check relies on fewer than r dishonest wardens.')
   } else if (report.verifiedElection === false) {
     notes.push(
+      'Not covered: whether each ballot followed the ballot rules. In this kind of election (a stock election) ' +
+        'nothing proves that, and the wardens are trusted on which ballots they left out.'
+    )
+    auditorNotes.push(
       'Stock election: ballot validity and exclusions have weaker guarantees. Nothing proves that each ballot is ' +
         'well formed, and the wardens’ exclusions are trusted by design (SPEC §15.2).'
     )
@@ -70,15 +79,16 @@ const passNotes = (report: VerificationReport): string[] => {
   } else if (report.ballotProofsChecked) {
     notes.push('Every ballot’s validity proof was re-checked in this browser.')
   }
-  notes.push(SCOPE_NOTE)
-  return notes
+  notes.push(SCOPE_PLAIN)
+  auditorNotes.push(SCOPE_NOTE)
+  return { notes, auditorNotes }
 }
 
 /** Turns a report into its badge, summary and caveats. */
 export const presentReport = (report: VerificationReport): VerdictView => {
   const selfConsistency = report.trustSource === 'hub'
   const failed = report.verdict === 'verified' && (report.state ?? '').startsWith('failed')
-  const base = { notes: [] as string[], showTally: false, selfConsistency, failed }
+  const base = { notes: [] as string[], auditorNotes: [] as string[], showTally: false, selfConsistency, failed }
 
   switch (report.verdict) {
     case 'verified': {
@@ -92,7 +102,7 @@ export const presentReport = (report: VerificationReport): VerdictView => {
           summary: failed
             ? `By the hub's own warden list, the election failed: ${reason}.`
             : "The data this hub served is consistent with the warden list the same hub serves. That is a check of the hub against itself.",
-          notes: passNotes(report),
+          ...passNotes(report),
           showTally: !failed && report.tally !== null,
         }
       }
@@ -102,7 +112,7 @@ export const presentReport = (report: VerificationReport): VerdictView => {
           tone: 'blue',
           label: 'Verified: the election failed',
           summary: `The check confirms that this election failed: ${reason}.`,
-          notes: passNotes(report),
+          ...passNotes(report),
         }
       }
       // A proven absence passes the light check, but the ballot is not counted: never green.
@@ -112,9 +122,9 @@ export const presentReport = (report: VerificationReport): VerdictView => {
           tone: 'orange',
           label: NOT_COUNTED_LABEL,
           summary:
-            'The light check passed and proves that this receipt is not in the counted set the wardens signed. It ' +
-            'cannot tell why; the full check can.',
-          notes: passNotes(report),
+            'The quick check passed and proves that this ballot is not on the list of counted ballots the wardens ' +
+            'signed. It cannot tell why; the full check can.',
+          ...passNotes(report),
           showTally: report.tally !== null,
         }
       }
@@ -124,11 +134,11 @@ export const presentReport = (report: VerificationReport): VerdictView => {
         label: 'Verified',
         summary:
           report.checkKind === 'light'
-            ? 'The light check passed: the counted set the wardens signed in the freeze certificate was checked against ' +
-              'the trusted list and the params in the receipt.'
-            : 'Every check passed on the data this hub served: the log, the custody certificates, each ballot’s ' +
-              'eligibility, the exclusions and the tally.',
-        notes: passNotes(report),
+            ? 'The quick check passed: the list of counted ballots the wardens signed was checked against the trusted ' +
+              'wardens list and the election settings in your code.'
+            : 'Your browser checked everything this hub published for this election: the public log, the wardens’ ' +
+              'signatures, that each voter was allowed to vote, which ballots were left out, and the adding-up.',
+        ...passNotes(report),
         showTally: report.tally !== null,
       }
     }

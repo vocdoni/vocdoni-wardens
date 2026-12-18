@@ -4,8 +4,11 @@ import { LuCircleAlert, LuCircleCheck } from 'react-icons/lu'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { TechnicalDetails } from '~components/shared/TechnicalDetails'
 import { TEXT } from '~election/present'
+import { REPLACED_ADVICE } from '~verify/journey'
 import type { VerificationReport } from '~types/api'
 import { presentReport, trustSourceLabel } from '~verify/present'
+
+const AUDIT_TITLE = 'For auditors: details of this check'
 
 const CHECKS: Record<VerificationReport['checkKind'], string> = {
   full: 'Whole election',
@@ -34,16 +37,18 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
     if (receipt.finalForVoter === false) reasons.push('the same voter cast a later ballot, which replaces it')
     if (receipt.excluded === true) reasons.push('it was excluded from the count')
   }
-  const palette = selfConsistency ? 'orange' : receipt.counted ? 'green' : 'red'
-  const fate = receipt.counted ? 'Counted' : 'Not counted'
+  // Replaced by the voter's own later ballot, and nothing else: no fault, so no red.
+  const replaced = !receipt.counted && receipt.logged !== false && receipt.finalForVoter === false && receipt.excluded !== true
+  const palette = selfConsistency ? 'orange' : receipt.counted ? 'green' : replaced ? 'gray' : 'red'
+  const fate = receipt.counted ? 'Counted' : replaced && !selfConsistency ? 'Replaced by a newer vote from the same voter' : 'Not counted'
   const label = selfConsistency ? `${fate} according to this hub's own warden list` : fate
   const finding = receipt.counted
-    ? 'it is in the counted set that the tally was computed from.'
+    ? 'it is one of the ballots the results were added up from.'
     : reasons.length > 0
-      ? `it is not in the counted set: ${reasons.join(', and ')}.`
+      ? `it is not one of the counted ballots: ${reasons.join(', and ')}.`
       : light
-        ? 'it is not in the counted set. The light check cannot tell why; run the full check to find out.'
-        : 'it is not in the counted set.'
+        ? 'it is not one of the counted ballots. The light check cannot tell why; run the full check to find out.'
+        : 'it is not one of the counted ballots.'
   const sentence = selfConsistency
     ? `By the hub's own warden list, ${finding} This is not an independent check.`
     : finding.charAt(0).toUpperCase() + finding.slice(1)
@@ -56,6 +61,7 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
       data-testid='receipt-fate'
       data-counted={String(receipt.counted)}
       data-tone={palette}
+      data-replaced={replaced || undefined}
     >
       <Flex align='center' gap={2} wrap='wrap'>
         <Text fontSize='sm' fontWeight='bold'>
@@ -76,12 +82,18 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
           {label}
         </Box>
       </Flex>
-      <Box mt={1}>
-        <HashDisplay value={receipt.pkgDigest} full copyLabel='Package digest' />
-      </Box>
       <Text fontSize='sm' mt={1}>
         {sentence}
       </Text>
+      {replaced && (
+        <Text fontSize='sm' mt={1} data-testid='replaced-advice'>
+          {REPLACED_ADVICE}
+        </Text>
+      )}
+      <Flex align='center' gap={2} mt={2} fontSize='xs' color='fg.muted' wrap='wrap'>
+        <Text>Ballot fingerprint, for auditors</Text>
+        <HashDisplay value={receipt.pkgDigest} copyLabel='Package digest' left={12} right={8} />
+      </Flex>
     </Box>
   )
 }
@@ -164,7 +176,16 @@ export const ReportView = ({ report, matchesPublished }: Props) => {
           ))}
         </Box>
       )}
-      <TechnicalDetails title='Details of this check'>
+      <TechnicalDetails title={AUDIT_TITLE}>
+        {view.auditorNotes.length > 0 && (
+          <Box as='ul' pl={5} m={0} listStyleType='disc' fontSize='sm' color='fg.muted' aria-label='Limits of this check, in protocol terms'>
+            {view.auditorNotes.map((note) => (
+              <Box as='li' key={note} mb={1}>
+                {note}
+              </Box>
+            ))}
+          </Box>
+        )}
         <DetailGrid columns={{ base: 1, sm: 2 }} gap={4}>
           <DetailRow label='Check'>{CHECKS[report.checkKind]}</DetailRow>
           <DetailRow label='Trust anchor'>

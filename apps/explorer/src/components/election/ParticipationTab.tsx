@@ -62,13 +62,13 @@ export const ParticipationTab = ({ election, result }: Props) => {
       </PageSection>
 
       <SimpleGrid columns={{ base: 2, lg: counted === undefined ? 4 : 5 }} gap={3} aria-label='Participation figures'>
-        <Figure icon={<LuUsers />} label='Voters' value={count(election.voterCount)} help='Different people who sent a ballot' data-testid='figure-voters' />
+        <Figure icon={<LuUsers />} label='People who voted' value={count(election.voterCount)} help='Each person counts once' data-testid='figure-voters' />
         <Figure icon={<LuInbox />} label='Ballots received' value={count(election.ballotCount)} help='Every ballot in the log' data-testid='figure-ballots' />
         <Figure
           icon={<LuRepeat />}
-          label={<Term id='revote'>Revotes</Term>}
+          label={<Term id='revote'>Replaced ballots</Term>}
           value={count(revotes(election.ballotCount, election.voterCount))}
-          help='Ballots replaced by a later one'
+          help='Earlier ballots of people who voted again. Only the latest one counts'
           data-testid='figure-revotes'
         />
         <Figure

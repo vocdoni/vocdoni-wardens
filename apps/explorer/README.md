@@ -11,7 +11,7 @@ The theme, layout, generic components and hub and trust handling live in [`@vocd
 Two kinds of information are on screen, and the UI keeps them apart:
 
 - **Reported by the hub.** Every list, figure and status comes from the hub's JSON API as it is. A hub can show anything. These sections carry a "Reported by the hub" label.
-- **Checked by the verifier.** "Verify this election" and "Check a receipt" download the election's data and check it in a Web Worker: the log chain, the wardens' custody certificates, each ballot's eligibility, the exclusions and the tally. The verdict is `verified`, `refuted`, `incomplete`, `not closed yet` or `cancelled`, and it belongs to that one run. A receipt whose election parameters are not the ones the trusted wardens and the organizer signed is shown as "This receipt does not match the election's signed parameters", in the warning colour: receipts are unsigned, so it says nothing against the hub: changing the hub, the election, the trusted list or the proof option removes it.
+- **Checked by the verifier.** "Verify this election" and "Check a receipt" download the election's data and check it in a Web Worker: the log chain, the wardens' custody certificates, each ballot's eligibility, the exclusions and the tally. The verdict is `verified`, `refuted`, `incomplete`, `not closed yet` or `cancelled`, and it belongs to that one run. A finished election whose check downloads at most 4 MB is checked as its page opens; a larger one waits for the button, and `?check=manual` opens any election unchecked. A receipt whose election parameters are not the ones the trusted wardens and the organizer signed is shown as "This receipt does not match the election's signed parameters", in the warning colour: receipts are unsigned, so it says nothing against the hub: changing the hub, the election, the trusted list or the proof option removes it.
 
 ### Verified elections: fields and lanes
 
@@ -46,7 +46,7 @@ A verdict is also only as honest as the site that served you this code. If you n
 
 ## Pages
 
-- **Dashboard** (`/`): hub figures, elections by state, the wardens and who is connected, the latest elections by title, and the way into "How it works".
+- **Dashboard** (`/`): hub figures, elections by state, the wardens and who is online, the latest elections by title, and the way into "How it works".
 - **How it works** (`/how-it-works`): the path of a vote, one election step by step, what a check can and cannot prove, stock against verified elections, and the glossary. Every technical word on the site opens its definition where it is used.
 - **Election** (`/elections/<id>`, tab in `?tab=`): the title and description (shown only when they open against the election id), then Results, Participation, Committee, Log and Technical. The totals are drawn once, in the result block; a check marks that block and never adds a second tally.
 - **Check your vote** (`/verify`): takes a verification code, an old `id/digest` link or a receipt file, and shows the ballot's path: sent, logged in a batch, counted.
