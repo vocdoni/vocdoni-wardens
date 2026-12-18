@@ -158,8 +158,8 @@ contract](#151-security-contract) states what is and is not claimed.
 | `wardens-cli` | `wardens-cli verify election` and `verify receipt`, the native verifier ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)). |
 | `packages/wardens-sdk-js` | `@vocdoni/wardens-sdk`, the TypeScript SDK ([TypeScript SDK](#typescript-sdk)). |
 | `packages/wardens-ui` | `@vocdoni/wardens-ui`, what both web apps share: the theme, the layout and common components, the hub selection and the trusted-list handling. |
-| `apps/explorer` | The web explorer: a static single-page app over the explorer API that re-checks elections and receipts in the browser. |
-| `apps/votingapp` | A demo voting app for a test network: it creates stock elections with throwaway organizer and voter keys kept in the browser, casts ballots, closes voting and shows the hub's tally. |
+| `apps/explorer` | The web explorer: a static single-page app over the explorer API that re-checks elections and receipts, by verification code or receipt file, in the browser. |
+| `apps/votingapp` | A demo voting app for a test network: a described vote (title, description, questions of type single, multiple or ranked) with three access modes (personal links, e-mail invitations through the gate, an open link with a robot check and a CSP credential). It creates stock elections with throwaway organizer and voter keys kept in the browser, lets voters cast and change ballots, shows each a verification code and checks the finished result by itself. |
 | `wardens-e2e-verified` | End-to-end tests of verified elections (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, aggregate openings, proven complaints and voter receipts. |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 | `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). Proofs are byte-identical with and without it. |
@@ -2500,8 +2500,12 @@ The `docker/` directory holds the images and compose files of a test network:
   `APP`), and serves it with nginx; the hub URL and preset hubs come from environment variables at
   start (`EXPLORER_*` or `VOTINGAPP_*`), and the voting app also takes the explorer's URL, for its
   links.
-- `e2e.Dockerfile` holds the SDK's end-to-end suite and the explorer's Playwright suite, which
-  `docker/e2e.sh` runs against the test network.
+- `e2e.Dockerfile` holds the SDK's end-to-end suite and the Playwright suites of the explorer and
+  the voting app, which `docker/e2e.sh` runs against the test network in this order: the SDK suite,
+  the explorer suite, the gate's SDK suite (an election in each access mode through the gate's
+  outbox), the voting app suite (each access mode in a browser, with an axe-core check of every
+  page) and the explorer's `described` project on the elections that suite made. The Playwright
+  steps are strict: a skipped test fails the run.
 - `compose.hub.yml` runs one hub and the explorer, `compose.wardens.yml` three wardens against
   an existing hub, and `compose.testnet.yml` a whole network of throwaway keys: a stock hub on
   8700 and a verified hub on 8701, three wardens each, the explorer on 8080, the voting app on

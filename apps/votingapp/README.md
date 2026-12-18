@@ -51,7 +51,10 @@ pnpm dev             # http://localhost:3001 against a real hub (VITE_HUB_URL, d
 pnpm lint            # tsc --noEmit + eslint, zero warnings
 pnpm test            # vitest unit tests
 pnpm build           # production build in dist/
+pnpm e2e             # Playwright against the Docker test network (strict, with an axe-core check of each page)
 ```
+
+`pnpm e2e` is run by `docker/e2e.sh` as the step `votingapp playwright`: each access mode from the editor to the result, a revote and the accessibility check ([Docker test network](../../README.md#docker-test-network)).
 
 The hub must allow the page to read and write: `--cors-origin <origin>` and `--cors-write-origin <origin>` (`*` for development). The Docker test network starts its hubs that way and runs this app beside the explorer ([Docker test network](../../README.md#docker-test-network)).
 

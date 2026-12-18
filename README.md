@@ -232,7 +232,8 @@ instead, for tests. `--public-hub <url>` is the hub URL `/config` reports (defau
 gate that reaches the hub by a private name. Behind a proxy, `--client-ip-header <name>` keys the limits on that header's
 last value; the gate must then be reachable through that proxy only. Back up `csp.seed` in the
 data directory: an open election pins the gate's key in its params. The caps are flags
-(`wardens-gate --help`).
+(`wardens-gate --help`). Invitations are limited per election, per address, per day and per month,
+and every route per client address.
 
 ## Using the SDK
 
@@ -365,9 +366,12 @@ to create elections, vote or issue credentials: use the SDKs.
 
 ## Explorer
 
-`apps/explorer` is a web app that browses a hub (elections, batches, ballots, results, wardens) and
+`apps/explorer` is a web app that browses a hub (a dashboard, elections with their results by
+question, participation, committee, log and technical tabs, and wardens) and
 re-checks what it shows in the browser: a whole election or one ballot receipt, with the verifier
-compiled to WebAssembly. Lists and figures are labelled as reported by the hub; a verdict comes only
+compiled to WebAssembly. "Check your vote" (`/verify#<code>`) takes the 130-character verification
+code a voter receives. A finished election is checked as its page opens when the download is small
+(`?check=manual` turns that off), and `?hub=<url>` names a hub of the configured list. Lists and figures are labelled as reported by the hub; a verdict comes only
 from the verifier, against a trusted-wardens list that the reader supplies. See
 [apps/explorer/README.md](apps/explorer/README.md) for the trust rules and development.
 
@@ -386,10 +390,17 @@ VITE_HUB_URL=http://localhost:8700 pnpm dev   # against a real hub started with 
 
 ### Voting app
 
-`apps/votingapp` is a demo for a test network: it creates a stock election on a hub, with an
-organizer key and voter keys it makes in the browser, casts the voters' ballots and closes the
-election, so the explorer has elections, ballots and results to show. It is built on the same SDK
-and shares the explorer's theme, components and hub and trust handling (`packages/wardens-ui`); it keeps its throwaway keys in the browser's storage and is not for a
+`apps/votingapp` is a demo for a test network. An organizer writes a titled vote (a description and
+up to 8 questions, single choice, multiple choice or ranked) on `/new`, chooses who can vote and
+shares it from `/manage/<id>`; each voter opens `/vote/<id>`, votes, receives a verification code
+and can change the vote until it closes. There are three access modes: personal links, e-mail
+invitations sent by the [gate](#running-the-gate), and an open link that asks for a robot check and
+a CSP credential. The description (title, questions, options) is bound to the election id and
+stored on the hub. The page checks a finished vote's results by itself and says so. A stock
+election does not prove its ballots valid, e-mail mode shows every voter's key to the organizer's
+browser, the gate and the mail provider, and open mode is for informal polls. The app is built on
+the same SDK and shares the explorer's theme, components and hub and trust handling
+(`packages/wardens-ui`); it keeps its throwaway keys in the browser's storage and is not for a
 real election. The hub needs `--cors-origin` and `--cors-write-origin` for the page's origin. See
 [apps/votingapp/README.md](apps/votingapp/README.md).
 
@@ -445,7 +456,13 @@ starts the network and runs the compose profile `e2e`:
   reach the hubs;
 - `e2e-gate` then runs, on the stock hub, an election in each access mode (links, e-mail through
   the gate's outbox, open with gate credentials) with a revote, its results read by question and
-  its receipts checked by verification code (`packages/wardens-sdk-js/test/e2e/gate.test.ts`).
+  its receipts checked by verification code (`packages/wardens-sdk-js/test/e2e/gate.test.ts`);
+- `e2e-votingapp` runs the voting app's Playwright suite (`apps/votingapp/e2e`), strict too: each
+  access mode from the editor to the result, with a revote and an accessibility check (axe-core)
+  of each page, and
+- `e2e-explorer-described` runs the explorer's `described` project on the three elections the
+  voting app's suite made, one per access mode: their titles, verification codes, the result
+  block, participation, the committee and the glossary, with the same axe check.
 
 ```sh
 EXPLORER_PORT=8080 docker/e2e.sh   # ports 8700, 8701 and EXPLORER_PORT must be free
