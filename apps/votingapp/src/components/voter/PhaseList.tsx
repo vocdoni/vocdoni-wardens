@@ -34,6 +34,13 @@ export const PhaseList = ({ phases, current }: { phases: readonly VotePhase[]; c
             </Box>
             <Text color={state === 'now' ? 'fg' : state === 'done' ? 'fg.muted' : 'fg.subtle'} fontWeight={state === 'now' ? 'bold' : 'normal'}>
               {PHASE_LABELS[phase]}
+              {state === 'now' ? '…' : ''}
+              {state === 'done' && (
+                <Text as='span' color='fg.subtle'>
+                  {' '}
+                  done
+                </Text>
+              )}
             </Text>
           </Flex>
         )

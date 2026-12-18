@@ -28,6 +28,15 @@ describe('voter storage', () => {
     expect(loadLastVote(storage, HUB, 'e1', 'v3')).toBeUndefined()
   })
 
+  it('remembers the choices of the last ballot on the device, and drops ones it cannot read', () => {
+    const storage = memory()
+    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'C1', at: 1, answers: [[1], [2, 0]], replaced: true })
+    expect(loadLastVote(storage, HUB, 'e1', 'v1')).toEqual({ code: 'C1', at: 1, answers: [[1], [2, 0]], replaced: true })
+    expect(loadLastVote(storage, HUB, 'e2', 'v1')).toBeUndefined()
+    saveLastVote(storage, HUB, 'e1', 'v2', { code: 'C2', at: 2, answers: [['x'], 3] as never })
+    expect(loadLastVote(storage, HUB, 'e1', 'v2')).toEqual({ code: 'C2', at: 2 })
+  })
+
   it('reads damaged state as empty', () => {
     const storage = memory()
     storage.setItem(VOTER_STORAGE_KEY, '[1,2]')

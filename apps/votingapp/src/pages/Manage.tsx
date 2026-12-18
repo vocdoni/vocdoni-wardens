@@ -4,7 +4,6 @@ import { isId } from '@vocdoni/wardens-sdk'
 import {
   count,
   describeError,
-  ElectionStateTag,
   EmptyState,
   Notice,
   PageHeader,
@@ -12,7 +11,6 @@ import {
   QueryError,
   RelativeTime,
   StatTile,
-  Term,
   useHub,
 } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
@@ -20,6 +18,7 @@ import { LuExternalLink, LuLock, LuTrash2 } from 'react-icons/lu'
 import { Link as RouterLink, useNavigate, useParams } from 'react-router'
 import { actionErrorText } from '~api/actionErrors'
 import { useDescription, useElection } from '~api/hooks'
+import { Detail, Plain, StateBadge } from '~components/help/Plain'
 import { TrustBlock } from '~components/hub/TrustBlock'
 import { SharePanel } from '~components/manage/SharePanel'
 import { ResultsBlock } from '~components/results/ResultsBlock'
@@ -64,7 +63,7 @@ const ManagePage = () => {
 
   if (!valid) return <Missing reason='A vote’s address has 64 letters and digits.' />
   if (!stored) {
-    return <Missing reason='This browser did not create this vote on this hub, so it holds no key for it. It may still be on the explorer.' />
+    return <Missing reason='This browser did not create this vote on this voting service, so it holds no key for it. It may still be on the explorer.' />
   }
 
   const explorer = explorerLinks(readExplorerUrl(), hubQuery(hubUrl, defaultHub()))
@@ -102,7 +101,7 @@ const ManagePage = () => {
         update(hubUrl, electionId, () => result.election)
         await queryClient.invalidateQueries({ queryKey: [hubUrl, 'description', electionId] })
       } else {
-        setUploadError('The hub did not take it. Try again in a moment.')
+        setUploadError('The voting service did not take it. Try again in a moment.')
       }
     } catch (err) {
       setUploadError(actionErrorText(err))
@@ -118,7 +117,7 @@ const ManagePage = () => {
     <Grid gap={6} templateColumns='minmax(0, 1fr)'>
       <PageHeader
         title={description?.status === 'mismatch' ? shortName(electionId) : doc?.metadata.title || stored.title || shortName(electionId)}
-        badges={election && <ElectionStateTag state={election.state} failure={election.failure} />}
+        badges={election && <StateBadge state={election.state} />}
         subtitle={
           <Text as='span'>
             {ACCESS[stored.access]}.{' '}
@@ -150,7 +149,7 @@ const ManagePage = () => {
                 forget(hubUrl, stored.electionId)
                 navigate('/')
               }}
-              title='Removes the vote and its keys from this browser. The vote itself stays on the hub.'
+              title='Removes the vote and its keys from this browser. The vote itself stays on the voting service.'
             >
               <LuTrash2 /> Forget
             </Button>
@@ -166,7 +165,7 @@ const ManagePage = () => {
             </Button>
           }
         >
-          The vote exists, but the hub did not take its title and questions. Until it does, voters cannot see the ballot.
+          The vote exists, but the voting service did not take its title and questions. Until it does, voters cannot see the ballot.
           {uploadError && <Text mt={1}>{uploadError}</Text>}
         </Notice>
       )}
@@ -174,8 +173,8 @@ const ManagePage = () => {
 
       {q.isError ? (
         describeError(q.error, hubUrl, app.noun).notFound ? (
-          <Notice status='warning' title='The hub does not know this vote'>
-            It was created from this browser, but the hub does not list it. The hub may have been reset.
+          <Notice status='warning' title='The voting service does not know this vote'>
+            It was created from this browser, but the service does not list it. A test network can be reset at any time.
           </Notice>
         ) : (
           <QueryError error={q.error} onRetry={() => void q.refetch()} />
@@ -220,7 +219,7 @@ const ManagePage = () => {
                     {count(revotes)}
                   </Text>
                 }
-                help='Only the last ballot of each voter counts'
+                help='Only the last vote of each voter counts'
               />
             </SimpleGrid>
 
@@ -229,7 +228,7 @@ const ManagePage = () => {
                 <Stack gap={3}>
                   <Text fontSize='sm' color='fg.muted'>
                     Voting closes by itself on {localTime(stored.end)}. You can close it now instead: the{' '}
-                    <Term id='warden'>wardens</Term> then count and the result is published.
+                    <Plain id='guardians'>independent guardians</Plain> then count and the result is published.
                   </Text>
                   <Box>
                     <Button size='sm' variant='outline' onClick={() => setConfirm(true)} disabled={state !== 'ready' || !anchor || closing} loading={closing} data-testid='close-voting'>
@@ -271,7 +270,9 @@ const ManagePage = () => {
               </PageSection>
             )}
 
-            <TrustBlock />
+            <Detail summary='Advanced: the guardians this site trusts'>
+              <TrustBlock />
+            </Detail>
           </Stack>
         </Grid>
       )}

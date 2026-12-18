@@ -1,6 +1,6 @@
 import { Box, Button, Collapsible, Flex, Grid, Input, SimpleGrid, Stack, Text, Textarea } from '@chakra-ui/react'
 import { bytesToHex, ElectionSubmissionError, type ElectionConfig } from '@vocdoni/wardens-sdk'
-import { Notice, PageHeader, Term, useHub, useInfo } from '@vocdoni/wardens-ui'
+import { Notice, PageHeader, useHub, useInfo } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
 import { LuChevronDown, LuPlus } from 'react-icons/lu'
 import { useNavigate } from 'react-router'
@@ -8,6 +8,7 @@ import { actionErrorText } from '~api/actionErrors'
 import { useGateConfig } from '~api/hooks'
 import { AccessCards } from '~components/editor/AccessCards'
 import { Field } from '~components/editor/Field'
+import { Plain } from '~components/help/Plain'
 import { QuestionEditor } from '~components/editor/QuestionEditor'
 import { TrustBlock } from '~components/hub/TrustBlock'
 import { gateOffer, readGateUrl } from '~config/gate'
@@ -100,7 +101,7 @@ const NewElectionPage = () => {
         ...(pending ? { pendingMetadata: bytesToHex(pending) } : {}),
       })
 
-      setStage('Creating the vote on the hub')
+      setStage('Creating the vote')
       let created
       try {
         created = await withSigningSdk(hubUrl, anchor, organizer.seed, (sdk) =>
@@ -134,8 +135,8 @@ const NewElectionPage = () => {
 
       {verifiedHub && (
         <Box mb={6}>
-          <Notice status='warning' title='This hub only runs verified elections'>
-            This app cannot create them. Pick the stock hub in the hub menu at the top.
+          <Notice status='warning' title='This voting service only runs verified elections'>
+            This app cannot create them. Pick another service in the menu at the top right.
           </Notice>
         </Box>
       )}
@@ -180,7 +181,7 @@ const NewElectionPage = () => {
         {/* Sticky beside a long list of questions; it scrolls on its own when it is taller than the screen. */}
         <Stack gap={6} position={{ lg: 'sticky' }} top={{ lg: '88px' }} maxH={{ lg: 'calc(100dvh - 104px)' }} overflowY={{ lg: 'auto' }} p={{ lg: '2px' }}>
           <Stack gap={4} {...panel}>
-            <Field label='Voting ends' htmlFor='vote-end' hint='In your local time. You can also close voting earlier by hand.'>
+            <Field label='Voting ends' htmlFor='vote-end' hint='Set to this time tomorrow for now: change it to when voting should stop. You can also close voting earlier by hand.'>
               <Input id='vote-end' type='datetime-local' value={draft.end} onChange={text('end')} />
             </Field>
             <Flex gap={2} wrap='wrap' mt={-2}>
@@ -212,7 +213,7 @@ const NewElectionPage = () => {
                       <Text as='span' fontFamily='mono'>
                         {emails.length}
                       </Text>{' '}
-                      so far. Invitations are sent from the next page, once voting is open.
+                      so far. Nothing is sent yet: you send the invitations from the next page, about a minute after creating the vote.
                     </>
                   }
                 >
@@ -220,7 +221,7 @@ const NewElectionPage = () => {
                 </Field>
               )}
               {draft.access === 'open' && (
-                <Field label='Most people who may take part' htmlFor='max-voters' hint='Once this many have voted, nobody new can join.'>
+                <Field label='Most people who may take part' htmlFor='max-voters' hint='Once this many have voted, nobody new can join. Set it a little above the size of your group.'>
                   <Input id='max-voters' inputMode='numeric' maxW='140px' fontFamily='mono' bg='bg.panel' value={draft.maxVoters} onChange={text('maxVoters')} />
                 </Field>
               )}
@@ -230,26 +231,26 @@ const NewElectionPage = () => {
           <Collapsible.Root {...panel} lazyMount>
             <Collapsible.Trigger asChild>
               <Button variant='plain' size='sm' px={0} h='auto' w='full' justifyContent='space-between' data-testid='advanced'>
-                Advanced: the wardens of this vote <LuChevronDown />
+                Advanced: who guards this vote <LuChevronDown />
               </Button>
             </Collapsible.Trigger>
             <Collapsible.Content>
               <Stack gap={4} pt={4}>
                 <Text fontSize='sm' color='fg.muted'>
-                  A <Term id='committee'>committee</Term> of <Term id='warden'>wardens</Term> guards the vote. The defaults suit a
-                  test network.
+                  <Plain id='guardians'>Independent guardians</Plain> keep the ballots sealed and count them together. These
+                  settings are right as they are for almost every vote: you can leave them alone.
                   {info.data && (
                     <>
                       {' '}
                       <Text as='span' fontFamily='mono'>
                         {info.data.wardensConnected}
                       </Text>{' '}
-                      wardens are connected to this hub now.
+                      guardians are connected now.
                     </>
                   )}
                 </Text>
                 <SimpleGrid columns={3} gap={3} alignItems='end'>
-                  <Field label='Wardens' htmlFor='nu'>
+                  <Field label='Guardians' htmlFor='nu'>
                     <Input id='nu' inputMode='numeric' fontFamily='mono' value={draft.nu} onChange={text('nu')} />
                   </Field>
                   <Field label='Needed to count' htmlFor='theta'>
@@ -260,8 +261,8 @@ const NewElectionPage = () => {
                   </Field>
                 </SimpleGrid>
                 <Text fontSize='xs' color='fg.muted'>
-                  “Needed to count” is the <Term id='threshold'>threshold</Term>: fewer wardens than this can never open the result.
-                  “Needed to store” is the <Term id='quorum'>quorum</Term> that must confirm each ballot.
+                  Fewer guardians than <Plain id='threshold'>“Needed to count”</Plain> can never open the result.{' '}
+                  <Plain id='quorum'>“Needed to store”</Plain> is how many must confirm each ballot.
                 </Text>
                 <TrustBlock />
               </Stack>
@@ -270,8 +271,9 @@ const NewElectionPage = () => {
 
           <Stack gap={3}>
             {anchorStatus === 'missing' && (
-              <Notice status='warning' title='A trusted wardens list is needed'>
-                Creating a vote checks the hub’s wardens against the list. Set one under Advanced or in the hub menu.
+              <Notice status='warning' title='This site has no list of trusted guardians'>
+                Creating a vote checks the guardians against that <Plain id='trusted-list'>list</Plain>. Set one under Advanced or
+                in the menu at the top right.
               </Notice>
             )}
             {tried && problem && !busy && (
@@ -288,8 +290,10 @@ const NewElectionPage = () => {
               Create the vote
             </Button>
             <Text fontSize='xs' color='fg.muted'>
-              A vote cannot be edited after it is created. Votes made here are <Term id='stock'>stock elections</Term> on a test
-              network, and their keys stay unencrypted in this browser: do not use this app for a real election.
+              A vote cannot be edited after it is created. This is a demo on a <Plain id='test-network'>test network</Plain>:
+              fine for informal choices like a rehearsal day. Votes made here are <Plain id='basic'>basic votes</Plain> and
+              their keys stay unencrypted in this browser: do not use this app for a real election, one that is binding or
+              could be disputed.
             </Text>
           </Stack>
         </Stack>

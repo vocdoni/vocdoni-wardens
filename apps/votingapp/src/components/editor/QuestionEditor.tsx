@@ -211,9 +211,10 @@ export const QuestionEditor = ({ index, total, question: q, onChange, onRemove }
       )}
       {q.type === 'ranked' && (
         <Text fontSize='sm' color='fg.muted' mt={5} pt={4} borderTop='1px solid' borderColor='border.muted'>
-          Voters rank every option. With {q.options.length} options, a first place gives{' '}
-          <Text as='span' fontFamily='mono'>{q.options.length - 1}</Text> points and a last place none; the result is the points
-          each option collected.
+          Voters put every option in order, and the option that voters place highest overall wins. Behind this, each ballot
+          gives its first choice <Text as='span' fontFamily='mono'>{q.options.length - 1}</Text>{' '}
+          {q.options.length - 1 === 1 ? 'point' : 'points'}, one less for each place down, and none for the last; the result
+          shows the points of each option.
         </Text>
       )}
     </Box>

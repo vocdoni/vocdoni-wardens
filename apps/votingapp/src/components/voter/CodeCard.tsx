@@ -1,16 +1,24 @@
 import { Box, Button, Flex, Text } from '@chakra-ui/react'
 import { useState } from 'react'
-import { Term } from '@vocdoni/wardens-ui'
+import { Plain } from '~components/help/Plain'
 import { LuCheck, LuCopy, LuExternalLink } from 'react-icons/lu'
+
+/** What the code is for. It never promises "counted": a later vote of the same voter replaces this one. */
+export const CODE_NOTE =
+  'Keep it to check later. It lets you see that your ballot arrived and whether it is the one that counts. It does not show how you voted.'
+export const REPLACED_NOTE =
+  'This is the code of your new vote. The code of your earlier vote now shows “replaced by a newer vote” on the explorer. That is expected: only your last vote counts.'
 
 interface Props {
   code: string
   /** Where the explorer checks this code: `/verify#<code>`. */
   href: string
+  /** The ballot of this code replaced an earlier one of the same voter. */
+  replaced?: boolean
 }
 
 /** The verification code of a sent ballot: one string to copy, or to open on the explorer. */
-export const CodeCard = ({ code, href }: Props) => {
+export const CodeCard = ({ code, href, replaced }: Props) => {
   // `false` when the browser refused: the code can still be selected by hand.
   const [copied, setCopied] = useState<boolean>()
   const copy = async () => {
@@ -26,7 +34,8 @@ export const CodeCard = ({ code, href }: Props) => {
   // `ph-no-capture`: a session replay must never record a voter's code.
   <Box className='ph-no-capture' border='1px solid' borderColor='border' borderRadius='lg' bg='bg.subtle' p={4} data-testid='code-card'>
     <Text fontSize='sm' fontWeight='medium' mb={2}>
-      Your <Term id='receipt'>verification code</Term>
+      Your {replaced ? 'new ' : ''}
+      <Plain id='code'>verification code</Plain>
     </Text>
     <Text fontFamily='mono' fontSize='sm' lineHeight={1.7} wordBreak='break-all' userSelect='all' data-testid='verification-code'>
       {code}
@@ -41,9 +50,14 @@ export const CodeCard = ({ code, href }: Props) => {
         </a>
       </Button>
     </Flex>
-    <Text fontSize='sm' color='fg.muted' mt={3}>
-      Keep it to check later. It shows that your sealed ballot was logged and counted. It does not show how you voted.
+    <Text fontSize='sm' color='fg.muted' mt={3} data-testid='code-note'>
+      {CODE_NOTE}
     </Text>
+    {replaced && (
+      <Text fontSize='sm' mt={2} data-testid='replaced-note'>
+        {REPLACED_NOTE}
+      </Text>
+    )}
   </Box>
   )
 }

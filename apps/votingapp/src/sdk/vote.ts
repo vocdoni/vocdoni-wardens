@@ -29,15 +29,25 @@ const PHASE_OF: Record<CastStage, VotePhase> = {
 }
 
 export const PHASE_LABELS: Record<VotePhase, string> = {
-  robot: 'Checking you are not a robot',
+  robot: 'Checking that you are not a robot',
   pass: 'Getting your voting pass',
   sealing: 'Sealing your ballot on this device',
   sending: 'Sending the sealed ballot',
-  confirming: 'Waiting for the wardens to confirm they stored it',
+  confirming: 'Waiting for the independent guardians to confirm they stored it',
 }
 
-export const phasesFor = (open: boolean): VotePhase[] =>
-  open ? ['robot', 'pass', 'sealing', 'sending', 'confirming'] : ['sealing', 'sending', 'confirming']
+/** The steps of one send. The robot check and the pass happen only when this browser holds no pass yet. */
+export const phasesFor = (needsPass: boolean): VotePhase[] =>
+  needsPass ? ['robot', 'pass', 'sealing', 'sending', 'confirming'] : ['sealing', 'sending', 'confirming']
+
+/** The robot check often ends at once; its step stays this long so the voter sees it happen. */
+export const ROBOT_STEP_MS = 800
+
+/** Waits until `ms` have passed since `since`. */
+export const atLeast = async (ms: number, since: number, now: () => number = Date.now): Promise<void> => {
+  const left = ms - (now() - since)
+  if (left > 0) await new Promise((resolve) => setTimeout(resolve, left))
+}
 
 interface CastArgs {
   hubUrl: string
@@ -88,7 +98,9 @@ export const openVoterKey = async (args: {
   }
   const gate = new GateClient({ url: args.gateUrl })
   args.onPhase?.('robot')
+  const shown = Date.now()
   const solution = await solveChallenge(await gate.challenge(args.signal), args.signal)
+  await atLeast(ROBOT_STEP_MS, shown)
   args.onPhase?.('pass')
   const credential = await gate.requestCredential({ electionId: args.electionId, voterId: key.voterId, solution }, args.signal)
   return { ...key, credential: bytesToHex(credential) }

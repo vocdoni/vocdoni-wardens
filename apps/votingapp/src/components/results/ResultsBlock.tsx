@@ -1,9 +1,16 @@
 import { Box, Heading, Skeleton, Stack, Table, Text } from '@chakra-ui/react'
 import type { ElectionDetail } from '@vocdoni/wardens-sdk'
-import { count, Gauge, Notice, QueryError, ResultBars, Term } from '@vocdoni/wardens-ui'
+import { count, Gauge, Notice, QueryError, ResultBars, useHub } from '@vocdoni/wardens-ui'
 import type { Description } from '~api/description'
 import { useDecodedTally, useResult } from '~api/hooks'
+import { useResultCheck } from '~api/useResultCheck'
+import { Detail, Plain } from '~components/help/Plain'
+import { explorerLinks, readExplorerUrl } from '~config/explorer'
+import { hubQuery } from '~config/hubParam'
+import { defaultHub } from '~sdk/defaultHub'
+import { ResultCheck } from './ResultCheck'
 import {
+  BASIC_VOTE,
   DESCRIPTION_MISMATCH,
   fieldRows,
   NOT_PROVEN,
@@ -84,33 +91,39 @@ interface Props {
 
 /** The published result by question, with turnout and what the numbers do and do not prove. */
 export const ResultsBlock = ({ election, description }: Props) => {
+  const { hubUrl } = useHub()
   const q = useResult(election.electionId)
   const doc = description?.status === 'ok' ? description.doc : undefined
-  const tally = q.data?.tally
+  const published = q.data?.tally ?? undefined
+  const final = election.state === 'finished'
+  const check = useResultCheck(election.electionId, final ? published : undefined)
+  // A check that computed other totals shows its own: the page says the service published others.
+  const tally = check?.status === 'done' && check.outcome.kind === 'differs' ? check.outcome.tally : published
   // A hub before schema 17 has no counted number; it has no descriptions either.
   const counted = q.data?.countedCount ?? election.voterCount
   const decoded = useDecodedTally(doc, election.paramsHex, tally, counted)
   const eligibility = election.params.eligibility
-  const final = election.state === 'finished'
 
   if (q.isError) return <QueryError error={q.error} onRetry={() => void q.refetch()} />
   if (election.state === 'failed') {
     return (
       <Notice status='error' title='This vote failed'>
-        The wardens could not finish it, so there is no result.
+        The <Plain id='guardians'>independent guardians</Plain> could not finish it, so there is no result.
       </Notice>
     )
   }
   if (!tally) {
     return (
       <Notice status='info' title='Counting'>
-        Voting has closed. The <Term id='warden'>wardens</Term> are adding up their shares; the result appears here in a moment.
+        Voting has closed. The <Plain id='guardians'>independent guardians</Plain> are adding up the sealed ballots; the result
+        appears here in a moment.
       </Notice>
     )
   }
 
   return (
     <Stack gap={6} data-testid='result-block'>
+      {check && <ResultCheck check={check} explorerHref={explorerLinks(readExplorerUrl(), hubQuery(hubUrl, defaultHub())).election(election.electionId)} />}
       {eligibility.type === 'census' ? (
         <Box alignSelf='center'>
           <Gauge value={election.voterCount} total={eligibility.size} label='Turnout' unit='voters' data-testid='turnout' />
@@ -149,8 +162,14 @@ export const ResultsBlock = ({ election, description }: Props) => {
 
       <Stack gap={2}>
         {!election.verified && (
-          <Notice status='warning'>
+          <Notice status='warning' title={BASIC_VOTE}>
             <span data-testid='stock-notice'>{NOT_PROVEN}</span>
+            <Detail summary='What this means'>
+              This is a <Plain id='basic'>basic vote</Plain>. Ballots are sealed, so nobody can look inside one, and in a basic vote
+              nothing proves that each ballot was filled in by the rules. This app always fills them in correctly, but a person who
+              is allowed to vote and uses a modified app could send a ballot worth more than one vote. Outsiders cannot. For a
+              decision that someone might dispute, do not rely on a basic vote.
+            </Detail>
           </Notice>
         )}
         {doc?.metadata.access === 'open' && <Notice status='neutral'>{OPEN_MODE_NOTE}</Notice>}

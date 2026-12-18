@@ -45,12 +45,12 @@ const origin = (raw: string): string | undefined => {
   }
 }
 
-export const NO_GATE = 'This site has no gate service configured, so it can only make personal links.'
-export const INSECURE_GATE = 'This page is served over https and its gate is not, so the gate cannot be used from here.'
-export const GATE_DOWN = 'The gate service did not answer. Try again in a moment.'
-export const OTHER_HUB = 'The gate of this site works for another hub, not the one this vote would be created on.'
-export const NO_MAIL = 'The gate of this site cannot send e-mail.'
-export const UNKNOWN_GATE = 'This vote uses a gate service that this app does not know, so you cannot vote in it from here.'
+export const NO_GATE = 'This site has no invitation service, so it can only make personal links.'
+export const INSECURE_GATE = 'This page is served over https and its invitation service is not, so the service cannot be used from here.'
+export const GATE_DOWN = 'The invitation service did not answer. Try again in a moment.'
+export const OTHER_HUB = 'The invitation service of this site works for another voting service, not the one this vote would be created on.'
+export const NO_MAIL = 'The invitation service of this site cannot send e-mail.'
+export const UNKNOWN_GATE = 'This vote uses an invitation service that this app does not know, so you cannot vote in it from here.'
 
 /** A secure page must not talk to an insecure gate: the browser would block it anyway. */
 const insecure = (gateUrl: string, pageProtocol: string) => pageProtocol === 'https:' && gateUrl.startsWith('http:')
@@ -75,7 +75,7 @@ export const gateOffer = (args: {
   const both = (reason: string): GateOffer => ({ email: reason, open: reason })
   if (!args.gateUrl) return both(NO_GATE)
   if (insecure(args.gateUrl, args.pageProtocol)) return both(INSECURE_GATE)
-  if (args.config === undefined) return both('Checking the gate service.')
+  if (args.config === undefined) return both('Checking the invitation service.')
   if (args.config === null) return both(GATE_DOWN)
   const gateHub = origin(args.config.hub)
   if (!gateHub || gateHub !== origin(args.hubUrl)) return both(OTHER_HUB)

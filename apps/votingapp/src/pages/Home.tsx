@@ -1,10 +1,11 @@
 import { Box, Button, Flex, Grid, Heading, SimpleGrid, Stack, Tag, Text } from '@chakra-ui/react'
 import { useQuery } from '@tanstack/react-query'
-import { ElectionStateTag, EmptyState, PageHeader, QueryError, useHub, useInfo } from '@vocdoni/wardens-ui'
+import { EmptyState, PageHeader, QueryError, useHub, useInfo } from '@vocdoni/wardens-ui'
 import type { ReactNode } from 'react'
 import { LuChevronRight, LuGlobe, LuLink, LuMail, LuPencilLine, LuPlus, LuSend, LuShieldCheck, LuVote } from 'react-icons/lu'
 import { Link as RouterLink } from 'react-router'
 import { POLL_MS } from '~api/hooks'
+import { StateBadge } from '~components/help/Plain'
 import { localTime } from '~lib/format'
 import { electionsOfHub, type StoredElection } from '~store/elections'
 import { useStoredElections } from '~store/ElectionsContext'
@@ -59,7 +60,7 @@ const VoteCard = ({ election }: { election: StoredElection }) => {
             <Text fontWeight='bold' overflowWrap='anywhere'>
               {election.title || 'Untitled vote'}
             </Text>
-            {q.data && <ElectionStateTag state={q.data.state} failure={q.data.failure} />}
+            {q.data && <StateBadge state={q.data.state} />}
             {election.pendingMetadata && (
               <Tag.Root colorPalette='orange' size='sm'>
                 <Tag.Label>Description not stored</Tag.Label>
@@ -139,8 +140,8 @@ const HomePage = () => {
             change their vote until it closes.
           </Step>
           <Step icon={<LuShieldCheck />} title='Count'>
-            Each ballot is sealed on the voter’s device. Independent wardens add them up without opening any, and every voter
-            gets a code to check theirs was counted.
+            Each ballot is sealed on the voter’s device. Independent guardians add them up without opening any, every voter gets
+            a code to check that theirs arrived, and the result page checks the totals by itself.
           </Step>
         </SimpleGrid>
       </Box>

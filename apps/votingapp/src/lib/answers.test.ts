@@ -1,6 +1,6 @@
 import type { MetadataQuestion } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
-import { answerLabels, answerProblem, ballotProblem, optionLocked, randomAnswers, ruleText, tapOption } from './answers'
+import { answerLabels, answerProblem, ballotProblem, fullText, optionLocked, randomAnswers, rememberedAnswers, ruleText, tapOption } from './answers'
 
 const q = (type: MetadataQuestion['type'], extra: Partial<MetadataQuestion> = {}): MetadataQuestion => ({
   title: 'Q',
@@ -105,5 +105,24 @@ describe('a whole ballot', () => {
     expect(ruleText(q('single'))).toBe('Choose one option.')
     expect(answerLabels(q('single', { blank: true }), [4])).toEqual(['Blank vote'])
     expect(answerLabels(q('ranked'), [2, 0])).toEqual(['C', 'A'])
+  })
+})
+
+describe('a change of vote', () => {
+  const questions = [q('single'), q('ranked')]
+
+  it('takes remembered choices only when they still fit the questions', () => {
+    expect(rememberedAnswers(questions, [[1], [3, 2, 1, 0]])).toEqual([[1], [3, 2, 1, 0]])
+    expect(rememberedAnswers(questions, [[1]])).toBeUndefined()
+    expect(rememberedAnswers(questions, [[9], [3, 2, 1, 0]])).toBeUndefined()
+    expect(rememberedAnswers(questions, [[1], [3, 2]])).toBeUndefined()
+    expect(rememberedAnswers(questions, undefined)).toBeUndefined()
+  })
+
+  it('says why the other boxes are greyed once a question is full', () => {
+    const upToTwo = q('multiple', { min: 1, max: 2 })
+    expect(fullText(upToTwo, [0])).toBeNull()
+    expect(fullText(upToTwo, [0, 3])).toBe('You chose 2, the most allowed. Untick one to choose another.')
+    expect(fullText(q('multiple'), [0, 1, 2, 3])).toBeNull()
   })
 })

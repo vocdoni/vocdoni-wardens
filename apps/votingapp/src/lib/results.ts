@@ -3,9 +3,11 @@ import type { ResultRow, ResultUnit } from '@vocdoni/wardens-ui'
 
 export const TOTALS_DO_NOT_ADD_UP = 'These totals do not add up: at least one ballot broke the voting rules.'
 export const NOT_PROVEN = 'Ballots are not proven valid in this election: a dishonest voter could have changed these totals.'
+/** The stock caveat for an organizer, before the exact sentence. */
+export const BASIC_VOTE = 'Fine for informal decisions. It does not stop a voter with technical skills from cheating.'
 export const DESCRIPTION_MISMATCH = 'This election’s description does not match its settings'
 export const OPEN_MODE_NOTE =
-  'Anyone with the link could vote here after a short robot check, and nothing stopped one person from voting several times. Read this result as an informal poll.'
+  'Anyone with the link could vote here, and nothing stopped one person from voting several times. Read this result as an informal poll.'
 
 const VOTES: ResultUnit = { one: 'vote', many: 'votes' }
 const POINTS: ResultUnit = { one: 'point', many: 'points' }

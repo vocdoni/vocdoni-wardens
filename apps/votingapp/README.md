@@ -27,7 +27,7 @@ The two gate modes need a gate (`GATE_URL`). Before offering them the app asks t
 
 - An election's title, questions and options are shown only after the SDK has checked that they are the description the election id is bound to. If the check fails the pages say "This election's description does not match its settings" and show "Election <short id>" and "Field i", never a label of the document.
 - If the hub did not take the description when the vote was created, the organizer page says "The description is not stored yet" and offers to try again; links and invitations wait for it.
-- Results are the hub's published totals, read by question. In a stock election the result always carries "Ballots are not proven valid in this election: a dishonest voter could have changed these totals." A question whose totals break the rules is shown as exact numbers, without bars or percentages, under "These totals do not add up: at least one ballot broke the voting rules."
+- Results are the hub's published totals, read by question. On a finished vote the page runs the SDK's whole-election check (`verifyElection`) against the trusted list by itself when the download is small (up to 5 MB, else behind a button) and says "Checked by your browser: these totals are the sum of the counted ballots"; without a trusted list it is a self-consistency check and reads "Consistent with this hub's own data, not independently checked". In a stock election the result always carries, after one plain sentence, "Ballots are not proven valid in this election: a dishonest voter could have changed these totals." A question whose totals break the rules is shown as exact numbers, without bars or percentages, under "These totals do not add up: at least one ballot broke the voting rules."
 - A link may name its hub with `?hub=<url>`; it is accepted only for a hub of the configured list. The organizer page adds it when the vote is not on the default hub.
 
 ## Trust
@@ -36,7 +36,7 @@ Every signed call (create, close, cast, invite) is checked by the SDK against a 
 
 ## Keys in this browser
 
-The votes the app created, with their organizer and voter seeds, are kept in `localStorage` under `wardens-votingapp.elections.v2`, per hub URL. A voter's browser keeps, under `wardens-votingapp.voter.v1`, the key and credential of each open vote and the last verification code per voter; the choices themselves are never stored. "Forget" on the organizer page removes a vote and its keys from the browser; the election stays on the hub.
+The votes the app created, with their organizer and voter seeds, are kept in `localStorage` under `wardens-votingapp.elections.v2`, per hub URL. A voter's browser keeps, under `wardens-votingapp.voter.v1`, the key and credential of each open vote and the last verification code per voter with the choices of that ballot, which show the voter's current vote and pre-fill a change of vote; they are never sent anywhere. "Forget" on the organizer page removes a vote and its keys from the browser; the election stays on the hub.
 
 ## Development
 
