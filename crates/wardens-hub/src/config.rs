@@ -166,7 +166,7 @@ pub struct HubConfig {
     /// Queued bytes per election, `envelope_bytes` of the public form (default 64 GiB).
     pub max_queued_bytes: u64,
     /// Queued bytes of every election together; `None` (default): 80 % of the data directory's
-    /// free bytes plus the bytes queued, recomputed every minute.
+    /// free bytes plus the bytes queued, recomputed every 5 s.
     pub max_queue_bytes_total: Option<u64>,
     /// Envelopes one voter may have queued at once (default 2); beyond it `VoterQueueFull`.
     pub max_queued_per_voter: u64,

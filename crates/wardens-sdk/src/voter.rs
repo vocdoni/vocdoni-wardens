@@ -81,10 +81,9 @@ where
     cast_ballot_at(client, keys, cast_at(&keys.params), build).await
 }
 
-/// Sends the ballot `build(first)` alone. Refused `CastAtBehind { min }` (this voter has a
-/// ballot logged, held or queued cast later, SPEC.md "Ballot order"), it builds and sends it once
-/// more, cast at `max(clock, min)`; every other outcome, a second refusal included, is returned.
-/// Follow it with [`wait_logged`].
+/// Sends the ballot `build(first)` alone; refused `CastAtBehind { min }` (SPEC.md "Ballot
+/// order") it sends it once more cast at `max(clock, min)`, and returns any other outcome. Follow
+/// it with [`wait_logged`].
 pub async fn cast_ballot_at<F>(
     client: &HubClient,
     keys: &VerifiedKeySet,

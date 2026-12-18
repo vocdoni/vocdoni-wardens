@@ -339,10 +339,9 @@ pub fn is_stored(o: &SubmitOutcome) -> bool {
     )
 }
 
-/// The outcome of an envelope the store already knows, from its header alone: the same package
-/// logged or queued, a package ever quarantined, a nonce of the voter's already used under another
-/// digest, or a `cast_at` behind the voter's latest logged one. Needs no signature check, so the
-/// API runs it before admission (SPEC.md "Ingest queue").
+/// The outcome of an envelope the store already knows, from its header alone (SPEC.md "Ingest
+/// queue": logged, queued, quarantined, nonce reused, `cast_at` behind). Needs no signature
+/// check, so the API runs it before admission.
 pub fn existing(
     conn: &Connection,
     eid: &ElectionId,
@@ -643,10 +642,9 @@ pub fn offered_seqs(conn: &Connection, eid: &ElectionId) -> Result<Vec<u64>, Hub
     rows.map(|r| Ok(u(r?))).collect()
 }
 
-/// Before an offer, in one transaction: the `logged` rows leave the queue, the `refused` ones too
-/// with their ciphertexts and a refusal record, and `batch` is marked offered at positions
-/// `0..` in order; any other offered row goes back to `queued`. Returns the seqs of `batch` it
-/// marked (a row gone meanwhile is left out); only those may be offered.
+/// Before an offer, in one transaction: `logged` rows leave the queue, `refused` ones with their
+/// ciphertexts and a refusal record, `batch` is marked offered in order and other offered rows go
+/// back to `queued`. Returns the seqs it marked (rows gone meanwhile are not); only those go out.
 pub fn offer(
     conn: &mut Connection,
     eid: &ElectionId,

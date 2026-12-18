@@ -132,10 +132,9 @@ impl Sequencer {
         Sequencer { client, trusted }
     }
 
-    /// Sends `envelopes` as one request (they must fit one, see [`split_for_submission`]) and
-    /// returns the hub's outcome for each, in order. A retryable error (`Busy`, a stopping hub,
-    /// a proxy timeout) sends the same request again under `retry`: a resend is idempotent, its
-    /// envelopes already queued are `AlreadyQueued`.
+    /// Sends `envelopes` as one request (see [`split_for_submission`]) and returns the outcome of
+    /// each, in order. A retryable error sends it again under `retry`: a resend is idempotent,
+    /// its envelopes already queued being `AlreadyQueued`.
     pub async fn enqueue(
         &self,
         keys: &VerifiedKeySet,
@@ -197,12 +196,9 @@ impl Sequencer {
         }
     }
 
-    /// Follows each of `digests` (package digests of envelopes the hub queued) until it leaves
-    /// the queue, polling `GET /packages/{d}` from [`POLL_FIRST`] up to [`POLL_MAX`] apart, and
-    /// certifies each logged one with `GET /batches/{n}/digests`, fetched once per batch
-    /// ([`flow::check_logged`]). `Timeout` once `timeout` passed with one still queued, unless
-    /// the queue moves: a poll that finds a ballot's `ahead` lower than the last one keeps the
-    /// wait going `4 × retry_after_ms` longer, the hint taken between 1 s and 10 s.
+    /// Polls each of `digests` until it leaves the queue and certifies the logged ones
+    /// ([`flow::check_logged`], one batch fetch each). `Timeout` once `timeout` passed with one
+    /// still queued and the queue not moving (SPEC.md "Ingest queue").
     pub async fn wait_logged(
         &self,
         params: &ElectionParams,
@@ -278,10 +274,8 @@ impl Sequencer {
         }
     }
 
-    /// [`Self::enqueue`], then [`Self::wait_logged`] of the envelopes queued: each envelope's
-    /// fate, a refusal at the request included, in order. A package refused as a duplicate is
-    /// one the hub held before (its quarantine refuses a resend): its status says what became of
-    /// it.
+    /// [`Self::enqueue`], then [`Self::wait_logged`]: each envelope's fate in order. A package
+    /// refused as a duplicate is one the hub held before, so its status is followed too.
     pub async fn submit_and_wait(
         &self,
         keys: &VerifiedKeySet,

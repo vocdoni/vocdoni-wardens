@@ -681,11 +681,9 @@ impl Worker {
 
     // ------------------------------------------------------------ batches
 
-    /// Offers `batch` until it commits, times out, or is emptied by NACKs; NACKed packages are
-    /// taken out (SPEC.md "Admission-time complaints"). A queue batch is checked before (see
-    /// [`Self::check_rows`]); a re-admission batch is checked here and refused whole. Returns how
-    /// the offer ended and the packages of a re-admission batch NACKed again, which stay held and
-    /// are offered alone.
+    /// Offers `batch` until it commits, times out, or NACKs empty it (SPEC.md "Admission-time
+    /// complaints"); a re-admission batch is checked here, a queue batch in [`Self::check_rows`].
+    /// Returns how it ended and the re-admitted packages NACKed again, to be offered alone.
     async fn submit_inner(
         &mut self,
         #[allow(unused_mut)] mut batch: AdmittedBatch,
@@ -975,11 +973,9 @@ impl Worker {
         ms(self.app.config.timeouts.quarantine_timeout)
     }
 
-    /// After every command of the run loop, once no batch is in flight: on a tick, queue the
-    /// held packages due for re-admission; offer one window or one package of that queue,
-    /// time-shared with the ingest queue's batches; offer the next queue batch; once the
-    /// election stopped taking ballots, end the close drain and run the close once no package
-    /// is held.
+    /// After every turn of the run loop with no batch in flight: re-admission offers and queue
+    /// batches in turn, then, once the election stopped taking ballots, the end of the close drain
+    /// and the close once no package is held.
     async fn after_step(&mut self) -> Step {
         if self.state != ElectionState::Ready || self.inflight.is_some() {
             return Ok(());
@@ -1072,11 +1068,9 @@ impl Worker {
             .saturating_add(ms(self.app.config.close_drain))
     }
 
-    /// Forms the next batch from the ingest queue and offers it (SPEC.md "Ingest queue"): the
-    /// offered rows again in the same order after a failed offer or a restart, so `D_b` is the
-    /// same; else the oldest queued rows up to `max_batch` and `MAX_BATCH_BYTES`, waiting
-    /// `batch_linger` for a batch below `batch_fill`. Only with `quorum_q` members connected,
-    /// the held caps not full and the backoff over, and not after the close drain.
+    /// Forms the next batch from the ingest queue and offers it (SPEC.md "Ingest queue", Batches):
+    /// the offered rows again in order (same `D_b`), a split's rest, or the oldest window. Not
+    /// below q connected, with the held caps full, in the backoff or after the close drain.
     async fn queue_step(&mut self) -> Step {
         self.linger_until = None;
         if let Some(t) = self.next_offer_at {

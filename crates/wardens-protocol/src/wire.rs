@@ -623,7 +623,7 @@ pub struct QueueStatus {
     pub queued: u64,
     /// Envelopes of the batch being offered (in custody, or between tries).
     pub offered: u64,
-    /// Stored bytes of both, public form and ciphertexts.
+    /// Stored bytes of both, public form only (`envelope_bytes`).
     pub queued_bytes: u64,
     /// Age of the oldest envelope of either, in milliseconds.
     pub oldest_age_ms: Option<u64>,

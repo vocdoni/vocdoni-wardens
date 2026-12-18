@@ -140,11 +140,9 @@ const POLL_MAX_MS = 10_000;
 const MOVING_MIN_MS = 1_000;
 
 /**
- * Polls {@link ballotStatus}, yielding each change, until the target, a final fate
- * (`rejected`, `refused`, `superseded`, `excluded`) or the timeout (`WaitTimeoutError`). The
- * wait starts at `pollIntervalMs`, doubles up to 10 s and is never shorter than the hub's hint.
- * While the queue moves (`ahead` lower than at the last poll) the wait goes on at least 4 ×
- * `retryAfterMs` past that poll: the timeout ends only a queue that does not move.
+ * Polls {@link ballotStatus}, yielding each change, until the target, a final fate or the timeout
+ * (`WaitTimeoutError`), which ends only a queue that does not move. The pacing and the moving-queue
+ * extension are SPEC.md's (TypeScript SDK).
  */
 export async function* watchStatus(
   ctx: VoterContext,

@@ -130,11 +130,9 @@ impl AdmittedBatch {
     }
 }
 
-/// `check_envelope`, with a `cast_at` at most `CLOCK_SKEW` ahead of `now` (unix seconds), on
-/// every envelope, then repeats within `envelopes` (`DuplicatePackage`, `ReusedNonce`) in order,
-/// so the outcome does not depend on the thread count. One result per envelope, in order: what
-/// the queue stores of it, or why it is refused. `census` is `None` in CSP mode; the store and
-/// the worker check the rest (SPEC.md "Ingest queue"). CPU-bound: run it in `spawn_blocking`.
+/// `check_envelope` (`cast_at` at most `CLOCK_SKEW` past `now`) on each envelope, then repeats
+/// within the request in order, whatever the thread count: per envelope what the queue stores, or
+/// why it is refused. `census` is `None` in CSP mode. CPU-bound: run it in `spawn_blocking`.
 pub fn admit_each(
     params: &ElectionParams,
     census: Option<&Census>,

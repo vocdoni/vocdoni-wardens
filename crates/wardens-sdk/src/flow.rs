@@ -417,10 +417,9 @@ pub fn batch_request(election_id: ElectionId, envelopes: Vec<BallotEnvelope>) ->
     }
 }
 
-/// Where a ballot is logged, from `GET /batches/{n}/digests` (SPEC.md "Ingest queue"): the
-/// certificate matches its entry and verifies against `trusted` over exactly these digests, the
-/// entry's head follows from its fields, and `digest` is among them. Returns its position. The
-/// hub cannot pass off another batch, which would need a quorum of acks over its digests.
+/// The position of `digest` in a batch from `GET /batches/{n}/digests`, once its certificate
+/// verifies against `trusted` over exactly these digests and its entry (SPEC.md "Ingest queue"):
+/// passing off another batch would take a quorum of acks over its digests.
 pub fn check_logged(
     params: &ElectionParams,
     trusted: &TrustedWardens,

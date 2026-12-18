@@ -670,9 +670,9 @@ pub fn stored_exclusion_set(
     Ok(b.map(|b| decode(&b)).transpose()?)
 }
 
-/// `Ready -> Closing` (D7.0, D7.1): in one transaction, store the manifest built from the current
-/// log head and move to `Closing`; refused while the ingest queue holds a row. If a manifest already exists it is returned unchanged. The
-/// caller pushes `TallyStart` with the returned manifest only after this commits.
+/// `Ready -> Closing` (D7.0, D7.1): in one transaction, store the manifest built from the log head
+/// and move to `Closing`, refused while the ingest queue holds a row; an existing manifest is
+/// returned unchanged. The caller pushes `TallyStart` with it only after this commits.
 pub fn close_and_store_manifest(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -2266,9 +2266,8 @@ pub fn cap_refusals(
 }
 
 /// Appends the batch in flight to the log in one IMMEDIATE transaction, its packages leaving the
-/// ingest queue; `InvalidState` and no
-/// insert unless the state is `ready`, no manifest exists and `batch_no` is next (D7.0), and
-/// `VoterCap` unless the logged voters stay within `cap`. `running_sums` (the encoded sums of the
+/// ingest queue; `InvalidState` and no insert unless the state is `ready`, no manifest exists and
+/// `batch_no` is next (D7.0), and `VoterCap` unless the logged voters stay within `cap`. `running_sums` (the encoded sums of the
 /// log with this batch) is stored in the same transaction. Returns the held packages its voters
 /// superseded.
 #[allow(clippy::too_many_arguments)]
