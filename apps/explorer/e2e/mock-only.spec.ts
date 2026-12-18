@@ -97,7 +97,7 @@ test('a verified election whose policy the hub does not serve shows its tally as
   await expect(page.getByLabel('Tally reported by the hub')).toHaveCount(0)
 
   // The check's tally is lanes too: nothing is decoded with a policy that is not there.
-  await expect(await runVerification(page)).toHaveText('Verified')
+  await expect(await runVerification(page)).toHaveText('The count is correct')
   expect(await tallyIn(page, 'Packed lanes computed by the check')).toEqual(e.tally)
   await expect(page.getByLabel('Tally computed by the check')).toHaveCount(0)
   await openTab(page, 'Technical')
@@ -112,7 +112,7 @@ test('a running check shows progress and can be cancelled', async ({ page }) => 
   await page.getByRole('button', { name: 'Cancel' }).click()
   await expect(page.getByTestId('verdict-badge')).toHaveText('Cancelled')
   // The worker was discarded; the next run starts a new one and completes.
-  await expect(await runVerification(page)).toHaveText('Verified')
+  await expect(await runVerification(page)).toHaveText('The count is correct')
 })
 
 test('an unreachable hub says so, and a bad hub URL is refused', async ({ page }) => {
@@ -189,7 +189,7 @@ test('ballot statuses and a superseded receipt', async ({ page }) => {
   // Replaced by the voter's own later vote: a neutral tag, never a red "Not counted", and what to do.
   await expect(page.getByTestId('receipt-fate')).toHaveAttribute('data-tone', 'gray')
   await expect(page.getByTestId('receipt-fate')).toContainText('Replaced by a newer vote from the same voter')
-  await expect(page.getByTestId('receipt-fate').getByTestId('replaced-advice')).toContainText('If you did not vote again, tell the organizer.')
+  await expect(page.getByTestId('receipt-fate').getByTestId('replaced-advice')).toContainText('Nothing to do if you voted again: only the latest ballot counts.')
 
   await page.getByLabel('Verification code or receipt').fill('{"electionId": "abc"}')
   await page.getByRole('button', { name: 'Check this code' }).click()

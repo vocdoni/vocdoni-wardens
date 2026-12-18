@@ -31,7 +31,7 @@ test.describe('browsing', () => {
       await page.goto('/')
       await switchHub(page, hub)
       await expect(page.getByLabel('Hub figures')).toContainText('Elections')
-      await expect(page.getByLabel('Hub figures')).toContainText(/\d+ of \d+/)
+      await expect(page.getByLabel('Hub figures')).toContainText(/\d+ online of \d+/)
       await expect(page.getByText(hub.verified ? 'Verified mode' : 'Stock', { exact: true }).first()).toBeVisible()
       await expect(page.getByRole('table', { name: 'Elections' }).getByRole('link').first()).toBeVisible()
       await expect(page.getByRole('list', { name: 'Wardens' }).getByRole('listitem').first()).toBeVisible()
@@ -225,7 +225,7 @@ test.describe('verification', () => {
       const reported = await tallyIn(page, 'Tally reported by the hub')
       await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
       const badge = await runVerification(page)
-      await expect(badge).toHaveText('Verified')
+      await expect(badge).toHaveText('The count is correct')
       await expect(page.getByTestId('verification-report')).toHaveAttribute('data-verdict', 'verified')
       // The check marks the one result block: it never draws the totals a second time.
       await expect(page.getByTestId('result-block')).toHaveCount(1)
@@ -246,7 +246,7 @@ test.describe('verification', () => {
         if (hub.fieldTally) expect(checked).toEqual(hub.fieldTally)
       } else if (hub.tally) expect(checked).toEqual(hub.tally)
       await expect(page.getByTestId('check-match')).toHaveAttribute('data-match', 'true')
-      await expect(page.getByLabel('What this check covers')).toContainText(
+      await expect(page.getByTestId('verification-report')).toContainText(
         hub.verified ? 'ballot validity rests on the wardens' : 'Not covered: whether each ballot followed the ballot rules'
       )
 
@@ -264,11 +264,11 @@ test.describe('verification', () => {
     await switchHub(page, VERIFIED)
     await pasteTrustedList(page, await trustedListText(page, request, VERIFIED))
     await openElection(page)
-    await expect(await runVerification(page)).toHaveText('Verified')
+    await expect(await runVerification(page)).toHaveText('The count is correct')
 
     await toggleProofs(page)
     await expect(page.getByTestId('verification-report')).toHaveCount(0)
-    await expect(await runVerification(page)).toHaveText('Verified')
+    await expect(await runVerification(page)).toHaveText('The count is correct')
     await expect(page.getByTestId('verification-report')).toContainText('Whole election, every ballot proof')
 
     // Leaving for the other hub and coming back does not bring the verdict back.
@@ -314,7 +314,7 @@ test.describe('verification', () => {
     await closeHubMenu(page)
 
     await openElection(page)
-    await expect(await runVerification(page)).toHaveText('Verified')
+    await expect(await runVerification(page)).toHaveText('The count is correct')
     await expect(page.getByTestId('verification-report')).toContainText("the list supplied by this explorer's operator")
   })
 })
@@ -339,7 +339,7 @@ test.describe('receipt check', () => {
 
     await page.getByRole('button', { name: 'Run the light check' }).click()
     await expect(page.getByTestId('verification-report')).toHaveAttribute('data-verdict', 'verified')
-    await expect(page.getByTestId('verdict-badge')).toHaveText('Verified')
+    await expect(page.getByTestId('verdict-badge')).toHaveText('The signed list of counted ballots is genuine')
     await expect(page.getByTestId('receipt-fate')).toHaveAttribute('data-counted', 'true')
     await expect(page.getByTestId('verification-report')).toContainText('Light receipt check')
     await expect(page.getByLabel('What this check covers')).toContainText('cannot tell why a ballot is not counted')

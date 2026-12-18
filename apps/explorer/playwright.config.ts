@@ -35,8 +35,12 @@ export default defineConfig({
       name: 'chromium',
       use: { ...devices['Desktop Chrome'] },
       // The mock-only cases skip themselves against real hubs, which strict mode would count as failures.
-      testIgnore: strict ? /(screenshots|mock-only)\.spec\.ts/ : /screenshots\.spec\.ts/,
+      testIgnore: strict ? /(screenshots|mock-only|described)\.spec\.ts/ : /(screenshots|described)\.spec\.ts/,
     },
+    // The elections the voting app's suite made: docker/e2e.sh runs it after that suite.
+    ...(process.env.E2E_DESCRIBED_FILE
+      ? [{ name: 'described', use: { ...devices['Desktop Chrome'] }, testMatch: /described\.spec\.ts/ }]
+      : []),
     // Only with SCREENSHOTS=1 (`pnpm screenshots`): writes the page gallery to SCREENSHOT_DIR.
     ...(process.env.SCREENSHOTS === '1'
       ? [{ name: 'screenshots', use: { ...devices['Desktop Chrome'] }, testMatch: /screenshots\.spec\.ts/ }]

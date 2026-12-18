@@ -12,6 +12,7 @@
  *   VERIFIED_TALLY          the same for the verified hub
  *   E2E_DEMO_FILE           demo.json of the SDK e2e: per hub the election id, tally (and the
  *                           verified one's decoded field tally) and revote
+ *   E2E_DESCRIBED_FILE     votingapp-elections.json of the voting app's suite: the elections it made, one per access mode
  *   E2E_STRICT              1: every value above is required, and a skipped test fails the run
  */
 import { readFileSync } from 'node:fs'
@@ -88,6 +89,29 @@ if (STRICT) {
   }
   const missing = Object.entries(required).filter(([, value]) => !value)
   if (missing.length > 0) throw new Error(`E2E_STRICT=1 needs ${missing.map(([name]) => name).join(', ')}`)
+}
+
+/** One election made by the voting app's suite (apps/votingapp/e2e/helpers.ts). */
+export interface DescribedElection {
+  mode: 'links' | 'email' | 'open'
+  electionId: string
+  /** The voter's final code: counted. */
+  code: string
+  /** The same voter's earlier code: replaced. */
+  replacedCode: string
+  title: string
+  voters: number
+  ballots: number
+}
+
+/** The elections of the voting app's suite, or none when the file is not given (strict mode requires it). */
+export const described = (): DescribedElection[] => {
+  const file = env('E2E_DESCRIBED_FILE')
+  if (!file) {
+    if (STRICT) throw new Error('E2E_STRICT=1 needs E2E_DESCRIBED_FILE for the described elections')
+    return []
+  }
+  return JSON.parse(readFileSync(file, 'utf8')) as DescribedElection[]
 }
 
 /** A receipt of a counted ballot on the verified hub, as JSON text, or `undefined` when none is given. */

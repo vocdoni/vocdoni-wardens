@@ -15,7 +15,7 @@ test('after a check there is exactly one result block, and the participation tab
   await pasteTrustedList(page, await trustedListText(page, request, STOCK))
   const id = await openElection(page)
   await expect(page.getByTestId('result-block')).toHaveCount(1)
-  await expect(await runVerification(page)).toHaveText('Verified')
+  await expect(await runVerification(page)).toHaveText('The count is correct')
   await expect(page.getByTestId('result-block')).toHaveCount(1)
   await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'checked')
   // The hub's own numbers, read in the page: the mock hubs exist only there.

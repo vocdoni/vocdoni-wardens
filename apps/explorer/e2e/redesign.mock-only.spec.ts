@@ -31,7 +31,7 @@ test('the dashboard has tiles, the donut, the warden strip, titled elections and
   await page.goto('/')
   await switchHub(page, hub(stock))
   await expect(page.getByTestId('tile-elections').getByTestId('figure-value')).toHaveText(String(stock.elections.length))
-  await expect(page.getByTestId('tile-wardens').getByTestId('figure-value')).toHaveText('2 of 3')
+  await expect(page.getByTestId('tile-wardens').getByTestId('figure-value')).toHaveText('2 online of 3')
   await expect(page.getByTestId('states-donut-total')).toHaveText(String(stock.elections.length))
   await expect(page.getByTestId('states-donut-legend-item')).toHaveCount(6)
   await expect(page.getByTestId('warden-strip').getByRole('link')).toHaveCount(3)
@@ -82,7 +82,7 @@ test('results by question: names, votes, shares, points for a ranking, and one b
   await chair.getByTestId('result-bars-toggle-table').click()
   await expect(chair.getByRole('table')).toContainText('Ana Soler')
 
-  await expect(await runVerification(page)).toHaveText('Verified')
+  await expect(await runVerification(page)).toHaveText('The count is correct')
   await expect(page.getByTestId('result-block')).toHaveCount(1)
   await expect(block.getByTestId('question')).toHaveCount(3)
   await expect(block.getByTestId('result-mark')).toContainText('checked by your browser: these totals are the sum of the counted ballots')
@@ -298,7 +298,7 @@ test('a verification code in the address is followed step by step and checked', 
   await expect(page.getByTestId('receipt-election')).toContainText(`Election ${main.electionId.slice(0, 8)}`)
   // The code carries the settings the voter saw, so the light check can run.
   await page.getByRole('button', { name: 'Run the light check' }).click()
-  await expect(page.getByTestId('verdict-badge')).toHaveText('Verified')
+  await expect(page.getByTestId('verdict-badge')).toHaveText('The signed list of counted ballots is genuine')
   await expect(page.getByTestId('receipt-fate')).toHaveAttribute('data-counted', 'true')
   await page.getByRole('button', { name: 'Run the full check' }).click()
   await expect(page.getByTestId('verification-report')).toContainText('Whole election', { timeout: 15_000 })
@@ -330,8 +330,9 @@ test('a pasted code, an old link and a wrong text', async ({ page }) => {
   await expect(last).toHaveAttribute('data-status', 'replaced')
   await expect(last).not.toContainText(/failed|rejected/i)
   await expect(last.getByTestId('replaced-advice')).toHaveText(
-    'Nothing to do if you voted again: only the latest ballot counts. If you did not vote again, tell the organizer.'
+    'Nothing to do if you voted again: only the latest ballot counts.'
   )
+  await expect(last.getByTestId('replaced-organizer')).toHaveText('Only if you did not change your vote yourself, let the organizer know.')
 
   // A code of other settings is the code's problem: a warning, never "refuted".
   const other = mockReceiptCode(main, [0, 0], mockHex('some other params'))
@@ -397,7 +398,7 @@ test('a small finished election is checked as its page opens, and the result blo
   await expect(block.getByTestId('result-mark')).toContainText('checked by your browser: these totals are the sum of the counted ballots')
   await expect(block.getByTestId('trust-short')).toHaveText('In short: the count adds up, but nothing proves that each ballot followed the rules.')
   await expect(block.getByTestId('ballots-unproven')).toContainText('Ballots are not proven valid in this election: a dishonest voter could have changed these totals.')
-  await expect(page.getByTestId('verdict-badge')).toHaveText('Verified')
+  await expect(page.getByTestId('verdict-badge')).toHaveText('The count is correct')
   await expect(page.getByTestId('auto-check')).toContainText('started this check by itself')
   await expect(page.getByRole('button', { name: 'Verify again' })).toBeEnabled()
   await expect(block).toHaveCount(1)
