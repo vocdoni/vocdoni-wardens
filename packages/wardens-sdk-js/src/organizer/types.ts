@@ -185,6 +185,8 @@ export interface OrganizerService {
   watchElection(electionId: Hex, options?: WaitOptions): AsyncGenerator<ElectionStateInfo>;
   waitForReady(electionId: Hex, options?: WaitForReadyOptions): Promise<ReadyElection>;
   closeElection(electionId: Hex, options?: CallOptions): Promise<ElectionStateInfo>;
+  /** Uploads the description again when `createElection` reported `metadataUploaded: false`. */
+  uploadMetadata(electionId: Hex, bytes: Uint8Array, options?: CallOptions): Promise<boolean>;
   extendTallyDeadline(
     electionId: Hex,
     tallyDeadline: Date | UnixSeconds,

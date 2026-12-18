@@ -289,13 +289,13 @@ export class Organizer implements OrganizerService {
     if (onPrepared) await abortable(Promise.resolve(onPrepared(prepared)), signal);
     const created = await this.submitElection(prepared, rest);
     if (!bytes) return created;
-    const uploaded = await this.uploadMetadata(created.electionId, bytes, signal);
+    const uploaded = await this.postMetadata(created.electionId, bytes, signal);
     return { ...created, metadata: bytes, metadataUploaded: uploaded };
   }
 
   // 404 (the hub has not stored the election yet) and 5xx are tried 3 more times: a missing
   // description leaves the election unnamed, never wrong, so the create still succeeds.
-  private async uploadMetadata(id: Hex, bytes: Uint8Array, signal?: AbortSignal): Promise<boolean> {
+  private async postMetadata(id: Hex, bytes: Uint8Array, signal?: AbortSignal): Promise<boolean> {
     for (let attempt = 0; ; attempt++) {
       try {
         await this.ctx.transport().post(`${electionRoute(id)}/metadata`, bytes, {
@@ -313,6 +313,29 @@ export class Organizer implements OrganizerService {
         await this.sleep(500 * 2 ** attempt, signal);
       }
     }
+  }
+
+  /**
+   * Uploads `bytes` as the election's description again, after `metadataUploaded: false`. They
+   * are checked against the params the hub serves under the organizer's signature first; a
+   * mismatch throws `VerificationError` `metadata_mismatch` and nothing is sent.
+   */
+  async uploadMetadata(
+    electionId: Hex,
+    bytes: Uint8Array,
+    options: CallOptions = {}
+  ): Promise<boolean> {
+    this.ctx.requireInit('uploadMetadata');
+    const id = normalizeId(electionId, 'election id');
+    const { signal } = options;
+    const { publicKey } = await this.organizerKey(signal);
+    const route = electionRoute(id);
+    const info = await this.ctx.transport().get(route, { signal });
+    const opened = JSON.parse(
+      await this.call('election_open_params', [info, id, publicKey], signal, route)
+    ) as { paramsHex: string };
+    await this.call('metadata_open', [bytes, hexToBytes(opened.paramsHex), id], signal);
+    return this.postMetadata(id, bytes, signal);
   }
 
   async signGateInvitations(

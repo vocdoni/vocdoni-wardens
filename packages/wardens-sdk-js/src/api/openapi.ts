@@ -776,7 +776,8 @@ export interface components {
       electionCount: number;
       /**
        * Format: int64
-       * @description Last time the hub saw a session of it, unix ms (now while connected); `null` if never.
+       * @description When the hub last recorded this warden, unix ms: now while connected, else the end of its
+       *     last session, or its start if the hub stopped uncleanly; `null` if never.
        */
       lastSeen: number | null;
       slhPk: components['schemas']['HexBytes'];

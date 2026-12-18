@@ -64,7 +64,8 @@ pub fn issue<R: CryptoRng + ?Sized>(
 ) -> Result<Challenge, GateError> {
     let mut nonce = [0u8; 16];
     rng.fill_bytes(&mut nonce);
-    let salt = format!("{}?expires={}", hex::encode(nonce), now + CHALLENGE_TTL);
+    // The trailing `&` ends the salt: without it digits of the number could move into the expiry.
+    let salt = format!("{}?expires={}&", hex::encode(nonce), now + CHALLENGE_TTL);
     let number = rng.next_u64() % (max + 1);
     let challenge = sha_hex(&format!("{salt}{number}"));
     Ok(Challenge {
@@ -103,7 +104,10 @@ pub fn verify(key: &[u8; 32], solution: &str, now: u64) -> Result<Solved, GateEr
     let expires = p
         .salt
         .split_once("?expires=")
-        .and_then(|(_, e)| e.parse::<u64>().ok())
+        .and_then(|(nonce, e)| (nonce.len() == 32).then_some(e))
+        .and_then(|e| e.strip_suffix('&'))
+        .filter(|e| !e.is_empty() && e.len() <= 12 && e.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|e| e.parse::<u64>().ok())
         .ok_or_else(|| bad("no expiry"))?;
     if expires <= now {
         return Err(GateError::bad("solution_expired", "the challenge expired"));
@@ -159,6 +163,33 @@ mod tests {
         assert_eq!(
             verify(&key, &off, 1_000).unwrap_err().message,
             "wrong number"
+        );
+    }
+
+    #[test]
+    fn digits_of_the_number_cannot_move_into_the_expiry() {
+        let key = [7u8; 32];
+        // A salt without the closing `&`: expiry 1300 and number 45, or expiry 13004 and number 5.
+        let challenge = sha_hex("00112233445566778899aabbccddeeff?expires=130045");
+        let payload = |salt: &str, number: u64| {
+            let p = serde_json::json!({
+                "algorithm": ALGORITHM, "challenge": challenge, "number": number, "salt": salt,
+                "signature": hex::encode(mac(&key, &challenge).unwrap()),
+            });
+            base64::engine::general_purpose::STANDARD.encode(p.to_string())
+        };
+        for (salt, number) in [
+            ("00112233445566778899aabbccddeeff?expires=1300", 45),
+            ("00112233445566778899aabbccddeeff?expires=13004", 5),
+        ] {
+            let e = verify(&key, &payload(salt, number), 2_000).unwrap_err();
+            assert_eq!(e.message, "no expiry", "{salt}");
+        }
+        assert!(
+            issue(&key, 100, 1_000, &mut rng())
+                .unwrap()
+                .salt
+                .ends_with('&')
         );
     }
 }

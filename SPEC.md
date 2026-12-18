@@ -679,8 +679,8 @@ gate? }`, each question `{ title, description, type, options, min?, max?, blank?
   only on `multiple`, with `1 ≤ min ≤ max ≤ options` (defaults 1 and all); no `blank` on
   `ranked`;
 - `access` is `links`, `email` or `open`; `gate` is present exactly when `access = open`, an
-  `https` URL (`http` to localhost only) of at most 256 bytes without credentials, query or
-  fragment; `open` goes with CSP eligibility and the others with a census;
+  `http` or `https` URL of at most 256 bytes without credentials, query or fragment (a page
+  served over https only uses an https gate); `open` goes with CSP eligibility and the others with a census;
 - the layout below gives `params.num_fields` fields and `params.max_value`.
 
 A document that fails is treated as absent: readers show `Field i` and say the description does
@@ -2152,9 +2152,10 @@ reaches it over HTTP only and trusts it only as far as the checks below allow. I
 JSON; a refusal is `{error, message, retryAfter?}` with `Retry-After` where it applies, and CORS
 is open to the `--cors-origin` origins only.
 
-- `GET /config`: the hub, the CSP public key, whether mail is on, the caps. `GET /health`.
-- `GET /challenge`: an ALTCHA challenge (`SHA-256(salt || number) = challenge`, the expiry in the
-  salt, 5 minutes, `signature = HMAC-SHA-256(key, challenge)`, `number` up to
+- `GET /config`: the hub (`--public-hub` if given, the URL browsers reach it by; else `--hub`), the CSP public key, whether mail is on, the caps. `GET /health`.
+- `GET /challenge`: an ALTCHA challenge (`SHA-256(salt || number) = challenge`, the salt is
+  `<32 hex>?expires=<unix seconds>&`; a salt of any other shape is refused, so no digit of the
+  number can pass as part of the expiry; 5 minutes, `signature = HMAC-SHA-256(key, challenge)`, `number` up to
   `--challenge-max-number`, 50,000 by default). A solution is checked, then consumed by inserting
   its challenge in the store before any check that costs work; a consumed solution is not given
   back on a later refusal, and expired rows are pruned.
@@ -2348,7 +2349,7 @@ a hub test fails when the two differ and when a route is missing from it.
 | `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, `countedCount` (distinct voters minus those whose final package is excluded, once the exclusion set exists), and for a verified election the freeze data |
 | `/elections/{electionId}/exclusions?page&limit` | The excluded package digests |
 | `/elections/{electionId}/complaints?page&limit` | Complaints about logged packages: index, package and proof digests, kind (`seed` or `malformed`) and whether the package is `excluded` |
-| `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`, `electionCount` (committees it is on), `connectedSince` (the open session's start) and `lastSeen` (now while connected, else when its last session ended; `null` if never seen). Informational; never a trust anchor |
+| `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`, `electionCount` (committees it is on), `connectedSince` (the open session's start) and `lastSeen` (when the hub last recorded this warden: now while connected, else the end of its last session, or its start if the hub stopped uncleanly; `null` if never seen). Informational; never a trust anchor |
 | `/wardens/{wardenId}` | One registered warden as in the list; 4045 for an id not in the registry |
 | `/search?q=` | `q` is an election id or `<electionId>/<pkgDigest>`; the hits are `{type, electionId, pkgDigest?}` |
 

@@ -469,7 +469,8 @@ pub struct Warden {
     /// Start of the open session, unix ms; `null` when not connected.
     #[schema(required = true)]
     pub connected_since: Option<u64>,
-    /// Last time the hub saw a session of it, unix ms (now while connected); `null` if never.
+    /// When the hub last recorded this warden, unix ms: now while connected, else the end of its
+    /// last session, or its start if the hub stopped uncleanly; `null` if never.
     #[schema(required = true)]
     pub last_seen: Option<u64>,
 }

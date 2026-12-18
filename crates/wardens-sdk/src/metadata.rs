@@ -166,8 +166,9 @@ fn text(path: &str, s: &str, min: usize, max: usize, newline: bool) -> Result<()
     }
 }
 
-/// `https://host[:port][/path]`, or `http://` to localhost only; no credentials, query or
-/// fragment, at most [`MAX_GATE_URL_BYTES`].
+/// `http(s)://host[:port][/path]`; no credentials, query or fragment, at most
+/// [`MAX_GATE_URL_BYTES`]. The scheme is the operator's: a page served over https cannot reach
+/// an http gate, and apps only use a gate their operator configured.
 pub fn gate_url_ok(url: &str) -> bool {
     if url.len() > MAX_GATE_URL_BYTES
         || !url
@@ -176,16 +177,13 @@ pub fn gate_url_ok(url: &str) -> bool {
     {
         return false;
     }
-    let (https, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
-        (Some(r), _) => (true, r),
-        (None, Some(r)) => (false, r),
-        (None, None) => return false,
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    match host_of(authority) {
-        Some(host) => https || matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
-        None => false,
-    }
+    host_of(rest.split('/').next().unwrap_or("")).is_some()
 }
 
 /// The host of `host[:port]` or `[v6][:port]`; `None` if empty or the port is not digits.
@@ -322,7 +320,7 @@ pub fn check_document(doc: &MetadataV1) -> Result<Layout, MetadataError> {
     )?;
     match (&doc.access, &doc.gate) {
         (Access::Open, Some(g)) if gate_url_ok(g) => {}
-        (Access::Open, Some(_)) => return Err(field("gate", "must be an https URL")),
+        (Access::Open, Some(_)) => return Err(field("gate", "must be an http or https URL")),
         (Access::Open, None) => return Err(field("gate", "is required for open access")),
         (_, Some(_)) => return Err(field("gate", "is for open access only")),
         (_, None) => {}

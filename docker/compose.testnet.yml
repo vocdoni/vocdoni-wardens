@@ -141,10 +141,15 @@ services:
     command:
       - --listen=0.0.0.0:8095
       - --hub=http://hub-stock:8700
+      - --public-hub=http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}
       - --vote-url=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
       - --cors-origin=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
       - --data-dir=/data/gate
       - --mail-outbox=/outbox
+      # One docker proxy address stands for every browser here.
+      - --credentials-per-ip-hour=5000
+      - --burst=600
+      - --per-minute=6000
     volumes: [gate-data:/data, gate-outbox:/outbox]
     ports: ["${GATE_PORT:-8095}:8095"]
     healthcheck:

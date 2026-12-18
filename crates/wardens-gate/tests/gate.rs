@@ -409,6 +409,13 @@ async fn credentials_are_for_ready_csp_elections_of_the_gate_key_only() {
     assert_eq!(cfg["cspPublicKey"], hex::encode(mine.as_bytes()));
     assert_eq!(cfg["hub"], url);
     g.h.shutdown().await;
+    // `--public-hub` is what browsers are told, without a trailing slash.
+    let public = gate("public_hub", &url, |c| {
+        c.public_hub = Some("http://hub.example/".into());
+    })
+    .await;
+    assert_eq!(public.get("/config").await.1["hub"], "http://hub.example");
+    public.h.shutdown().await;
 }
 
 #[tokio::test]
@@ -593,6 +600,29 @@ async fn every_mail_cap_holds_and_a_spent_count_is_not_given_back() {
     );
     assert_eq!(g.mails().len(), 5);
     g.h.shutdown().await;
+
+    // The month cap alone: two mails, then `limit`, until the next calendar month.
+    let m = gate("mail_month", &url, |c| {
+        c.limits.mails_per_month = 2;
+        c.limits.mails_per_day = 100;
+    })
+    .await;
+    let p = mailed(&hub, 3, "T", "email", 3);
+    let r = m
+        .invite(
+            &p,
+            &[("a@x.org", 0), ("b@x.org", 1), ("c@x.org", 2)],
+            ORGANIZER,
+        )
+        .await;
+    assert_eq!(statuses(&r), ["sent", "sent", "limit"]);
+    // 2027-02-01 00:00:00 UTC, the first second of the next month.
+    m.clock.store(1_801_440_000, Ordering::SeqCst);
+    assert_eq!(
+        statuses(&m.invite(&p, &[("c@x.org", 2)], ORGANIZER).await),
+        ["sent"]
+    );
+    m.h.shutdown().await;
 }
 
 #[tokio::test]

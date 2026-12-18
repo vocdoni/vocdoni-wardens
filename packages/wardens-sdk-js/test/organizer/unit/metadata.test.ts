@@ -59,7 +59,7 @@ describe.skipIf(!REAL)('createElection with a description, on the real WASM', ()
     const hub = creatingHub(req =>
       req.method === 'POST' && req.path.endsWith('/metadata') ? metadata(n++, req) : undefined
     );
-    return harness({ runtime, handler: hub.handler, signer, list: set.list });
+    return { ...harness({ runtime, handler: hub.handler, signer, list: set.list }), creating: hub };
   };
   const config = (over: object = {}) => {
     const base = electionConfig('stock census', set.committee, cspPublicKey);
@@ -91,6 +91,28 @@ describe.skipIf(!REAL)('createElection with a description, on the real WASM', ()
     const refused = setup(() => ({ status: 409, body: apiError('Conflict', 'metadata_mismatch') }));
     expect((await refused.organizer.createElection(config())).metadataUploaded).toBe(false);
     expect(refused.hub.requests.filter(r => r.path.endsWith('/metadata'))).toHaveLength(1);
+  });
+
+  it("uploads the description again, and refuses bytes that are not the election's", async () => {
+    const h = setup(n => (n < 5 ? { status: 503, body: new Uint8Array(0) } : {}));
+    const created = await h.organizer.createElection(config(), {
+      onPrepared: p => {
+        h.creating.state.censusLength = p.census.length;
+      },
+    });
+    expect(created.metadataUploaded).toBe(false);
+    const doc = created.metadata as Uint8Array;
+    const posts = () => h.hub.requests.filter(r => r.path.endsWith('/metadata')).length;
+    const other = new TextEncoder().encode(
+      new TextDecoder().decode(doc).replace('Board 2027', 'Board 2028')
+    );
+    const before = posts();
+    await expect(h.organizer.uploadMetadata(created.electionId, other)).rejects.toBeInstanceOf(
+      VerificationError
+    );
+    expect(posts()).toBe(before);
+    expect(await h.organizer.uploadMetadata(created.electionId, doc)).toBe(true);
+    expect(posts()).toBe(before + 2);
   });
 
   it('refuses a description that does not fit the params before any POST', async () => {

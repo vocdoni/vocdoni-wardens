@@ -228,7 +228,8 @@ RESEND_API_KEY=... MAIL_FROM='Votes <votes@example.org>' MAIL_ABUSE_CONTACT=abus
 ```
 
 Without the Resend variables it sends no mail; `--mail-outbox <dir>` writes each mail to a file
-instead, for tests. Behind a proxy, `--client-ip-header <name>` keys the limits on that header's
+instead, for tests. `--public-hub <url>` is the hub URL `/config` reports (default `--hub`), for a
+gate that reaches the hub by a private name. Behind a proxy, `--client-ip-header <name>` keys the limits on that header's
 last value; the gate must then be reachable through that proxy only. Back up `csp.seed` in the
 data directory: an open election pins the gate's key in its params. The caps are flags
 (`wardens-gate --help`).

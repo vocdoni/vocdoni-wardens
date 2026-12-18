@@ -21,6 +21,9 @@ struct Args {
     /// The one hub this gate serves.
     #[arg(long)]
     hub: String,
+    /// The hub's URL as browsers reach it, which `/config` reports; default: `--hub`.
+    #[arg(long)]
+    public_hub: Option<String>,
     /// The voting app's base URL: links are `<vote-url>/vote/<electionId>#<seed>`.
     #[arg(long)]
     vote_url: String,
@@ -56,7 +59,7 @@ struct Args {
     #[arg(long, default_value_t = 1000)]
     mails_per_month: u64,
     /// The challenge's largest number: about a second of SHA-256 on a phone at 50,000.
-    #[arg(long, default_value_t = 50_000)]
+    #[arg(long, default_value_t = 50_000, value_parser = clap::value_parser!(u64).range(1_000..=10_000_000))]
     challenge_max_number: u64,
 }
 
@@ -87,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let mut config = GateConfig::new(&a.hub, &a.vote_url, a.data_dir);
     config.listen = a.listen;
+    config.public_hub = a.public_hub;
     config.cors_origins = a.cors_origins;
     config.mail = mail;
     config.client_ip_header = a.client_ip_header;
@@ -106,6 +110,16 @@ async fn main() -> anyhow::Result<()> {
     };
     let gate = wardens_gate::run(config).await?;
     tracing::info!(csp_public_key = %hex::encode(gate.csp_public_key.as_bytes()), "gate ready");
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     gate.shutdown().await;
     Ok(())

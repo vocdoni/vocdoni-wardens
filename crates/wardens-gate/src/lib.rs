@@ -86,6 +86,8 @@ pub enum MailConfig {
 pub struct GateConfig {
     pub listen: SocketAddr,
     pub hub: String,
+    /// What `/config` reports as the hub; `None`: `hub`.
+    pub public_hub: Option<String>,
     /// The voting app's base URL; links are `<vote_url>/vote/<id>#<seed>`.
     pub vote_url: String,
     pub cors_origins: Vec<String>,
@@ -103,6 +105,7 @@ impl GateConfig {
         GateConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             hub: hub.into(),
+            public_hub: None,
             vote_url: vote_url.into(),
             cors_origins: Vec::new(),
             data_dir,
@@ -242,7 +245,9 @@ pub async fn run(config: GateConfig) -> anyhow::Result<GateHandle> {
     let hub = HubClient::new(&config.hub, Duration::from_secs(15))
         .map_err(|e| anyhow!("hub client: {e}"))?;
     let state: State = Arc::new(Inner {
-        hub_url: config.hub.trim_end_matches('/').to_string(),
+        hub_url: (config.public_hub.as_deref().unwrap_or(&config.hub))
+            .trim_end_matches('/')
+            .to_string(),
         hub,
         vote_url: config.vote_url.trim_end_matches('/').to_string(),
         csp_seed,

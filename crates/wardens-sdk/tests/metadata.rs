@@ -204,7 +204,7 @@ fn each_document_rule_refuses() {
     });
     push("http gate", &|v| {
         v["access"] = json!("open");
-        v["gate"] = json!("http://gate.example");
+        v["gate"] = json!("ftp://gate.example");
     });
     push("over 64 fields", &|v| {
         let q = json!({"title": "Q", "description": "", "type": "multiple",
@@ -267,6 +267,8 @@ fn gate_urls() {
     for ok in [
         "https://gate.example",
         "https://gate.example:8443/base",
+        "http://gate.example",
+        "http://localhost.example",
         "http://localhost:8095",
         "http://127.0.0.1",
         "http://[::1]:80/x",
@@ -274,8 +276,6 @@ fn gate_urls() {
         assert!(gate_url_ok(ok), "{ok}");
     }
     for bad in [
-        "http://gate.example",
-        "http://localhost.example",
         "ftp://gate.example",
         "https://",
         "https://user@gate.example",

@@ -104,7 +104,7 @@ jobs:
       - run: >-
           cargo test --release --locked
           -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-verified -p wardens-e2e-verified -p wardens-wasm
-          -p wardens-sdk-wasm
+          -p wardens-sdk-wasm -p wardens-cli
           -- --test-threads=2
       # The test-hooks voter test and the ignored wasm32 export check of the shipped build.
       - run: >-
