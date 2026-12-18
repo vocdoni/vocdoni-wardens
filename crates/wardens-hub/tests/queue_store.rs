@@ -820,3 +820,43 @@ fn a_closed_election_still_answers_known_envelopes() {
         [Enqueued::NotOpen]
     );
 }
+
+/// A status read is one snapshot: a commit between its lookups (here, while it prepares the
+/// queue lookup) cannot make a ballot leaving the queue for the log read `Unknown`.
+#[test]
+fn a_status_read_sees_one_snapshot_of_the_log_and_the_queue() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let mut writer = store("status_snapshot");
+    let r = row(1, 1, 1, 10);
+    enqueue(&mut writer, vec![r.clone()]);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("wardens-hub-queue-store/status_snapshot/hub.db");
+    let mut reader = Connection::open(&path).unwrap();
+    let mut pending = Some((writer, inflight(0, std::slice::from_ref(&r))));
+    reader
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "ingest_queue",
+                ..
+            } = ctx.action
+                && let Some((mut w, inf)) = pending.take()
+            {
+                commit(&mut w, &inf);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    let s = hub_store::package_status(&reader, &EID, &[1; 32]).unwrap();
+    assert!(matches!(s, PackageStatus::Queued { seq: 0, .. }), "{s:?}");
+    let s = hub_store::package_status(&reader, &EID, &[1; 32]).unwrap();
+    assert!(
+        matches!(
+            s,
+            PackageStatus::Logged {
+                batch_no: 0,
+                position: 0
+            }
+        ),
+        "{s:?}"
+    );
+}

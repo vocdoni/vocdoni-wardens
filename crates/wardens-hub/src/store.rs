@@ -1555,6 +1555,11 @@ pub fn package_status(
     digest: &Digest,
 ) -> Result<wardens_protocol::wire::PackageStatus, HubStoreError> {
     use wardens_protocol::wire::PackageStatus;
+    // One snapshot: a commit between the lookups would read a ballot moving from the queue to the
+    // log (or the quarantine) as found in neither, `Unknown`.
+    let _snapshot = (conn.is_autocommit())
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
     let logged: Option<(u32, u32)> = conn
         .query_row(
             "SELECT batch_no, position FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",

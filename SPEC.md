@@ -1056,7 +1056,8 @@ held packages as before.
 
 **Status.** `GET /v1/elections/{id}/packages/{digest}` answers, in this order: `Logged`, then
 `Quarantined` or `Rejected`, then `Queued { seq, ahead, since_ms, retry_after_ms, blocked }`, then
-`Refused { error, at_ms }`, else `Unknown`. `ahead = seq - queue_head` is an upper bound (rows
+`Refused { error, at_ms }`, else `Unknown`, all read in one snapshot, so a ballot that moves from
+the queue to the log or the quarantine meanwhile is never `Unknown`. `ahead = seq - queue_head` is an upper bound (rows
 refused in between are counted) read from two rows, so no status query scans the queue;
 `retry_after_ms` is one second per batch ahead, 1 to 10 s; `blocked` is `Committee` while fewer
 than q members are connected and `HeldCaps` as above. Only the worker writes `ingest_refused`, and
