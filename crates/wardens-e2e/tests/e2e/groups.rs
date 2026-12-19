@@ -525,3 +525,101 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+/// S2 AC4 and AC6 under the district rule: shards 0 and 2 share one voter, so both are
+/// `Invalid(Overlap)` and the group is `Incomplete`; shard 1 lost a warden before its tally,
+/// so it is covered from exactly θ partial sums and reported `no_cross_check`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_district_group_with_an_overlap_and_a_theta_only_shard() {
+    let cfg = || ClusterConfig {
+        groups: true,
+        ..ClusterConfig::new(3, timeouts())
+    };
+    let (a, mut b) = (
+        Cluster::start("s2-district-a", cfg()).await,
+        Cluster::start("s2-district-b", cfg()).await,
+    );
+    let (url_a, url_b) = (a.hub_url(), b.hub_url());
+    let (org_a, org_b) = (a.organizer(), b.organizer());
+    let trusted = a.trusted();
+    let entries = |r: std::ops::Range<u32>| -> Vec<CensusEntry> {
+        r.map(|n| CensusEntry::unit(voter_vid(n))).collect()
+    };
+    let mut overlapping = entries(2_000..3_000);
+    overlapping.push(CensusEntry::unit(voter_vid(0)));
+    let plans = vec![
+        ShardPlan {
+            census: entries(0..1_000),
+            urls: vec![url_a.clone()],
+        },
+        ShardPlan {
+            census: entries(1_000..2_000),
+            urls: vec![url_b.clone()],
+        },
+        ShardPlan {
+            census: overlapping,
+            urls: vec![url_a.clone()],
+        },
+    ];
+    let start = now_s() + sc(Duration::from_secs(30)).as_secs();
+    let end = start + sc(Duration::from_secs(20)).as_secs();
+    let spec = GroupSpec {
+        rule: wardens_protocol::group::RULE_DISTRICT,
+        nonce: [0x5c; 32],
+        election: ElectionSpec {
+            nu: 3,
+            theta: 2,
+            quorum_q: 2,
+            num_fields: 2,
+            max_value: 1,
+            start,
+            end,
+            allow_theta_one: false,
+            verified: false,
+            ballot_rules: [0x52; 32],
+            committee: Some((1..=3).map(warden_wid).collect()),
+            organizer_nonce: None,
+        },
+        draft: draft(),
+        policy: Vec::new(),
+    };
+    let orgs: Vec<&Organizer> = vec![org_a.as_ref(), org_b.as_ref(), org_a.as_ref()];
+    let group = create_group(&orgs, &spec, plans, &trusted)
+        .await
+        .expect("group");
+    let mut shards = Vec::new();
+    for (i, p) in group.elections.iter().enumerate() {
+        shards.push(ready(orgs[i], if i == 1 { &b } else { &a }, &p.election_id).await);
+    }
+    until(start).await;
+    for (i, first) in [(0usize, 0u32), (1, 1_000), (2, 2_000)] {
+        let votes: Vec<Vote> = (first..first + 10).map(|n| (n, vec![1, 0])).collect();
+        let e = &shards[i];
+        let c = if i == 1 { &b } else { &a };
+        c.submit(e, build_ballots(&e.keys, &votes).await).await;
+    }
+    // Shard 1 tallies with two of its three wardens.
+    b.kill_warden(3).await;
+    until(end).await;
+    for (i, e) in shards.iter().enumerate() {
+        let c = if i == 1 { &b } else { &a };
+        let r = c.wait_terminal(&e.id, Duration::from_secs(120)).await;
+        assert_eq!(r.state, ElectionState::Finished, "shard {i}");
+    }
+    let hubs = Hubs::any(Duration::from_secs(120));
+    let o = verify_group(&hubs, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        not_covered(&o),
+        [
+            (0, Gap::Invalid(ShardFault::Overlap(2))),
+            (2, Gap::Invalid(ShardFault::Overlap(0)))
+        ]
+    );
+    assert_eq!(o.shards[1].code, ShardCode::Covered);
+    assert_eq!(o.shards[1].consistency.as_deref(), Some("no_cross_check"));
+    assert_eq!(o.totals, vec![10, 0], "shard 1 alone");
+    a.shutdown().await;
+    b.shutdown().await;
+}
