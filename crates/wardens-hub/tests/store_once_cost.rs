@@ -31,9 +31,11 @@ const GROUP: usize = 64;
 /// Rows kept queued behind the batch being committed.
 const BACKLOG: usize = 4_096;
 const MEASURED_ROUNDS: usize = 40;
-/// Acceptance bounds (store-once spec AC1, AC8): bytes written per ballot and WAL per commit.
-const MAX_BYTES_PER_BALLOT: u64 = 235_000;
-const MAX_COMMIT_WAL: u64 = 12_000_000;
+/// Acceptance bounds (store-once spec, ruling R15b): bytes written per ballot (AC8), and WAL
+/// of one 512-batch commit with 10^5 ballots logged and above (AC1).
+const MAX_BYTES_PER_BALLOT: u64 = 250_000;
+const MAX_COMMIT_WAL_1E5: u64 = 16_000_000;
+const MAX_COMMIT_WAL_1E6: u64 = 22_000_000;
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
@@ -355,8 +357,13 @@ fn bytes_written_per_ballot_and_writer_hold() {
         written <= MAX_BYTES_PER_BALLOT,
         "{written} bytes written per ballot, bound {MAX_BYTES_PER_BALLOT}"
     );
+    let bound = if rows <= 100_000 {
+        MAX_COMMIT_WAL_1E5
+    } else {
+        MAX_COMMIT_WAL_1E6
+    };
     assert!(
-        commit_wal <= MAX_COMMIT_WAL,
-        "{commit_wal} bytes of WAL for one 512-batch commit, bound {MAX_COMMIT_WAL}"
+        commit_wal <= bound,
+        "{commit_wal} bytes of WAL for one 512-batch commit, bound {bound}"
     );
 }

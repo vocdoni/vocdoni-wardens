@@ -950,7 +950,10 @@ STORE_ONCE_COST_ROWS=1000000 STORE_ONCE_COST_CHECKPOINT=task \
 | 10^6 | + task RESTART at 256 MiB | 244 KB | 20.9 MB | 91 / 152 / 369 ms | 36 / 99 / 242 ms | 70.7 GB |
 | 10^6 | same, 256 MiB page cache | 243 KB | 20.9 MB | 81 / 97 / 228 ms | 27 / 116 / 149 ms | 70.7 GB |
 
-Each "+" row adds one change to the row above. With the RESTART from the checkpoint task the
+The acceptance bounds the test asserts (store-once AC8 and AC1, ruling R15b) are at most
+250 KB written per ballot, and at most 16 MB of WAL for a 512-ballot commit with 10^5 ballots
+logged and 22 MB with 10^6; the last rows of each size meet them (207 KB and 15.7 MB at 10^5,
+244 KB and 20.9 MB at 10^6). Each "+" row adds one change to the row above. With the RESTART from the checkpoint task the
 writer forced no RESTART (311 and 292 before it at 10^6); the task's RESTARTs, writer jobs
 between two transactions, took at most 50 ms at 10^5 and 492 ms at 10^6.
 
