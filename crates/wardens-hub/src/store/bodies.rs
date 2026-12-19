@@ -288,6 +288,11 @@ pub(super) fn envelope_package(envelope: &[u8]) -> Option<&[u8]> {
 /// Parts one body has at most (the `4096` of the part ids).
 pub const BODY_PARTS: i64 = 4096;
 
+/// The most bytes one body holds in this file: [`BODY_PARTS`] parts.
+pub fn max_body_bytes(conn: &Connection) -> Result<usize, HubStoreError> {
+    Ok((BODY_PARTS as usize).saturating_mul(part_len(conn)?))
+}
+
 /// The bytes of a part: four parts and their cells fill a page.
 fn part_len(conn: &Connection) -> Result<usize, HubStoreError> {
     let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;

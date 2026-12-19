@@ -994,7 +994,10 @@ every check of that transaction passed: a `ballot_bodies` row holds its `len` an
 `validity_proof` None, so it keeps its version byte) followed, in a verified election, by its
 ballot proof. The bytes go in parts of a quarter page (4,064 bytes at 16 KiB), part `k` of body
 `b` keyed `b × 4096 + k`, so parts are appended in arrival order, four fill a page and a body is
-read by key range; a body has at most 4,096 parts. A queue row, then the
+read by key range; a body has at most 4,096 parts, so it holds at most 16,646,144 bytes in a file
+of 16 KiB pages and 4,063,232 in one of 4 KiB pages (files created before 16 KiB pages keep
+theirs), and the enqueue transaction refuses an envelope larger than that as `Malformed`,
+storing nothing (no honest envelope comes near: the largest proof is 1.82 MB). A queue row, then the
 log row (`log_packages.body_id`) or the quarantine row that takes the package over, references
 the body, and each keeps `head` (the header and `cd_1..cd_ν`, what the explorer reads) and
 `pkg_len`; `commit_batch` takes each package's reference from its queue row, or for a re-admitted

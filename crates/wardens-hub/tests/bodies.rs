@@ -926,6 +926,39 @@ fn freed_bodies_leave_no_part_and_no_ciphertext() {
     );
 }
 
+/// Gate G6: on a file of 4 KiB pages a body holds at most 4,096 parts of 992 bytes; a larger
+/// envelope is refused `Malformed` and stores nothing, one under the bound is queued.
+#[test]
+fn an_envelope_over_its_parts_is_malformed() {
+    let path = tmpdir("parts_bound").join("hub.db");
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch("PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;")
+        .unwrap();
+    drop(c);
+    let mut conn = hub_store::open(&path).unwrap();
+    assert_eq!(count(&conn, "PRAGMA page_size"), 4096);
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis)
+         VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
+        params![EID.as_slice(), [1u8; 32].as_slice()],
+    )
+    .unwrap();
+    let bound = 4096 * 992;
+    let over = row_of(1, 1, 10, bound + 1, false);
+    let under = row_of(2, 2, 10, bound - 10_000, false);
+    assert_eq!(
+        enqueue(&mut conn, vec![over, under]),
+        [
+            O::Refused {
+                error: AdmissionError::Malformed
+            },
+            O::Queued { seq: 0 }
+        ]
+    );
+    assert_eq!(bodies(&conn), 1);
+    sound(&conn);
+}
+
 /// A body is written once: the trigger refuses any update.
 #[test]
 fn a_body_is_written_once() {

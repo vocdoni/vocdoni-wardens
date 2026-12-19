@@ -185,6 +185,8 @@ pub fn enqueue(
     now_ms: i64,
     limits: QueueLimits,
 ) -> Result<Vec<Enqueued>, HubStoreError> {
+    // Read before the transaction: what one body of this file can hold.
+    let max_body = super::max_body_bytes(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut total: u64 = tx
         .query_row(
@@ -197,7 +199,9 @@ pub fn enqueue(
     let mut cap = HashMap::new();
     let mut out = Vec::with_capacity(jobs.len());
     for job in jobs {
-        out.push(enqueue_job(&tx, job, now_ms, limits, &mut total, &mut cap)?);
+        out.push(enqueue_job(
+            &tx, job, now_ms, limits, max_body, &mut total, &mut cap,
+        )?);
     }
     tx.commit()?;
     Ok(out)
@@ -243,6 +247,7 @@ fn enqueue_job(
     job: &EnqueueJob,
     now_ms: i64,
     limits: QueueLimits,
+    max_body: usize,
     total: &mut u64,
     caps: &mut HashMap<ElectionId, CapCounts>,
 ) -> Result<Enqueued, HubStoreError> {
@@ -276,6 +281,13 @@ fn enqueue_job(
     let counts = caps.entry(*eid).or_default();
     let mut out = Vec::with_capacity(job.rows.len());
     for (i, row) in job.rows.iter().enumerate() {
+        // SPEC.md "Ingest queue", Storage: an envelope no body can hold stores nothing.
+        if envelope_bytes(&row.envelope) > max_body {
+            out.push(SubmitOutcome::Refused {
+                error: AdmissionError::Malformed,
+            });
+            continue;
+        }
         let known = existing(tx, eid, &row.digest, &row.voter_id, &row.nonce, row.cast_at)?;
         let o = match known {
             Some(o) => o,
