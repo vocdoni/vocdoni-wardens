@@ -9,7 +9,9 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 |---|---|
 | Largest end-to-end election | 1,000,000 voters, 1,100,073 ballots (10 % revotes), ν = 5, unverified: 35.5 min of submission (517 ballots/s on average), result 300 s after the close, full audit of the 131 GB log in 126 s, tally correct |
 | What limited it | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
-| Distributed test network | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); the hub caps ingest at about 200 ballots/s whatever the CPU, and with the ingest queue a client waits 2 s instead of 16 s but the rate drops to about 100/s |
+| Distributed test network | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); with the ingest queue, the S0 fixes and store-once: about 202 ballots/s, `202` in 0.5 s at the median, result 35 s after the close |
+| One hub at 10^6 on a LAN | 1,000,000 voters through the ingest queue in 47.8 min (384 ballots/s), `202` p50 136 ms and p95 1.13 s, tally exact, `Consistent` |
+| Hard kills | hub SIGKILLed up to 4 times during ingest and once in the tally, wardens down past the custody threshold: 0 ballots lost, 0 failed requests, tally exact |
 | Largest at ν = 16 | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
 | Ballot proof, native, one thread | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
 | Ballot proof, WASM (Node) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
@@ -911,8 +913,73 @@ one-machine run. The 24 vCPU limit is never close to being used.
 - Periodic catch-ups: a warden that missed a batch catches up while the hub waits, which shows as
   8 to 10 s intervals; and the grace after θ partials can be shorter than the wardens' spread.
 
-Next stages: store each package once (see "Hub storage per ballot" below), and shard elections
-across hubs so that the cap applies to a shard instead of the whole deployment.
+The phase timing added afterwards refuted the fan-out hypothesis: pushing an 881-ballot batch
+takes about 0.4 s per warden, while the wardens' processing (about 2 s) and the hub's commit (about
+2.35 s) fill the rest of each round. The next two sections remove most of that.
+
+### After the ingest fixes and store-once
+
+Same network, clients and settings as the queue run; batches of 881 (the byte cap).
+
+| 100,000 voters | Store-once | Ingest fixes (S0) | Queue run | Baseline |
+|---|---|---|---|---|
+| First request to empty queue | 9.1 min, about 202 ballots/s | 15.9 min, 116/s | 18.3 min, 100/s | 14.5 min, 126/s |
+| Logged rate while clients submit | about 194/s | 108 to 118/s | 85 to 100/s | about 126/s |
+| 202 latency p50 / p95 / p99 | 0.50 / 1.9 / 3.4 s | 1.6 / 3.4 / 4.5 s | 2.0 / 2.85 / 3.4 s | 16 / 19 s |
+| Queue peak | not recorded | about 12,400 (oldest 104 s) | about 34,400 (oldest 285 s) | none |
+| Warden catch-ups during ingest | none | none | every minute per warden | some |
+| Close to `Finished` | 35 s, `Consistent`, 5 partials | 59 s, `Consistent`, 5 partials | 51 s, `NoCrossCheck` | 112 s, `Consistent` |
+| Tally | exact, 0 failures | exact, 0 failures | exact, 0 failures | exact, 0 failures |
+
+S0 is the ingest fixes (no periodic catch-up, commit at q acks in unverified elections, a grace
+for the remaining partials, early refusal of oversized requests, close-time admission) plus
+retention: at `Finished` the hub purged the election to its audit core in 17 ms and the wardens
+deleted their copies within about a minute. Store-once writes each ballot body once instead of
+copying it from the queue to the log. What remains per batch is on the warden side (receive,
+re-check, store, SLH-DSA ack: about 2.4 to 3 s per 881 ballots).
+
+## One million voters on a LAN cluster
+
+One hub and three wardens on one 32-core machine with one NVMe disk, two wardens on an 8-core
+machine on the same 1 GbE LAN, both client shards on the hub's machine (8-envelope requests, 16 in
+flight each). Four SQLite databases share the hub's disk, so this is a disk-bound worst case.
+Same driver and ballot mix as above (10 % revotes, about 1.5 % unopenable on purpose).
+
+| 1,000,000 voters, about 1.1 M ballots | Ingest fixes (S0) | Store-once |
+|---|---|---|
+| Census (10^6 ML-DSA keys), create, key ceremony | 12 s | 12 s |
+| First request to empty queue | 68.3 min, about 268 ballots/s | 47.8 min, about 384/s |
+| Logged rate while clients submit / draining after | 150 to 300 / about 336 per s | 300 to 326 / 421 to 473 per s |
+| Queue peak | about 490,000, oldest 27 min | about 640,000, oldest 21 min |
+| 202 latency p50 / p95 / p99 / max | 214 ms / 2.1 s / 5.5 s / 8.4 s | 136 ms / 1.13 s / 2.6 s / 6.4 s |
+| Failures | 0 | 0 |
+| Close to all exclusion reports / 5 partials / `Finished` | 4.1 / 302 / 373 s | 4.0 / 312 / 423 s |
+| Result | `Consistent`, tally exact (990,035 counted) | `Consistent`, tally exact (989,961 counted) |
+| Hub disk at `Finished` (audit core, kept) | 66 GB | 71 GB |
+| Each warden at `Finished` (deleted after) | 53 to 58 GB | 57 to 58 GB |
+
+The queue absorbs the clients' peak: voters get a `202` in about 0.1 s at the median while the
+hub logs at its own rate, and the backlog drains after the clients stop. On this LAN the push of
+an 881-ballot batch takes about 0.1 s to a warden on the hub's machine and 0.83 s to the other
+machine; quorum takes 1.3 to 8.6 s under disk pressure.
+
+## Hard kills under load
+
+Same LAN cluster, 100,000 voters, ν = 5, θ = 3, q = 4, about 110,000 ballots each round. Processes
+are killed with SIGKILL, so no shutdown path runs, and restarted with the same command. The run
+passes only if the tally equals the one computed from the voters' seeds.
+
+| | Round 1 | Round 2 |
+|---|---|---|
+| Faults during ingest | hub killed 45 s in and again while the queue was draining; one warden down 30 s | hub killed 4 times, 20 s apart; two wardens down about 95 s at once (3 < q connected, no batch can be logged) |
+| Fault during the tally | hub killed 2 s into `Tallying` | one warden killed 1 s into `Tallying`, back 20 s later |
+| Clients | 109,005 ballots answered, 0 failed, 160 transport retries | 110,095 ballots answered in about 74 s, 0 failed, 192 transport retries |
+| Recovery | hub healthy 0.5 to 0.8 s after each restart; the warden caught up every missed batch from the log | queue held the whole backlog, drained at about 600 ballots/s once custody was back |
+| Result | `Finished` 50 s after the close, `Consistent`, 5 partials, tally exact (98,990), exclusion set exact (1,498), 4/4 receipt checks | `Finished` 34 s after the close, `Consistent`, 5 partials, tally exact (99,017), exclusion set exact (1,524), 4/4 receipt checks |
+
+No ballot answered `202` was lost, and no log of either round has an error or a panic. After
+`Finished` the wardens deleted the election and gave the space back in paced vacuum steps (about
+5 GB freed in 1,994 steps while the next election ran; the longest step held the database 0.43 s).
 
 ## Hub storage per ballot: the store-once schema
 
