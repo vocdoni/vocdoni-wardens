@@ -158,7 +158,7 @@ pub struct AppInner {
     /// Woken after each terminal transaction: the purge starts at once (SPEC.md "Retention").
     pub purge_wake: tokio::sync::Notify,
     /// Elections with a batch offered or being committed; the vacuum waits while any is.
-    pub(crate) offers_in_flight: std::sync::atomic::AtomicUsize,
+    pub(crate) offers_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// The explorer API's own read-only connections and admission.
     pub explorer: explorer::reader::Readers,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -697,6 +697,18 @@ impl HubHandle {
     #[cfg(feature = "test-hooks")]
     pub fn worker_steps(&self, eid: &ElectionId) -> Option<u64> {
         self.app.worker(eid).map(|h| h.stats().steps)
+    }
+
+    /// Elections with a batch offered or being committed (the vacuum waits for none).
+    #[cfg(feature = "test-hooks")]
+    pub fn offers_in_flight(&self) -> usize {
+        self.app.offers_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Starts a purge and vacuum pass now, as a terminal transaction does.
+    #[cfg(feature = "test-hooks")]
+    pub fn wake_purge(&self) {
+        self.app.purge_wake.notify_one();
     }
 
     /// How many tampered catch-up ciphertext answers this hub served.

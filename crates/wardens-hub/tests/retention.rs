@@ -15,6 +15,8 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{CloseResponse, routes};
 
 const EID: [u8; 32] = [0x77; 32];
+#[cfg(feature = "test-hooks")]
+const T: Duration = Duration::from_secs(30);
 /// Listed by the frozen Ready of warden 1: its complaint stays.
 const KEPT: [u8; 32] = [0x11; 32];
 /// Listed only by the Ready of warden 2, not frozen: its complaint goes.
@@ -451,4 +453,84 @@ async fn slow_vacuum_steps_shrink_to_the_hold_budget() {
     assert_eq!(sizes[..2], [FIRST_PAGES, FIRST_PAGES / 2], "{sizes:?}");
     let budget = i64::try_from(HOLD_BUDGET.as_millis()).unwrap();
     assert!(sizes[2..].iter().all(|&n| n <= budget), "{sizes:?}");
+}
+
+/// SPEC.md "Retention": no vacuum step runs while a custody round is open (offered, not yet
+/// committed or failed); steps run again after a timed-out round and after a committed one.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_vacuum_step_runs_during_a_custody_round() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let steps = Arc::new(AtomicUsize::new(0));
+    let seen = steps.clone();
+    let c = Cluster::start("retention_vacuum_custody", 3, |cfg| {
+        cfg.timeouts.ack_timeout = Duration::from_secs(2);
+        cfg.timeouts.offer_backoff = Duration::from_secs(3);
+        cfg.timeouts.offer_backoff_max = Duration::from_secs(3);
+        cfg.slow_vacuum_step = Some(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+    })
+    .await;
+    let mut org = Org::new(402, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let filler = |c: &Cluster| {
+        let db = Connection::open(c.dir.join("hub.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS filler (b BLOB);
+             INSERT INTO filler SELECT zeroblob(65536) FROM (SELECT 1 UNION ALL SELECT 2
+                 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6);
+             DELETE FROM filler;",
+        )
+        .unwrap();
+    };
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let held = org.ballot(&vks, 0, &[1]);
+    c.http.submit(&org.batch(vec![held])).await;
+    let hub = c.hub.as_ref().unwrap();
+    wait_for(T, || async { (hub.offers_in_flight() == 1).then_some(()) })
+        .await
+        .expect("no offer in flight");
+    // The hook also runs for a pass that finds the free list empty: count from here.
+    let base = steps.load(Ordering::SeqCst);
+    filler(&c);
+    hub.wake_purge();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        steps.load(Ordering::SeqCst),
+        base,
+        "a step ran during the round"
+    );
+    // The round times out; the next offer waits out the backoff, and the vacuum runs meanwhile.
+    wait_for(T, || async {
+        (steps.load(Ordering::SeqCst) > base).then_some(())
+    })
+    .await
+    .expect("no step after a timed-out round");
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = true);
+    }
+    wait_for(T, || async {
+        (c.http.info(&org.eid()).await.batch_count == 1).then_some(())
+    })
+    .await
+    .expect("not committed");
+    let before = steps.load(Ordering::SeqCst);
+    filler(&c);
+    let hub = c.hub.as_ref().unwrap();
+    wait_for(T, || async { (hub.offers_in_flight() == 0).then_some(()) })
+        .await
+        .expect("an offer still counted after its commit");
+    hub.wake_purge();
+    wait_for(T, || async {
+        (steps.load(Ordering::SeqCst) > before).then_some(())
+    })
+    .await
+    .expect("no step after a committed round");
+    c.kill().await;
 }

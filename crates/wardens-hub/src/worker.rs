@@ -387,34 +387,22 @@ struct Worker {
     /// The commitment sums of every logged package, as last committed; `None` until loaded, and
     /// after a failed commit, whose outcome only the store knows.
     running: Option<CommitmentSums>,
-    /// Counts this election in `AppInner::offers_in_flight` while a batch is offered.
-    offering: Offering,
 }
 
-/// This worker's share of `AppInner::offers_in_flight`, set after each turn of its loop, so the
-/// commit that ends an offer still counts; given back when the worker ends.
-struct Offering {
-    app: AppState,
-    on: bool,
-}
+/// Counts one offer in `AppInner::offers_in_flight` from its push to its commit or failure; any
+/// return, error or cancellation of the offer drops it.
+struct Offering(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Offering {
-    fn set(&mut self, on: bool) {
-        if on != self.on {
-            let n = &self.app.offers_in_flight;
-            if on {
-                n.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            } else {
-                n.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            }
-            self.on = on;
-        }
+    fn new(n: &Arc<std::sync::atomic::AtomicUsize>) -> Offering {
+        n.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Offering(n.clone())
     }
 }
 
 impl Drop for Offering {
     fn drop(&mut self) {
-        self.set(false);
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -475,10 +463,6 @@ impl Worker {
             busy: (0, 0),
             last_commit_at: None,
             theta_reached_at: e.theta_reached_at,
-            offering: Offering {
-                app: app.clone(),
-                on: false,
-            },
             app,
             eid,
             inflight: None,
@@ -551,7 +535,6 @@ impl Worker {
             if self.after_step().await.is_err() {
                 return;
             }
-            self.offering.set(self.inflight.is_some());
         }
     }
 
@@ -819,6 +802,7 @@ impl Worker {
             *b ^= 1;
             *d = wardens_protocol::package::pkg_digest(&e.package);
         }
+        let _offering = Offering::new(&self.app.offers_in_flight);
         let mut removed: Vec<(Digest, Fate)> = Vec::new();
         let mut spent = std::collections::BTreeSet::new();
         loop {
@@ -3615,6 +3599,22 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_cancelled_offer_gives_its_count_back() {
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let held = n.clone();
+        let offer = tokio::spawn(async move {
+            let _offering = super::Offering::new(&held);
+            std::future::pending::<()>().await;
+        });
+        while n.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        offer.abort();
+        let _ = offer.await;
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     use super::*;
     use std::time::Duration;
 
