@@ -2470,7 +2470,8 @@ plus `done` and `total` rows where the step knows them (the schema DDL does not,
 into bodies does), and every other route, a warden's session included, answers the same 503
 `Unavailable`, which wardens retry like any refused session. A ready hub answers
 `{"status":"ok"}`. Meanwhile the hub logs the step at `info` every 10 s with its rows done, rate
-and time left. The hub's timeouts are flags:
+and time left. A start-up that fails stops listening, waits at most 5 s for open requests and
+exits non-zero with its own error, its data directory unlocked. The hub's timeouts are flags:
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`,
 `--partial-grace-secs` and `--straggler-grace-ms`. The ingest queue has `--max-batch`, `--batch-fill`,
 `--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,

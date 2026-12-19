@@ -403,7 +403,14 @@ pub async fn start(config: HubConfig) -> Result<Starting, HubError> {
             }
             Err(e) => {
                 dead.set();
-                let _ = serve.await;
+                // A client stalled in a request must not keep the error (and the lock) back.
+                let abort = serve.abort_handle();
+                if tokio::time::timeout(FAILED_START_DRAIN, serve)
+                    .await
+                    .is_err()
+                {
+                    abort.abort();
+                }
                 Err(e)
             }
         }
@@ -414,6 +421,9 @@ pub async fn start(config: HubConfig) -> Result<Starting, HubError> {
         task,
     })
 }
+
+/// Longest wait for open requests to finish after a failed start-up.
+pub const FAILED_START_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What [`start`] hands to the start-up task.
 struct Opened {

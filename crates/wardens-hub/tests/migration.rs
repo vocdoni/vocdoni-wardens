@@ -833,3 +833,39 @@ async fn a_migrating_hub_answers_its_health_and_refuses_the_rest() {
     assert_eq!(version(&path), 20);
     hub.kill().await;
 }
+
+/// SPEC.md "Signals, timeouts and versions": a start-up that fails returns its own error within
+/// the drain bound, even with a client stalled half way through a request, and frees the lock.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_start_returns_its_error_despite_a_stalled_client() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = v16_copy("migrate_fail_stalled");
+    Connection::open(dir.join("hub.db"))
+        .unwrap()
+        .execute(
+            "UPDATE elections SET params = x'05' WHERE state = 'finished'",
+            [],
+        )
+        .unwrap();
+    let mut cfg = hub_config(&dir, 5);
+    cfg.migration_delay = Some(std::time::Duration::from_millis(1000));
+    let starting = wardens_hub::start(cfg).await.unwrap();
+    // A request head that never ends: the server is still reading it when the start-up fails.
+    let mut stalled = tokio::net::TcpStream::connect(starting.addr).await.unwrap();
+    stalled
+        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: hub\r\n")
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(20), starting.ready())
+        .await
+        .expect("the failed start-up waited for the stalled client");
+    match r {
+        Err(wardens_hub::HubError::Store(HubStoreError::Decode(_))) => {}
+        Err(e) => panic!("not the migration's error: {e}"),
+        Ok(_) => panic!("a migration that fails"),
+    }
+    hub_store::lock_data_dir(&dir).expect("the data directory is still locked");
+    drop(stalled);
+}
