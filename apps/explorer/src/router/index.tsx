@@ -14,6 +14,7 @@ const VerifyReceipt = lazy(() => import('~pages/VerifyReceipt'))
 const Wardens = lazy(() => import('~pages/Wardens'))
 const WardenDetail = lazy(() => import('~pages/WardenDetail'))
 const HowItWorks = lazy(() => import('~pages/HowItWorks'))
+const GroupDetail = lazy(() => import('~pages/GroupDetail'))
 const Search = lazy(() => import('~pages/Search'))
 const NotFound = lazy(() => import('~pages/NotFound'))
 
@@ -46,6 +47,7 @@ const router = createBrowserRouter([
           { path: 'elections/:electionId/batches/:batchNo', element: page(<BatchDetail />) },
           { path: 'elections/:electionId/ballots/:pkgDigest', element: page(<BallotDetail />) },
           { path: 'verify', element: page(<VerifyReceipt />) },
+          { path: 'groups/:groupId', element: page(<GroupDetail />) },
           { path: 'wardens', element: page(<Wardens />) },
           { path: 'wardens/:wardenId', element: page(<WardenDetail />) },
           { path: 'how-it-works', element: page(<HowItWorks />) },

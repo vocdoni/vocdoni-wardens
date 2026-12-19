@@ -9,6 +9,7 @@ const Home = lazy(() => import('~pages/Home'))
 const NewElection = lazy(() => import('~pages/NewElection'))
 const Manage = lazy(() => import('~pages/Manage'))
 const Vote = lazy(() => import('~pages/Vote'))
+const GroupVote = lazy(() => import('~pages/GroupVote'))
 const NotFound = lazy(() => import('~pages/NotFound'))
 
 const PageFallback = () => (
@@ -27,6 +28,12 @@ const OldElection = () => <Navigate to={`/manage/${useParams().electionId ?? ''}
 const router = createBrowserRouter([
   // The voter page has a frame of its own: a voter needs no navigation and no hub menu.
   { path: '/vote/:electionId', element: page(<Vote />), errorElement: <RouteError homeLabel='Home' /> },
+  // A group link: the voter's shard, found from the pinned manifest, then the page above.
+  {
+    path: '/vote/g/:groupId/:manifestDigest',
+    element: page(<GroupVote />),
+    errorElement: <RouteError homeLabel='Home' />,
+  },
   {
     path: '/',
     element: <AppLayout />,

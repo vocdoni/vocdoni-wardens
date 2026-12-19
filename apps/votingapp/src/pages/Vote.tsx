@@ -20,6 +20,7 @@ import { keyOfSeed } from '~sdk/signers'
 import { useAnchor } from '~sdk/useAnchor'
 import { useLinkSeed } from '~sdk/useLinkSeed'
 import { loadOpenKey, saveOpenKey } from '~store/voter'
+import { loadGroupContext } from '~lib/group'
 
 const Message = ({ title, children }: { title: string; children?: ReactNode }) => (
   <Box py={{ base: 6, md: 10 }} data-testid='voter-message'>
@@ -55,6 +56,18 @@ const StatusLine = ({ election }: { election: ElectionDetail }) => {
       <Dot color={color} />
       <Text>{text}</Text>
     </Flex>
+  )
+}
+
+/** A shard's group: named only after a pinned manifest listed this election in this tab. */
+const GroupLine = ({ electionId, claimed }: { electionId: string; claimed: string }) => {
+  const ctx = loadGroupContext(window.sessionStorage, electionId, claimed)
+  return (
+    <Text mt={2} fontSize='sm' color='fg.muted' data-testid='group-line'>
+      {ctx
+        ? `Shard ${ctx.shard + 1} of ${ctx.shards} of group ${ctx.groupId.slice(0, 12)}, manifest ${ctx.manifestDigest.slice(0, 12)}, on ${ctx.hub}`
+        : 'Claims to belong to a group (unverified)'}
+    </Text>
   )
 }
 
@@ -214,6 +227,7 @@ const VotePage = () => {
           {doc ? doc.metadata.title : shortName(electionId)}
         </Heading>
         <StatusLine election={election} />
+        {doc?.metadata.group && <GroupLine electionId={electionId} claimed={doc.metadata.group.id} />}
         {doc?.metadata.description && (
           <Text mt={4} whiteSpace='pre-wrap' overflowWrap='anywhere' data-testid='vote-description'>
             {doc.metadata.description}

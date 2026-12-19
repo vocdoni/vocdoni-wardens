@@ -1,8 +1,8 @@
 import { Box, Grid, SimpleGrid, Skeleton, Stack, Tabs, Text } from '@chakra-ui/react'
 import { isId } from '@vocdoni/wardens-sdk'
-import { count, describeError, PageSection, percent, plural, QueryError, Term, useHub } from '@vocdoni/wardens-ui'
+import { count, describeError, Notice, PageSection, percent, plural, QueryError, Term, useHub } from '@vocdoni/wardens-ui'
 import { LuInbox, LuPercent, LuShield, LuUsers } from 'react-icons/lu'
-import { useParams, useSearchParams } from 'react-router'
+import { Link as RouterLink, useParams, useSearchParams } from 'react-router'
 import { useElection, useFieldTally, useMetadata, useQuestionResults, useResult } from '~api/hooks'
 import { CommitteeTab } from '~components/election/CommitteeTab'
 import { ElectionMissing } from '~components/election/ElectionChrome'
@@ -87,6 +87,20 @@ const ElectionDetailPage = () => {
     <Grid gap={6} templateColumns='minmax(0, 1fr)'>
       {hubParam.refused && <HubParamNotice />}
       <ElectionHeader election={election} metadata={metadata} />
+      {election.group && (
+        <Notice status='info' title='Claims to belong to a group (unverified)'>
+          Shard {election.group.shard + 1} of {election.group.shards}
+          {election.group.attempt > 0 ? `, rerun ${election.group.attempt}` : ''}.{' '}
+          {election.group.manifestDigest ? (
+            <RouterLink to={`/groups/${election.group.groupId}?digest=${election.group.manifestDigest}`}>
+              Open the group with the manifest this hub holds
+            </RouterLink>
+          ) : (
+            'This hub holds no manifest for it yet.'
+          )}{' '}
+          Compare its digest with the one the organizer published.
+        </Notice>
+      )}
 
       <SimpleGrid columns={{ base: 2, lg: 4 }} gap={3} aria-label='Election figures'>
         <Figure
