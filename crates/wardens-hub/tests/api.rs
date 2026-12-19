@@ -1888,3 +1888,44 @@ async fn a_batch_over_max_batch_is_refused_from_its_first_bytes() {
     );
     c.kill().await;
 }
+
+/// SPEC.md "Limits": a batch body gives back its 64 KiB prefix share before it waits for its
+/// whole declared length, so two large uploads that both passed their prefix check do not hold
+/// each other's room until `admission_wait`: both are read, one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_large_uploads_do_not_hold_each_others_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let c = Cluster::start("api_budget_hold", 3, |cfg| {
+        cfg.body_budget = MAX_BODY_BYTES;
+        cfg.admission_wait = Duration::from_secs(30);
+    })
+    .await;
+    let mut org = Org::new(48, &ElectionSpec::new(3, 2, 2, 1, 3));
+    c.ready(&mut org).await;
+    let (path, eid) = (routes::batches(&org.eid()), org.eid());
+    let len = MAX_BODY_BYTES;
+    let a = post_prefix_only(c.addr(), &path, len, &eid).await;
+    let b = post_prefix_only(c.addr(), &path, len, &eid).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let upload = |mut s: tokio::net::TcpStream| async move {
+        let zeros = vec![0u8; 1 << 20];
+        let mut left = len - 33;
+        while left > 0 {
+            let n = left.min(zeros.len());
+            if s.write_all(&zeros[..n]).await.is_err() {
+                break;
+            }
+            left -= n;
+        }
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(60), s.read_to_end(&mut resp)).await;
+        String::from_utf8_lossy(&resp)
+            .split(' ')
+            .nth(1)
+            .map(str::to_owned)
+    };
+    let (ra, rb) = tokio::join!(upload(a), upload(b));
+    // The zeros decode as no envelope: each body was read whole, none waited out its budget.
+    assert_eq!((ra.as_deref(), rb.as_deref()), (Some("400"), Some("400")));
+    c.kill().await;
+}

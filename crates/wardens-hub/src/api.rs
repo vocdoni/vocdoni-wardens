@@ -918,9 +918,10 @@ async fn read_batch_body(
             return Err(refused);
         }
     };
-    let rest = kib(limit).saturating_sub(first);
-    if rest > 0 {
-        permit.merge(take_budget(app, rest).await?);
+    // The prefix share goes back before the wait: two bodies never hold each other's room.
+    if kib(limit) > first {
+        drop(permit);
+        permit = take_budget(app, kib(limit)).await?;
     }
     let read = async {
         while let Some(frame) = stream.next().await {

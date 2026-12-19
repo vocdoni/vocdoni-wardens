@@ -988,7 +988,9 @@ decoded), the body caps of [Limits](#155-limits), the path's election id and the
 from the first bytes of the body, and the election's queue cap again with that count, so a request
 the queue has no room for costs no signature check. The id and the count are read under a 64 KiB
 share of the body budget within 10 s; a wrong id, a count of 0 (`EmptyBatch`) or one over
-`max_batch` (413 `BatchTooLarge`) is answered without taking the budget for the rest, whose bytes
+`max_batch` (413 `BatchTooLarge`) is answered without taking the budget for the rest (a body that
+passes gives its share back before it waits for its whole declared length, so two large bodies
+never hold each other's room), whose bytes
 are read and dropped (while they keep coming at least every 500 ms, within `body_read_timeout`),
 so an HTTP/1 client still uploading reads the answer rather than a reset.
 
