@@ -929,6 +929,54 @@ kept through every purge, and the group a stored v2 description claims in `group
   (empty when none). A second manifest under one group id is visible there, and the pinned digest
   says which one is the group.
 
+#### Verification of a group
+
+`wardens_sdk::group::verify_group(hubs, manifest, pinned_digest, trusted, opts)` checks a group
+against the caller's trusted wardens. Only the manifest itself is an error (`GroupCheckError`: it
+does not decode or verify, its digest is not the pinned one); every shard fault is reported and
+the other shards summed.
+
+1. The manifest is opened and its digest compared with the pinned one. The amendments of it are
+   collected from `GET /v1/groups/{groupId}` at every URL of every shard, and at the URLs of
+   every amendment found, until no new hub turns up.
+2. Shards are checked `opts.parallel` at a time (default 4), each within `opts.shard_deadline`
+   (default 30 min) over all its URLs; past it a shard is `Unavailable`.
+3. Per shard, the attempts follow the amendments: attempt `k` must replace attempt `k − 1`'s
+   election; two amendments for one attempt, or one that replaces another election, are
+   `Invalid(Amendment)`. Each replaced election is read at its hub and must fit the cause: a
+   stated failure is served as that state (`Failed(Inconsistent)` only once it verifies as one),
+   a missing manifest is not held there, an unavailable election is not served finished; an
+   early close is the organizer's statement. A rerun is reported with every election and state.
+4. The final election is tried at each of its URLs until one gives a covered outcome; otherwise
+   the first URL's outcome is reported, with what each URL gave. At a URL: the params must fit
+   the manifest entry (original) or the amendment (rerun) and the common params
+   (`check_shard_params`), the hub must hold a manifest byte-equal to the pinned one, the
+   description must be a valid v2 one naming this group, index, `S` and attempt, and a verified
+   shard's policy must read (through the caller's `PolicyReader`) to the group's policy on an
+   original attempt. Any mismatch is `Invalid`; a fetch error is `Unavailable`.
+5. `verify_election_with` runs on the election (ballot proofs too when asked). `Finished` with a
+   census that fits the hash rule (every entry's `shard_of` is the index, else
+   `Invalid(Partition)`) is covered; `Failed(_)` is `Failed`; not closed yet is `Unfinished`; a
+   verification error is `Invalid(Verify)`. A served close request issued before `end − 60 s`, or
+   a watcher's observation of the shard closing, serving a final manifest, a result or partials
+   before then, makes a covered shard `ClosedEarly`.
+6. District rule: the covered shards' censuses must be disjoint; equal 8-byte voter id prefixes
+   are compared in full on a fresh download, and an overlap makes both shards `Invalid(Overlap)`.
+7. `totals` sums the covered tallies per field in u128. `Complete` needs every shard covered and
+   every unverified one `Consistent`; with a covered `NoCrossCheck` shard the outcome is
+   `CompleteUnchecked`; otherwise `Incomplete` names every shard not covered with its census size
+   (`voters_not_covered`) and `totals` is a partial sum, which the CLI and explorer label as such.
+   Warnings: `SmallShard` under 1,000 counted ballots, and under the hash rule `TurnoutOutlier`
+   for a shard whose turnout is more than 6σ (binomial) from the median shard turnout.
+8. The transcript is computed in every case; only a complete outcome's is signable, and the
+   outcome says whether a signed result served by a shard hub equals it.
+
+`wardens_sdk::group::watch_group` polls every shard from before `start` until `end − 60 s` and
+records, with its clock, any shard that is closing or later or serves a final manifest, a result
+or partials early; its report is `opts.observations`. A hub that forwards the organizer's signed
+close can drop it from the election info afterwards: an audit run after `end` alone cannot tell
+an early close from a close at `end`, so only observers that watched before `end` detect one.
+
 #### Transcript
 
 A group's final state is one digest that two auditors compare:

@@ -33,6 +33,15 @@ impl Organizer {
         }
     }
 
+    /// The hub this organizer talks to.
+    pub fn client(&self) -> &HubClient {
+        &self.client
+    }
+
+    pub(crate) fn signing_key(&self) -> &UserSigningKey {
+        &self.sk
+    }
+
     /// Fills, validates, signs and POSTs the params, the census sorted by id without repeats.
     /// Weights must be 1 in an unverified election and within the ballot policy's `max_weight`
     /// in a verified one, or those voters cannot vote.

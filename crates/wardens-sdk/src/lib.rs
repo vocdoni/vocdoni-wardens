@@ -21,6 +21,7 @@ pub mod client;
 pub mod error;
 pub mod flow;
 pub mod gate;
+pub mod group;
 pub mod metadata;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod organizer;

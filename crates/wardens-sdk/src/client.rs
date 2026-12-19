@@ -15,10 +15,10 @@ use wardens_protocol::wire::{
     ApiError, BatchDigestsResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
     CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse,
     CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
-    ExtendResponse, ExtendTallyDeadline, FreezeResponse, LogResponse, MAX_BODY_BYTES,
-    ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus, QueueStatus,
-    RETRY_AFTER_SECS, ReadyResponse, ResultResponse, SubmitBatch, SubmitResponse, SumsResponse,
-    WardensResponse, decode, encode, routes,
+    ExtendResponse, ExtendTallyDeadline, FreezeResponse, GroupObject, GroupObjectsResponse,
+    GroupPost, LogResponse, MAX_BODY_BYTES, ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    PackageStatus, QueueStatus, RETRY_AFTER_SECS, ReadyResponse, ResultResponse, SubmitBatch,
+    SubmitResponse, SumsResponse, WardensResponse, decode, encode, routes,
 };
 
 use crate::error::SdkError;
@@ -499,5 +499,25 @@ impl HubClient {
 
     pub async fn wardens(&self) -> Result<WardensResponse, SdkError> {
         Ok(decode(&self.get(routes::WARDENS).await?)?)
+    }
+
+    /// `POST /v1/elections/{id}/group`: a manifest, an amendment or a signed result
+    /// (SPEC.md "Election groups"); the same bytes again succeed.
+    pub async fn post_group(&self, id: &ElectionId, post: &GroupPost) -> Result<(), SdkError> {
+        self.post(&routes::group(id), encode(post)?)
+            .await
+            .map(|_| ())
+    }
+
+    /// The group objects stored under election `id`, unchecked.
+    pub async fn group_objects(&self, id: &ElectionId) -> Result<Vec<GroupObject>, SdkError> {
+        let r: GroupObjectsResponse = decode(&self.get(&routes::group(id)).await?)?;
+        Ok(r.objects)
+    }
+
+    /// Every manifest and amendment the hub holds for `group_id`, unchecked.
+    pub async fn groups(&self, group_id: &Digest) -> Result<Vec<GroupObject>, SdkError> {
+        let r: GroupObjectsResponse = decode(&self.get(&routes::groups(group_id)).await?)?;
+        Ok(r.objects)
     }
 }

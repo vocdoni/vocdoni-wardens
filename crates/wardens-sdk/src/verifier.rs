@@ -102,6 +102,9 @@ pub struct VerifiedOutcome {
 struct CountedView {
     log: Vec<LoggedPackage>,
     excluded: BTreeSet<Digest>,
+    /// `counted_set_digest` of the counted set, and its size.
+    counted_digest: Digest,
+    counted: u64,
 }
 
 /// Election `id`'s data, offline: key set, census, log chain with every batch's packages (each
@@ -167,7 +170,7 @@ pub async fn verify_ballot_counted_online(
     });
     let pins = Pins {
         expected: Some(expected),
-        pinned: None,
+        ..Pins::default()
     };
     match verify_online(client, id, trusted, tally, pins, None).await {
         Ok(p) => Ok(receipt_answer(p.outcome, p.view, receipt)),
@@ -429,6 +432,8 @@ pub struct CheckOptions<'a> {
     /// Answers what became of this package in the verified log.
     pub receipt: Option<Digest>,
     pub progress: Option<OnProgress<'a>>,
+    /// Keeps the checked census's voter ids in [`CheckedElection::census`] (group partitions).
+    pub keep_census: bool,
 }
 
 /// A receipt's fate in a check's verified log.
@@ -452,6 +457,31 @@ pub struct CheckedElection {
     pub params: ElectionParams,
     pub manifest_head: Digest,
     pub receipt: Option<ReceiptStatus>,
+    /// The last checked log head (the served head of an empty log).
+    pub log_head: Digest,
+    /// `counted_set_digest` of the counted set, and its size.
+    pub counted_digest: Digest,
+    pub counted: u64,
+    /// Logged packages, revotes included, and the distinct voters behind them.
+    pub logged: u64,
+    pub voters: u64,
+    /// Longest stretch of `[start, end]`, in seconds, with no logged package's `cast_at`.
+    pub longest_gap: u64,
+    /// The census's voter ids, with `CheckOptions::keep_census`.
+    pub census: Option<Vec<VoterId>>,
+}
+
+/// The longest stretch of `[start, end]` without a `cast_at` among `log`.
+fn longest_gap(log: &[LoggedPackage], start: u64, end: u64) -> u64 {
+    let mut at: Vec<u64> = log.iter().map(|p| p.cast_at.clamp(start, end)).collect();
+    at.sort_unstable();
+    let mut prev = start;
+    let mut gap = 0;
+    for t in at.into_iter().chain([end]) {
+        gap = gap.max(t.saturating_sub(prev));
+        prev = t;
+    }
+    gap
 }
 
 /// [`verify_election`] or [`verify_verified_election`] as `opts` say, with progress and an
@@ -470,11 +500,21 @@ pub async fn verify_election_with(
     let pins = Pins {
         expected: opts.expected,
         pinned: opts.pinned,
+        keep_census: opts.keep_census,
     };
     match verify_online(client, id, trusted, tally, pins, opts.progress).await {
         Ok(p) => {
             let receipt = (opts.receipt).map(|r| receipt_status(&p.view, &r, p.outcome.state));
+            let voters: BTreeSet<&VoterId> = p.view.log.iter().map(|l| &l.voter_id).collect();
+            let gap = longest_gap(&p.view.log, p.params.start, p.params.end);
             Ok(Ok(CheckedElection {
+                log_head: p.log_head,
+                counted_digest: p.view.counted_digest,
+                counted: p.view.counted,
+                logged: p.view.log.len() as u64,
+                voters: voters.len() as u64,
+                longest_gap: gap,
+                census: p.census,
                 outcome: p.outcome,
                 params: p.params,
                 manifest_head: p.manifest_head,
@@ -530,6 +570,8 @@ struct Proven {
     view: CountedView,
     params: ElectionParams,
     manifest_head: Digest,
+    log_head: Digest,
+    census: Option<Vec<VoterId>>,
 }
 
 /// The params an online check compares the served ones with, as [`CheckOptions`] names them.
@@ -537,6 +579,8 @@ struct Proven {
 struct Pins<'a> {
     expected: Option<&'a ElectionParams>,
     pinned: Option<&'a ElectionParams>,
+    /// Keep the census's voter ids in [`Proven::census`].
+    keep_census: bool,
 }
 
 /// The two passes against the hub. With pins, the served params must equal them before
@@ -628,11 +672,20 @@ async fn verify_online(
         }
     }
     let (outcome, view) = cpu(|| s.finish())?;
+    let log_head = log
+        .last()
+        .map(|e| e.log_head)
+        .or(info.log_head)
+        .unwrap_or_default();
     Ok(Proven {
         outcome,
         view,
         params: vks.params.clone(),
         manifest_head: manifest.manifest_head,
+        log_head,
+        census: pins
+            .keep_census
+            .then(|| census.iter().map(|e| e.voter_id).collect()),
     })
 }
 

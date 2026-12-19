@@ -529,6 +529,8 @@ impl<'a> Stream<'a> {
         let view = CountedView {
             log: self.log,
             excluded: self.excluded,
+            counted_digest: csd,
+            counted: count,
         };
         Ok((out, view))
     }
