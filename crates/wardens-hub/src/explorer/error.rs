@@ -17,6 +17,9 @@ pub enum Code {
     RouteNotFound = 4044,
     WardenNotFound = 4045,
     MetadataNotFound = 4046,
+    /// A shard's result before its group's `end` (SPEC.md "Election groups").
+    ResultEmbargoed = 4047,
+    GroupNotFound = 4048,
     MethodNotAllowed = 4050,
     Internal = 5000,
     /// Admission refused: retryable.
@@ -42,9 +45,9 @@ pub struct ErrorBody {
     #[schema(example = "page 7 is past the last page, 2")]
     pub error: String,
     /// 4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,
-    /// 4041 batch not found, 4043 page not found, 4044 route not found, 4050 method not allowed,
-    /// 5000 internal, 5030 busy (retry after `Retry-After` seconds), 5031 over the work budget
-    /// (not retryable).
+    /// 4041 batch not found, 4043 page not found, 4044 route not found, 4047 result embargoed
+    /// until the group's end, 4048 group not found, 4050 method not allowed, 5000 internal, 5030
+    /// busy (retry after `Retry-After` seconds), 5031 over the work budget (not retryable).
     #[schema(
         example = 4043,
         minimum = 4000,

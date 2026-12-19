@@ -257,6 +257,11 @@ pub struct HubConfig {
     /// Checks the complaint proofs of every Ready of a verified election; without one, verified
     /// elections are refused.
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+    /// Shortest time from a rerun amendment's post to its election's `start` (default 24 h,
+    /// SPEC.md "Election groups"); tests shorten it.
+    pub group_amend_lead: Duration,
+    /// Group manifests may name `http` hubs on loopback hosts: development and tests only.
+    pub group_loopback_http: bool,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
     /// Test hook: startup pause after the store is open and before persisted elections are
@@ -433,6 +438,8 @@ impl HubConfig {
             max_live_elections: DEFAULT_MAX_LIVE_ELECTIONS,
             validator: None,
             complaint_verifier: None,
+            group_amend_lead: Duration::from_secs(wardens_protocol::group::AMEND_LEAD),
+            group_loopback_http: false,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]

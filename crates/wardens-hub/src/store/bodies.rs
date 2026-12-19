@@ -1116,7 +1116,7 @@ impl std::fmt::Display for UpgradeCheck {
         let to = super::HUB_SCHEMA_VERSION;
         match self.version {
             v if !(16..=to).contains(&v) => write!(f, "schema {v}: this build reads 16 to {to}"),
-            v if v == to && self.queued + self.held == 0 => write!(f, "schema {v}: nothing to do"),
+            v if v >= 20 && self.queued + self.held == 0 => write!(f, "schema {v}: nothing to do"),
             v => write!(
                 f,
                 "schema {v} to {to}: moves {} queued and {} held envelopes ({} bytes) into \
@@ -1137,9 +1137,10 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreErr
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let u = |v: i64| u64::try_from(v).unwrap_or(0);
-    let (queued, held, bytes) = if version == super::HUB_SCHEMA_VERSION {
+    // Schema 20 and later keep every envelope in bodies already.
+    let (queued, held, bytes) = if (20..=super::HUB_SCHEMA_VERSION).contains(&version) {
         pending_moves(&conn)?
-    } else if (16..super::HUB_SCHEMA_VERSION).contains(&version) {
+    } else if (16..20).contains(&version) {
         let (q, qb): (i64, i64) = if has_table(&conn, "ingest_queue")? {
             conn.query_row(
                 "SELECT count(*), coalesce(sum(length(package) + length(voter_pk)

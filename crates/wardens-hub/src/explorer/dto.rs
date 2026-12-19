@@ -463,6 +463,9 @@ pub struct ElectionDetail {
     /// behind an exclusion are not kept, so their counts read 0 and a package the log does not
     /// hold reads `unknown` (SPEC.md "Retention").
     pub pruned: bool,
+    /// The group the election's description claims; `null` for an election outside any group.
+    #[schema(required = true)]
+    pub group: Option<ElectionGroup>,
 }
 
 /// A registered warden; informational, never a trust anchor.
@@ -794,4 +797,93 @@ mod tests {
         assert_eq!(Decimal::of(u64::MAX).0, "18446744073709551615");
         assert_eq!(hex(&[0, 0xab, 0xff]), "00abff");
     }
+}
+
+/// The group an election's stored v2 description claims (SPEC.md "Election groups").
+/// `manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that
+/// lists the election; readers still compare it with the digest they pinned.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ElectionGroup {
+    pub group_id: Hex32,
+    pub shard: u16,
+    pub shards: u16,
+    /// 0 for the original election, `k` for the k-th rerun.
+    pub attempt: u16,
+    #[schema(required = true)]
+    pub manifest_digest: Option<Hex32>,
+    /// A checked manifest is stored here: the shard takes ballots from its `start`.
+    pub published: bool,
+}
+
+/// How a group's voters are split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupRule {
+    Hash,
+    District,
+}
+
+/// One shard of a manifest; `state` is set when this hub holds the election.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupShard {
+    pub index: u16,
+    pub election_id: Hex32,
+    pub census_root: Hex32,
+    pub census_size: u32,
+    pub params_digest: Hex32,
+    pub urls: Vec<String>,
+    #[schema(required = true)]
+    pub state: Option<StateName>,
+}
+
+/// A manifest this hub holds, as signed; hub-reported until a reader checks the signature and
+/// pins the digest.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupManifestView {
+    pub manifest_digest: Hex32,
+    pub start: Time,
+    pub end: Time,
+    pub rule: GroupRule,
+    pub roll_size: u64,
+    pub shards: Vec<GroupShard>,
+    /// The manifest's canonical bytes and the organizer's signature over them.
+    pub manifest_hex: HexBytes,
+    pub signature_hex: HexBytes,
+}
+
+/// Why a shard was rerun, as the organizer stated it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AmendCauseName {
+    Failed,
+    NoManifest,
+    ClosedEarly,
+    Unavailable,
+}
+
+/// A rerun amendment this hub holds.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupAmendView {
+    pub manifest_digest: Hex32,
+    pub index: u16,
+    pub attempt: u16,
+    pub prev_election_id: Hex32,
+    pub cause: AmendCauseName,
+    pub election_id: Hex32,
+    pub urls: Vec<String>,
+    pub amend_hex: HexBytes,
+    pub signature_hex: HexBytes,
+}
+
+/// `GET /explorer/v1/groups/{groupId}`: every manifest and amendment this hub holds for a group.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupView {
+    pub group_id: Hex32,
+    pub manifests: Vec<GroupManifestView>,
+    pub amendments: Vec<GroupAmendView>,
 }

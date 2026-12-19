@@ -11,11 +11,13 @@ use wardens_protocol::tally::Consistency;
 use wardens_protocol::{Digest, ElectionId};
 
 use super::dto::{
-    AbstainEntry, Activity, BallotStatus, BallotsPage, Batch, BatchBallot, BatchDetail,
-    BatchesPage, Complaint, ComplaintKind, ComplaintPackageStatus, ComplaintsPage, ConsistencyName,
-    Decimal, ElectionSummary, ElectionsPage, Exclusion, ExclusionsPage, Failure, FreezeView, Hex32,
-    HitKind, LoggedBallot, Partial, QueuedBallot, RefusedBallot, RejectedBallot, ResultView,
-    SearchHit, StateCounts, StateName, Time, TimelineStep, TimelineStepName,
+    AbstainEntry, Activity, AmendCauseName, BallotStatus, BallotsPage, Batch, BatchBallot,
+    BatchDetail, BatchesPage, Complaint, ComplaintKind, ComplaintPackageStatus, ComplaintsPage,
+    ConsistencyName, Decimal, ElectionGroup, ElectionSummary, ElectionsPage, Exclusion,
+    ExclusionsPage, Failure, FreezeView, GroupAmendView, GroupManifestView, GroupRule, GroupShard,
+    GroupView, Hex32, HexBytes, HitKind, LoggedBallot, Partial, QueuedBallot, RefusedBallot,
+    RejectedBallot, ResultView, SearchHit, StateCounts, StateName, Time, TimelineStep,
+    TimelineStepName,
 };
 use super::error::{Code, ExplorerError};
 use super::input::Page;
@@ -809,6 +811,15 @@ fn indices(c: &Connection, table: &str, eid: &ElectionId) -> Result<Vec<u8>, Exp
 /// The election's result, partials, abstains, exclusion set and (verified) freeze.
 pub fn result(c: &Connection, eid: &ElectionId) -> Result<ResultView, ExplorerError> {
     let state = election_state(c, eid)?;
+    if let Some(group_end) = crate::store::group_embargo_end(c, eid)? {
+        let own = crate::store::load_election(c, eid)?.map_or(0, |e| e.params.end);
+        if crate::now_secs() < group_end.max(own) {
+            return Err(ExplorerError::new(
+                Code::ResultEmbargoed,
+                "embargoed: a shard's result is served from the group's end",
+            ));
+        }
+    }
     let voter_count: i64 = c
         .prepare_cached("SELECT voter_count FROM elections WHERE election_id = ?1")?
         .query_row(params![eid.as_slice()], |r| r.get(0))?;
@@ -938,6 +949,106 @@ pub fn complaints(
         complaints,
         pagination,
     })
+}
+
+/// The group an election's description claims, with the manifest this hub stored for it.
+pub fn election_group(
+    c: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<ElectionGroup>, ExplorerError> {
+    let Some(claim) = crate::store::group_claim(c, eid)? else {
+        return Ok(None);
+    };
+    let manifest = crate::store::group_manifest(c, eid)?;
+    Ok(Some(ElectionGroup {
+        group_id: Hex32::of(&claim.group_id),
+        shard: claim.shard,
+        shards: claim.shards,
+        attempt: claim.attempt,
+        manifest_digest: manifest
+            .as_ref()
+            .map(|m| Hex32::of(&wardens_protocol::group::manifest_digest(&m.bytes))),
+        published: manifest.is_some(),
+    }))
+}
+
+/// Every manifest and amendment this hub holds for group `gid`, with the state of each listed
+/// election it holds. The hub checked each when it stored it; readers check them again.
+pub fn group(c: &Connection, gid: &Digest) -> Result<GroupView, ExplorerError> {
+    use wardens_protocol::group::{AmendCause, GroupAmend, GroupManifest, RULE_HASH, UrlPolicy};
+    use wardens_protocol::wire::GroupKind;
+    let objects = crate::store::group_objects_of(c, gid)?;
+    if objects.is_empty() {
+        return Err(ExplorerError::new(
+            Code::GroupNotFound,
+            "this hub holds no manifest or amendment of this group",
+        ));
+    }
+    // What the hub stored passed its own URL policy; reading it back takes any.
+    let urls = UrlPolicy {
+        loopback_http: true,
+    };
+    let mut view = GroupView {
+        group_id: Hex32::of(gid),
+        manifests: Vec::new(),
+        amendments: Vec::new(),
+    };
+    for o in objects {
+        let (bytes, sig) = (&o.object.bytes, &o.object.sig);
+        match o.kind {
+            GroupKind::Manifest => {
+                let m = GroupManifest::decode(bytes, urls).map_err(ExplorerError::internal)?;
+                let mut shards = Vec::with_capacity(m.shards.len());
+                for (index, s) in (0u16..).zip(&m.shards) {
+                    let state = crate::store::election_state(c, &s.election_id)?;
+                    shards.push(GroupShard {
+                        index,
+                        election_id: Hex32::of(&s.election_id),
+                        census_root: Hex32::of(&s.census_root),
+                        census_size: s.size,
+                        params_digest: Hex32::of(&s.params_digest),
+                        urls: s.urls.clone(),
+                        state: state.map(StateName::of),
+                    });
+                }
+                view.manifests.push(GroupManifestView {
+                    manifest_digest: Hex32::of(&wardens_protocol::group::manifest_digest(bytes)),
+                    start: Time::of(m.start),
+                    end: Time::of(m.end),
+                    rule: if m.rule == RULE_HASH {
+                        GroupRule::Hash
+                    } else {
+                        GroupRule::District
+                    },
+                    roll_size: m.roll_size(),
+                    shards,
+                    manifest_hex: HexBytes::of(bytes),
+                    signature_hex: HexBytes::of(sig),
+                });
+            }
+            GroupKind::Amend => {
+                let a = GroupAmend::decode(bytes, urls).map_err(ExplorerError::internal)?;
+                view.amendments.push(GroupAmendView {
+                    manifest_digest: Hex32::of(&a.manifest_digest),
+                    index: a.index,
+                    attempt: a.attempt,
+                    prev_election_id: Hex32::of(&a.prev_election_id),
+                    cause: match a.cause {
+                        AmendCause::Failed => AmendCauseName::Failed,
+                        AmendCause::NoManifest => AmendCauseName::NoManifest,
+                        AmendCause::ClosedEarly => AmendCauseName::ClosedEarly,
+                        AmendCause::Unavailable => AmendCauseName::Unavailable,
+                    },
+                    election_id: Hex32::of(&a.election_id),
+                    urls: a.urls,
+                    amend_hex: HexBytes::of(bytes),
+                    signature_hex: HexBytes::of(sig),
+                });
+            }
+            GroupKind::Result => {}
+        }
+    }
+    Ok(view)
 }
 
 #[cfg(test)]

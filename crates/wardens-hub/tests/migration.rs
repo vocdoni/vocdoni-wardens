@@ -1,4 +1,4 @@
-//! Schemas 17 to 20 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
+//! Schemas 17 to 21 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
 //! one election per state, written by the schema 16 store) migrates in one transaction with every
 //! committee backfilled; 17 migrates to 18 and an empty queue goes back to 17; a 19 file's queued
 //! and held envelopes move into bodies and come back inline; other versions are refused
@@ -52,8 +52,8 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
     let path = v16_copy("migrate_v16").join("hub.db");
     assert_eq!(version(&path), 16);
     let conn = hub_store::open(&path).unwrap();
-    // And on to 20 (`a_schema_18_file_gains_the_purge_column_and_goes_back`, `bodies`).
-    assert_eq!(version(&path), 20);
+    // And on to 21 (`a_schema_18_file_gains_the_purge_column_and_goes_back`, `bodies`, `groups`).
+    assert_eq!(version(&path), 21);
     let rows: Vec<(Vec<u8>, String)> = conn
         .prepare("SELECT params, state FROM elections ORDER BY created_at")
         .unwrap()
@@ -91,9 +91,9 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
         .unwrap();
     assert_eq!(events, 0, "no step is invented for changes made before 17");
     drop(conn);
-    // Reopening a 20 file changes nothing.
+    // Reopening a 21 file changes nothing.
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 20);
+    assert_eq!(version(&path), 21);
 }
 
 /// The columns of `elections`, by name.
@@ -123,6 +123,7 @@ fn objects(c: &Connection) -> Vec<(String, String)> {
 fn an_empty_queue_goes_back_to_17_and_migrates_again() {
     let path = v16_copy("downgrade").join("hub.db");
     drop(hub_store::open(&path).unwrap());
+    hub_store::downgrade_to_20(&path).unwrap();
     hub_store::downgrade_to_19(&path, hub_store::MOVE_CHUNK_BYTES).unwrap();
     let mut conn = Connection::open(&path).unwrap();
     let eid: Vec<u8> = conn
@@ -166,7 +167,7 @@ fn an_empty_queue_goes_back_to_17_and_migrates_again() {
         Err(HubStoreError::Schema(_))
     ));
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 20);
+    assert_eq!(version(&path), 21);
     assert!(has_table(&Connection::open(&path).unwrap(), "ingest_queue"));
 }
 
@@ -190,8 +191,8 @@ fn a_failed_migration_leaves_the_file_at_16() {
 }
 
 #[test]
-fn versions_15_and_21_are_refused_untouched() {
-    for v in [15i64, 21] {
+fn versions_15_and_22_are_refused_untouched() {
+    for v in [15i64, 22] {
         let path = v16_copy(&format!("migrate_v{v}")).join("hub.db");
         Connection::open(&path)
             .unwrap()
@@ -344,6 +345,7 @@ fn state_changes_record_ready_and_the_end_once() {
 fn a_schema_18_file_gains_the_purge_column_and_goes_back() {
     let path = v16_copy("migrate_v18").join("hub.db");
     drop(hub_store::open(&path).unwrap());
+    hub_store::downgrade_to_20(&path).unwrap();
     hub_store::downgrade_to_19(&path, hub_store::MOVE_CHUNK_BYTES).unwrap();
     hub_store::downgrade_to_18(&path).unwrap();
     assert_eq!(version(&path), 18);
@@ -373,7 +375,7 @@ fn a_schema_18_file_gains_the_purge_column_and_goes_back() {
         Err(HubStoreError::Schema(_))
     ));
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 20);
+    assert_eq!(version(&path), 21);
     let c = Connection::open(&path).unwrap();
     assert!(election_columns(&c).contains(&"purged_at".to_string()));
     let n: i64 = c
@@ -402,6 +404,7 @@ fn v19_envelope(d: u8) -> wardens_protocol::package::BallotEnvelope {
 /// inline, each with two ciphertexts; returns the election id.
 fn v19_with_queue(path: &Path, queued: u8) -> [u8; 32] {
     drop(hub_store::open(path).unwrap());
+    hub_store::downgrade_to_20(path).unwrap();
     hub_store::downgrade_to_19(path, hub_store::MOVE_CHUNK_BYTES).unwrap();
     let eid = [0x42u8; 32];
     let c = Connection::open(path).unwrap();
@@ -518,7 +521,7 @@ fn commit_digests(c: &mut Connection, eid: &[u8; 32], n: u32, ds: &[u8]) {
 /// counters as they were, and both logged from their bodies byte for byte.
 fn upgraded_intact(path: &Path, eid: &[u8; 32], queued: u8, counters: (i64, i64, i64, i64)) {
     let mut c = hub_store::open(path).unwrap();
-    assert_eq!(version(path), 20);
+    assert_eq!(version(path), 21);
     assert!(!has_table(&c, "ingest_queue_v19"));
     assert_eq!(queue_counters(&c, eid), counters);
     let seqs: Vec<u64> = (0..u64::from(queued)).collect();
@@ -572,7 +575,7 @@ fn an_upgrade_cut_between_chunks_finishes_at_the_next_start() {
     let counters = queue_counters(&Connection::open(&path).unwrap(), &eid);
     drop(hub_store::open_upgrading(&path, 1, Some(1)).unwrap());
     let c = Connection::open(&path).unwrap();
-    assert_eq!(version(&path), 20);
+    assert_eq!(version(&path), 21);
     let left: i64 = c
         .query_row("SELECT count(*) FROM ingest_queue_v19", [], |r| r.get(0))
         .unwrap();
@@ -595,6 +598,7 @@ fn bodies_go_back_inline_only_once_the_elections_ended() {
         .map(|n| hub_store::batch(&c, &eid, n).unwrap().unwrap())
         .collect();
     drop(c);
+    hub_store::downgrade_to_20(&path).unwrap();
     for e in [
         hub_store::downgrade_to_18(&path),
         hub_store::downgrade_to_17(&path),
@@ -630,7 +634,7 @@ fn bodies_go_back_inline_only_once_the_elections_ended() {
 }
 
 /// `--check-upgrade` reads what the next start would do and changes nothing: a 19 file's
-/// envelopes to move, a 20 file with nothing to do, a version this build refuses.
+/// envelopes to move, a 21 file with nothing to do, a version this build refuses.
 #[test]
 fn the_upgrade_check_reports_and_changes_nothing() {
     let path = v16_copy("check_upgrade").join("hub.db");
@@ -644,7 +648,7 @@ fn the_upgrade_check_reports_and_changes_nothing() {
     assert_eq!(c.refused(), c.free < c.needed);
     assert!(
         c.to_string()
-            .starts_with("schema 19 to 20: moves 3 queued and 1 held"),
+            .starts_with("schema 19 to 21: moves 3 queued and 1 held"),
         "{c}"
     );
     assert_eq!(bytes(&path), before, "the file is unchanged");
@@ -653,12 +657,12 @@ fn the_upgrade_check_reports_and_changes_nothing() {
     let c = hub_store::check_upgrade(&path).unwrap();
     assert_eq!(
         (c.version, c.queued, c.held, c.refused()),
-        (20, 0, 0, false)
+        (21, 0, 0, false)
     );
-    assert_eq!(c.to_string(), "schema 20: nothing to do");
+    assert_eq!(c.to_string(), "schema 21: nothing to do");
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 21)
+        .pragma_update(None, "user_version", 22)
         .unwrap();
     assert!(hub_store::check_upgrade(&path).unwrap().refused());
 }
@@ -807,7 +811,7 @@ async fn a_migrating_hub_answers_its_health_and_refuses_the_rest() {
     assert_eq!(
         steps,
         [
-            "schema 19 to 20",
+            "schema 19 to 21",
             "schema 20: moving envelopes and ciphertexts into bodies"
         ]
     );
@@ -830,7 +834,7 @@ async fn a_migrating_hub_answers_its_health_and_refuses_the_rest() {
     );
     let (code, _) = http.get(&routes::election(&[9; 32])).await;
     assert_eq!(code, 404, "served once ready");
-    assert_eq!(version(&path), 20);
+    assert_eq!(version(&path), 21);
     hub.kill().await;
 }
 

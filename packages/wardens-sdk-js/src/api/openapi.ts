@@ -180,6 +180,22 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/explorer/v1/groups/{groupId}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get: operations['group'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/explorer/v1/info': {
     parameters: {
       query?: never;
@@ -307,6 +323,11 @@ export interface components {
        */
       to: number;
     };
+    /**
+     * @description Why a shard was rerun, as the organizer stated it.
+     * @enum {string}
+     */
+    AmendCauseName: 'failed' | 'no_manifest' | 'closed_early' | 'unavailable';
     /**
      * @description `GET /elections/{electionId}/ballots/{pkgDigest}`: what became of a receipt, as the hub
      *     reports it.
@@ -483,6 +504,7 @@ export interface components {
        */
       excludedCount: number | null;
       failure: null | components['schemas']['Failure'];
+      group: null | components['schemas']['ElectionGroup'];
       keySetDigest: null | components['schemas']['Hex32'];
       logHead: null | components['schemas']['Hex32'];
       manifestHead: null | components['schemas']['Hex32'];
@@ -515,6 +537,26 @@ export interface components {
        *     before this hub kept them.
        */
       timeline: components['schemas']['TimelineStep'][];
+    };
+    /**
+     * @description The group an election's stored v2 description claims (SPEC.md "Election groups").
+     *     `manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that
+     *     lists the election; readers still compare it with the digest they pinned.
+     */
+    ElectionGroup: {
+      /**
+       * Format: int32
+       * @description 0 for the original election, `k` for the k-th rerun.
+       */
+      attempt: number;
+      groupId: components['schemas']['Hex32'];
+      manifestDigest: null | components['schemas']['Hex32'];
+      /** @description A checked manifest is stored here: the shard takes ballots from its `start`. */
+      published: boolean;
+      /** Format: int32 */
+      shard: number;
+      /** Format: int32 */
+      shards: number;
     };
     /** @description One election of the list. */
     ElectionSummary: {
@@ -579,9 +621,9 @@ export interface components {
       /**
        * Format: int32
        * @description 4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,
-       *     4041 batch not found, 4043 page not found, 4044 route not found, 4050 method not allowed,
-       *     5000 internal, 5030 busy (retry after `Retry-After` seconds), 5031 over the work budget
-       *     (not retryable).
+       *     4041 batch not found, 4043 page not found, 4044 route not found, 4047 result embargoed
+       *     until the group's end, 4048 group not found, 4050 method not allowed, 5000 internal, 5030
+       *     busy (retry after `Retry-After` seconds), 5031 over the work budget (not retryable).
        * @example 4043
        */
       code: number;
@@ -615,6 +657,59 @@ export interface components {
       /** @description Committee indices of the frozen Ready messages. */
       readyIndices: number[];
       sumsDigest: components['schemas']['Hex32'];
+    };
+    /** @description A rerun amendment this hub holds. */
+    GroupAmendView: {
+      amendHex: components['schemas']['HexBytes'];
+      /** Format: int32 */
+      attempt: number;
+      cause: components['schemas']['AmendCauseName'];
+      electionId: components['schemas']['Hex32'];
+      /** Format: int32 */
+      index: number;
+      manifestDigest: components['schemas']['Hex32'];
+      prevElectionId: components['schemas']['Hex32'];
+      signatureHex: components['schemas']['HexBytes'];
+      urls: string[];
+    };
+    /**
+     * @description A manifest this hub holds, as signed; hub-reported until a reader checks the signature and
+     *     pins the digest.
+     */
+    GroupManifestView: {
+      end: components['schemas']['Time'];
+      manifestDigest: components['schemas']['Hex32'];
+      /** @description The manifest's canonical bytes and the organizer's signature over them. */
+      manifestHex: components['schemas']['HexBytes'];
+      /** Format: int64 */
+      rollSize: number;
+      rule: components['schemas']['GroupRule'];
+      shards: components['schemas']['GroupShard'][];
+      signatureHex: components['schemas']['HexBytes'];
+      start: components['schemas']['Time'];
+    };
+    /**
+     * @description How a group's voters are split.
+     * @enum {string}
+     */
+    GroupRule: 'hash' | 'district';
+    /** @description One shard of a manifest; `state` is set when this hub holds the election. */
+    GroupShard: {
+      censusRoot: components['schemas']['Hex32'];
+      /** Format: int32 */
+      censusSize: number;
+      electionId: components['schemas']['Hex32'];
+      /** Format: int32 */
+      index: number;
+      paramsDigest: components['schemas']['Hex32'];
+      state: null | components['schemas']['StateName'];
+      urls: string[];
+    };
+    /** @description `GET /explorer/v1/groups/{groupId}`: every manifest and amendment this hub holds for a group. */
+    GroupView: {
+      amendments: components['schemas']['GroupAmendView'][];
+      groupId: components['schemas']['Hex32'];
+      manifests: components['schemas']['GroupManifestView'][];
     };
     /**
      * @description A 32-byte id or digest, lowercase hex.
@@ -1554,7 +1649,58 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Election not found (4040) */
+      /** @description Election not found (4040), or a shard's result before its group's end (4047) */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
+      503: {
+        headers: {
+          /** @description Seconds; with 5030 only */
+          'Retry-After'?: number;
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+    };
+  };
+  group: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        groupId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Every manifest and amendment this hub holds for the group, as signed, with the state of each listed election it holds; hub-reported until the reader checks the signatures and pins the manifest digest */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GroupView'];
+        };
+      };
+      /** @description Malformed id (4002) or a query parameter (4001) */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+      /** @description This hub holds no manifest or amendment of the group (4048) */
       404: {
         headers: {
           [name: string]: unknown;

@@ -23,9 +23,9 @@ struct Args {
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
     #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum", "check_upgrade", "check_bodies"])]
     registry: Option<PathBuf>,
-    /// Takes the database in `--data-dir` back to this schema version and exits: 19 from 20 once
-    /// no live election holds a ballot, 18 from 19, or 17 from 18 with an empty ingest queue
-    /// only (SPEC.md "Signals, timeouts and versions").
+    /// Takes the database in `--data-dir` back to this schema version and exits: 20 from 21 with
+    /// no group object, 19 from 20 once no live election holds a ballot, 18 from 19, or 17 from
+    /// 18 with an empty ingest queue only (SPEC.md "Signals, timeouts and versions").
     #[arg(long, value_name = "VERSION")]
     downgrade_schema: Option<i64>,
     /// Offline, hub stopped: switches hub.db to incremental auto-vacuum, rewrites it and exits;
@@ -173,10 +173,15 @@ async fn main() -> anyhow::Result<()> {
     if let Some(v) = args.downgrade_schema {
         let db = args.data_dir.join("hub.db");
         match v {
+            20 => wardens_hub::store::downgrade_to_20(&db),
             19 => wardens_hub::store::downgrade_to_19(&db, wardens_hub::store::MOVE_CHUNK_BYTES),
             18 => wardens_hub::store::downgrade_to_18(&db),
             17 => wardens_hub::store::downgrade_to_17(&db),
-            _ => return Err(anyhow!("only --downgrade-schema 19, 18 or 17 is supported")),
+            _ => {
+                return Err(anyhow!(
+                    "only --downgrade-schema 20, 19, 18 or 17 is supported"
+                ));
+            }
         }
         .with_context(|| format!("downgrading {}", db.display()))?;
         tracing::info!(db = %db.display(), version = v, "hub database downgraded");

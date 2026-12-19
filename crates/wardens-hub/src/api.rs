@@ -37,6 +37,8 @@ use crate::store::{EnqueueJob, Enqueued, QueueIn};
 use crate::worker::{ElectionCmd, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
 
+mod groups;
+
 /// The read router (every `GET` but the session, the explorer API included, under `cors`) merged
 /// with the `POST`s (under `write_cors`) and the warden WebSocket, which never carries CORS headers.
 pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLayer>) -> Router {
@@ -62,6 +64,7 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
         .route(routes::POLICY, get(get_policy))
         .route(routes::METADATA, get(get_metadata))
         .route(routes::WARDENS, get(get_wardens))
+        .route(routes::GROUPS, get(groups::get_groups))
         .nest(crate::explorer::PREFIX, crate::explorer::router())
         // Inside the layer, so a browser can read it.
         .fallback(no_route);
@@ -75,6 +78,12 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
         .route(
             routes::METADATA,
             post(post_metadata).options(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            routes::GROUP,
+            post(groups::post_group)
+                .get(groups::get_group)
+                .options(|| async { StatusCode::NO_CONTENT }),
         )
         .layer(DefaultBodyLimit::disable());
     let session = Router::new().route(routes::SESSION, get(sessions::ws_handler));
@@ -653,9 +662,22 @@ async fn submit_batch(
     if now < ctx.params.start || now >= ctx.params.end {
         return Err(err(ErrorCode::NotOpen, "election is not open"));
     }
-    // Its stored state too: key ceremony, a close accepted or under way takes no ballot.
-    if !app.db.query(move |c| store::takes_ballots(c, &eid)).await? {
+    // Its stored state too: key ceremony, a close accepted or under way takes no ballot; nor
+    // does a shard whose group manifest is not stored (SPEC.md "Election groups").
+    let (takes, unpublished) = app
+        .db
+        .query(move |c| {
+            Ok((
+                store::takes_ballots(c, &eid)?,
+                store::group_unpublished(c, &eid)?,
+            ))
+        })
+        .await?;
+    if !takes {
         return Err(err(ErrorCode::NotOpen, "election is not open"));
+    }
+    if unpublished {
+        return Err(err(ErrorCode::NotOpen, "group not published"));
     }
     let end = ctx.params.end;
     let close_cap = close_cap(&app, &eid, end);
@@ -1031,6 +1053,13 @@ async fn close_election(
     let Some(stored) = app.db.query(move |c| store::load_election(c, &eid)).await? else {
         return Err(err(ErrorCode::NotFound, "election not found"));
     };
+    // A shard closes at its `end` only, so no shard result comes out before its group's.
+    if app.db.query(move |c| store::in_group(c, &eid)).await? {
+        return Err(err(
+            ErrorCode::BadRequest,
+            "shard of a group: it closes at its end",
+        ));
+    }
     // SPEC.md "Close": a close signed before `start` stays invalid, so it cannot be replayed.
     let (params, close) = (stored.params, req.close.clone());
     blocking(move || params.verify_close(&close, Some(now_secs())))
@@ -1295,6 +1324,7 @@ async fn get_exclusions(State(app): State<AppState>, Path(id): Path<String>) -> 
 
 async fn get_result(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
+    groups::embargo(&app, eid).await?;
     let resp = app
         .db
         .query(move |c| {
@@ -1575,6 +1605,7 @@ async fn post_metadata(
         ));
     }
     let title = metadata_title(&bytes)?;
+    store::claim_of_document(&bytes).map_err(|e| err(ErrorCode::BadRequest, e))?;
     let now = now_ms();
     app.db
         .write(move |c| store::put_metadata(c, &eid, &bytes, title.as_deref(), now))

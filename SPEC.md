@@ -560,11 +560,11 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `GROUP_VERSION` | 1 | `wardens_protocol::group` | The group manifest and the rerun amendment ([Election groups](#54-election-groups)) |
-| `HUB_SCHEMA_VERSION` | 20 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference |
+| `HUB_SCHEMA_VERSION` | 21 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of v2 descriptions and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)) |
 | `NODE_SCHEMA_VERSION` | 16 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`) |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
-a version 16 to 19 file to 20 and the warden a version 14 or 15 file to 16, each in the transaction
+a version 16 to 20 file to 21 and the warden a version 14 or 15 file to 16, each in the transaction
 that reads the version, the hub then moving its queued and held envelopes into bodies ([Signals,
 timeouts and versions](#132-signals-timeouts-and-versions)). A
 warden's database MUST NOT be replaced while it holds a live election: at start-up a seed without
@@ -891,6 +891,44 @@ result = group_id || manifest_digest || transcript
 - `result`, signed under `organizer-request/group-result`, states a transcript the organizer
   computed ([Transcript](#transcript)); only a complete outcome has one.
 
+#### At the hub
+
+A hub stores what it accepted in `group_objects` (`election_id`, kind `manifest`, `amend` or
+`result`, a reference, the group, shard and attempt, the bytes and the signature), written once and
+kept through every purge, and the group a stored v2 description claims in `group_claims`.
+
+- `POST /v1/elections/{id}/group` takes a postcard `GroupPost`: a manifest, an amendment with its
+  manifest, or a signed result with its manifest (at most 4 MiB). Signatures and the bindings
+  are checked first, the census last, on the blocking pool, two at once per process.
+- A **manifest** is accepted when it decodes and verifies, its organizer is the election's, it
+  lists this election at index `i`, the stored params have that params digest, census root and
+  size, `start` and `end`, and the common wardens params (the policy part is the verifier's), the
+  stored description is v2 with this group, `i`, `S` and attempt 0, and `now < start`; under the
+  hash rule every census entry must have `shard_of = i` ("census not of this shard"). The same
+  bytes again answer 200 at any time; other bytes are `Conflict`. A manifest that names `http`
+  URLs is refused unless the hub runs with `group_loopback_http` (tests).
+- An **amendment** is accepted by the hub of the rerun election (`id = election_id`) when that
+  election's params have the amendment's params digest, the shard's census root and size and the
+  common wardens params (the verified flag may be added), its description is v2 with this group,
+  index, `S` and the amendment's attempt, `now` is at least `group_amend_lead` (default 24 h)
+  before its `start`, and its `end` is not before the manifest's; under the hash rule the census
+  is checked as above. The hub stores the manifest and the amendment under it. The hub of the
+  replaced election (`id = prev_election_id`) accepts it when that election is the shard's current
+  attempt (listed at the index for attempt 1, else the election of attempt − 1 here) and its
+  stored state fits the cause: the stated `Failed` state, or past its `start` with no manifest;
+  `closed early` and `unavailable` are the organizer's statement, which audits check. The hub
+  keeps one amendment per group, shard and attempt: another one is `Conflict`.
+- A **result** is stored under an election that holds that manifest, once per transcript.
+- `POST /batches` of an election whose stored description is v2 and that holds no manifest is
+  refused `NotOpen` ("group not published"). `POST /close` of an election that claims a group or
+  holds a group object is refused `BadRequest` ("shard of a group"): shards close at `end` only.
+  `GET /result` and the explorer's result answer `NotFound` ("embargoed", explorer 4047) before the
+  later of the election's `end` and its manifest's.
+- Reads: `GET /v1/elections/{id}/group` gives the objects stored under the election, oldest first;
+  `GET /v1/groups/{groupId}` every manifest and amendment the hub holds for the group, each once
+  (empty when none). A second manifest under one group id is visible there, and the pinned digest
+  says which one is the group.
+
 #### Transcript
 
 A group's final state is one digest that two auditors compare:
@@ -1002,7 +1040,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Forge a warden key, custody ack, exclusion report, partial sum or abstain | Each one carries an SLH-DSA signature that is checked against the local trusted list |
 | Swap in its own wardens or KEM keys, or another committee, θ or census | Voters and wardens verify the key set against their local list, and the params against the organizer's signature: the hub cannot pick another committee even from the trusted list. A warden also checks that the set holds its own key |
 | Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match (until the purge after its seed destruction, [Retention](#137-retention)). A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
-| Close an election before its end, or poison a warden's manifest binding | A warden accepts a close only with the organizer's signed close request, issued from `start` on and at most `CLOCK_SKEW` ahead of its clock, or from `end − 60 s` on, and binds a manifest only once its own log reaches it. A close signed before `start` is never valid, so an old close cannot be replayed |
+| Close an election before its end, or poison a warden's manifest binding | A warden accepts a close only with the organizer's signed close request, issued from `start` on and at most `CLOCK_SKEW` ahead of its clock, or from `end − 60 s` on, and binds a manifest only once its own log reaches it. A close signed before `start` is never valid, so an old close cannot be replayed. An honest hub refuses the organizer's close of a shard of a group ([Election groups](#54-election-groups)); wardens do not know groups, so a hub that forwards one is caught only by observers |
 | Make a warden destroy its seed while the election can still be tallied | A terminal state destroys a seed only after an authorized close (accepted here, signed by the organizer, or from `end − 60 s`), or past `end + MAX_TALLY_DEADLINE` |
 | Get a second partial sum from a warden | A warden binds to the first manifest and exclusion set it accepts. A different one gets `ConflictingTallyInput`, and the warden publishes nothing more for that election |
 | Publish a tally that the partial sums do not give, or an exclusion set that the signed reports do not give, without `verify_election` failing | The verifier recomputes both from the signed messages |
@@ -1282,8 +1320,9 @@ The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the l
 ballot take more on disk, and the 2 GiB floor is the disk guard: below it every submission is
 `Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
 
-**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 19` takes a version 20 file back to
-19 once no election that is not terminal holds a queued, held or logged ballot: every body goes
+**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 20` takes a version 21 file back to
+20 while it holds no group object ([Election groups](#54-election-groups)); `--downgrade-schema
+19` then takes a version 20 file back to 19 once no election that is not terminal holds a queued, held or logged ballot: every body goes
 back inline, 64 MiB a transaction (resumable), and the last transaction drops what schema 20
 added and recreates the old queue. While a live election holds a ballot it is refused: roll
 forward instead. `--downgrade-schema 18` then takes a version 19 file back to 18
@@ -2623,7 +2662,8 @@ needed) without changing the file, and exits non-zero if the start would refuse 
 before a rollout; a long migration keeps the health route up (`migrating`), so a deploy whose
 health check accepts any 200 does not stop the hub half way. Logged packages stay inline. No other table changes, and a failure leaves
 the file as it was. An older binary refuses a newer file; `wardens-hub --data-dir <dir>
---downgrade-schema 19` takes a version 20 file back to 19 ([Ingest queue](#65-ingest-queue)),
+--downgrade-schema 20` takes a version 21 file back to 20 while it holds no group object,
+`--downgrade-schema 19` a version 20 file back to 19 ([Ingest queue](#65-ingest-queue)),
 `--downgrade-schema 18` a version 19 file to 18 (what a purge deleted stays deleted), and
 `--downgrade-schema 17` an 18 file to 17, each refusing any other version, the last refused while
 any envelope is queued. No backup is
@@ -2747,13 +2787,14 @@ a hub test fails when the two differ and when a route is missing from it.
 |---|---|
 | `/info` | Protocol, envelope and hub schema versions, whether this hub runs verified elections, the warden count and how many are connected, the election count per state |
 | `/elections?page&limit&state&organizer&warden` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts, and `title`. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed`; `warden` keeps the elections whose committee holds that warden id |
-| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, the ingest queue's row count (`queuedCount`) and the age of its oldest row (`oldestQueuedAgeMs`), the `timeline`, and `pruned`: true once the election's purge ran, when the quarantined and complaint counts read what is kept, not what happened ([Retention](#137-retention)) |
+| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, the ingest queue's row count (`queuedCount`) and the age of its oldest row (`oldestQueuedAgeMs`), the `timeline`, and `pruned`: true once the election's purge ran, when the quarantined and complaint counts read what is kept, not what happened ([Retention](#137-retention)), and `group`: the group its v2 description claims (`groupId`, `shard`, `shards`, `attempt`), the digest of the manifest this hub stored for it and `published`, or `null` |
 | `/elections/{electionId}/metadata` | The stored description document byte for byte, `application/json` ([Election metadata](#45-election-metadata)); 4046 without one |
 | `/elections/{electionId}/activity?buckets` | `{from, to, bucketSeconds, counts}`: logged packages, revotes included, per equal bucket of `[start, min(now, end + CLOCK_SKEW)]` by the `cast_at` each voter signed; `buckets` is 1 to 96 (default 48), `from` and `to` unix seconds, bucket `i` starts at `from + i·bucketSeconds` |
 | `/elections/{electionId}/batches?page&limit` | Log entries: number, previous head, `dB`, `k`, head, signer count |
 | `/elections/{electionId}/batches/{batchNo}` | One entry with the indices of the wardens that signed its certificate |
 | `/elections/{electionId}/batches/{batchNo}/ballots?page&limit` | The batch's packages by position: digest, voter id, `castAt`, stored size, `superseded`, `excluded`, `counted` |
 | `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected`, `queued`, `refused` or `unknown` (an unknown digest in a known election is a 200; in a purged one, `unknown` is every package the log does not hold). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof; a queued one adds `position` (at most this many queued before it) and `since`, a refused one its `reason` and `at`, nothing of the queued row ([Ingest queue](#65-ingest-queue)) |
+| `/groups/{groupId}` | Every manifest and amendment this hub holds for the group, as signed (`manifestHex`, `signatureHex`), with each manifest's digest, window, rule, roll size and shards (index, election id, census root and size, params digest, URLs, and the state of each election this hub holds); 4048 when it holds none. Hub-reported: a reader checks the signatures and the pinned digest ([Election groups](#54-election-groups)) |
 | `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, `countedCount` (distinct voters minus those whose final package is excluded, once the exclusion set exists), and for a verified election the freeze data |
 | `/elections/{electionId}/exclusions?page&limit` | The excluded package digests |
 | `/elections/{electionId}/complaints?page&limit` | Complaints about logged packages: index, package and proof digests, kind (`seed` or `malformed`) and whether the package is `excluded` |
@@ -2993,7 +3034,7 @@ complaint; warden accountability evidence (strikes, bans, rejected partials, lat
 complaints of packages not excluded) is gone from a finished election; and a ballot the log does
 not hold reads `Unknown` (explorer: `unknown`, with `pruned: true` on the election), whatever refused it, including one refused at the end
 of the close drain after its 202. Nothing deletes a whole election: the hub keeps the audit core
-of every election it ran.
+of every election it ran, its description and every group object stored under it.
 
 The gate. `gate.db` (schema 2; version 1 is migrated on open) records each election it serves
 with its `end` the first time it serves it, once the organizer's creation signature over the

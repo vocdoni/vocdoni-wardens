@@ -458,6 +458,7 @@ async fn a_starting_hub_keeps_each_routes_cors_policy() {
     ] {
         let dir = tmpdir(name);
         drop(wardens_hub::store::open(&dir.join("hub.db")).unwrap());
+        wardens_hub::store::downgrade_to_20(&dir.join("hub.db")).unwrap();
         wardens_hub::store::downgrade_to_19(
             &dir.join("hub.db"),
             wardens_hub::store::MOVE_CHUNK_BYTES,

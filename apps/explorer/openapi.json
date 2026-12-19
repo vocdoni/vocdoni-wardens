@@ -931,7 +931,78 @@
             }
           },
           "404": {
-            "description": "Election not found (4040)",
+            "description": "Election not found (4040), or a shard's result before its group's end (4047)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds; with 5030 only"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/groups/{groupId}": {
+      "get": {
+        "tags": [
+          "groups"
+        ],
+        "operationId": "group",
+        "parameters": [
+          {
+            "name": "groupId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Every manifest and amendment this hub holds for the group, as signed, with the state of each listed election it holds; hub-reported until the reader checks the signatures and pins the manifest digest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a query parameter (4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This hub holds no manifest or amendment of the group (4048)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1332,6 +1403,16 @@
             "minimum": 0
           }
         }
+      },
+      "AmendCauseName": {
+        "type": "string",
+        "description": "Why a shard was rerun, as the organizer stated it.",
+        "enum": [
+          "failed",
+          "no_manifest",
+          "closed_early",
+          "unavailable"
+        ]
       },
       "BallotStatus": {
         "oneOf": [
@@ -1840,7 +1921,8 @@
               "excludedCount",
               "complaintCount",
               "timeline",
-              "pruned"
+              "pruned",
+              "group"
             ],
             "properties": {
               "committee": {
@@ -1871,6 +1953,17 @@
                   },
                   {
                     "$ref": "#/components/schemas/Failure"
+                  }
+                ]
+              },
+              "group": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ElectionGroup",
+                    "description": "The group the election's description claims; `null` for an election outside any group."
                   }
                 ]
               },
@@ -1950,6 +2043,53 @@
           }
         ],
         "description": "`GET /elections/{electionId}`."
+      },
+      "ElectionGroup": {
+        "type": "object",
+        "description": "The group an election's stored v2 description claims (SPEC.md \"Election groups\").\n`manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that\nlists the election; readers still compare it with the digest they pinned.",
+        "required": [
+          "groupId",
+          "shard",
+          "shards",
+          "attempt",
+          "manifestDigest",
+          "published"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 for the original election, `k` for the k-th rerun.",
+            "minimum": 0
+          },
+          "groupId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "manifestDigest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Hex32"
+              }
+            ]
+          },
+          "published": {
+            "type": "boolean",
+            "description": "A checked manifest is stored here: the shard takes ballots from its `start`."
+          },
+          "shard": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "shards": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "ElectionSummary": {
         "type": "object",
@@ -2134,7 +2274,7 @@
           "code": {
             "type": "integer",
             "format": "int32",
-            "description": "4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,\n4041 batch not found, 4043 page not found, 4044 route not found, 4050 method not allowed,\n5000 internal, 5030 busy (retry after `Retry-After` seconds), 5031 over the work budget\n(not retryable).",
+            "description": "4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,\n4041 batch not found, 4043 page not found, 4044 route not found, 4047 result embargoed\nuntil the group's end, 4048 group not found, 4050 method not allowed, 5000 internal, 5030\nbusy (retry after `Retry-After` seconds), 5031 over the work budget (not retryable).",
             "example": 4043,
             "maximum": 5999,
             "minimum": 4000
@@ -2224,6 +2364,187 @@
           },
           "sumsDigest": {
             "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      },
+      "GroupAmendView": {
+        "type": "object",
+        "description": "A rerun amendment this hub holds.",
+        "required": [
+          "manifestDigest",
+          "index",
+          "attempt",
+          "prevElectionId",
+          "cause",
+          "electionId",
+          "urls",
+          "amendHex",
+          "signatureHex"
+        ],
+        "properties": {
+          "amendHex": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "cause": {
+            "$ref": "#/components/schemas/AmendCauseName"
+          },
+          "electionId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "manifestDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "prevElectionId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "signatureHex": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "GroupManifestView": {
+        "type": "object",
+        "description": "A manifest this hub holds, as signed; hub-reported until a reader checks the signature and\npins the digest.",
+        "required": [
+          "manifestDigest",
+          "start",
+          "end",
+          "rule",
+          "rollSize",
+          "shards",
+          "manifestHex",
+          "signatureHex"
+        ],
+        "properties": {
+          "end": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "manifestDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "manifestHex": {
+            "$ref": "#/components/schemas/HexBytes",
+            "description": "The manifest's canonical bytes and the organizer's signature over them."
+          },
+          "rollSize": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rule": {
+            "$ref": "#/components/schemas/GroupRule"
+          },
+          "shards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupShard"
+            }
+          },
+          "signatureHex": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "start": {
+            "$ref": "#/components/schemas/Time"
+          }
+        }
+      },
+      "GroupRule": {
+        "type": "string",
+        "description": "How a group's voters are split.",
+        "enum": [
+          "hash",
+          "district"
+        ]
+      },
+      "GroupShard": {
+        "type": "object",
+        "description": "One shard of a manifest; `state` is set when this hub holds the election.",
+        "required": [
+          "index",
+          "electionId",
+          "censusRoot",
+          "censusSize",
+          "paramsDigest",
+          "urls",
+          "state"
+        ],
+        "properties": {
+          "censusRoot": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "censusSize": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "electionId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "paramsDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StateName"
+              }
+            ]
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "GroupView": {
+        "type": "object",
+        "description": "`GET /explorer/v1/groups/{groupId}`: every manifest and amendment this hub holds for a group.",
+        "required": [
+          "groupId",
+          "manifests",
+          "amendments"
+        ],
+        "properties": {
+          "amendments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupAmendView"
+            }
+          },
+          "groupId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "manifests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupManifestView"
+            }
           }
         }
       },

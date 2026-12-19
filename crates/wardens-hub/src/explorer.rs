@@ -21,8 +21,8 @@ mod sql;
 
 use dto::{
     Activity, BallotStatus, BallotsPage, BatchDetail, BatchesPage, CommitteeMember, ComplaintsPage,
-    ElectionDetail, ElectionSummary, ElectionsPage, ExclusionsPage, Hex32, HexBytes, Info, Params,
-    ResultView, SearchResult, StateName, Warden, WardensPage,
+    ElectionDetail, ElectionSummary, ElectionsPage, ExclusionsPage, GroupView, Hex32, HexBytes,
+    Info, Params, ResultView, SearchResult, StateName, Warden, WardensPage,
 };
 use error::{Code, ErrorBody, ExplorerError};
 use input::{ExPath, Query, hex_param, hex32_param, u32_param};
@@ -57,6 +57,7 @@ pub fn router() -> Router<AppState> {
         .route("/elections/{electionId}/complaints", get(complaints))
         .route("/elections/{electionId}/metadata", get(metadata))
         .route("/elections/{electionId}/activity", get(activity))
+        .route("/groups/{groupId}", get(group))
         .route("/wardens", get(wardens))
         .route("/wardens/{wardenId}", get(warden))
         .route("/search", get(search))
@@ -253,6 +254,7 @@ async fn election(
                 complaint_count: sql::complaint_count(c, &eid)?,
                 timeline,
                 pruned: e.purged,
+                group: sql::election_group(c, &eid)?,
             })
         })
         .await?;
@@ -385,7 +387,7 @@ async fn ballot(
     responses(
         (status = 200, description = "Tally, partials, abstains, exclusion set and freeze, as stored", body = ResultView),
         (status = 400, description = "Malformed id (4002) or a query parameter (4001)", body = ErrorBody),
-        (status = 404, description = "Election not found (4040)", body = ErrorBody),
+        (status = 404, description = "Election not found (4040), or a shard's result before its group's end (4047)", body = ErrorBody),
         (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
             headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
@@ -462,6 +464,29 @@ async fn complaints(
             .read(move |c| sql::complaints(c, &eid, page))
             .await?,
     )
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/groups/{groupId}",
+    tag = "groups",
+    params(("groupId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$")),
+    responses(
+        (status = 200, description = "Every manifest and amendment this hub holds for the group, as signed, with the state of each listed election it holds; hub-reported until the reader checks the signatures and pins the manifest digest", body = GroupView),
+        (status = 400, description = "Malformed id (4002) or a query parameter (4001)", body = ErrorBody),
+        (status = 404, description = "This hub holds no manifest or amendment of the group (4048)", body = ErrorBody),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
+    )
+)]
+async fn group(
+    State(app): State<AppState>,
+    ExPath(id): ExPath<String>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    Query::parse(q.as_deref(), &[])?;
+    let gid = hex32_param("groupId", &id)?;
+    json(&app.explorer.read(move |c| sql::group(c, &gid)).await?)
 }
 
 #[utoipa::path(
@@ -707,6 +732,7 @@ pub fn openapi_document() -> String {
         complaints,
         metadata,
         activity,
+        group,
         wardens,
         warden,
         search,

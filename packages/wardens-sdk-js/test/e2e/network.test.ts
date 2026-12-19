@@ -638,6 +638,15 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       const absentText = await absent.text();
       scanned++;
       for (const p of patterns) expect(absentText.includes(p)).toBe(false);
+      // The network holds no group: the group route's 404 and the binary group reads are scanned.
+      templates.add('/explorer/v1/groups/{groupId}');
+      const noGroup = await fetch(`${r.hubUrl}/explorer/v1/groups/${id}`);
+      expect(noGroup.status).toBe(404);
+      const noGroupText = await noGroup.text();
+      scanned++;
+      for (const p of patterns) expect(noGroupText.includes(p)).toBe(false);
+      await binary(`/v1/elections/${id}/group`);
+      await binary(`/v1/groups/${id}`);
       const page = (await json(
         '/explorer/v1/elections/{electionId}/batches',
         `/elections/${id}/batches?limit=100`

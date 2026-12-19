@@ -41,12 +41,14 @@ const ROUTES: [&str; 13] = [
     "/openapi.json",
 ];
 
-/// The routes of an election's description, activity, a single warden and the ingest metrics.
-const MORE_ROUTES: [&str; 4] = [
+/// The routes of an election's description, activity, a single warden, the ingest metrics and
+/// a group (`tests/groups.rs`).
+const MORE_ROUTES: [&str; 5] = [
     "/elections/{electionId}/metadata",
     "/elections/{electionId}/activity",
     "/wardens/{wardenId}",
     "/metrics",
+    "/groups/{groupId}",
 ];
 
 /// A legitimate packed lane maximum that an f64 rounds to ...464 (SPEC.md "Explorer API").
@@ -109,7 +111,7 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let info = ex.ok("/info", "/info").await;
     assert_eq!(info["protocolVersion"], 11);
     assert_eq!(info["envelopeVersion"], 2);
-    assert_eq!(info["hubSchemaVersion"], 20);
+    assert_eq!(info["hubSchemaVersion"], 21);
     assert_eq!(info["verified"], false);
     assert_eq!(
         (info["wardens"].clone(), info["wardensConnected"].clone()),

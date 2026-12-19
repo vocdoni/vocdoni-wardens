@@ -26,6 +26,8 @@ use crate::error::HubError;
 
 mod bodies;
 pub use bodies::*;
+mod groups;
+pub use groups::*;
 mod queue;
 pub use queue::*;
 mod retention;
@@ -562,13 +564,14 @@ fn indexed_cts(
     Ok(out)
 }
 
-/// Schema version kept in `PRAGMA user_version`. Versions 16 to 19 are migrated on open; any
+/// Schema version kept in `PRAGMA user_version`. Versions 16 to 20 are migrated on open; any
 /// other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 20;
+pub const HUB_SCHEMA_VERSION: i64 = 21;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`: a new file gets every schema
-/// text, a version 16 to 19 file is migrated in the transaction that reads its version and then
-/// moves its envelopes into bodies ([`move_into_bodies`]); any other version is refused.
+/// text, a version 16 to 20 file is migrated in the transaction that reads its version and a
+/// version 16 to 19 file then moves its envelopes into bodies ([`move_into_bodies`]); any other
+/// version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     open_upgrading(path, MOVE_CHUNK_BYTES, None)
 }
@@ -616,7 +619,10 @@ fn open_with(
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
     if (16..HUB_SCHEMA_VERSION).contains(&version) {
-        upgrade_room(&tx, path)?;
+        // Only 16 to 19 move envelopes into bodies: 20 to 21 adds two empty tables.
+        if version < 20 {
+            upgrade_room(&tx, path)?;
+        }
         // Its DDL reads every row of the tables it indexes: no row count to report.
         progress.step(
             Phase::Migrating,
@@ -632,6 +638,7 @@ fn open_with(
             tx.execute_batch(HUB_SCHEMA_18)?;
             tx.execute_batch(HUB_SCHEMA_19)?;
             migrate_19_to_20(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_21)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         16 => {
@@ -639,21 +646,29 @@ fn open_with(
             migrate_17_to_18(&tx)?;
             migrate_18_to_19(&tx)?;
             migrate_19_to_20(&tx)?;
+            migrate_20_to_21(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         17 => {
             migrate_17_to_18(&tx)?;
             migrate_18_to_19(&tx)?;
             migrate_19_to_20(&tx)?;
+            migrate_20_to_21(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         18 => {
             migrate_18_to_19(&tx)?;
             migrate_19_to_20(&tx)?;
+            migrate_20_to_21(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         19 => {
             migrate_19_to_20(&tx)?;
+            migrate_20_to_21(&tx)?;
+            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+        }
+        20 => {
+            migrate_20_to_21(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -3593,6 +3608,7 @@ pub fn put_metadata(
                  VALUES (?1, ?2, ?3, ?4)",
                 params![eid.as_slice(), bytes, title, now],
             )?;
+            insert_claim(&tx, eid, bytes)?;
             MetadataPut::Stored
         }
     };
