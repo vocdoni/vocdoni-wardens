@@ -452,7 +452,11 @@ pub async fn watch_group(
     let seen = wardens_sdk::group::watch_group(
         &hubs,
         &view,
-        wardens_sdk::group::WatchOptions { interval },
+        wardens_sdk::group::WatchOptions {
+            interval,
+            urls: urls(loopback_http),
+            rounds: None,
+        },
         on,
     )
     .await;

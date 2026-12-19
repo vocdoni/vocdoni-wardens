@@ -12,11 +12,11 @@ use wardens_protocol::ElectionId;
 use wardens_protocol::group::{AmendCause, RULE_HASH, ShardCode, UrlPolicy};
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::{ElectionState, FailReason};
-use wardens_protocol::wire::{GroupObjectsResponse, encode};
+use wardens_protocol::wire::{ErrorCode, GroupObjectsResponse, GroupPost, encode};
 use wardens_sdk::group::{
-    Gap, GroupCheckError, GroupOptions, GroupOutcome, GroupSpec, GroupStatus, HubDirectory, Hubs,
-    Observation, ShardFault, ShardPlan, amend_shard, create_group, post_result, split_by_hash,
-    verify_group,
+    Gap, GroupCheckError, GroupOptions, GroupOutcome, GroupSpec, GroupStatus, GroupWarning,
+    HubDirectory, Hubs, Observation, ShardFault, ShardPlan, amend_shard, create_group, post_result,
+    split_by_hash, verify_group,
 };
 use wardens_sdk::metadata::MetadataDraft;
 use wardens_sdk::{ElectionSpec, HubClient, Organizer, SdkError, Transcript};
@@ -67,6 +67,8 @@ fn draft() -> MetadataDraft {
 struct Dir {
     replay: BTreeMap<String, Transcript>,
     down: Vec<String>,
+    /// A manifest URL served by another address (a lying proxy).
+    redirect: BTreeMap<String, String>,
     recorded: Mutex<BTreeMap<String, HubClient>>,
 }
 
@@ -77,6 +79,9 @@ impl HubDirectory for Dir {
         }
         if let Some(t) = self.replay.get(url) {
             return Ok(HubClient::replay(t.clone()));
+        }
+        if let Some(to) = self.redirect.get(url) {
+            return HubClient::new(to, Duration::from_secs(120));
         }
         let mut rec = self.recorded.lock().unwrap();
         if let Some(c) = rec.get(url) {
@@ -522,6 +527,53 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
             assert_eq!(gaps[0].1, Gap::Invalid(ShardFault::Manifest));
         }
     }
+
+    // Ruling R17 (gate G1): a shard that finished with its manifest is never replaced. The
+    // rerun's hub takes the amendment, the replaced hub refuses it, and the audit that finds it
+    // says the shard is invalid, never the rerun's count.
+    let s = now_s() + 5;
+    let (_, late) = amend_shard(
+        &org_a,
+        None,
+        &group.view(),
+        0,
+        (AmendCause::ClosedEarly, Some(ElectionState::Finished)),
+        &spec,
+        parts[0].clone(),
+        (s, (s + 20).max(end)),
+        vec![url_a.clone()],
+        &trusted,
+    )
+    .await
+    .expect("the rerun's hub checks the rerun, not the replaced shard");
+    let refused = a
+        .client()
+        .post_group(
+            &shards[0].id,
+            &GroupPost::Amend {
+                manifest: group.signed.clone(),
+                amend: late,
+            },
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(SdkError::Api(e)) if e.code == ErrorCode::InvalidState),
+        "{refused:?}"
+    );
+    let o = verify_group(&hubs, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    let gaps = not_covered(&o);
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert!(
+        matches!(&gaps[0], (0, Gap::Invalid(ShardFault::Amendment(why))) if why.contains("never replaced")),
+        "{gaps:?}"
+    );
+    assert!(
+        o.warnings.contains(&GroupWarning::Amended(0)),
+        "{:?}",
+        o.warnings
+    );
     a.shutdown().await;
     b.shutdown().await;
 }
@@ -620,6 +672,73 @@ async fn a_district_group_with_an_overlap_and_a_theta_only_shard() {
     assert_eq!(o.shards[1].code, ShardCode::Covered);
     assert_eq!(o.shards[1].consistency.as_deref(), Some("no_cross_check"));
     assert_eq!(o.totals, vec![10, 0], "shard 1 alone");
+
+    // Gate G2: hub A serves shard 2's true census to its verification and, read again, a census
+    // without the shared voter. The second read does not match the shard's census root, so the
+    // overlap stands.
+    let path = wardens_protocol::wire::routes::census(&shards[2].id);
+    let mut honest = entries(2_000..3_000);
+    honest.sort_unstable();
+    let lie = encode(&wardens_protocol::wire::CensusResponse { census: honest }).unwrap();
+    let proxy = lying_proxy(url_a.clone(), path, lie).await;
+    let dir = Dir {
+        redirect: [(url_a.clone(), proxy)].into(),
+        ..Dir::default()
+    };
+    let o = verify_group(&dir, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        not_covered(&o),
+        [
+            (0, Gap::Invalid(ShardFault::Overlap(2))),
+            (2, Gap::Invalid(ShardFault::Overlap(0)))
+        ]
+    );
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// A proxy to `target` that answers the second and later `GET census_path` with `lie`.
+async fn lying_proxy(target: String, census_path: String, lie: Vec<u8>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client = reqwest::Client::new();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (target, census_path, lie) = (target.clone(), census_path.clone(), lie.clone());
+            let (hits, client) = (hits.clone(), client.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let lying = path == census_path
+                    && hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1;
+                let (status, body) = if lying {
+                    (200, lie)
+                } else {
+                    let r = client.get(format!("{target}{path}")).send().await.unwrap();
+                    (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/octet-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}")
 }

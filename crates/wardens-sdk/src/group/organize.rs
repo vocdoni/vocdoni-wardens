@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rand_core::CryptoRng;
 use wardens_crypto::os_rng;
 use wardens_protocol::group::{
-    AmendCause, GroupAmend, GroupCommon, GroupManifest, ShardEntry, SignedGroupObject, sign_amend,
-    sign_manifest, sign_result,
+    AmendCause, GroupAmend, GroupCommon, GroupManifest, ShardEntry, SignedGroupObject, UrlPolicy,
+    sign_amend, sign_manifest, sign_result,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, TrustedWardens, census_root,
@@ -314,12 +314,17 @@ pub async fn post_result(
 #[derive(Clone, Copy, Debug)]
 pub struct WatchOptions {
     pub interval: Duration,
+    pub urls: UrlPolicy,
+    /// Stop after this many rounds (tests); `None`: until every election is past.
+    pub rounds: Option<u32>,
 }
 
 impl Default for WatchOptions {
     fn default() -> Self {
         WatchOptions {
             interval: Duration::from_secs(30),
+            urls: UrlPolicy::default(),
+            rounds: None,
         }
     }
 }
@@ -330,9 +335,9 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Polls every shard's current attempt until `end − 60 s` and records, once each, one closing
-/// or later or serving a final manifest, a result or partials before then: evidence a hub that
-/// hides a close request cannot take back (SPEC.md "Election groups").
+/// Polls every shard's current election, reruns included, each until its own `end − 60 s`,
+/// reading the amendments again every round; records once each an amendment seen, and a shard
+/// closing or later or serving a final manifest, a result or partials before then.
 pub async fn watch_group(
     hubs: &dyn HubDirectory,
     group: &GroupView,
@@ -357,12 +362,30 @@ pub async fn watch_group(
             on(&o);
             seen.push(o);
         };
-    loop {
+    let mut view = group.clone();
+    let slack = wardens_protocol::group::EARLY_CLOSE_SLACK;
+    for round in 1u32.. {
+        let read_opts = super::GroupOptions {
+            urls: opts.urls,
+            shard_deadline: opts.interval.max(Duration::from_secs(10)),
+            ..super::GroupOptions::default()
+        };
+        let read = super::collect_amendments(hubs, &view.manifest, &view.digest, read_opts).await;
+        for a in read.found {
+            if !view.amendments.contains(&a) {
+                let what = format!("amendment seen: attempt {}", a.attempt);
+                record(a.index, a.election_id, &what, &mut seen);
+                view.amendments.push(a);
+            }
+        }
         let now = unix_now();
-        for index in 0..group.manifest.shard_count() {
-            let Some(cur) = current_attempt(group, index) else {
+        let mut watching = false;
+        for index in 0..view.manifest.shard_count() {
+            let Some(cur) = current_attempt(&view, index) else {
                 continue;
             };
+            // Until its own end is read, an election is watched to the group's end.
+            let mut early_at = view.manifest.end.saturating_sub(slack);
             for url in &cur.urls {
                 let Ok(c) = hubs.client(url) else {
                     continue;
@@ -370,10 +393,7 @@ pub async fn watch_group(
                 let Ok(info) = c.election(&cur.election_id).await else {
                     continue;
                 };
-                let early_at = info
-                    .params
-                    .end
-                    .saturating_sub(wardens_protocol::group::EARLY_CLOSE_SLACK);
+                early_at = info.params.end.saturating_sub(slack);
                 if now >= early_at {
                     break;
                 }
@@ -398,16 +418,14 @@ pub async fn watch_group(
                 }
                 break;
             }
+            watching |= now < early_at;
         }
-        let end = group
-            .manifest
-            .end
-            .saturating_sub(wardens_protocol::group::EARLY_CLOSE_SLACK);
-        if unix_now() >= end {
-            return seen;
+        if !watching || opts.rounds.is_some_and(|r| round >= r) {
+            break;
         }
-        tokio::time::sleep(opts.interval.min(Duration::from_secs(end - unix_now()))).await;
+        tokio::time::sleep(opts.interval).await;
     }
+    seen
 }
 
 #[cfg(test)]

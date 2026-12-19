@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::group::{
     AmendCause, EARLY_CLOSE_SLACK, GroupAmend, GroupError, GroupManifest, RULE_HASH, ShardCode,
-    ShardParamsFault, SignedGroupObject, UrlPolicy, check_shard_params, open_amend, open_manifest,
-    open_result, state_of_code,
+    ShardParamsFault, ShardRule, SignedGroupObject, UrlPolicy, check_shard_params, open_amend,
+    open_manifest, open_result, state_of_code,
 };
-use wardens_protocol::params::{ElectionParams, TrustedWardens};
+use wardens_protocol::params::{ElectionParams, TrustedWardens, census_root};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::Consistency;
 use wardens_protocol::validator::BallotValidator;
@@ -354,6 +354,8 @@ pub enum GroupWarning {
     SmallShard(u16),
     /// Hash rule: its turnout is more than 6σ from the group's.
     TurnoutOutlier(u16),
+    /// The shard was rerun under an amendment: its count is a rerun's (ruling R17).
+    Amended(u16),
 }
 
 /// One shard's report.
@@ -397,6 +399,8 @@ pub struct GroupOutcome {
     /// Transcripts the organizer signed, as the shard hubs serve them; whether one is ours.
     pub signed_transcripts: Vec<String>,
     pub transcript_signed: bool,
+    /// Hub URLs that did not answer the amendment read: an amendment there was not seen.
+    pub unasked: Vec<String>,
 }
 
 /// The group's every shard checked against `body` (the manifest, whose digest must be `pinned`)
@@ -413,7 +417,7 @@ pub async fn verify_group(
     if digest != *pinned {
         return Err(GroupCheckError::ManifestMismatch);
     }
-    let amendments = collect_amendments(hubs, &m, &digest, opts.urls).await;
+    let read = collect_amendments(hubs, &m, &digest, opts).await;
     let ctx = Ctx {
         hubs,
         m: &m,
@@ -421,7 +425,8 @@ pub async fn verify_group(
         digest,
         trusted,
         opts,
-        amendments: &amendments,
+        amendments: &read.found,
+        answered: &read.answered,
     };
     let mut results: Vec<ShardResult> =
         futures_util::stream::iter((0..m.shard_count()).map(|i| ctx.shard_in_time(i)))
@@ -429,40 +434,77 @@ pub async fn verify_group(
             .collect()
             .await;
     check_overlaps(&ctx, &mut results).await;
-    Ok(judge(&m, digest, results))
+    let mut outcome = judge(&m, digest, results);
+    outcome.unasked = read.unasked;
+    Ok(outcome)
 }
 
-/// Every distinct amendment of the pinned manifest that the listed hubs, and the hubs of the
-/// reruns found, serve; unreachable hubs are skipped.
-async fn collect_amendments(
+/// What the amendment reads found: the amendments, the URLs that answered and those that did not.
+pub(crate) struct AmendmentRead {
+    pub found: Vec<GroupAmend>,
+    pub answered: BTreeSet<String>,
+    pub unasked: Vec<String>,
+}
+
+/// Every distinct amendment of the pinned manifest that the listed hubs serve, read
+/// `opts.parallel` at a time within `opts.shard_deadline` as a whole; the URLs that gave no
+/// answer are named, never skipped silently.
+pub(crate) async fn collect_amendments(
     hubs: &dyn HubDirectory,
     m: &GroupManifest,
     digest: &Digest,
-    urls: UrlPolicy,
-) -> Vec<GroupAmend> {
+    opts: GroupOptions<'_>,
+) -> AmendmentRead {
     let mut todo: Vec<String> = m.shards.iter().flat_map(|s| s.urls.clone()).collect();
+    let mut read = AmendmentRead {
+        found: Vec::new(),
+        answered: BTreeSet::new(),
+        unasked: Vec::new(),
+    };
     let mut seen = BTreeSet::new();
-    let mut found: Vec<GroupAmend> = Vec::new();
-    while let Some(url) = todo.pop() {
-        if !seen.insert(url.clone()) {
-            continue;
+    let mut late = std::pin::pin!(rt::sleep(opts.shard_deadline));
+    loop {
+        let wave: Vec<String> = todo.drain(..).filter(|u| seen.insert(u.clone())).collect();
+        if wave.is_empty() {
+            break;
         }
-        let Ok(client) = hubs.client(&url) else {
-            continue;
+        let gid = m.group_id;
+        let fetch = futures_util::stream::iter(wave.clone().into_iter().map(|url| async move {
+            let objects = match hubs.client(&url) {
+                Ok(c) => c.groups(&gid).await.ok(),
+                Err(_) => None,
+            };
+            (url, objects)
+        }))
+        .buffer_unordered(opts.parallel.max(1))
+        .collect::<Vec<_>>();
+        let fetch = std::pin::pin!(fetch);
+        let answers = match futures_util::future::select(fetch, late.as_mut()).await {
+            futures_util::future::Either::Left((answers, _)) => answers,
+            futures_util::future::Either::Right(_) => {
+                read.unasked.extend(wave);
+                break;
+            }
         };
-        let Ok(objects) = client.groups(&m.group_id).await else {
-            continue;
-        };
-        for o in objects.iter().filter(|o| o.kind == GroupKind::Amend) {
-            if let Ok(a) = open_amend(&o.object, m, digest, urls)
-                && !found.contains(&a)
-            {
-                todo.extend(a.urls.iter().cloned());
-                found.push(a);
+        for (url, objects) in answers {
+            let Some(objects) = objects else {
+                read.unasked.push(url);
+                continue;
+            };
+            read.answered.insert(url);
+            for o in objects.iter().filter(|o| o.kind == GroupKind::Amend) {
+                if let Ok(a) = open_amend(&o.object, m, digest, opts.urls)
+                    && !read.found.contains(&a)
+                {
+                    todo.extend(a.urls.iter().cloned());
+                    read.found.push(a);
+                }
             }
         }
     }
-    found
+    read.unasked.sort();
+    read.unasked.dedup();
+    read
 }
 
 /// What every shard check shares.
@@ -474,6 +516,15 @@ struct Ctx<'a> {
     trusted: &'a TrustedWardens,
     opts: GroupOptions<'a>,
     amendments: &'a [GroupAmend],
+    /// URLs that answered the amendment read.
+    answered: &'a BTreeSet<String>,
+}
+
+/// How far a shard's check got: what a deadline reports.
+struct Progress {
+    election_id: ElectionId,
+    attempt: u16,
+    history: Vec<(ElectionId, Option<ElectionState>, AmendCause)>,
 }
 
 /// The election a check targets.
@@ -490,18 +541,24 @@ fn state_name(s: ElectionState) -> String {
 
 impl Ctx<'_> {
     async fn shard_in_time(&self, index: u16) -> ShardResult {
-        let check = std::pin::pin!(self.shard(index));
+        let entry = self.m.shard(index);
+        let progress = std::sync::Mutex::new(Progress {
+            election_id: entry.map(|e| e.election_id).unwrap_or_default(),
+            attempt: 0,
+            history: Vec::new(),
+        });
+        let check = std::pin::pin!(self.shard(index, &progress));
         let late = std::pin::pin!(rt::sleep(self.opts.shard_deadline));
         match futures_util::future::select(check, late).await {
             futures_util::future::Either::Left((r, _)) => r,
             futures_util::future::Either::Right(_) => {
-                let entry = self.m.shard(index);
-                let mut r = ShardResult::uncovered(
-                    index,
-                    entry.map(|e| e.election_id).unwrap_or_default(),
-                    0,
-                    Gap::Unavailable,
-                );
+                let p = progress
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut r =
+                    ShardResult::uncovered(index, p.election_id, p.attempt, Gap::Unavailable);
+                r.size = entry.map_or(0, |e| e.size);
+                r.history = p.history.clone();
                 r.tried.push(("*".into(), "shard deadline passed".into()));
                 r
             }
@@ -509,11 +566,17 @@ impl Ctx<'_> {
     }
 
     /// The chain of attempts, each replaced election checked against its amendment's cause,
-    /// then the final election.
-    async fn shard(&self, index: u16) -> ShardResult {
+    /// then the final election; `progress` follows it for a deadline.
+    async fn shard(&self, index: u16, progress: &std::sync::Mutex<Progress>) -> ShardResult {
         let Some(entry) = self.m.shard(index) else {
             return ShardResult::uncovered(index, [0; 32], 0, Gap::Unavailable);
         };
+        if !entry.urls.iter().any(|u| self.answered.contains(u)) {
+            let mut r = ShardResult::uncovered(index, entry.election_id, 0, Gap::Unavailable)
+                .because("no URL of the shard answered the amendment read".into());
+            r.size = entry.size;
+            return r;
+        }
         let mut cur = Target {
             election_id: entry.election_id,
             urls: entry.urls.clone(),
@@ -536,7 +599,7 @@ impl Ctx<'_> {
                     break;
                 }
             };
-            let seen = self.replaced_state(&cur).await;
+            let seen = self.replaced_state(index, &cur, a).await;
             if let Err(why) = cause_fits(a, seen.as_ref()) {
                 fault = Some(format!("attempt {k}: {why}"));
             }
@@ -547,6 +610,13 @@ impl Ctx<'_> {
                 params_digest: a.params_digest,
                 attempt: k,
             };
+            if let Ok(mut p) = progress.lock() {
+                *p = Progress {
+                    election_id: cur.election_id,
+                    attempt: k,
+                    history: history.clone(),
+                };
+            }
             if fault.is_some() {
                 break;
             }
@@ -566,8 +636,9 @@ impl Ctx<'_> {
     }
 
     /// What a replaced election's hub serves: its state (a claimed inconsistency only once it
-    /// verifies as one) and whether it holds the manifest; `None` when unreachable.
-    async fn replaced_state(&self, t: &Target) -> Option<Seen> {
+    /// verifies as one), whether it holds the manifest and the amendment `a`, and whether it
+    /// closed early (a served close before `end − 60 s`, or a watcher saw it); `None` unreachable.
+    async fn replaced_state(&self, index: u16, t: &Target, a: &GroupAmend) -> Option<Seen> {
         for url in &t.urls {
             let Ok(client) = self.hubs.client(url) else {
                 continue;
@@ -588,14 +659,29 @@ impl Ctx<'_> {
                     state = None;
                 }
             }
-            let has_manifest = client
+            let objects = client
                 .group_objects(&t.election_id)
                 .await
-                .map(|o| o.iter().any(|x| x.kind == GroupKind::Manifest))
-                .unwrap_or(false);
+                .unwrap_or_default();
+            let has_manifest = objects.iter().any(|x| x.kind == GroupKind::Manifest);
+            let holds_amend = objects.iter().any(|x| {
+                x.kind == GroupKind::Amend
+                    && open_amend(&x.object, self.m, &self.digest, self.opts.urls).as_ref() == Ok(a)
+            });
+            let early_at = info.params.end.saturating_sub(EARLY_CLOSE_SLACK);
+            let served = info.close_sig.as_ref().is_some_and(|c| {
+                c.issued_at < early_at && info.params.verify_close(c, None).is_ok()
+            });
+            let watched = self
+                .opts
+                .observations
+                .iter()
+                .any(|o| o.index == index && o.election_id == t.election_id && o.at < early_at);
             return Some(Seen {
                 state,
                 has_manifest,
+                closed_early: served || watched,
+                holds_amend,
             });
         }
         None
@@ -667,6 +753,16 @@ impl Ctx<'_> {
         if !held {
             return invalid(ShardFault::Manifest);
         }
+        let replaced = objects.iter().any(|o| {
+            o.kind == GroupKind::Amend
+                && open_amend(&o.object, self.m, &self.digest, self.opts.urls)
+                    .is_ok_and(|a| a.prev_election_id == t.election_id)
+        });
+        if replaced {
+            return invalid(ShardFault::Amendment(
+                "replaced by an amendment this audit did not follow".into(),
+            ));
+        }
         let signed: Vec<Digest> = objects
             .iter()
             .filter(|o| o.kind == GroupKind::Result)
@@ -733,17 +829,12 @@ impl Ctx<'_> {
         }
         let census = c.census.as_deref().unwrap_or_default();
         if self.m.rule == RULE_HASH {
-            let (pk, nonce, s) = (
+            let rule = ShardRule::new(
                 &self.m.organizer_pk,
                 &self.m.group_nonce,
                 self.m.shard_count(),
             );
-            let wrong = rt::cpu(|| {
-                census
-                    .iter()
-                    .filter(|v| wardens_protocol::group::shard_of(pk, nonce, v, s) != index)
-                    .count() as u64
-            });
+            let wrong = rt::cpu(|| census.iter().filter(|v| rule.of(v) != index).count() as u64);
             if wrong > 0 {
                 r.reason = Some(Gap::Invalid(ShardFault::Partition(wrong)));
                 return r;
@@ -825,49 +916,58 @@ enum Fault {
 struct Seen {
     state: Option<ElectionState>,
     has_manifest: bool,
+    /// A served close before `end − 60 s`, or a watcher's observation of one.
+    closed_early: bool,
+    /// Its hub holds the amendment under it.
+    holds_amend: bool,
 }
 
-/// The replaced election as seen (`None`: unreachable) against the amendment's cause: a stated
-/// failure must be served (an inconsistency proven), a missing manifest must not be held, and
-/// an unavailable election must not be served finished. An early close is the organizer's word.
+/// The replaced election as seen (`None`: unreachable) against the amendment's cause (ruling
+/// R17): one that finished with its manifest is never replaced; but for `unavailable` its hub
+/// must answer and hold the amendment, and the election must show the cause.
 fn cause_fits(a: &GroupAmend, seen: Option<&Seen>) -> Result<(), String> {
+    let Some(s) = seen else {
+        return match a.cause {
+            AmendCause::Unavailable => Ok(()),
+            _ => Err("the replaced election's hub does not answer".into()),
+        };
+    };
+    if s.state == Some(ElectionState::Finished) && s.has_manifest {
+        return Err("a shard that finished with its manifest is never replaced".into());
+    }
+    if a.cause != AmendCause::Unavailable && !s.holds_amend {
+        return Err("the replaced election's hub does not hold the amendment".into());
+    }
     let stated = state_of_code(a.prev_state);
-    match (a.cause, seen) {
-        (AmendCause::Failed, Some(s)) if s.state.is_some() && s.state == stated => Ok(()),
-        (AmendCause::Failed, _) => {
-            Err("the replaced election is not served as the stated failure".into())
-        }
-        (AmendCause::NoManifest, Some(s)) if s.has_manifest => {
-            Err("the replaced election holds the manifest".into())
-        }
-        (AmendCause::Unavailable, Some(s)) if s.state == Some(ElectionState::Finished) => {
-            Err("the replaced election is served and finished".into())
-        }
-        _ => Ok(()),
+    let fits = match a.cause {
+        AmendCause::Failed => s.state.is_some() && s.state == stated,
+        AmendCause::NoManifest => !s.has_manifest,
+        AmendCause::ClosedEarly => s.closed_early,
+        AmendCause::Unavailable => s.state != Some(ElectionState::Finished),
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(format!(
+            "the replaced election does not show the cause {:?}",
+            a.cause
+        ))
     }
 }
 
-/// District rule: a voter in two shards makes both `Invalid`. Equal 8-byte prefixes are
-/// compared in full on a fresh census download of both shards.
+/// District rule: a voter in two shards makes both `Invalid`. The shards' sorted 8-byte
+/// prefixes are merged k-way; equal prefixes are compared in full on a census download that must
+/// match the shard's census root and size, else it counts as shared.
 async fn check_overlaps(ctx: &Ctx<'_>, results: &mut [ShardResult]) {
     if ctx.m.rule == RULE_HASH {
         return;
     }
-    let mut all: Vec<(u64, u16)> = results
+    let lists: Vec<(u16, &[u64])> = results
         .iter()
         .filter(|r| r.is_covered())
-        .flat_map(|r| r.prefixes.iter().map(move |p| (*p, r.index)))
+        .map(|r| (r.index, r.prefixes.as_slice()))
         .collect();
-    all.sort_unstable();
-    let mut pairs = BTreeSet::new();
-    for w in all.windows(2) {
-        if let [(pa, ia), (pb, ib)] = w
-            && pa == pb
-            && ia != ib
-        {
-            pairs.insert((*ia.min(ib), *ia.max(ib)));
-        }
-    }
+    let pairs = rt::cpu(|| colliding_pairs(&lists));
     for (a, b) in pairs {
         if census_overlap(ctx, results, a, b).await {
             for (i, other) in [(a, b), (b, a)] {
@@ -879,11 +979,43 @@ async fn check_overlaps(ctx: &Ctx<'_>, results: &mut [ShardResult]) {
     }
 }
 
-/// Shards `a` and `b` share a voter id (or a census cannot be read again: counted as shared).
+/// Every pair of shards whose sorted prefix lists share a value, by a k-way merge.
+fn colliding_pairs(lists: &[(u16, &[u64])]) -> BTreeSet<(u16, u16)> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut heap: BinaryHeap<Reverse<(u64, usize, usize)>> = lists
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (_, l))| l.first().map(|p| Reverse((*p, k, 0))))
+        .collect();
+    let mut pairs = BTreeSet::new();
+    let mut run: (Option<u64>, BTreeSet<u16>) = (None, BTreeSet::new());
+    while let Some(Reverse((p, k, i))) = heap.pop() {
+        let Some((shard, list)) = lists.get(k) else {
+            continue;
+        };
+        if run.0 != Some(p) {
+            run = (Some(p), BTreeSet::new());
+        }
+        for other in &run.1 {
+            if other != shard {
+                pairs.insert((*other.min(shard), *other.max(shard)));
+            }
+        }
+        run.1.insert(*shard);
+        if let Some(next) = list.get(i + 1) {
+            heap.push(Reverse((*next, k, i + 1)));
+        }
+    }
+    pairs
+}
+
+/// Shards `a` and `b` share a voter id. A census that cannot be read again, or that is not the
+/// one the shard's manifest entry names, counts as shared: hub bytes are checked, never trusted.
 async fn census_overlap(ctx: &Ctx<'_>, results: &[ShardResult], a: u16, b: u16) -> bool {
     let mut sets = Vec::new();
     for i in [a, b] {
-        let Some(r) = results.iter().find(|r| r.index == i) else {
+        let (Some(r), Some(entry)) = (results.iter().find(|r| r.index == i), ctx.m.shard(i)) else {
             return true;
         };
         let Some(url) = r.url.as_ref() else {
@@ -892,10 +1024,22 @@ async fn census_overlap(ctx: &Ctx<'_>, results: &[ShardResult], a: u16, b: u16) 
         let Ok(client) = ctx.hubs.client(url) else {
             return true;
         };
-        match client.census(&r.election_id).await {
-            Ok(c) => sets.push(c.into_iter().map(|e| e.voter_id).collect::<BTreeSet<_>>()),
-            Err(_) => return true,
+        let Ok(census) = client.census(&r.election_id).await else {
+            return true;
+        };
+        let matches = rt::cpu(|| {
+            u32::try_from(census.len()).ok() == Some(entry.size)
+                && census_root(&census).ok() == Some(entry.census_root)
+        });
+        if !matches {
+            return true;
         }
+        sets.push(
+            census
+                .into_iter()
+                .map(|e| e.voter_id)
+                .collect::<BTreeSet<_>>(),
+        );
     }
     match sets.as_slice() {
         [x, y] => !x.is_disjoint(y),
@@ -1052,29 +1196,49 @@ mod tests {
     fn a_rerun_cause_must_fit_what_the_replaced_election_shows() {
         let m = manifest(0x10);
         let a = amend(&m, 1, 0x11, 0x31);
-        let seen = |state, has_manifest| Seen {
+        // The replaced hub's view: its state, whether it holds the manifest, an early close
+        // seen, and whether it holds the amendment.
+        let seen = |state, has_manifest, closed_early, holds_amend| Seen {
             state,
             has_manifest,
+            closed_early,
+            holds_amend,
         };
         let tally_timeout = Some(ElectionState::Failed(FailReason::TallyTimeout));
-        assert!(cause_fits(&a, Some(&seen(tally_timeout, true))).is_ok());
-        assert!(cause_fits(&a, Some(&seen(Some(ElectionState::Finished), true))).is_err());
+        let (finished, ready) = (Some(ElectionState::Finished), Some(ElectionState::Ready));
+        assert!(cause_fits(&a, Some(&seen(tally_timeout, true, false, true))).is_ok());
         assert!(
-            cause_fits(&a, Some(&seen(None, true))).is_err(),
+            cause_fits(&a, Some(&seen(tally_timeout, true, false, false))).is_err(),
+            "not held"
+        );
+        assert!(cause_fits(&a, Some(&seen(finished, true, false, true))).is_err());
+        assert!(
+            cause_fits(&a, Some(&seen(None, true, false, true))).is_err(),
             "not proven"
         );
         assert!(cause_fits(&a, None).is_err(), "unreachable");
         let mut nm = a.clone();
         nm.cause = AmendCause::NoManifest;
-        assert!(cause_fits(&nm, Some(&seen(Some(ElectionState::Ready), false))).is_ok());
-        assert!(cause_fits(&nm, Some(&seen(Some(ElectionState::Ready), true))).is_err());
+        assert!(cause_fits(&nm, Some(&seen(ready, false, false, true))).is_ok());
+        assert!(cause_fits(&nm, Some(&seen(ready, true, false, true))).is_err());
+        assert!(cause_fits(&nm, None).is_err(), "unreachable");
         let mut un = a.clone();
         un.cause = AmendCause::Unavailable;
         assert!(cause_fits(&un, None).is_ok());
-        assert!(cause_fits(&un, Some(&seen(Some(ElectionState::Finished), true))).is_err());
+        assert!(cause_fits(&un, Some(&seen(finished, false, false, false))).is_err());
+        assert!(cause_fits(&un, Some(&seen(ready, true, false, false))).is_ok());
+        // Ruling R17: closed early needs evidence, and a shard that finished with its manifest
+        // is never replaced, whatever the cause and the evidence.
         let mut early = a;
         early.cause = AmendCause::ClosedEarly;
-        assert!(cause_fits(&early, Some(&seen(Some(ElectionState::Finished), true))).is_ok());
+        let closing = Some(ElectionState::Closing);
+        assert!(cause_fits(&early, Some(&seen(closing, true, true, true))).is_ok());
+        assert!(
+            cause_fits(&early, Some(&seen(closing, true, false, true))).is_err(),
+            "no evidence"
+        );
+        assert!(cause_fits(&early, Some(&seen(finished, true, true, true))).is_err());
+        assert!(cause_fits(&early, Some(&seen(finished, true, false, true))).is_err());
     }
 
     #[test]

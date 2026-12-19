@@ -233,6 +233,7 @@ pub fn judge(m: &GroupManifest, digest: Digest, results: Vec<ShardResult>) -> Gr
         warnings: warnings(m, &results),
         transcript_signed: signed.contains(&transcript),
         signed_transcripts: signed.iter().map(hex::encode).collect(),
+        unasked: Vec::new(),
         transcript,
         shards: results.iter().map(ShardResult::outcome).collect(),
     }
@@ -246,11 +247,17 @@ fn warnings(m: &GroupManifest, results: &[ShardResult]) -> Vec<GroupWarning> {
         .iter()
         .filter(|r| r.is_covered() && r.size > 0)
         .collect();
-    let mut out: Vec<GroupWarning> = covered
+    let mut out: Vec<GroupWarning> = results
         .iter()
-        .filter(|r| r.counts[2] < u64::from(MIN_SHARD_VOTERS))
-        .map(|r| GroupWarning::SmallShard(r.index))
+        .filter(|r| !r.history.is_empty())
+        .map(|r| GroupWarning::Amended(r.index))
         .collect();
+    out.extend(
+        covered
+            .iter()
+            .filter(|r| r.counts[2] < u64::from(MIN_SHARD_VOTERS))
+            .map(|r| GroupWarning::SmallShard(r.index)),
+    );
     if m.rule != RULE_HASH || covered.len() < 2 {
         return out;
     }

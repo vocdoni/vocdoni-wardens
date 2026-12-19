@@ -944,19 +944,25 @@ does not decode or verify, its digest is not the pinned one); every shard fault 
 the other shards summed.
 
 1. The manifest is opened and its digest compared with the pinned one. The amendments of it are
-   collected from `GET /v1/groups/{groupId}` at every URL of every shard, and at the URLs of
-   every amendment found, until no new hub turns up.
+   read from `GET /v1/groups/{groupId}` at every URL of every shard, `opts.parallel` at a time,
+   within `opts.shard_deadline` as a whole; every URL that did not answer is listed in
+   `unasked`, and a shard none of whose URLs answered is `Unavailable` with its census size.
 2. Shards are checked `opts.parallel` at a time (default 4), each within `opts.shard_deadline`
-   (default 30 min) over all its URLs; past it a shard is `Unavailable`.
+   (default 30 min) over all its URLs; past it a shard is `Unavailable`, counted with its census
+   size and reported with the attempts it had followed.
 3. Per shard, the attempts follow the amendments: attempt `k` must replace attempt `k − 1`'s
    election; two amendments for one attempt, or one that replaces another election, are
-   `Invalid(Amendment)`. Each replaced election is read at its hub and must fit the cause: a
-   stated failure is served as that state (`Failed(Inconsistent)` only once it verifies as one),
-   a missing manifest is not held there, an unavailable election is not served finished; an
-   early close is the organizer's statement. A rerun is reported with every election and state.
+   `Invalid(Amendment)`. Each replaced election is read at its hub (ruling R17): one that finished
+   with its manifest is never replaced; for every cause but `unavailable` its hub must answer and
+   hold the amendment under it; and it must show the cause: a stated failure served as that state
+   (`Failed(Inconsistent)` only once it verifies as one), no manifest held, a valid close request
+   served or observed before `end − 60 s` (closed early), not finished (unavailable). Otherwise
+   the shard is `Invalid(Amendment)`. A rerun is reported with every election and state, and the
+   warning `Amended(i)` names every shard that was rerun.
 4. The final election is tried at each of its URLs until one serves a verified final state
    (covered, or closed early); otherwise the first URL's outcome is reported, with what each URL
-   gave. At a URL: the params must fit
+   gave. A valid amendment held under the election that replaces it, which the chain did not
+   follow, makes the shard `Invalid(Amendment)`. At a URL: the params must fit
    the manifest entry (original) or the amendment (rerun) and the common params
    (`check_shard_params`), the hub must hold a manifest byte-equal to the pinned one, the
    description must be a valid v2 one naming this group, index, `S` and attempt, and a verified
@@ -968,8 +974,10 @@ the other shards summed.
    verification error is `Invalid(Verify)`. A served close request issued before `end − 60 s`, or
    a watcher's observation of the shard closing, serving a final manifest, a result or partials
    before then, makes a covered shard `ClosedEarly`.
-6. District rule: the covered shards' censuses must be disjoint; equal 8-byte voter id prefixes
-   are compared in full on a fresh download, and an overlap makes both shards `Invalid(Overlap)`.
+6. District rule: the covered shards' censuses must be disjoint. Their sorted 8-byte voter id
+   prefixes are merged k-way; equal prefixes are compared in full on a fresh download that must
+   match the shard's census root and size (else it counts as shared), and an overlap makes both
+   shards `Invalid(Overlap)`.
 7. `totals` sums the covered tallies per field in u128. `Complete` needs every shard covered and
    every unverified one `Consistent`; with a covered `NoCrossCheck` shard the outcome is
    `CompleteUnchecked`; otherwise `Incomplete` names every shard not covered with its census size
@@ -979,9 +987,11 @@ the other shards summed.
 8. The transcript is computed in every case; only a complete outcome's is signable, and the
    outcome says whether a signed result served by a shard hub equals it.
 
-`wardens_sdk::group::watch_group` polls every shard from before `start` until `end − 60 s` and
-records, with its clock, any shard that is closing or later or serves a final manifest, a result
-or partials early; its report is `opts.observations`. A hub that forwards the organizer's signed
+`wardens_sdk::group::watch_group` polls every shard's current election from before `start`, and
+reads the amendments again every round; it watches each election, a rerun included, until its own
+`end − 60 s`, and records with its clock every amendment it saw and any election that is closing
+or later or serves a final manifest, a result or partials early; its report is
+`opts.observations`. A rerun posted after the watcher stopped needs a watch of its own. A hub that forwards the organizer's signed
 close can drop it from the election info afterwards: an audit run after `end` alone cannot tell
 an early close from a close at `end`, so only observers that watched before `end` detect one.
 
@@ -3452,7 +3462,10 @@ do not know groups, so a hub that forwards the organizer's signed close can clos
 and only observers that watched before `end` detect it. The params flag `no_early_close` (wardens
 refuse a signed close before `end − 60 s`) comes with the session-hub binding in the next protocol
 version, before regional rollouts. "Before `start`" of a manifest is each hub's word: no warden
-witnesses it; the pinned digest decides which manifest is the group.
+witnesses it; the pinned digest decides which manifest is the group. An organizer that controls
+the hub of a rerun can withhold its amendment until the rerun's tally is known; the outcome names
+every rerun and its cause, `watch group` records the amendments it saw and when, and a shard that
+finished with its manifest is never replaced.
 
 ### 15.3 Privacy
 

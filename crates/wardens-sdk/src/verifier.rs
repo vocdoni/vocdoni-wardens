@@ -672,11 +672,8 @@ async fn verify_online(
         }
     }
     let (outcome, view) = cpu(|| s.finish())?;
-    let log_head = log
-        .last()
-        .map(|e| e.log_head)
-        .or(info.log_head)
-        .unwrap_or_default();
+    // An empty log's head is the checked genesis, the final manifest's head (gate G7).
+    let log_head = log.last().map_or(manifest.manifest_head, |e| e.log_head);
     Ok(Proven {
         outcome,
         view,
