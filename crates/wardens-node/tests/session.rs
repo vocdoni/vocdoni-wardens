@@ -479,7 +479,7 @@ async fn the_offline_commands_refuse_a_running_warden() {
     let dir = handle.data_dir.clone();
     for r in [
         wardens_node::vacuum(&dir).map(|_| ()),
-        wardens_node::downgrade_schema(&dir),
+        wardens_node::downgrade_schema(&dir, None).map(|_| ()),
     ] {
         assert!(
             matches!(

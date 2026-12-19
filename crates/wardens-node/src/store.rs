@@ -52,8 +52,9 @@ CREATE TABLE IF NOT EXISTS batches (
     PRIMARY KEY (election_id, batch_no)
 ) STRICT;
 
--- The package bytes live in package_blobs so that a status update rewrites only this narrow row
--- and the status scans never walk a blob's overflow pages.
+-- The package bytes live apart (`package_bodies`, before schema 16 `package_blobs`) so that a
+-- status update rewrites only this narrow row and the status scans never walk a blob's overflow
+-- pages.
 CREATE TABLE IF NOT EXISTS packages (
     election_id BLOB NOT NULL,
     batch_no    INTEGER NOT NULL,
@@ -232,6 +233,9 @@ pub enum StoreError {
     /// Another process holds the data directory's lock.
     #[error("{0}")]
     InUse(String),
+    /// Under [`MIN_FREE_BYTES`] free on the data directory's filesystem: nothing is stored.
+    #[error("{0} bytes free on the data directory: under the 2 GiB floor")]
+    LowDisk(u64),
 }
 
 /// Takes the data directory's lock (`<dir>/lock`, an exclusive `flock` held while the file is
@@ -251,17 +255,40 @@ pub fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, StoreError>
     Ok(file)
 }
 
+/// The file's `PRAGMA user_version`, read without migrating it.
+pub fn schema_version(path: &std::path::Path) -> Result<i64, StoreError> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
 /// Schema 15: `purged` is set once the public data of a destroyed election is deleted
 /// (SPEC.md "Secrets and backups").
 pub const NODE_SCHEMA_15: &str =
     "ALTER TABLE elections ADD COLUMN purged INTEGER NOT NULL DEFAULT 0 CHECK (purged IN (0, 1));";
 
-/// Schema version kept in `PRAGMA user_version`. Version 14 is migrated on open; any other is
-/// refused.
-pub const NODE_SCHEMA_VERSION: i64 = 15;
+/// What schema 16 adds to 15: each package's public bytes stored once per election, by digest
+/// (SPEC.md "Custody"), which `packages` rows reference; rows of earlier schemas keep theirs in
+/// `package_blobs`. `downgrade_to_15` undoes it.
+pub const NODE_SCHEMA_16: &str = r#"
+CREATE TABLE IF NOT EXISTS package_bodies (
+    id          INTEGER PRIMARY KEY,
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    pkg_digest  BLOB NOT NULL CHECK (length(pkg_digest) = 32),
+    bytes       BLOB NOT NULL,                    -- CanonicalPackage (public)
+    UNIQUE (election_id, pkg_digest)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS package_bodies_written_once BEFORE UPDATE ON package_bodies
+BEGIN SELECT RAISE(ABORT, 'a package body is written once'); END;
+ALTER TABLE packages ADD COLUMN body_id INTEGER REFERENCES package_bodies(id);
+CREATE INDEX IF NOT EXISTS packages_by_body ON packages(body_id) WHERE body_id IS NOT NULL;
+"#;
+
+/// Schema version kept in `PRAGMA user_version`. Versions 14 and 15 are migrated on open; any
+/// other is refused.
+pub const NODE_SCHEMA_VERSION: i64 = 16;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
-/// file gets [`NODE_SCHEMA`] and [`NODE_SCHEMA_15`]; a version 14 file is migrated in the
+/// file gets [`NODE_SCHEMA`] to [`NODE_SCHEMA_16`]; a version 14 or 15 file is migrated in the
 /// transaction that reads its version; any other version is refused and left as it is. The own
 /// ciphertexts of elections already destroyed are deleted before it is used (idempotent).
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
@@ -284,17 +311,23 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
         0 if empty => {
             tx.execute_batch(NODE_SCHEMA)?;
             tx.execute_batch(NODE_SCHEMA_15)?;
+            tx.execute_batch(NODE_SCHEMA_16)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         14 => {
             tx.execute_batch(NODE_SCHEMA_15)?;
+            tx.execute_batch(NODE_SCHEMA_16)?;
+            tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
+        }
+        15 => {
+            tx.execute_batch(NODE_SCHEMA_16)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         v => {
             // A new file would lose the seeds of the live elections (start-up destroys a seed
             // without an election row).
             return Err(StoreError::Schema(format!(
-                "version {v} is not supported (this build reads versions 14 and \
+                "version {v} is not supported (this build reads versions 14 to \
                  {NODE_SCHEMA_VERSION}); keep this warden.db and run a build that reads it"
             )));
         }
@@ -357,15 +390,15 @@ fn erasing<T>(
     out
 }
 
-/// `warden downgrade-schema`, warden stopped: takes a version 15 file back to 14 in one
+/// `warden downgrade-schema 14`, warden stopped: takes a version 15 file back to 14 in one
 /// transaction, so the previous release opens it; a purged election is purged again (at once).
 pub fn downgrade_to_14(path: &std::path::Path) -> Result<(), StoreError> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != NODE_SCHEMA_VERSION {
+    if version != 15 {
         return Err(StoreError::Schema(format!(
-            "version {version}: only a version {NODE_SCHEMA_VERSION} file goes back to 14"
+            "version {version}: only a version 15 file goes back to 14"
         )));
     }
     tx.execute_batch("ALTER TABLE elections DROP COLUMN purged; PRAGMA user_version = 14;")?;
@@ -1058,6 +1091,88 @@ pub fn mark_destroyed(conn: &mut Connection, eid: &ElectionId) -> Result<(), Sto
     })
 }
 
+/// What opening `path` with this build would do (`warden check-upgrade`), read without
+/// changing the file: schema 14 and 15 gain `package_bodies` and keep their rows as they are.
+pub fn check_upgrade(path: &std::path::Path) -> Result<String, StoreError> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let to = NODE_SCHEMA_VERSION;
+    Ok(match v {
+        _ if v == to => format!("schema {v}: nothing to do"),
+        14 | 15 => format!(
+            "schema {v} to {to}: adds package_bodies; stored packages keep their bytes in \
+             package_blobs until the purge"
+        ),
+        _ => {
+            return Err(StoreError::Schema(format!(
+                "schema {v}: this build reads 14 to {to}"
+            )));
+        }
+    })
+}
+
+/// Takes a schema 16 file back to 15 (`warden downgrade-schema 15`): every body goes back to
+/// `package_blobs`, about `chunk` bytes a transaction (public bytes, live elections too), and
+/// the last transaction drops what 16 added.
+pub fn downgrade_to_15(path: &std::path::Path, chunk: u64) -> Result<(), StoreError> {
+    let mut conn = Connection::open(path)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v != 16 {
+        return Err(StoreError::Schema(format!(
+            "version {v}: only a version 16 file goes back to 15"
+        )));
+    }
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(Vec<u8>, i64, i64, i64, i64)> = tx
+            .prepare(
+                "SELECT p.election_id, p.batch_no, p.position, d.id, length(d.bytes)
+                 FROM packages p JOIN package_bodies d ON d.id = p.body_id LIMIT 4096",
+            )?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        if rows.is_empty() {
+            drop(tx);
+            break;
+        }
+        let mut total = 0u64;
+        let mut freed = Vec::new();
+        for (eid, n, pos, id, len) in rows {
+            if !freed.is_empty() && total.saturating_add(len as u64) > chunk {
+                break;
+            }
+            total = total.saturating_add(len as u64);
+            tx.execute(
+                "INSERT INTO package_blobs (election_id, batch_no, position, bytes)
+                 SELECT ?1, ?2, ?3, bytes FROM package_bodies WHERE id = ?4",
+                params![eid, n, pos, id],
+            )?;
+            tx.execute(
+                "UPDATE packages SET body_id = NULL
+                 WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+                params![eid, n, pos],
+            )?;
+            freed.push(id);
+        }
+        free_bodies(&tx, &freed)?;
+        tx.commit()?;
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "DELETE FROM package_bodies;
+         DROP INDEX packages_by_body;
+         ALTER TABLE packages DROP COLUMN body_id;
+         DROP TABLE package_bodies;",
+    )?;
+    tx.pragma_update(None, "user_version", 15)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Elections whose seed is destroyed and whose public data is not purged yet.
 pub fn unpurged(conn: &Connection) -> Result<Vec<ElectionId>, StoreError> {
     ids(
@@ -1072,10 +1187,16 @@ pub const PURGE_PACKAGES: u32 = 1024;
 
 /// The purge deletes, in this order, at most `limit` rows of each statement per transaction
 /// (`None`: every row of the election, a few per batch).
-const PURGE: [(&str, Option<u32>); 5] = [
+const PURGE: [(&str, Option<u32>); 6] = [
     (
         "DELETE FROM packages WHERE rowid IN
          (SELECT rowid FROM packages WHERE election_id = ?1 LIMIT ?2)",
+        Some(PURGE_PACKAGES),
+    ),
+    // Once no package references them.
+    (
+        "DELETE FROM package_bodies WHERE id IN
+         (SELECT id FROM package_bodies WHERE election_id = ?1 LIMIT ?2)",
         Some(PURGE_PACKAGES),
     ),
     (
@@ -1382,17 +1503,31 @@ fn insert_batch(
         ],
     )?;
     let mut meta = tx.prepare_cached(
-        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, cast_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, nonce,
+             cast_at, body_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
-    let mut blob = tx.prepare_cached(
-        "INSERT INTO package_blobs (election_id, batch_no, position, bytes) VALUES (?1, ?2, ?3, ?4)",
+    // A body the election holds already (a replaced offer, a caught-up batch equal to the
+    // pending one) is not written again.
+    let mut body = tx.prepare_cached(
+        "INSERT INTO package_bodies (election_id, pkg_digest, bytes) VALUES (?1, ?2, ?3)
+         ON CONFLICT (election_id, pkg_digest) DO NOTHING",
+    )?;
+    let mut body_id = tx.prepare_cached(
+        "SELECT id FROM package_bodies WHERE election_id = ?1 AND pkg_digest = ?2",
     )?;
     let mut ct = tx.prepare_cached(
         "INSERT INTO own_cts (election_id, batch_no, position, ct) VALUES (?1, ?2, ?3, ?4)",
     )?;
     for (pos, p) in packages.iter().enumerate() {
         let pos = u32::try_from(pos).map_err(|_| StoreError::Corrupt("position"))?;
+        let wrote = body.execute(params![eid.as_slice(), p.digest.as_slice(), p.bytes])?;
+        #[cfg(feature = "test-hooks")]
+        crate::hooks::count_body_writes(wrote);
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = wrote;
+        let id: i64 =
+            body_id.query_row(params![eid.as_slice(), p.digest.as_slice()], |r| r.get(0))?;
         meta.execute(params![
             eid.as_slice(),
             n,
@@ -1400,12 +1535,67 @@ fn insert_batch(
             p.digest.as_slice(),
             p.voter_id.as_slice(),
             p.nonce.as_ref().map(|x| x.as_slice()),
-            i64::try_from(p.cast_at).unwrap_or(i64::MAX)
+            i64::try_from(p.cast_at).unwrap_or(i64::MAX),
+            id
         ])?;
-        blob.execute(params![eid.as_slice(), n, pos, p.bytes])?;
         ct.execute(params![eid.as_slice(), n, pos, p.own_ct])?;
     }
     Ok(())
+}
+
+/// The bodies the uncommitted entry of batch `n` references, read before it is replaced.
+fn pending_bodies(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+    keep_d_b: Option<&Digest>,
+) -> Result<Vec<i64>, StoreError> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT p.body_id FROM packages p JOIN batches b
+             ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 AND b.committed = 0
+             AND p.body_id IS NOT NULL AND (?3 IS NULL OR b.d_b != ?3)",
+    )?;
+    let rows = stmt.query_map(
+        params![eid.as_slice(), n, keep_d_b.map(|d| d.as_slice())],
+        |r| r.get(0),
+    )?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Deletes those of `ids` that no package references any more, in the caller's transaction,
+/// after the replacing batch is in (SPEC.md "Custody").
+fn free_bodies(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare_cached(
+        "DELETE FROM package_bodies WHERE id = ?1
+         AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = ?1)",
+    )?;
+    for id in ids {
+        stmt.execute([id])?;
+    }
+    Ok(())
+}
+
+/// Free bytes on the filesystem of the database file.
+fn free_bytes(conn: &Connection) -> Option<u64> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(free) = crate::hooks::free_bytes_override() {
+        return Some(free);
+    }
+    let dir = std::path::Path::new(conn.path()?).parent()?;
+    let s = rustix::fs::statvfs(dir).ok()?;
+    Some(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
+/// Below this many free bytes on the data directory's filesystem a batch is not stored
+/// (`LowDisk`, answered `Busy`; SPEC.md "Custody").
+pub const MIN_FREE_BYTES: u64 = 2 << 30;
+
+fn refuse_low_disk(conn: &Connection) -> Result<(), StoreError> {
+    match free_bytes(conn) {
+        Some(free) if free < MIN_FREE_BYTES => Err(StoreError::LowDisk(free)),
+        _ => Ok(()),
+    }
 }
 
 /// D6.2 against the stored log: refuses a batch whose `pkgDigest` or `(voter_id, nonce)` repeats
@@ -1571,8 +1761,9 @@ fn committed_d_b(
 }
 
 /// D6.5.4: durably stores the packages as the pending entry for `(eid, n)` in one transaction
-/// (`synchronous=FULL`), replacing any pending entry with the same `batch_no`. The duplicate and
-/// voter-cap checks run in the same transaction.
+/// (`synchronous=FULL`), replacing any pending entry with the same `batch_no` and writing only
+/// the bodies the election lacks. The duplicate and voter-cap checks run in the same
+/// transaction; `LowDisk` under [`MIN_FREE_BYTES`] free.
 pub fn store_pending(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1582,6 +1773,7 @@ pub fn store_pending(
     packages: &[PackageRow],
     cap: u32,
 ) -> Result<(), StoreError> {
+    refuse_low_disk(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     refuse_destroyed(&tx, eid)?;
     if committed_d_b(&tx, eid, n)?.is_some() {
@@ -1589,11 +1781,13 @@ pub fn store_pending(
     }
     check_unique(&tx, eid, n, packages)?;
     let voters = check_cap(&tx, eid, n, packages, cap)?;
+    let replaced = pending_bodies(&tx, eid, n, None)?;
     tx.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
         params![eid.as_slice(), n],
     )?;
     insert_batch(&tx, eid, n, prev_head, d_b, None, packages, voters)?;
+    free_bodies(&tx, &replaced)?;
     tx.commit()?;
     Ok(())
 }
@@ -1637,10 +1831,12 @@ pub fn mark_committed(
     log_head: &Digest,
 ) -> Result<bool, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let replaced = pending_bodies(&tx, eid, n, Some(d_b))?;
     tx.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0 AND d_b != ?3",
         params![eid.as_slice(), n, d_b.as_slice()],
     )?;
+    free_bodies(&tx, &replaced)?;
     let marked = tx.execute(
         "UPDATE batches SET committed = 1, log_head = ?4
          WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND committed = 0",
@@ -1653,7 +1849,8 @@ pub fn mark_committed(
 
 /// Catch-up (D6.8): stores a verified log entry as committed, replacing any pending entry with
 /// the same `batch_no` (preflight F13). A pending entry with the same `D_b` is kept with its
-/// statuses and marked committed. A batch over the voter `cap` is refused.
+/// statuses and marked committed, writing no body. A batch over the voter `cap` is refused;
+/// `LowDisk` under [`MIN_FREE_BYTES`] free, retried at the next reconcile.
 pub fn store_committed(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1662,6 +1859,7 @@ pub fn store_committed(
     cap: u32,
 ) -> Result<(), StoreError> {
     let n = entry.batch_no;
+    refuse_low_disk(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     refuse_destroyed(&tx, eid)?;
     if let Some(d) = committed_d_b(&tx, eid, n)? {
@@ -1685,6 +1883,7 @@ pub fn store_committed(
         ],
     )?;
     if kept == 0 {
+        let replaced = pending_bodies(&tx, eid, n, None)?;
         tx.execute(
             "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
             params![eid.as_slice(), n],
@@ -1699,6 +1898,7 @@ pub fn store_committed(
             packages,
             voters,
         )?;
+        free_bodies(&tx, &replaced)?;
     }
     forget_validated(&tx, eid, n)?;
     tx.commit()?;
@@ -1752,13 +1952,15 @@ pub fn unopened(
     limit: u32,
 ) -> Result<Vec<Unopened>, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.batch_no, p.position, p.pkg_digest, b.bytes, c.ct
+        "SELECT p.batch_no, p.position, p.pkg_digest, coalesce(d.bytes, b.bytes), c.ct
          FROM packages p
-         JOIN package_blobs b
+         LEFT JOIN package_bodies d ON d.id = p.body_id
+         LEFT JOIN package_blobs b
            ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
          JOIN own_cts c
            ON c.election_id = p.election_id AND c.batch_no = p.batch_no AND c.position = p.position
          WHERE p.election_id = ?1 AND p.status IS NULL AND (?2 IS NULL OR p.batch_no = ?2)
+           AND (d.id IS NOT NULL OR b.position IS NOT NULL)
          ORDER BY p.batch_no, p.position LIMIT ?3",
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), batch, limit], |r| {
@@ -1845,10 +2047,12 @@ pub fn batch_packages(
     n: u32,
 ) -> Result<Vec<(u32, Digest, Vec<u8>)>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT p.position, p.pkg_digest, b.bytes FROM packages p
-         JOIN package_blobs b
+        "SELECT p.position, p.pkg_digest, coalesce(d.bytes, b.bytes) FROM packages p
+         LEFT JOIN package_bodies d ON d.id = p.body_id
+         LEFT JOIN package_blobs b
            ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
-         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 AND (d.id IS NOT NULL OR b.position IS NOT NULL)
+         ORDER BY p.position",
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
         Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?))
@@ -1951,7 +2155,12 @@ pub fn package_bytes(
 ) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(conn
         .prepare_cached(
-            "SELECT bytes FROM package_blobs WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+            "SELECT coalesce(d.bytes, b.bytes) FROM packages p
+             LEFT JOIN package_bodies d ON d.id = p.body_id
+             LEFT JOIN package_blobs b
+               ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
+             WHERE p.election_id = ?1 AND p.batch_no = ?2 AND p.position = ?3
+               AND (d.id IS NOT NULL OR b.position IS NOT NULL)",
         )?
         .query_row(params![eid.as_slice(), batch_no, position], |r| r.get(0))
         .optional()?)
@@ -2302,11 +2511,13 @@ pub fn committed_package_by_digest(
 ) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(conn
         .prepare_cached(
-            "SELECT pb.bytes FROM packages p
+            "SELECT coalesce(d.bytes, pb.bytes) FROM packages p
              JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
-             JOIN package_blobs pb ON pb.election_id = p.election_id
+             LEFT JOIN package_bodies d ON d.id = p.body_id
+             LEFT JOIN package_blobs pb ON pb.election_id = p.election_id
                 AND pb.batch_no = p.batch_no AND pb.position = p.position
-             WHERE p.election_id = ?1 AND p.pkg_digest = ?2 AND b.committed = 1",
+             WHERE p.election_id = ?1 AND p.pkg_digest = ?2 AND b.committed = 1
+               AND (d.id IS NOT NULL OR pb.position IS NOT NULL)",
         )?
         .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
         .optional()?)
@@ -2354,9 +2565,20 @@ pub fn stored_report(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u
 
 /// D6.7: pending entries are deleted once the election is terminal.
 pub fn delete_pending(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let ids: Vec<i64> = tx
+        .prepare(
+            "SELECT p.body_id FROM packages p JOIN batches b
+                 ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+             WHERE p.election_id = ?1 AND b.committed = 0 AND p.body_id IS NOT NULL",
+        )?
+        .query_map(params![eid.as_slice()], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    tx.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND committed = 0",
         params![eid.as_slice()],
     )?;
+    free_bodies(&tx, &ids)?;
+    tx.commit()?;
     Ok(())
 }

@@ -575,8 +575,12 @@ async fn a_counted_package_that_no_longer_opens_abstains() {
     assert!(mine.bad.is_empty());
     let altered = corrupt_t0(&h.e.params, batch[1].clone(), 1);
     h.db()
+        .execute_batch("DROP TRIGGER package_bodies_written_once")
+        .unwrap();
+    h.db()
         .execute(
-            "UPDATE package_blobs SET bytes = ?1 WHERE batch_no = 0 AND position = 1",
+            "UPDATE package_bodies SET bytes = ?1
+             WHERE id = (SELECT body_id FROM packages WHERE batch_no = 0 AND position = 1)",
             [altered],
         )
         .unwrap();

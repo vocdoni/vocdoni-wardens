@@ -75,10 +75,32 @@ use crate::store::{ElectionRow, Status, StoreError};
 /// The warden DB file inside the data dir.
 pub const DB_FILE: &str = "warden.db";
 
-/// `warden downgrade-schema`: [`store::downgrade_to_14`] on the data dir's database.
-pub fn downgrade_schema(data_dir: &std::path::Path) -> Result<(), NodeError> {
+/// `warden check-upgrade`: [`store::check_upgrade`] on the data dir's database.
+pub fn check_upgrade(data_dir: &std::path::Path) -> Result<String, NodeError> {
+    Ok(store::check_upgrade(&data_dir.join(DB_FILE))?)
+}
+
+/// `warden downgrade-schema [VERSION]`: back to `to` (one version back by default), 16 to 15
+/// ([`store::downgrade_to_15`], 64 MiB a transaction) then 15 to 14 ([`store::downgrade_to_14`]).
+pub fn downgrade_schema(data_dir: &std::path::Path, to: Option<i64>) -> Result<i64, NodeError> {
     let _lock = store::lock_data_dir(data_dir)?;
-    Ok(store::downgrade_to_14(&data_dir.join(DB_FILE))?)
+    let path = data_dir.join(DB_FILE);
+    let mut v = store::schema_version(&path)?;
+    let to = to.unwrap_or(v - 1);
+    if !(14..v).contains(&to) {
+        return Err(
+            store::StoreError::Schema(format!("version {v} does not go back to {to}")).into(),
+        );
+    }
+    while v > to {
+        match v {
+            16 => store::downgrade_to_15(&path, 64 << 20)?,
+            15 => store::downgrade_to_14(&path)?,
+            _ => return Err(store::StoreError::Schema(format!("version {v}")).into()),
+        }
+        v -= 1;
+    }
+    Ok(v)
 }
 
 /// `warden vacuum`: [`store::vacuum`] on the data dir's database; the warden must be stopped.

@@ -51,3 +51,26 @@ pub struct NodeHooks {
     /// No purge runs, so a test reads what a destroyed election held (SPEC.md "Retention").
     pub hold_purge: bool,
 }
+
+thread_local! {
+    static BODY_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FREE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Package bodies this thread's store calls wrote (SPEC.md "Custody": each once per election).
+pub fn body_writes() -> u64 {
+    BODY_WRITES.with(|c| c.get())
+}
+
+pub(crate) fn count_body_writes(n: usize) {
+    BODY_WRITES.with(|c| c.set(c.get() + n as u64));
+}
+
+/// Makes this thread's store calls read `free` bytes free on the data directory.
+pub fn set_free_bytes(free: Option<u64>) {
+    FREE_BYTES.with(|c| c.set(free));
+}
+
+pub(crate) fn free_bytes_override() -> Option<u64> {
+    FREE_BYTES.with(|c| c.get())
+}

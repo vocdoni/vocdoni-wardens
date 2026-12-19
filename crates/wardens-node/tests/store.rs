@@ -376,10 +376,11 @@ fn any_other_schema_version_is_refused() {
 }
 
 /// Version 7 to 13 databases are refused and left untouched; 14 stores the public form of each
-/// package and this warden's own ciphertexts apart, and 15 adds the purge flag.
+/// package and this warden's own ciphertexts apart, 15 adds the purge flag, and 16 stores each
+/// package's bytes once per election.
 #[test]
 fn schema_7_to_13_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 15);
+    assert_eq!(NODE_SCHEMA_VERSION, 16);
     for old in [7i64, 8, 9, 10, 11, 12, 13] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
@@ -423,11 +424,13 @@ fn status_updates_do_not_rewrite_package_bytes() {
     let plan: Vec<String> = conn
         .prepare(
             "EXPLAIN QUERY PLAN
-             SELECT p.batch_no, p.position, p.pkg_digest, b.bytes
+             SELECT p.batch_no, p.position, p.pkg_digest, coalesce(d.bytes, b.bytes)
              FROM packages p
-             JOIN package_blobs b
+             LEFT JOIN package_bodies d ON d.id = p.body_id
+             LEFT JOIN package_blobs b
                ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
              WHERE p.election_id = ?1 AND p.status IS NULL AND (?2 IS NULL OR p.batch_no = ?2)
+               AND (d.id IS NOT NULL OR b.position IS NOT NULL)
              ORDER BY p.batch_no, p.position LIMIT ?3",
         )
         .unwrap()
@@ -1046,4 +1049,248 @@ fn a_destruction_stands_whatever_the_wal_checkpoint_gives() {
         .query_row("SELECT COUNT(*) FROM own_cts", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// Package `i`: digest, voter and nonce from `i`, eight bytes of public form.
+fn pkg_n(i: u32) -> PackageRow {
+    let mut d = [0u8; 32];
+    d[..4].copy_from_slice(&i.to_le_bytes());
+    PackageRow {
+        digest: d,
+        voter_id: d,
+        nonce: Some(d),
+        cast_at: 0,
+        bytes: i.to_le_bytes().repeat(2),
+        own_ct: vec![1; 1088],
+    }
+}
+
+/// Bodies no package references: none on a sound store.
+fn orphans(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM package_bodies d
+         WHERE NOT EXISTS (SELECT 1 FROM packages WHERE body_id = d.id)",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn bodies(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM package_bodies", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// AC6 (F1): 100 offers replacing one batch number and sharing 511 of its 512 packages write
+/// 512 + 100 bodies, each once; the replaced ones that no batch keeps go with the replacement.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn replaced_offers_write_each_body_once() {
+    let dir = tmpdir("bodies_replaced");
+    let eid = [0x61u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let before = wardens_node::hooks::body_writes();
+    let shared: Vec<PackageRow> = (0..511).map(pkg_n).collect();
+    for offer in 0..=100u32 {
+        let mut rows = shared.clone();
+        rows.push(pkg_n(1_000 + offer));
+        let d_b = [offer as u8; 32];
+        store_pending(&mut conn, &eid, 0, &[0; 32], &d_b, &rows, u32::MAX).unwrap();
+    }
+    assert_eq!(wardens_node::hooks::body_writes() - before, 512 + 100);
+    assert_eq!((bodies(&conn), orphans(&conn)), (512, 0));
+    assert_eq!(
+        package_bytes(&conn, &eid, 0, 511).unwrap(),
+        Some(1_100u32.to_le_bytes().repeat(2))
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+fn entry(n: u32, d_b: [u8; 32]) -> wardens_protocol::batch::LogEntryInfo {
+    let cert = wardens_protocol::batch::CustodyCertificate {
+        election_id: [0x62; 32],
+        batch_no: n,
+        prev_head: [0; 32],
+        d_b,
+        k: 1,
+        acks: vec![],
+    };
+    wardens_protocol::batch::LogEntryInfo {
+        batch_no: n,
+        prev_head: [0; 32],
+        d_b,
+        k: 1,
+        cert,
+        log_head: [9; 32],
+    }
+}
+
+/// AC6: a caught-up batch equal to the pending one writes no body; one that differs writes
+/// only the bodies it lacks, and the pending one's other bodies go with it.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_caught_up_batch_writes_only_the_bodies_it_lacks() {
+    let dir = tmpdir("bodies_caught_up");
+    let eid = [0x62u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let rows: Vec<PackageRow> = (0..4).map(pkg_n).collect();
+    store_pending(&mut conn, &eid, 0, &[0; 32], &[1; 32], &rows, u32::MAX).unwrap();
+    let before = wardens_node::hooks::body_writes();
+    store_committed(&mut conn, &eid, &entry(0, [1; 32]), &rows, u32::MAX).unwrap();
+    assert_eq!(wardens_node::hooks::body_writes(), before, "the same batch");
+    store_pending(
+        &mut conn,
+        &eid,
+        1,
+        &[9; 32],
+        &[2; 32],
+        &[pkg_n(20), pkg_n(21)],
+        u32::MAX,
+    )
+    .unwrap();
+    let before = wardens_node::hooks::body_writes();
+    let caught = [pkg_n(20), pkg_n(22)];
+    store_committed(&mut conn, &eid, &entry(1, [3; 32]), &caught, u32::MAX).unwrap();
+    assert_eq!(
+        wardens_node::hooks::body_writes() - before,
+        1,
+        "only package 22"
+    );
+    assert_eq!((bodies(&conn), orphans(&conn)), (6, 0), "package 21 went");
+    assert_eq!(
+        package_bytes(&conn, &eid, 1, 1).unwrap(),
+        Some(22u32.to_le_bytes().repeat(2))
+    );
+}
+
+/// A commit of another `D_b` and the terminal state free the bodies of the pending batch they
+/// delete, unless another batch keeps them.
+#[test]
+fn deleted_pending_batches_free_their_bodies() {
+    let dir = tmpdir("bodies_pending_gone");
+    let eid = [0x63u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[0; 32],
+        &[1; 32],
+        &[pkg_n(1)],
+        u32::MAX,
+    )
+    .unwrap();
+    assert!(!mark_committed(&mut conn, &eid, 0, &[2; 32], &[9; 32]).unwrap());
+    assert_eq!((bodies(&conn), orphans(&conn)), (0, 0));
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[0; 32],
+        &[1; 32],
+        &[pkg_n(1)],
+        u32::MAX,
+    )
+    .unwrap();
+    assert!(mark_committed(&mut conn, &eid, 0, &[1; 32], &[9; 32]).unwrap());
+    store_pending(
+        &mut conn,
+        &eid,
+        1,
+        &[9; 32],
+        &[3; 32],
+        &[pkg_n(2)],
+        u32::MAX,
+    )
+    .unwrap();
+    delete_pending(&conn, &eid).unwrap();
+    assert_eq!(
+        (bodies(&conn), orphans(&conn)),
+        (1, 0),
+        "the committed one stays"
+    );
+}
+
+/// AC6 (F4, F10): under 2 GiB free a batch is not stored and the offer is answered `Busy`;
+/// a catch-up gets the same error and retries at the next reconcile.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn under_two_gib_free_a_batch_is_busy() {
+    use wardens_node::error::NodeError;
+    use wardens_protocol::wire::ErrorCode;
+    let dir = tmpdir("bodies_low_disk");
+    let eid = [0x64u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    wardens_node::hooks::set_free_bytes(Some(MIN_FREE_BYTES - 1));
+    let e = store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[0; 32],
+        &[1; 32],
+        &[pkg_n(1)],
+        u32::MAX,
+    )
+    .unwrap_err();
+    assert!(matches!(e, StoreError::LowDisk(_)), "{e}");
+    assert_eq!(NodeError::Store(e).code(), ErrorCode::Busy);
+    let e =
+        store_committed(&mut conn, &eid, &entry(0, [1; 32]), &[pkg_n(1)], u32::MAX).unwrap_err();
+    assert!(matches!(e, StoreError::LowDisk(_)), "{e}");
+    assert_eq!(bodies(&conn), 0);
+    // Kill counterpart: at the floor the same batch is stored.
+    wardens_node::hooks::set_free_bytes(Some(MIN_FREE_BYTES));
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[0; 32],
+        &[1; 32],
+        &[pkg_n(1)],
+        u32::MAX,
+    )
+    .unwrap();
+    wardens_node::hooks::set_free_bytes(None);
+    assert_eq!(bodies(&conn), 1);
+}
+
+/// Schema 16 goes back to 15, a live election too (its bodies are public bytes): they come back
+/// to `package_blobs` and read the same after the next upgrade; `check-upgrade` never writes.
+#[test]
+fn bodies_go_back_to_package_blobs_and_read_the_same() {
+    let dir = tmpdir("bodies_downgrade");
+    let path = dir.join("warden.db");
+    let eid = [0x65u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[0; 32],
+        &[1; 32],
+        &[pkg_n(1), pkg_n(2)],
+        u32::MAX,
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(check_upgrade(&path).unwrap(), "schema 16: nothing to do");
+    downgrade_to_15(&path, 1).unwrap();
+    assert!(matches!(
+        downgrade_to_15(&path, 1),
+        Err(StoreError::Schema(_))
+    ));
+    let c = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(user_version(&c), 15);
+    let blobs: i64 = c
+        .query_row("SELECT count(*) FROM package_blobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(blobs, 2);
+    drop(c);
+    assert!(check_upgrade(&path).unwrap().starts_with("schema 15 to 16"));
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
+    assert_eq!(
+        package_bytes(&conn, &eid, 0, 1).unwrap(),
+        Some(2u32.to_le_bytes().repeat(2))
+    );
 }

@@ -1,6 +1,7 @@
 //! `warden keygen --data-dir DIR` prints the SLH-DSA public key (hex) for the hub registry.
 //! `warden run --data-dir DIR --hub URL --trusted FILE` runs the warden until SIGINT or SIGTERM.
 //! `warden vacuum --data-dir DIR` rewrites a stopped warden's database (SPEC.md "Secrets and backups").
+//! `warden check-upgrade` and `warden downgrade-schema [VERSION]` read or take back its schema.
 #![forbid(unsafe_code)]
 use std::path::PathBuf;
 use std::time::Duration;
@@ -45,10 +46,17 @@ enum Cmd {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    /// Offline, warden stopped: takes warden.db back to schema 14 for the previous release.
+    /// Offline: prints what this build would do to warden.db on start, without changing it.
+    CheckUpgrade {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+    /// Offline, warden stopped: takes warden.db back to `version` (default: one version back),
+    /// 16 to 15 then 15 to 14 (SPEC.md "Signals, timeouts and versions").
     DowngradeSchema {
         #[arg(long)]
         data_dir: PathBuf,
+        version: Option<i64>,
     },
 }
 
@@ -86,13 +94,16 @@ async fn main() -> anyhow::Result<()> {
             let sk = identity::load_or_create(&data_dir).context("identity key")?;
             println!("{}", hex32(sk.public_key().as_bytes()));
         }
+        Cmd::CheckUpgrade { data_dir } => {
+            println!("warden.db: {}", wardens_node::check_upgrade(&data_dir)?);
+        }
+        Cmd::DowngradeSchema { data_dir, version } => {
+            let v = wardens_node::downgrade_schema(&data_dir, version).context("downgrade")?;
+            println!("warden.db is at schema {v}");
+        }
         Cmd::Vacuum { data_dir } => {
             let v = wardens_node::vacuum(&data_dir).context("vacuum")?;
             println!("warden.db: {} -> {} bytes", v.before, v.after);
-        }
-        Cmd::DowngradeSchema { data_dir } => {
-            wardens_node::downgrade_schema(&data_dir).context("downgrade")?;
-            println!("warden.db is at schema 14");
         }
         Cmd::Run {
             data_dir,

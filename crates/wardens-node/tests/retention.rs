@@ -21,7 +21,15 @@ fn pragma(c: &rusqlite::Connection, name: &str) -> i64 {
 /// Turns the harness's database back into a schema 14 file: no `purged` column.
 fn downgrade_to_14(h: &Harness) {
     h.db()
-        .execute_batch("ALTER TABLE elections DROP COLUMN purged; PRAGMA user_version = 14;")
+        .execute_batch(
+            "INSERT INTO package_blobs (election_id, batch_no, position, bytes)
+                 SELECT p.election_id, p.batch_no, p.position, d.bytes
+                 FROM packages p JOIN package_bodies d ON d.id = p.body_id;
+             DROP INDEX packages_by_body;
+             ALTER TABLE packages DROP COLUMN body_id;
+             DROP TABLE package_bodies;
+             ALTER TABLE elections DROP COLUMN purged; PRAGMA user_version = 14;",
+        )
         .unwrap();
 }
 
@@ -124,10 +132,11 @@ async fn vacuum_is_refused_while_an_election_holds_a_seed() {
 }
 
 /// Tables of per-election data the purge empties.
-const PURGED: [&str; 10] = [
+const PURGED: [&str; 11] = [
     "batches",
     "packages",
     "package_blobs",
+    "package_bodies",
     "own_cts",
     "acks",
     "census",
@@ -156,7 +165,7 @@ async fn with_data(name: &str, seed: u64) -> Harness {
     for t in [
         "batches",
         "packages",
-        "package_blobs",
+        "package_bodies",
         "acks",
         "census",
         "quarantine",
@@ -424,7 +433,10 @@ async fn a_schema_15_file_goes_back_to_14_and_migrates_again() {
     let gone = [0x53; 32];
     synthetic(&h.db(), gone, 10);
     assert_eq!(h.node.purge_destroyed().unwrap(), vec![gone]);
-    assert!(wardens_node::downgrade_schema(&h.dir).is_ok());
+    assert_eq!(
+        wardens_node::downgrade_schema(&h.dir, Some(14)).unwrap(),
+        14
+    );
     let columns = |c: &rusqlite::Connection| -> Vec<String> {
         c.prepare("SELECT name FROM pragma_table_info('elections') ORDER BY cid")
             .unwrap()
@@ -438,7 +450,7 @@ async fn a_schema_15_file_goes_back_to_14_and_migrates_again() {
     assert_eq!(columns(&h.db()), columns(&fresh));
     assert_eq!(pragma(&h.db(), "user_version"), 14);
     assert!(matches!(
-        wardens_node::downgrade_schema(&h.dir),
+        wardens_node::downgrade_schema(&h.dir, None),
         Err(wardens_node::NodeError::Store(StoreError::Schema(_)))
     ));
     h.node = open_node(&h.dir, &h.hub, trusted_all());

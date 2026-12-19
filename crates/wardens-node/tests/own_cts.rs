@@ -317,7 +317,7 @@ async fn only_the_public_form_and_the_own_ciphertext_are_stored() {
     let lens: Vec<i64> = {
         let db = h.db();
         let mut stmt = db
-            .prepare("SELECT length(bytes) FROM package_blobs")
+            .prepare("SELECT length(bytes) FROM package_bodies")
             .unwrap();
         stmt.query_map([], |r| r.get(0))
             .unwrap()

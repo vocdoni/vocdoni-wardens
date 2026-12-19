@@ -607,6 +607,7 @@ impl Cluster {
                 "batches",
                 "packages",
                 "package_blobs",
+                "package_bodies",
                 "acks",
                 "census",
                 "own_cts",

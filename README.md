@@ -137,11 +137,12 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 replaces it; never replace a warden or its database while an election it serves is live
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
 to 19 to schema 20 on start (moving queued and held ballots into bodies, a progress line per
-64 MiB), and this warden a schema 14 one to 15. The previous hub release cannot open schema 20: to
+64 MiB), and this warden a schema 14 or 15 one to 16 (`warden check-upgrade --data-dir ...` shows
+what a start would do). The previous hub release cannot open schema 20: to
 go back, stop the hub and run `wardens-hub --downgrade-schema 19 --data-dir ...`, which is
 refused while a live election holds a ballot (roll forward instead); schema 19 goes back to 18
-the same way, and 18 to 17 once the ingest queue is empty. A warden goes back with `warden
-downgrade-schema --data-dir ...`, stopped; never replace its `warden.db`. The
+the same way, and 18 to 17 once the ingest queue is empty. A warden goes back one schema at a
+time with `warden downgrade-schema --data-dir ...`, stopped; never replace its `warden.db`. The
 hub, every warden, the SDKs and the web apps speak protocol 11 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.

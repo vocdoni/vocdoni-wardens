@@ -415,6 +415,15 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
 - **Storage.** The warden stores the public form of each package and its own `ct_i` in a private
   table, in the same transaction as the package row (pending, committed by catch-up,
   quarantined), before any ack. Pending to committed and quarantined to re-admitted keep the row.
+  The public form is written once per election and digest (`package_bodies`, the digest
+  recomputed from the bytes), after the transaction's checks passed, and the package rows
+  reference it: an offer that replaces a pending batch, or a caught-up batch that differs from the
+  pending one, writes only the bodies the election lacks, and in the same transaction deletes the
+  replaced batch's bodies that no package references any more; a caught-up batch equal to the
+  pending one writes none. Packages stored before schema 16 keep their bytes in
+  `package_blobs`. With less than 2 GiB free on its data directory's filesystem the warden stores
+  no batch: it answers the offer `Busy`, which the hub handles as a missing ack, and a catch-up
+  stops with the same error until the next reconcile.
 - **Catch-up and repair.** A warden fetches the public envelopes of missed batches from the
   public HTTP route and checks them against `D_b`, as for an offer. It fetches its own ciphertexts
   with `FetchCiphertexts { election_id, batch_no, d_b }` over its authenticated session, never over
@@ -550,11 +559,11 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `HUB_SCHEMA_VERSION` | 20 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference |
-| `NODE_SCHEMA_VERSION` | 15 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`) |
+| `NODE_SCHEMA_VERSION` | 16 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`) |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
-a version 16 to 19 file to 20 and the warden a version 14 file to 15, each in the transaction that
-reads the version, the hub then moving its queued and held envelopes into bodies ([Signals,
+a version 16 to 19 file to 20 and the warden a version 14 or 15 file to 16, each in the transaction
+that reads the version, the hub then moving its queued and held envelopes into bodies ([Signals,
 timeouts and versions](#132-signals-timeouts-and-versions)). A
 warden's database MUST NOT be replaced while it holds a live election: at start-up a seed without
 an election row is destroyed.
@@ -2452,13 +2461,18 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 20 for the hub, 15 for a warden),
+Both databases carry a schema version (`PRAGMA user_version`: 20 for the hub, 16 for a warden),
 and a binary refuses any other version and leaves the file as it is. Both warden binaries migrate
-a version 14 file on open, in the transaction that reads the version, by adding the `elections`
-column `purged` (version 15); a warden's database is never replaced by a new one while it serves a
-live election. To go back, stop the warden and run `warden downgrade-schema --data-dir <dir>`
-(both warden binaries): one transaction drops `purged` and sets version 14, which the previous
-release opens; a purged election is purged again, at once, after the next upgrade. A running hub or warden
+a version 14 or 15 file on open, in the transaction that reads the version, by adding the
+`elections` column `purged` (version 15) and the table `package_bodies`, the `packages` column
+`body_id` and its index (version 16; stored packages keep their bytes in `package_blobs`); a
+warden's database is never replaced by a new one while it serves a live election. `warden
+check-upgrade --data-dir <dir>` prints what a start would do without changing the file. To go
+back, stop the warden and run `warden downgrade-schema --data-dir <dir> [VERSION]` (both warden
+binaries; one version back by default): 16 to 15 moves the bodies back to `package_blobs`, 64 MiB
+a transaction, then drops what 16 added; 15 to 14, one transaction, drops `purged`, and the
+previous release opens the file; a purged election is purged again, at once, after the next
+upgrade. A running hub or warden
 holds an exclusive lock on `<data-dir>/lock`; `--vacuum`, `--downgrade-schema`, `warden vacuum`
 and `warden downgrade-schema` refuse while it is held, and so does a second process on the same
 directory. The hub's versions 16 to 19 are migrated by both hub binaries on open, in the
@@ -2793,7 +2807,8 @@ that records it and deletes the warden's own ciphertexts and its validated packa
 `secure_delete` on, followed by the erasure of the seed file. The public data of the election is
 deleted in a separate step that never delays or fails the first: a purge task, woken after every
 destruction (a terminal push or poll, the expiry at `end + MAX_TALLY_DEADLINE`, start-up) and
-every 60 s, deletes the election's `packages` with their public bytes, `batches`, `acks`,
+every 60 s, deletes the election's `packages` with their public bytes (`package_blobs`, then
+`package_bodies`), `batches`, `acks`,
 `quarantine`, `complaints` and `census` once the seed file is gone as well, with `secure_delete`
 off, in transactions of at most 1,024 packages (about 52 MiB), 16 complaints (about 40 MB) or
 one chunk of the smaller tables, and releases the database

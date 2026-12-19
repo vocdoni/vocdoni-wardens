@@ -240,6 +240,9 @@ async fn a_repeated_freeze_request_gets_the_stored_ack_without_a_recount() {
         "{first:?}"
     );
     h.db().execute("DELETE FROM package_blobs", []).unwrap();
+    h.db()
+        .execute_batch("UPDATE packages SET body_id = NULL; DELETE FROM package_bodies;")
+        .unwrap();
     let t = std::time::Instant::now();
     let again = push(&h, freeze_msg(&req)).await;
     let stored = t.elapsed();

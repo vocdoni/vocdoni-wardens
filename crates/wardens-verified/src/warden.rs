@@ -44,8 +44,14 @@ pub enum Cmd {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    /// Offline, warden stopped: takes warden.db back to schema 14 for the previous release.
+    /// Offline, warden stopped: takes warden.db back to `version` (default: one version back).
     DowngradeSchema {
+        #[arg(long)]
+        data_dir: PathBuf,
+        version: Option<i64>,
+    },
+    /// Offline: prints what this build would do to warden.db on start, without changing it.
+    CheckUpgrade {
         #[arg(long)]
         data_dir: PathBuf,
     },

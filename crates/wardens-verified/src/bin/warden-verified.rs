@@ -25,9 +25,12 @@ async fn main() -> anyhow::Result<()> {
             let v = wardens_node::vacuum(&data_dir).context("vacuum")?;
             println!("warden.db: {} -> {} bytes", v.before, v.after);
         }
-        Cmd::DowngradeSchema { data_dir } => {
-            wardens_node::downgrade_schema(&data_dir).context("downgrade")?;
-            println!("warden.db is at schema 14");
+        Cmd::DowngradeSchema { data_dir, version } => {
+            let v = wardens_node::downgrade_schema(&data_dir, version).context("downgrade")?;
+            println!("warden.db is at schema {v}");
+        }
+        Cmd::CheckUpgrade { data_dir } => {
+            println!("warden.db: {}", wardens_node::check_upgrade(&data_dir)?);
         }
     }
     Ok(())
