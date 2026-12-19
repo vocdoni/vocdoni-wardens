@@ -1,10 +1,9 @@
 //! Smoke test of the production entry points: a hub and three wardens started from their CLI
-//! arguments run one tiny verified election. One voter's ciphertext for warden 1 is bad, so the
+//! arguments run one tiny election. One voter's ciphertext for warden 1 is bad, so the
 //! ballot validator, the complaint prover and verifier all run, and the auditor checks every
 //! published aggregate opening.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
@@ -19,7 +18,9 @@ use wardens_circuit::validator::StarkValidator;
 use wardens_circuit::voter::build_ballot;
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::{UserSigningKey, os_rng};
-use wardens_hub::{HubConfig, RegisteredWarden};
+use wardens_daemons::hub::HubArgs;
+use wardens_daemons::policy::describe_stored;
+use wardens_daemons::warden::{Cli, Cmd, Warden};
 use wardens_node::identity;
 use wardens_protocol::WardenId;
 use wardens_protocol::package::{
@@ -27,18 +28,13 @@ use wardens_protocol::package::{
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
-    census_root, compute_election_id, parse_warden_list, sign_close, sign_create, voter_id,
-    warden_id,
+    census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
-use wardens_protocol::state::{ElectionState, FailReason};
-use wardens_protocol::validator::NoProofValidator;
+use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{CloseElection, CreateElection, ErrorCode, PackageStatus};
 use wardens_sdk::{
     HubClient, RetryPolicy, SdkError, Sequencer, verify_rejection, verify_verified_election,
 };
-use wardens_verified::hub::HubArgs;
-use wardens_verified::policy::{policy_file_name, write_policy};
-use wardens_verified::warden::{Cli, Cmd, VerifiedWarden, describe_policy};
 
 const NU: u8 = 3;
 const THETA: u8 = 2;
@@ -113,7 +109,7 @@ fn bad_ballot(
     env
 }
 
-/// `warden-verified keygen` for each warden; returns the trusted list file (which doubles as the
+/// `warden keygen` for each warden; returns the trusted list file (which doubles as the
 /// hub registry), the trusted set and the committee in ascending order.
 fn keygen(work: &Path) -> (PathBuf, TrustedWardens, Vec<WardenId>) {
     let mut list = String::new();
@@ -132,12 +128,12 @@ fn keygen(work: &Path) -> (PathBuf, TrustedWardens, Vec<WardenId>) {
     (trusted_file, trusted, committee)
 }
 
-/// `warden-verified run` for each warden against `url`, policies in `<work>/w<i>-policies`.
-async fn start_wardens(work: &Path, url: &str, trusted_file: &Path) -> Vec<VerifiedWarden> {
+/// `warden run` for each warden against `url`.
+async fn start_wardens(work: &Path, url: &str, trusted_file: &Path) -> Vec<Warden> {
     let mut wardens = Vec::new();
     for i in 1..=NU {
         let cli = Cli::try_parse_from([
-            "warden-verified",
+            "warden",
             "run",
             "--data-dir",
             &s(&work.join(format!("w{i}"))),
@@ -145,10 +141,6 @@ async fn start_wardens(work: &Path, url: &str, trusted_file: &Path) -> Vec<Verif
             url,
             "--trusted",
             &s(trusted_file),
-            "--policy-dir",
-            &s(&work.join(format!("w{i}-policies"))),
-            "--policy-rescan-secs",
-            "1",
             "--proving-slots",
             "1",
             "--progress-interval-secs",
@@ -158,7 +150,7 @@ async fn start_wardens(work: &Path, url: &str, trusted_file: &Path) -> Vec<Verif
         let Cmd::Run(run) = cli.cmd else {
             panic!("run subcommand")
         };
-        wardens.push(wardens_verified::warden::start(&run).await.expect("warden"));
+        wardens.push(wardens_daemons::warden::start(&run).await.expect("warden"));
     }
     wardens
 }
@@ -186,8 +178,8 @@ struct Election {
     voters: Vec<(UserSigningKey, u64)>,
 }
 
-/// One voter per weight; an unverified election (`flags` 0) needs every weight 1.
-fn election(rng: &mut StdRng, committee: &[WardenId], weights: &[u64], flags: u8) -> Election {
+/// One voter per weight.
+fn election(rng: &mut StdRng, committee: &[WardenId], weights: &[u64]) -> Election {
     let organizer = UserSigningKey::generate(rng);
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let mut organizer_nonce = [0u8; 32];
@@ -219,7 +211,7 @@ fn election(rng: &mut StdRng, committee: &[WardenId], weights: &[u64], flags: u8
         max_value,
         start,
         end: start + 600,
-        flags,
+        flags: FLAG_VERIFIED,
         organizer_pk,
         eligibility: Eligibility::Census {
             root: census_root(&census).expect("census root"),
@@ -237,6 +229,7 @@ fn election(rng: &mut StdRng, committee: &[WardenId], weights: &[u64], flags: u8
         params: params.clone(),
         census,
         organizer_sig,
+        policy: policy.encode(),
     };
     Election {
         organizer,
@@ -247,9 +240,9 @@ fn election(rng: &mut StdRng, committee: &[WardenId], weights: &[u64], flags: u8
     }
 }
 
-/// `CreateElection` of `e` gets `InvalidParams` with `why` in its detail.
-async fn refused_at_creation(client: &HubClient, e: &Election, why: &str) {
-    match client.create_election(&e.create).await {
+/// `create` gets `InvalidParams` with `why` in its detail.
+async fn refused_at_creation(client: &HubClient, create: &CreateElection, why: &str) {
+    match client.create_election(create).await {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.code, ErrorCode::InvalidParams, "{a:?}");
             assert!(a.detail.contains(why), "{a:?}");
@@ -259,93 +252,78 @@ async fn refused_at_creation(client: &HubClient, e: &Election, why: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn binaries_run_a_verified_election() {
+async fn binaries_run_an_election() {
     let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node-smoke");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("work dir");
     let (trusted_file, trusted, committee) = keygen(&work);
 
-    let hub_policies = work.join("hub-policies");
     let args = HubArgs::try_parse_from([
-        "wardens-hub-verified",
+        "wardens-hub",
         "--listen",
         "127.0.0.1:0",
         "--data-dir",
         &s(&work.join("hub")),
         "--registry",
         &s(&trusted_file),
-        "--policy-dir",
-        &s(&hub_policies),
-        "--policy-rescan-secs",
-        "1",
         "--report-timeout-secs",
         "10",
         "--ready-deadline-secs",
         "60",
         "--tally-deadline-secs",
         "120",
-        "--partial-grace-secs",
-        "2",
         "--reconnect-grace-secs",
         "2",
         "--allow-any-organizer",
     ])
     .expect("hub args");
-    let hub = wardens_verified::hub::start(&args).await.expect("hub");
+    let hub = wardens_daemons::hub::start(&args).await.expect("hub");
     let url = format!("http://{}", hub.addr());
     let wardens = start_wardens(&work, &url, &trusted_file).await;
     let client = HubClient::new(&url, Duration::from_secs(30)).expect("client");
     let c = &client;
     wait_connected(c, &committee).await;
 
-    // Before its policy is registered the hub refuses to create an election, and it never
-    // registers the policy of an unverified one.
+    // The hub creates an election only with its own policy, and registers it.
     let mut rng = StdRng::seed_from_u64(0x5E_01);
-    let e = election(&mut rng, &committee, &WEIGHTS, FLAG_VERIFIED);
-    let plain = election(&mut rng, &committee, &[1, 1, 1], 0);
-    write_policy(&hub_policies, &plain.policy).expect("write");
-    refused_at_creation(c, &e, "not registered").await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    refused_at_creation(c, &plain, "not registered").await;
-    let (eid, params, policy, voters) = (e.params.election_id, &e.params, &e.policy, &e.voters);
-
-    // The organizer publishes the policy file; `warden-verified policy --file` shows the ballot
-    // rules the signed params carry. Installed everywhere, the watchers register it.
-    let published = write_policy(&work.join("published"), policy).expect("write");
-    assert_eq!(published.file_name(), Some(policy_file_name(&eid).as_ref()));
-    let cli = Cli::try_parse_from(["warden-verified", "policy", "--file", &s(&published)])
-        .expect("policy args");
-    let Cmd::Policy { file } = cli.cmd else {
-        panic!("policy subcommand")
+    let e = election(&mut rng, &committee, &WEIGHTS);
+    let other = election(&mut rng, &committee, &WEIGHTS);
+    let foreign = CreateElection {
+        policy: other.policy.encode(),
+        ..e.create.clone()
     };
-    let report = describe_policy(&file).expect("describe");
-    assert!(
-        report.contains(&hex::encode(params.ballot_rules)),
-        "{report}"
-    );
-    let dirs = std::iter::once(hub_policies.clone())
-        .chain((1..=NU).map(|i| work.join(format!("w{i}-policies"))));
-    for d in dirs {
-        std::fs::create_dir_all(&d).expect("policy dir");
-        std::fs::copy(&published, d.join(policy_file_name(&eid))).expect("install");
-    }
-    let validators: Vec<Arc<StarkValidator>> = std::iter::once(hub.validator.clone())
-        .chain(wardens.iter().map(|w| w.validator.clone()))
-        .collect();
-    let vs = &validators;
-    wait_until(
-        "policies registered",
-        Duration::from_secs(60),
-        || async move { vs.iter().all(|v| v.get(&eid).is_some()).then_some(()) },
-    )
-    .await;
-
+    refused_at_creation(c, &foreign, "policy").await;
+    assert!(hub.validator.get(&e.params.election_id).is_none());
+    let (eid, params, policy, voters) = (e.params.election_id, &e.params, &e.policy, &e.voters);
     client.create_election(&e.create).await.expect("create");
     let key_set = wait_until("key set", Duration::from_secs(30), || async move {
         c.election(&eid).await.ok()?.key_set
     })
     .await;
     let keys = key_set.verify(&trusted, None).expect("key set");
+    // Every warden keyed it with the hub-served policy, registered and stored: `warden policy`
+    // prints the ballot rules the signed params carry.
+    assert!(hub.validator.get(&eid).is_some());
+    for (i, w) in (1..=NU).zip(&wardens) {
+        assert!(w.validator.get(&eid).is_some(), "warden {i}");
+        let cli = Cli::try_parse_from([
+            "warden",
+            "policy",
+            "--data-dir",
+            &s(&work.join(format!("w{i}"))),
+            "--election",
+            &hex::encode(eid),
+        ])
+        .expect("policy args");
+        let Cmd::Policy { data_dir, election } = cli.cmd else {
+            panic!("policy subcommand")
+        };
+        let report = describe_stored(&data_dir, &election).expect("describe");
+        assert!(
+            report.contains(&hex::encode(params.ballot_rules)),
+            "{report}"
+        );
+    }
     wait_until("election ready", Duration::from_secs(30), || async move {
         (c.election(&eid).await.ok()?.state == ElectionState::Ready).then_some(())
     })
@@ -441,62 +419,6 @@ async fn binaries_run_a_verified_election() {
         out.partials
     );
 
-    for w in wardens {
-        w.shutdown().await;
-    }
-    hub.shutdown().await;
-}
-
-/// Behind a hub that creates any election, `warden-verified` keys neither an unverified one (its
-/// policy file is refused) nor a verified one without a policy: both fail their key ceremony.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_wardens_refuse_to_key_what_they_do_not_serve() {
-    let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node-smoke-refuse");
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).expect("work dir");
-    let (trusted_file, _, committee) = keygen(&work);
-    let text = std::fs::read_to_string(&trusted_file).expect("trusted");
-    let registry = (parse_warden_list(&text).expect("list").into_iter())
-        .map(|(slh_pk, display_name)| RegisteredWarden {
-            slh_pk,
-            display_name,
-        })
-        .collect();
-    let listen = "127.0.0.1:0".parse().expect("listen");
-    let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
-    cfg.validator = Some(Arc::new(NoProofValidator));
-    cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-    cfg.timeouts.ceremony_timeout = Duration::from_secs(3);
-    cfg.allow_any_organizer = true;
-    let hub = wardens_hub::run(cfg).await.expect("hub");
-    let url = format!("http://{}", hub.addr);
-    let wardens = start_wardens(&work, &url, &trusted_file).await;
-    let client = HubClient::new(&url, Duration::from_secs(30)).expect("client");
-    wait_connected(&client, &committee).await;
-
-    let mut rng = StdRng::seed_from_u64(0x5E_02);
-    let plain = election(&mut rng, &committee, &[1, 1, 1], 0);
-    let unregistered = election(&mut rng, &committee, &WEIGHTS, FLAG_VERIFIED);
-    for i in 1..=NU {
-        write_policy(&work.join(format!("w{i}-policies")), &plain.policy).expect("write");
-    }
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    for e in [&plain, &unregistered] {
-        client.create_election(&e.create).await.expect("create");
-    }
-    for e in [&plain, &unregistered] {
-        let (c, eid) = (&client, e.params.election_id);
-        let info = wait_until("ceremony failed", Duration::from_secs(60), || async move {
-            let info = c.election(&eid).await.ok()?;
-            info.state.is_terminal().then_some(info)
-        })
-        .await;
-        assert_eq!(
-            info.state,
-            ElectionState::Failed(FailReason::CeremonyTimeout)
-        );
-        assert!(info.key_set.is_none());
-    }
     for w in wardens {
         w.shutdown().await;
     }

@@ -1,6 +1,5 @@
-//! The wardens hub and warden daemons for verified elections (SPEC.md "Verified binaries and
-//! policy files"): the stock binaries' flags, with the ballot STARK validator and the complaint
-//! prover and verifier always injected.
+//! The `wardens-hub` and `warden` daemons (SPEC.md "Daemons"), with the ballot STARK validator
+//! and the complaint prover and verifier always injected.
 #![forbid(unsafe_code)]
 
 pub mod hub;

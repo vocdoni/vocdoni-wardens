@@ -1,6 +1,5 @@
-//! `wardens-hub-verified`: the stock `wardens-hub` flags plus `--policy-dir` and the verified
-//! timers. Every election's ballots are checked by the `StarkValidator`, so an election without
-//! a registered policy admits no ballot.
+//! `wardens-hub`: every election's ballots are checked by the `StarkValidator` against the policy
+//! its organizer sent with `CreateElection` (SPEC.md "Ballot policy").
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,13 +13,11 @@ use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_hub::{HubConfig, HubHandle, RegisteredWarden};
 use wardens_protocol::params::parse_warden_list;
 
-use crate::policy::PolicyDir;
-
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "wardens-hub-verified",
+    name = "wardens-hub",
     version,
-    about = "Wardens hub for verified elections (ballot STARK and complaint proofs)"
+    about = "Wardens hub (ballot STARK and complaint proofs)"
 )]
 pub struct HubArgs {
     /// Listen address (port 0 picks a free port).
@@ -30,8 +27,27 @@ pub struct HubArgs {
     #[arg(long)]
     pub data_dir: PathBuf,
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
-    #[arg(long)]
-    pub registry: PathBuf,
+    #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum", "check_upgrade", "check_bodies"])]
+    pub registry: Option<PathBuf>,
+    /// Takes the database in `--data-dir` back to this schema version and exits: 20 from 21 with
+    /// no group object, 19 from 20 once no live election holds a ballot, 18 from 19, or 17 from
+    /// 18 with an empty ingest queue only. Schema 22 does not go back (SPEC.md "Rollback").
+    #[arg(long, value_name = "VERSION")]
+    pub downgrade_schema: Option<i64>,
+    /// Offline, hub stopped: switches hub.db to incremental auto-vacuum, rewrites it and exits;
+    /// refused while an election is not finished or failed (SPEC.md "Retention").
+    #[arg(long, conflicts_with = "downgrade_schema")]
+    pub vacuum: bool,
+    /// Offline: prints what this build would do to hub.db on start without changing it, and
+    /// exits; non-zero if it would refuse the file (SPEC.md "Signals, timeouts and versions").
+    #[arg(long, conflicts_with_all = ["downgrade_schema", "vacuum"])]
+    pub check_upgrade: bool,
+    /// Offline: checks every ballot body of hub.db, or of one election (hex id), against its
+    /// row's package digest, lists any damage and exits non-zero if there is (SPEC.md "Ingest
+    /// queue").
+    #[arg(long, value_name = "ELECTION", num_args = 0..=1, default_missing_value = "",
+        conflicts_with_all = ["downgrade_schema", "vacuum", "check_upgrade"])]
+    pub check_bodies: Option<String>,
     /// Organizer allowlist: one hex ML-DSA-65 public key per line, `#` comments. Without it
     /// (and without --allow-any-organizer) the hub creates no election.
     #[arg(long, conflicts_with = "allow_any_organizer")]
@@ -45,12 +61,6 @@ pub struct HubArgs {
     /// Live elections on the hub (default 1000).
     #[arg(long)]
     pub max_live_elections: Option<usize>,
-    /// Directory of `<election id hex>.policy` files, rescanned periodically.
-    #[arg(long)]
-    pub policy_dir: PathBuf,
-    /// Policy directory rescan period in seconds.
-    #[arg(long, default_value_t = 5)]
-    pub policy_rescan_secs: u64,
     /// Maximum envelopes per batch.
     #[arg(long)]
     pub max_batch: Option<u32>,
@@ -134,9 +144,6 @@ pub struct HubArgs {
     /// Tally deadline after close (default 3600).
     #[arg(long)]
     pub tally_deadline_secs: Option<u64>,
-    /// Unverified elections only (unused here): least grace after the theta-th partial (default 60).
-    #[arg(long)]
-    pub partial_grace_secs: Option<u64>,
     /// A NACKed package without a valid complaint is offered again after this (default 120).
     #[arg(long)]
     pub quarantine_timeout_secs: Option<u64>,
@@ -169,13 +176,83 @@ fn secs(v: Option<u64>, target: &mut Duration) {
     }
 }
 
-/// The hub config of `args` with `validator`, the real complaint verifier and the policy route
-/// fed from `validator`'s registered policies (never from the policy directory).
+/// Runs the offline command of `args`, if it names one (`None` otherwise).
+pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
+    let db = args.data_dir.join("hub.db");
+    use wardens_hub::store;
+    if let Some(v) = args.downgrade_schema {
+        let r = match v {
+            21 => Err(anyhow!(
+                "schema 22 does not go back to 21: keep this build, or wipe the data directory \
+                 and run the previous one"
+            )),
+            20 => store::downgrade_to_20(&db).map_err(Into::into),
+            19 => store::downgrade_to_19(&db, store::MOVE_CHUNK_BYTES).map_err(Into::into),
+            18 => store::downgrade_to_18(&db).map_err(Into::into),
+            17 => store::downgrade_to_17(&db).map_err(Into::into),
+            _ => Err(anyhow!(
+                "only --downgrade-schema 20, 19, 18 or 17 is supported"
+            )),
+        };
+        return Some(
+            r.with_context(|| format!("downgrading {}", db.display()))
+                .map(|()| {
+                    tracing::info!(db = %db.display(), version = v, "hub database downgraded");
+                }),
+        );
+    }
+    if args.check_upgrade {
+        return Some((|| {
+            let c =
+                store::check_upgrade(&db).with_context(|| format!("reading {}", db.display()))?;
+            println!("hub.db: {c}");
+            anyhow::ensure!(!c.refused(), "this build would refuse hub.db");
+            Ok(())
+        })());
+    }
+    if let Some(e) = &args.check_bodies {
+        return Some((|| {
+            let election = match e.as_str() {
+                "" => None,
+                hex => Some(
+                    wardens_protocol::wire::parse_hex32(hex)
+                        .map_err(|e| anyhow!("election: {e}"))?,
+                ),
+            };
+            let problems = store::check_bodies(&db, election.as_ref())
+                .with_context(|| format!("checking {}", db.display()))?;
+            for p in &problems {
+                println!("{p}");
+            }
+            anyhow::ensure!(
+                problems.is_empty(),
+                "{} damaged ballot bodies",
+                problems.len()
+            );
+            println!("hub.db: every ballot body holds its package");
+            Ok(())
+        })());
+    }
+    if args.vacuum {
+        return Some((|| {
+            let v = store::vacuum(&db).with_context(|| format!("vacuuming {}", db.display()))?;
+            println!("hub.db: {} -> {} bytes", v.before, v.after);
+            Ok(())
+        })());
+    }
+    None
+}
+
+/// The hub config of `args` with `validator` and the real complaint verifier.
 pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Result<HubConfig> {
-    let text = std::fs::read_to_string(&args.registry)
-        .with_context(|| format!("reading registry {}", args.registry.display()))?;
+    let registry = args
+        .registry
+        .as_ref()
+        .ok_or_else(|| anyhow!("--registry is required"))?;
+    let text = std::fs::read_to_string(registry)
+        .with_context(|| format!("reading registry {}", registry.display()))?;
     let wardens: Vec<RegisteredWarden> = parse_warden_list(&text)
-        .map_err(|e| anyhow!("registry {}: {e}", args.registry.display()))?
+        .map_err(|e| anyhow!("registry {}: {e}", registry.display()))?
         .into_iter()
         .map(|(slh_pk, display_name)| RegisteredWarden {
             slh_pk,
@@ -185,9 +262,15 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     anyhow::ensure!(
         !wardens.is_empty(),
         "registry {} lists no warden",
-        args.registry.display()
+        registry.display()
     );
-    let mut cfg = HubConfig::with_defaults(args.listen, args.data_dir.clone(), wardens);
+    let mut cfg = HubConfig::with_defaults(
+        args.listen,
+        args.data_dir.clone(),
+        wardens,
+        validator,
+        Arc::new(WardensComplaintVerifier),
+    );
     if let Some(n) = args.max_batch {
         cfg.max_batch = n;
     }
@@ -266,56 +349,35 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     secs(args.report_timeout_secs, &mut t.report_timeout);
     secs(args.ready_deadline_secs, &mut t.ready_deadline);
     secs(args.tally_deadline_secs, &mut t.tally_deadline);
-    secs(args.partial_grace_secs, &mut t.partial_grace);
     secs(args.quarantine_timeout_secs, &mut t.quarantine_timeout);
     secs(args.nack_grace_secs, &mut t.nack_grace);
     secs(args.reconnect_grace_secs, &mut t.reconnect_grace);
     secs(args.progress_stall_secs, &mut t.progress_stall);
-    let registered = validator.clone();
-    cfg.policy_source = Some(Arc::new(move |id| {
-        registered.get(id).map(|c| c.params().encode())
-    }));
-    cfg.validator = Some(validator);
-    cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
     Ok(cfg)
 }
 
-/// A running verified hub and its policy watcher.
-pub struct VerifiedHub {
+/// A running hub and the validator holding its elections' policies.
+pub struct Hub {
     pub hub: HubHandle,
     pub validator: Arc<StarkValidator>,
-    watch: tokio::task::JoinHandle<()>,
 }
 
-impl VerifiedHub {
+impl Hub {
     pub fn addr(&self) -> SocketAddr {
         self.hub.addr
     }
 
     pub async fn shutdown(self) {
-        self.watch.abort();
         self.hub.shutdown().await;
     }
 }
 
-/// Registers the policies already on disk, so resumed elections check ballots from the first
-/// one, then starts the hub and the policy watcher.
-pub async fn start(args: &HubArgs) -> anyhow::Result<VerifiedHub> {
-    anyhow::ensure!(
-        args.policy_rescan_secs > 0,
-        "--policy-rescan-secs must be > 0"
-    );
+/// Starts the hub; it registers the stored policies of its live elections before it serves.
+pub async fn start(args: &HubArgs) -> anyhow::Result<Hub> {
     let validator = Arc::new(StarkValidator::new());
     let cfg = hub_config(args, validator.clone())?;
-    let policies = Arc::new(PolicyDir::open(args.policy_dir.clone(), validator.clone())?);
-    policies.scan_and_log().await;
     let n = cfg.wardens.len();
     let hub = wardens_hub::run(cfg).await.context("starting the hub")?;
-    let watch = policies.watch(Duration::from_secs(args.policy_rescan_secs));
-    tracing::info!(addr = %hub.addr, wardens = n, "wardens-hub-verified running");
-    Ok(VerifiedHub {
-        hub,
-        validator,
-        watch,
-    })
+    tracing::info!(addr = %hub.addr, wardens = n, "wardens-hub running");
+    Ok(Hub { hub, validator })
 }

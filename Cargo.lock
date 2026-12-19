@@ -3076,6 +3076,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-daemons"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "hex",
+ "rand 0.10.4",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wardens-ballot",
+ "wardens-circuit",
+ "wardens-complaint",
+ "wardens-crypto",
+ "wardens-hub",
+ "wardens-node",
+ "wardens-protocol",
+ "wardens-sdk",
+]
+
+[[package]]
 name = "wardens-e2e"
 version = "0.1.0"
 dependencies = [
@@ -3265,28 +3287,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "wardens-crypto",
- "wardens-hub",
- "wardens-node",
- "wardens-protocol",
- "wardens-sdk",
-]
-
-[[package]]
-name = "wardens-verified"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "hex",
- "rand 0.10.4",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wardens-ballot",
- "wardens-circuit",
- "wardens-complaint",
  "wardens-crypto",
  "wardens-hub",
  "wardens-node",

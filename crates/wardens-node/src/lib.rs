@@ -82,6 +82,19 @@ pub fn check_upgrade(data_dir: &std::path::Path) -> Result<String, NodeError> {
     Ok(store::check_upgrade(&data_dir.join(DB_FILE))?)
 }
 
+/// `warden policy`: the stored policy bytes of one election, read only.
+pub fn stored_policy(
+    data_dir: &std::path::Path,
+    eid: &ElectionId,
+) -> Result<Option<Vec<u8>>, NodeError> {
+    let conn = rusqlite::Connection::open_with_flags(
+        data_dir.join(DB_FILE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(StoreError::from)?;
+    Ok(store::stored_policy(&conn, eid)?)
+}
+
 /// `warden downgrade-schema [VERSION]`: back to `to` (one version back by default), 16 to 15
 /// ([`store::downgrade_to_15`], 64 MiB a transaction) then 15 to 14 ([`store::downgrade_to_14`]).
 /// Schema 17 does not go back: its elections are verified-only, with stored policies, and the
