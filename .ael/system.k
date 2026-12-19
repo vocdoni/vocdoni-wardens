@@ -24,6 +24,12 @@ ael.Requirement("public_read_api") {
     description = "Prefix /explorer/v1; SPEC.md section 13.5."
 }
 
+ael.Requirement("post_election_retention") {
+    title = "Keep only what an audit needs"
+    statement = "Once an election has ended, its parties delete everything an audit does not need, at once: the hub keeps the audit core, wardens and the gate a minimal record."
+    description = "Owner rulings of the retention delivery; SPEC.md section 13.7."
+}
+
 ael.Requirement("browser_clients") {
     title = "Browser clients"
     statement = "Browser and Node applications read, verify, organize and vote through a TypeScript SDK that runs the Rust code in WebAssembly."
@@ -35,6 +41,29 @@ ael.Invariant("private_ciphertexts_stay_private") {
     statement = "No public hub route serves a warden's delivery ciphertext, except inside the complaint blob that concerns it."
     description = "The cts table holds them for custody only; the explorer readers run under an SQLite authorizer that denies the table."
     scope = [ref.component("hub")]
+}
+
+ael.Invariant("hub_keeps_the_audit_core") {
+    title = "The hub keeps the audit core"
+    category = "security"
+    statement = "After an election's terminal state the hub's purge leaves exactly its audit core: log, voters, ballot proofs, frozen sets, freeze, partials and result, and the complaints a frozen Ready lists."
+    description = "Refusals, the quarantine and unfrozen reports go; a Failed election keeps why it failed. The full audit and both receipt checks pass afterwards."
+    scope = [ref.component("hub")]
+}
+
+ael.Invariant("wardens_keep_no_ballot_data") {
+    title = "Wardens keep no ballot data"
+    category = "security"
+    statement = "After its seed is destroyed a warden holds no ballot data of the election: only the election row and the publish-once messages."
+    description = "The purge runs after the seed file is erased, never before, on every destruction path."
+    scope = [ref.component("warden")]
+}
+
+ael.Invariant("gate_forgets_ended_elections") {
+    title = "The gate forgets ended elections"
+    category = "security"
+    statement = "After an election's end, once the hub reports it terminal and in any case a day later, the gate holds no binding, counter or address hash of it."
+    scope = [ref.component("gate")]
 }
 
 ael.Invariant("registry_is_not_a_trust_anchor") {
@@ -103,8 +132,8 @@ ael.Component("hub") {
         ael.Use(ref.component("crypto")) {purpose = "Signature checks"}
     ]
     forbids = [ael.Forbid(ref.component("sdk")) {reason = "The server never depends on client code."}]
-    satisfies = [ref.requirement("public_read_api")]
-    preserves = [ref.invariant("private_ciphertexts_stay_private")]
+    satisfies = [ref.requirement("public_read_api"), ref.requirement("post_election_retention")]
+    preserves = [ref.invariant("private_ciphertexts_stay_private"), ref.invariant("hub_keeps_the_audit_core")]
 }
 
 ael.Component("warden") {
@@ -115,7 +144,8 @@ ael.Component("warden") {
         ael.Use(ref.component("protocol")) {purpose = "Ceremony, custody and tally rules"}
         ael.Use(ref.component("crypto")) {purpose = "KEM decapsulation and signatures"}
     ]
-    satisfies = [ref.requirement("ballot_privacy")]
+    satisfies = [ref.requirement("ballot_privacy"), ref.requirement("post_election_retention")]
+    preserves = [ref.invariant("wardens_keep_no_ballot_data")]
 }
 
 ael.Component("csp") {
@@ -259,6 +289,8 @@ ael.Component("gate") {
         ael.Forbid(ref.component("hub")) {reason = "The gate reaches its hub over HTTP only."}
         ael.Forbid(ref.component("warden")) {reason = "The gate never talks to wardens."}
     ]
+    satisfies = [ref.requirement("post_election_retention")]
+    preserves = [ref.invariant("gate_forgets_ended_elections")]
 }
 
 ael.Component("tooling") {
@@ -417,4 +449,24 @@ impl.Bind(ref.component("sdk_wasm").operation("verify_election")) {
         impl.symbol("a_forged_receipt_does_not_refute_an_honest_election", "crates/wardens-sdk-wasm/tests/fixtures.rs", "Receipt mismatch is incomplete")
         impl.symbol("an_election_without_a_manifest_is_not_closed", "crates/wardens-sdk-wasm/tests/fixtures.rs", "No manifest is notClosed")
     ]
+}
+
+impl.Bind(ref.invariant("hub_keeps_the_audit_core")) {
+    verified_by = [
+        impl.symbol("a_finished_election_keeps_exactly_the_audit_core", "crates/wardens-hub/tests/retention.rs", "Every purged table holds only audit-core rows; the triggers refuse a live election's and a listed complaint")
+        impl.symbol("a_failed_election_keeps_why_it_failed", "crates/wardens-hub/tests/retention.rs", "A Failed election keeps its Readys, reports, refused partials and flags")
+        impl.symbol("verified_tally_and_voter_receipts", "crates/wardens-e2e/tests/e2e/verified_tally.rs", "The full audit with ballot proofs and both receipt checks pass on the purged hub")
+    ]
+}
+
+impl.Bind(ref.invariant("wardens_keep_no_ballot_data")) {
+    verified_by = [
+        impl.symbol("every_destruction_path_ends_in_a_purge_to_the_minimal_record", "crates/wardens-node/tests/retention.rs", "Finished, Failed, expiry, start-up and reconcile each leave only the minimal record")
+        impl.symbol("an_interrupted_purge_keeps_the_seed_destroyed_and_the_next_start_finishes_it", "crates/wardens-node/tests/retention.rs", "The seed goes first; a cut purge resumes")
+        impl.symbol("a_destroyed_election_is_purged_and_leaves_no_session_entry", "crates/wardens-node/tests/session.rs", "The purge task runs and the session forgets the election")
+    ]
+}
+
+impl.Bind(ref.invariant("gate_forgets_ended_elections")) {
+    verified_by = [impl.symbol("the_sweep_forgets_ended_elections_and_past_months", "crates/wardens-gate/tests/gate.rs", "Terminal after the end, or a day later, every binding and counter of the election goes")]
 }
