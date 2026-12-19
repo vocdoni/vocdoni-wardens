@@ -30,6 +30,7 @@ pub mod state;
 pub mod tags;
 pub mod tally;
 pub mod transfer;
+pub mod vacuum;
 pub mod validator;
 pub mod wire;
 

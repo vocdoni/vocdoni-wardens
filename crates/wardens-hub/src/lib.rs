@@ -155,6 +155,8 @@ pub struct AppInner {
     pub metrics: metrics::Metrics,
     /// Woken after each terminal transaction: the purge starts at once (SPEC.md "Retention").
     pub purge_wake: tokio::sync::Notify,
+    /// Elections with a batch offered or being committed; the vacuum waits while any is.
+    pub(crate) offers_in_flight: std::sync::atomic::AtomicUsize,
     /// The explorer API's own read-only connections and admission.
     pub explorer: explorer::reader::Readers,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -385,6 +387,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         gauge: Default::default(),
         metrics: Default::default(),
         purge_wake: tokio::sync::Notify::new(),
+        offers_in_flight: Default::default(),
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),

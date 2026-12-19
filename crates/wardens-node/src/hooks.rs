@@ -18,6 +18,9 @@ pub type SeedHook = Arc<dyn Fn(ElectionId, [u8; 64]) + Send + Sync>;
 /// Called with the election id after the tally reader read a chunk, before it is handed on.
 pub type ChunkHook = Arc<dyn Fn(ElectionId) + Send + Sync>;
 
+/// Called with a vacuum step's page limit while the step holds the database.
+pub type VacuumStepHook = Arc<dyn Fn(i64) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct NodeHooks {
     /// Called with rho_i right after the seed file is durably written (AC-E9 byte search).
@@ -50,6 +53,8 @@ pub struct NodeHooks {
     pub skip_ct_check: bool,
     /// No purge runs, so a test reads what a destroyed election held (SPEC.md "Retention").
     pub hold_purge: bool,
+    /// Runs inside each `incremental_vacuum` step, holding the database, with its page limit.
+    pub slow_vacuum_step: Option<VacuumStepHook>,
 }
 
 thread_local! {

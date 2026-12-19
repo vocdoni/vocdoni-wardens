@@ -304,6 +304,10 @@ pub struct HubConfig {
     /// answered, so a test acts while the election is `Tallying`. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub hold_partial_grace: bool,
+    /// Test hook: runs inside each `incremental_vacuum` step, holding the writer, with its page
+    /// limit. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub slow_vacuum_step: Option<Arc<dyn Fn(i64) + Send + Sync>>,
 }
 
 impl fmt::Debug for HubConfig {
@@ -372,7 +376,8 @@ impl fmt::Debug for HubConfig {
             .field("skip_admission", &self.skip_admission)
             .field("freeze_store_failures", &self.freeze_store_failures)
             .field("explorer_query_delay", &self.explorer_query_delay)
-            .field("hold_partial_grace", &self.hold_partial_grace);
+            .field("hold_partial_grace", &self.hold_partial_grace)
+            .field("slow_vacuum_step", &self.slow_vacuum_step.is_some());
         d.finish()
     }
 }
@@ -447,6 +452,8 @@ impl HubConfig {
             explorer_query_delay: None,
             #[cfg(feature = "test-hooks")]
             hold_partial_grace: false,
+            #[cfg(feature = "test-hooks")]
+            slow_vacuum_step: None,
         }
     }
 

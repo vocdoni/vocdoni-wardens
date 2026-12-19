@@ -2839,9 +2839,13 @@ and the publish-once rows (`tally_manifest`, `tally_exclusion`, `exclusion_repor
 again or signing a second, different message. A destroyed election is at no manifest: a
 `TallyStart` for it is refused (`InvalidState`) before its purged log is read, so the warden never
 binds a manifest or signs a report over an empty log. The warden then gives the space back by
-`incremental_vacuum` steps of at most 16 MiB, logging any step over 1 s, and truncates its WAL;
-each pass does so while the free list is not empty, so a stop between a purge and its vacuum
-loses nothing.
+paced `incremental_vacuum` steps and truncates its WAL; each pass does so while the free list is
+not empty, so a stop between a purge and its vacuum loses nothing. The pace
+(`wardens_protocol::vacuum`) holds each step near 100 ms: the first frees 256 pages, a step that
+held the database over 100 ms halves the next and one under 25 ms doubles it, within 16 to 8,192
+pages. After each step the vacuum pauses as long as the step took, and it starts none while a
+custody offer or commit is being handled. One `info` line per run gives the pages freed, the
+steps and the total and longest hold.
 The session forgets the election's entries when its worker is released and when it is purged.
 After the purge a warden holds no ballot data of the election, and no longer re-derives the log
 head from its own copy: the hub's archive is the only copy ([What the hub can and cannot
@@ -2862,9 +2866,9 @@ the `ballot_bodies` they reference, `log_voters`, `log_proofs` (ballot proofs), 
 with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze_acks`,
 `partials`, `abstains`, `results`, `election_metadata`, `election_events` and `election_wardens`;
 `wardens` and `warden_seen` are not per election. The last transaction sets
-`elections.purged_at`; `incremental_vacuum` steps of at most 16 MiB, each its own writer job
-(one over 1 s is logged), then a WAL truncate give the space back, on every pass while the free
-list is not empty. The time of every terminal
+`elections.purged_at`; `incremental_vacuum` steps at the warden's pace, each its own writer job
+and none while an election has a batch offered or being committed, then a WAL truncate give the
+space back, on every pass while the free list is not empty. The time of every terminal
 transaction and purge is logged. Only the `no_delete` triggers of the purged tables are relaxed,
 each to terminal elections, and the complaints trigger still refuses a listed one. New hub files
 are created with incremental auto-vacuum; an older one is switched once, offline, with no

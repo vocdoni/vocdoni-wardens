@@ -32,8 +32,9 @@ pub mod tally;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
@@ -57,6 +58,7 @@ use wardens_protocol::params::{
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::LoggedPackage;
+use wardens_protocol::vacuum::VacuumPace;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
@@ -159,6 +161,8 @@ pub(crate) struct Core {
     purge_lock: Mutex<()>,
     /// Outages of the hub, for their log lines.
     pub(crate) hub_reach: reconcile::HubReach,
+    /// Custody offers and commits being handled; the vacuum pauses meanwhile.
+    offers_in_flight: AtomicUsize,
     #[cfg(feature = "test-hooks")]
     pub(crate) hooks: hooks::NodeHooks,
     #[cfg(feature = "test-hooks")]
@@ -166,6 +170,18 @@ pub(crate) struct Core {
     /// `NodeHooks::nack_openable` lied already.
     #[cfg(feature = "test-hooks")]
     pub(crate) lied: std::sync::atomic::AtomicBool,
+}
+
+/// How often a paused vacuum looks again for custody work in flight.
+const VACUUM_PAUSE_POLL: Duration = Duration::from_millis(20);
+
+/// One custody offer or commit being handled (`Core::offer_in_flight`).
+pub struct InFlightOffer(Arc<Core>);
+
+impl Drop for InFlightOffer {
+    fn drop(&mut self) {
+        self.0.offers_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -585,26 +601,47 @@ impl Core {
         Ok(done)
     }
 
-    /// Bounded `incremental_vacuum` steps; returns the pages freed. A step over 1 s is logged.
+    /// `incremental_vacuum` steps paced to a hold budget ([`VacuumPace`]), each followed by a
+    /// pause as long as itself and none while a custody offer or commit is handled here; returns
+    /// the pages freed and logs a run that freed any.
     fn give_back(&self, go: &dyn Fn() -> bool) -> Result<i64, NodeError> {
-        let mut freed = 0;
+        let mut pace = VacuumPace::default();
         while go() {
-            let started = Instant::now();
-            let pages = self.with_db(|c| store::vacuum_step(c))?;
-            let ms = started.elapsed().as_millis() as u64;
-            if ms > 1000 {
-                tracing::warn!(
-                    pages,
-                    ms,
-                    "incremental vacuum step held the database over 1 s"
-                );
+            if self.offers_in_flight.load(Ordering::Acquire) > 0 {
+                std::thread::sleep(VACUUM_PAUSE_POLL);
+                continue;
             }
+            let n = pace.pages();
+            // The hold is the step's run, not its wait for the connection.
+            let (pages, held) = self.with_db(|c| {
+                let started = Instant::now();
+                #[cfg(feature = "test-hooks")]
+                if let Some(h) = &self.hooks.slow_vacuum_step {
+                    h(n);
+                }
+                Ok((store::vacuum_step(c, n)?, started.elapsed()))
+            })?;
             if pages == 0 {
                 break;
             }
-            freed += pages;
+            std::thread::sleep(pace.record(pages, held));
         }
-        Ok(freed)
+        if pace.freed > 0 {
+            tracing::info!(
+                pages = pace.freed,
+                steps = pace.steps,
+                held_ms = pace.held.as_millis() as u64,
+                max_hold_ms = pace.max_hold.as_millis() as u64,
+                "incremental vacuum gave space back"
+            );
+        }
+        Ok(pace.freed)
+    }
+
+    /// Counts a custody offer or commit being handled until the guard drops; the vacuum waits.
+    pub(crate) fn offer_in_flight(self: &Arc<Self>) -> InFlightOffer {
+        self.offers_in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlightOffer(self.clone())
     }
 
     /// When [`Core::expire_due`] has work next: the earliest retention deadline still pending.
@@ -943,6 +980,7 @@ impl<A: HubApi> Node<A> {
                 purge_wake: tokio::sync::Notify::new(),
                 purge_lock: Mutex::default(),
                 hub_reach: Default::default(),
+                offers_in_flight: AtomicUsize::new(0),
                 #[cfg(feature = "test-hooks")]
                 hooks: hooks::NodeHooks::default(),
                 #[cfg(feature = "test-hooks")]
@@ -1057,6 +1095,12 @@ impl<A: HubApi> Node<A> {
         self.core.metrics.snapshot()
     }
 
+    /// Holds the vacuum as a custody offer being handled does, until the guard drops.
+    #[cfg(feature = "test-hooks")]
+    pub fn custody_in_flight(&self) -> InFlightOffer {
+        self.core.offer_in_flight()
+    }
+
     /// Hub outages seen since start-up, each logged once at `warn`.
     pub fn hub_outages(&self) -> u64 {
         self.core.hub_reach.outages()
@@ -1129,6 +1173,11 @@ impl<A: HubApi> Node<A> {
             return (None, None);
         }
         let eid = election_of(&msg);
+        let _offer = matches!(
+            msg,
+            HubToWarden::CustodyOffer { .. } | HubToWarden::BatchCommitted { .. }
+        )
+        .then(|| self.core.offer_in_flight());
         let res: Handled = match msg {
             HubToWarden::KeyCeremonyRequest {
                 params,

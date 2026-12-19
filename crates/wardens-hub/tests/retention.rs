@@ -227,7 +227,7 @@ fn vacuum_switches_an_old_file_and_a_later_purge_gives_space_back() {
     hub_store::truncate_wal(&mut c).unwrap();
     let full = std::fs::metadata(&path).unwrap().len();
     c.execute("DELETE FROM filler", []).unwrap();
-    while hub_store::vacuum_step(&mut c).unwrap() > 0 {}
+    while hub_store::vacuum_step(&mut c, 256).unwrap() > 0 {}
     assert!(hub_store::truncate_wal(&mut c).unwrap());
     assert!(std::fs::metadata(&path).unwrap().len() < full / 2);
 }
@@ -408,4 +408,47 @@ async fn a_purged_failed_election_reads_on_every_route() {
         ex.ok(route, &path).await;
     }
     c.kill().await;
+}
+
+/// SPEC.md "Retention": the hub's vacuum steps, held 1 ms per page by the hook, shrink from the
+/// first size until they fit the 100 ms budget and give the free list back.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_vacuum_steps_shrink_to_the_hold_budget() {
+    use std::sync::{Arc, Mutex};
+    use wardens_protocol::vacuum::{FIRST_PAGES, HOLD_BUDGET};
+
+    let dir = tmpdir("retention_paced_vacuum");
+    let path = dir.join("hub.db");
+    let c = hub_store::open(&path).unwrap();
+    c.execute_batch("CREATE TABLE filler (b BLOB)").unwrap();
+    for _ in 0..160 {
+        c.execute("INSERT INTO filler VALUES (zeroblob(65536))", [])
+            .unwrap();
+    }
+    c.execute("DELETE FROM filler", []).unwrap();
+    assert!(count(&c, "PRAGMA freelist_count") > 600);
+    drop(c);
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let seen = sizes.clone();
+    let mut cfg = hub_config(&dir, 3);
+    cfg.slow_vacuum_step = Some(Arc::new(move |pages| {
+        seen.lock().unwrap().push(pages);
+        std::thread::sleep(Duration::from_millis(u64::try_from(pages).unwrap()));
+    }));
+    let hub = start_hub(cfg).await;
+    let reader = Connection::open(&path).unwrap();
+    for _ in 0..300 {
+        if count(&reader, "PRAGMA freelist_count") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count(&reader, "PRAGMA freelist_count"), 0);
+    hub.shutdown().await;
+    let sizes = sizes.lock().unwrap().clone();
+    assert!(sizes.len() > 4, "{sizes:?}");
+    assert_eq!(sizes[..2], [FIRST_PAGES, FIRST_PAGES / 2], "{sizes:?}");
+    let budget = i64::try_from(HOLD_BUDGET.as_millis()).unwrap();
+    assert!(sizes[2..].iter().all(|&n| n <= budget), "{sizes:?}");
 }

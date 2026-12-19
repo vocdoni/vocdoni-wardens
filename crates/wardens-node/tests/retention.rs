@@ -415,6 +415,63 @@ async fn reconcile_counts_transport_failures_and_never_polls_a_destroyed_electio
     assert_eq!(streak.0, 0, "a destroyed election is not polled");
 }
 
+/// SPEC.md "Retention": vacuum steps that hold the database 1 ms per page shrink until they fit
+/// the 100 ms budget, and none starts while a custody offer is handled.
+#[cfg(feature = "test-hooks")]
+mod paced_vacuum {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::*;
+    use wardens_node::hooks::NodeHooks;
+    use wardens_protocol::vacuum::{FIRST_PAGES, HOLD_BUDGET};
+
+    fn slow_steps(name: &str, seed: u64) -> (Harness, Arc<Mutex<Vec<i64>>>) {
+        let mut h = Harness::new(name, election(&[0, 1, 2], 2, 2, 1, 3, seed));
+        synthetic(&h.db(), [0x53; 32], 300);
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        let hooks = NodeHooks {
+            slow_vacuum_step: Some(Arc::new(move |pages| {
+                seen.lock().unwrap().push(pages);
+                std::thread::sleep(Duration::from_millis(u64::try_from(pages).unwrap()));
+            })),
+            ..Default::default()
+        };
+        h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+        (h, sizes)
+    }
+
+    #[tokio::test]
+    async fn slow_vacuum_steps_shrink_to_the_hold_budget() {
+        let (h, sizes) = slow_steps("vacuum_paced", 99);
+        assert_eq!(h.node.purge_destroyed().unwrap(), vec![[0x53; 32]]);
+        let sizes = sizes.lock().unwrap().clone();
+        assert!(sizes.len() > 4, "{sizes:?}");
+        assert_eq!(sizes[..2], [FIRST_PAGES, FIRST_PAGES / 2], "{sizes:?}");
+        let budget = i64::try_from(HOLD_BUDGET.as_millis()).unwrap();
+        assert!(sizes[2..].iter().all(|&n| n <= budget), "{sizes:?}");
+        assert_eq!(pragma(&h.db(), "freelist_count"), 0);
+    }
+
+    #[tokio::test]
+    async fn the_vacuum_waits_while_a_custody_offer_is_handled() {
+        let (h, sizes) = slow_steps("vacuum_paused", 100);
+        let held = h.node.custody_in_flight();
+        std::thread::scope(|s| {
+            let purge = s.spawn(|| h.node.purge_destroyed().unwrap());
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(
+                sizes.lock().unwrap().is_empty(),
+                "a step ran during the offer"
+            );
+            drop(held);
+            assert_eq!(purge.join().unwrap(), vec![[0x53; 32]]);
+        });
+        assert!(!sizes.lock().unwrap().is_empty());
+    }
+}
+
 /// SPEC.md "Retention": a destroyed election binds no manifest and signs no report, so its
 /// purged log never reads as an empty one.
 #[tokio::test]

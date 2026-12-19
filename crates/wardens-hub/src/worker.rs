@@ -387,6 +387,35 @@ struct Worker {
     /// The commitment sums of every logged package, as last committed; `None` until loaded, and
     /// after a failed commit, whose outcome only the store knows.
     running: Option<CommitmentSums>,
+    /// Counts this election in `AppInner::offers_in_flight` while a batch is offered.
+    offering: Offering,
+}
+
+/// This worker's share of `AppInner::offers_in_flight`, set after each turn of its loop, so the
+/// commit that ends an offer still counts; given back when the worker ends.
+struct Offering {
+    app: AppState,
+    on: bool,
+}
+
+impl Offering {
+    fn set(&mut self, on: bool) {
+        if on != self.on {
+            let n = &self.app.offers_in_flight;
+            if on {
+                n.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            } else {
+                n.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            self.on = on;
+        }
+    }
+}
+
+impl Drop for Offering {
+    fn drop(&mut self) {
+        self.set(false);
+    }
 }
 
 /// The rows of the next queue batch: those offered before, in order, or a window of queued
@@ -446,6 +475,10 @@ impl Worker {
             busy: (0, 0),
             last_commit_at: None,
             theta_reached_at: e.theta_reached_at,
+            offering: Offering {
+                app: app.clone(),
+                on: false,
+            },
             app,
             eid,
             inflight: None,
@@ -518,6 +551,7 @@ impl Worker {
             if self.after_step().await.is_err() {
                 return;
             }
+            self.offering.set(self.inflight.is_some());
         }
     }
 

@@ -206,19 +206,15 @@ pub fn purge_step(
 /// `PRAGMA auto_vacuum` value of incremental mode.
 pub const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 
-/// Bytes one `incremental_vacuum` step gives back at most.
-pub const VACUUM_STEP_BYTES: i64 = 16 * 1024 * 1024;
-
-/// One bounded `incremental_vacuum` step; returns the pages freed (0 when the free list is
-/// empty or the file is not in incremental mode).
-pub fn vacuum_step(conn: &mut Connection) -> Result<i64, HubStoreError> {
+/// One `incremental_vacuum` step of at most `max_pages` pages; returns the pages freed (0 when
+/// the free list is empty or the file is not in incremental mode).
+pub fn vacuum_step(conn: &mut Connection, max_pages: i64) -> Result<i64, HubStoreError> {
     let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
     let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
     if mode != AUTO_VACUUM_INCREMENTAL || free == 0 {
         return Ok(0);
     }
-    let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    let n = (VACUUM_STEP_BYTES / page.max(1)).clamp(1, free);
+    let n = max_pages.clamp(1, free);
     let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({n})"))?;
     let mut rows = stmt.query([])?;
     // Each step of the statement frees one page.
