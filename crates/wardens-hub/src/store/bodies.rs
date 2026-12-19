@@ -440,8 +440,8 @@ pub(super) fn held_ref(
         .optional()?)
 }
 
-/// Bodies referenced by other than exactly one queue, log or quarantine row, and references
-/// to no body: empty on a sound store (SPEC.md "Ingest queue", Storage).
+/// Bodies referenced by other than exactly one queue, log or quarantine row, references to no
+/// body, and body parts or ciphertext rows of no body: empty on a sound store.
 pub fn body_violations(conn: &Connection) -> Result<Vec<String>, HubStoreError> {
     let mut out = Vec::new();
     let mut stmt = conn.prepare(
@@ -454,6 +454,21 @@ pub fn body_violations(conn: &Connection) -> Result<Vec<String>, HubStoreError> 
     for r in rows {
         let (id, refs) = r?;
         out.push(format!("body {id}: {refs} references"));
+    }
+    // A part or a ciphertext row outlives its body only if a trigger or a cascade was lost.
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT id / 4096 FROM ballot_body_parts
+         WHERE id / 4096 NOT IN (SELECT id FROM ballot_bodies)",
+    )?;
+    for r in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+        out.push(format!("ballot_body_parts: body {} missing", r?));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT body_id FROM cts WHERE body_id IS NOT NULL
+         AND body_id NOT IN (SELECT id FROM ballot_bodies)",
+    )?;
+    for r in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+        out.push(format!("cts: body {} missing", r?));
     }
     for table in ["ingest_queue", "log_packages", "quarantine"] {
         let mut stmt = conn.prepare(&format!(

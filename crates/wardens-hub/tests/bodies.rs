@@ -875,6 +875,57 @@ fn bodies_fill_their_pages() {
     assert_eq!(proof, env.validity_proof);
 }
 
+/// Gate G5: a refused queued package, a dropped held one and the queue of an election that
+/// ended leave no body part and no ciphertext row behind; the invariant query would list one.
+#[test]
+fn freed_bodies_leave_no_part_and_no_ciphertext() {
+    let (_, mut conn) = store("no_orphans");
+    let orphans = |c: &Connection| {
+        (
+            count(
+                c,
+                "SELECT count(*) FROM ballot_body_parts
+                 WHERE id / 4096 NOT IN (SELECT id FROM ballot_bodies)",
+            ),
+            count(
+                c,
+                "SELECT count(*) FROM cts WHERE body_id IS NOT NULL
+                 AND body_id NOT IN (SELECT id FROM ballot_bodies)",
+            ),
+        )
+    };
+    let (old, new) = (row_of(1, 1, 10, 300, true), row_of(2, 1, 20, 300, true));
+    enqueue(
+        &mut conn,
+        vec![old.clone(), new.clone(), row(3, 3), row(4, 4)],
+    );
+    hub_store::refuse(&mut conn, &EID, &[2], AdmissionError::CustodyRefused, NOW).unwrap();
+    assert_eq!(orphans(&conn), (0, 0), "refused");
+    hold(&mut conn, &old);
+    hold(&mut conn, &new);
+    assert_eq!(orphans(&conn), (0, 0), "dropped");
+    hub_store::fail(
+        &mut conn,
+        &EID,
+        wardens_protocol::state::FailReason::TallyTimeout,
+    )
+    .unwrap();
+    assert_eq!(orphans(&conn), (0, 0), "ended with a queue");
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 0);
+    sound(&conn);
+    // Kill counterpart: without the trigger that frees a body's parts, the invariant lists them.
+    conn.execute_batch("DROP TRIGGER ballot_body_parts_gone")
+        .unwrap();
+    let id = hub_store::insert_body(&conn, &EID, &row(9, 9).envelope).unwrap();
+    conn.execute("DELETE FROM ballot_bodies WHERE id = ?1", [id])
+        .unwrap();
+    let found = hub_store::body_violations(&conn).unwrap();
+    assert!(
+        found.iter().any(|v| v.contains("ballot_body_parts")),
+        "{found:?}"
+    );
+}
+
 /// A body is written once: the trigger refuses any update.
 #[test]
 fn a_body_is_written_once() {

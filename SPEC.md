@@ -1027,7 +1027,8 @@ per 5 s. A `RESTART` never waits for a reader: it runs with a busy timeout of 0 
 10 s is restored after it), a busy one is tried again 5 s later, and each checkpoint's result
 refreshes the WAL size the task reads, so an idle hub runs no checkpoint. `wardens-hub --data-dir <dir> --check-bodies [election]`,
 offline and read-only, decodes every referenced body (of one election or all), compares its
-package's `pkg-digest` with its row's, checks that each body has exactly one referencing row,
+package's `pkg-digest` with its row's, checks that each body has exactly one referencing row
+and that no body part or ciphertext row outlives its body,
 lists what fails and exits non-zero if anything does. A body is never repaired in place: a
 damaged one is repaired by restoring the database, within the rules of [Secrets and
 backups](#154-secrets-and-backups).
