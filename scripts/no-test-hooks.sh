@@ -10,7 +10,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 target=${CARGO_TARGET_DIR:-$root/target}
 
 # Names that exist only behind the crates' `test-hooks` features.
-bin_hooks='AfterCustodyOffer|AfterPackagesStored|tamper_partial|ignore_ceremony|capture_seed|skip_admission|open_delay|reopen_chunk_read|AfterFreezeReadys|AfterQueueSweep|alter_offered_ct|alter_offered_cd|tamper_catch_up_cts|skip_ct_check|hold_purge|hold_partial_grace|EnqueueAfterBody|ReadmitAfterLog'
+bin_hooks='AfterCustodyOffer|AfterPackagesStored|tamper_partial|ignore_ceremony|capture_seed|skip_admission|open_delay|reopen_chunk_read|AfterFreezeReadys|AfterQueueSweep|alter_offered_ct|alter_offered_cd|tamper_catch_up_cts|skip_ct_check|hold_purge|hold_partial_grace|EnqueueAfterBody|ReadmitAfterLog|slow_vacuum_step|migration_delay'
 wasm_hooks='envelope_ciphertexts'
 
 if [ "$#" -gt 0 ]; then
