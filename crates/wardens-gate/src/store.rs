@@ -226,6 +226,42 @@ impl Store {
         })
     }
 
+    /// Elections the store holds bindings or mail counters of and has no record for (served
+    /// before schema 2).
+    pub fn unrecorded(&self) -> Result<Vec<ElectionId>, rusqlite::Error> {
+        self.with(|c| {
+            let mut out = std::collections::BTreeSet::new();
+            let mut st = c.prepare(
+                "SELECT DISTINCT election_id FROM bindings
+                 WHERE election_id NOT IN (SELECT election_id FROM gate_elections)",
+            )?;
+            for row in st.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+                out.extend(ElectionId::try_from(row?).ok());
+            }
+            let mut st = c.prepare(
+                "SELECT key FROM counters WHERE key LIKE 'mail/election/%'
+                 OR key LIKE 'mail/address/%'",
+            )?;
+            for row in st.query_map([], |r| r.get::<_, String>(0))? {
+                let key = row?;
+                let hex = key
+                    .strip_prefix("mail/election/")
+                    .or_else(|| key.strip_prefix("mail/address/"))
+                    .and_then(|rest| rest.get(..64));
+                let id: Option<ElectionId> = hex.and_then(|h| hex::decode(h).ok()?.try_into().ok());
+                out.extend(id);
+            }
+            let mut known = c.prepare("SELECT 1 FROM gate_elections WHERE election_id = ?1")?;
+            let mut todo = Vec::new();
+            for e in out {
+                if !known.exists([e.as_slice()])? {
+                    todo.push(e);
+                }
+            }
+            Ok(todo)
+        })
+    }
+
     /// Deletes the monthly mail counters of months before `current` (`mail/month/YYYY-MM`).
     pub fn prune_months(&self, current: &str) -> Result<usize, rusqlite::Error> {
         self.with(|c| {

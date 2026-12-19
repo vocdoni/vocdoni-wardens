@@ -2783,7 +2783,11 @@ of the close drain after its 202. Nothing deletes a whole election: the hub keep
 of every election it ran.
 
 The gate. `gate.db` (schema 2; version 1 is migrated on open) records each election it serves
-with its signed `end` the first time it serves it. A sweep every 60 s deletes, in one
+with its `end` the first time it serves it, once the organizer's creation signature over the
+params verifies; it serves an election only before that `end`, so an election it forgot is never
+served, and counted, again. The sweep first records, with the `end` the hub serves or else the
+time of the sweep, every election the store holds bindings or mail counters of and has no record
+for (served before schema 2). A sweep every 60 s deletes, in one
 transaction, an election's bindings, its invitation counter, its per-address counters (the address
 hashes) and its record, once `now > end` and the hub reports a terminal state, and in any case once
 `now > end + MAX_TALLY_DEADLINE`, so a hub that is unreachable or no longer knows the election

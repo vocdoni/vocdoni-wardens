@@ -102,13 +102,19 @@ fn params(nonce: [u8; 32], eligibility: Eligibility) -> ElectionParams {
         num_fields: 2,
         max_value: 1,
         start: 1,
-        end: 2,
+        end: 1_900_000_000,
         flags: 0,
         organizer_pk: pk,
         eligibility,
         ballot_rules: [0; 32],
         committee: vec![[1; 32], [2; 32], [3; 32]],
     }
+}
+
+/// The organizer's creation signature over `p`.
+fn organizer_sig(p: &ElectionParams) -> Vec<u8> {
+    let sk = UserSigningKey::from_seed(&ORGANIZER);
+    wardens_protocol::params::sign_create(p, &sk, &mut ChaCha20Rng::seed_from_u64(7)).unwrap()
 }
 
 fn publish(
@@ -120,7 +126,7 @@ fn publish(
 ) {
     let info = ElectionInfo {
         params: p.clone(),
-        organizer_sig: Vec::new(),
+        organizer_sig: organizer_sig(p),
         state,
         key_set: None,
         batch_count: 0,
@@ -759,6 +765,7 @@ fn set_info(hub: &Hub, p: &ElectionParams, end: u64, state: ElectionState) {
     let e = h.get_mut(&hex::encode(p.election_id)).unwrap();
     let mut info: ElectionInfo = wardens_protocol::wire::decode(&e.info).unwrap();
     info.params.end = end;
+    info.organizer_sig = organizer_sig(&info.params);
     info.state = state;
     e.info = encode(&info).unwrap();
 }
@@ -869,4 +876,72 @@ fn the_mail_outbox_needs_dev() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--dev"), "{err}");
+}
+
+/// SPEC.md "Retention": the gate serves an election only before its organizer-signed `end`, so
+/// one the sweep forgets is never served, and counted, again.
+#[tokio::test]
+async fn an_election_is_served_only_before_its_signed_end() {
+    let (url, hub) = fake_hub().await;
+    let g = gate("served_until_end", &url, |_| {}).await;
+    let now = g.clock.load(Ordering::SeqCst);
+    let p = open(&hub, &g.h.csp_public_key, 10, 1, ElectionState::Ready);
+    set_info(&hub, &p, now - 1, ElectionState::Ready);
+    assert_eq!(
+        code(&g.credential(&p.election_id, &voter(0)).await),
+        (409, "election_not_ready")
+    );
+    // An unsigned or re-signed `end` is not the organizer's.
+    {
+        let mut h = hub.lock().unwrap();
+        let e = h.get_mut(&hex::encode(p.election_id)).unwrap();
+        let mut info: ElectionInfo = wardens_protocol::wire::decode(&e.info).unwrap();
+        info.params.end = now + 1000;
+        e.info = encode(&info).unwrap();
+    }
+    assert_eq!(
+        code(&g.credential(&p.election_id, &voter(0)).await),
+        (400, "wrong_election")
+    );
+    let db = rusqlite::Connection::open(g.dir.join("data").join("gate.db")).unwrap();
+    let noted: i64 = db
+        .query_row("SELECT count(*) FROM gate_elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(noted, 0);
+    g.h.shutdown().await;
+}
+
+/// SPEC.md "Retention": the bindings and mail counters of an election served before schema 2
+/// are swept too: noted at the first sweep, forgotten MAX_TALLY_DEADLINE later if the hub no
+/// longer serves it.
+#[tokio::test]
+async fn elections_served_before_schema_2_are_swept_too() {
+    use wardens_protocol::params::MAX_TALLY_DEADLINE;
+    let (url, _hub) = fake_hub().await;
+    let eid = [0x5E; 32];
+    let e = hex::encode(eid);
+    let g = gate("pre_schema_2", &url, |c| {
+        std::fs::create_dir_all(&c.data_dir).unwrap();
+        let db = rusqlite::Connection::open(c.data_dir.join("gate.db")).unwrap();
+        db.execute_batch(wardens_gate::store::SCHEMA).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA user_version = 1;
+             INSERT INTO bindings VALUES (x'{e}', zeroblob(32), zeroblob(32), 1);
+             INSERT INTO counters VALUES ('mail/election/{e}', 0, 1);
+             INSERT INTO counters VALUES ('mail/address/{e}/{h}', 0, 1);",
+            h = "ab".repeat(32)
+        ))
+        .unwrap();
+    })
+    .await;
+    let db = rusqlite::Connection::open(g.dir.join("data").join("gate.db")).unwrap();
+    let rows = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert!(g.h.sweep().await.unwrap().is_empty());
+    assert_eq!(rows("SELECT count(*) FROM gate_elections"), 1);
+    g.clock.fetch_add(MAX_TALLY_DEADLINE + 1, Ordering::SeqCst);
+    assert_eq!(g.h.sweep().await.unwrap(), vec![eid]);
+    let counters = format!("SELECT count(*) FROM counters WHERE key LIKE 'mail/%{e}%'");
+    assert_eq!(rows("SELECT count(*) FROM bindings") + rows(&counters), 0);
+    assert_eq!(rows("SELECT count(*) FROM gate_elections"), 0);
+    g.h.shutdown().await;
 }

@@ -180,7 +180,21 @@ async fn ready_election(s: &State, eid: &ElectionId) -> Result<ElectionInfo, Gat
             "the election is not open",
         ));
     }
-    // Its signed `end` bounds what the gate keeps of it (SPEC.md "Retention").
+    // Its `end` bounds what the gate keeps of it (SPEC.md "Retention"): the organizer signed it,
+    // and the gate serves nothing past it, so a swept election is never served again.
+    if p.verify_create_sig(&info.organizer_sig).is_err() {
+        return Err(GateError::bad(
+            "wrong_election",
+            "the params are not signed by the organizer",
+        ));
+    }
+    if (s.clock)() > p.end {
+        return Err(GateError::new(
+            409,
+            "election_not_ready",
+            "the election is not open",
+        ));
+    }
     if let Err(e) = s.store.note_election(eid, p.end) {
         return Err(GateError::store(e));
     }
