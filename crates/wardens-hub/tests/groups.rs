@@ -618,7 +618,7 @@ async fn a_failed_shard_is_rerun_once_per_attempt() {
             cause: AmendCause::NoManifest,
             election_id: [0x43; 32],
             params_digest: [0x44; 32],
-            urls: vec!["https://rerun.example".into()],
+            urls: vec![hub_url(&c)],
         };
         GroupPost::Amend {
             manifest: g.signed.clone(),
@@ -776,4 +776,136 @@ fn group_objects_are_written_once_and_claims_are_backfilled_by_the_migration() {
         hub_store::claim_of_document(br#"{"v":1,"title":"x"}"#),
         Ok(None)
     );
+}
+
+/// Ruling R17 (gate G1, G10): a shard that finished with its manifest is never replaced, and
+/// `closed early` or `unavailable` need the hub's own evidence; reruns run on listed hubs only;
+/// an election keeps at most eight signed results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_shard_is_never_replaced_and_causes_need_evidence() {
+    let c = Cluster::start("groups_r17", 3, |cfg| {
+        cfg.group_loopback_http = true;
+        cfg.group_amend_lead = Duration::ZERO;
+    })
+    .await;
+    let start = now_s() + sc(Duration::from_secs(10)).as_secs();
+    let end = start + 4;
+    let nonce = [0x25; 32];
+    let censuses = vec![
+        ids(&nonce, 2, None, 1_000, 12),
+        ids(&nonce, 2, None, 1_000, 13),
+    ];
+    let mut g = group(
+        &hub_url(&c),
+        RULE_DISTRICT,
+        nonce,
+        censuses,
+        0,
+        (start, end),
+    );
+    for (o, d) in g.shards.iter_mut().zip(&g.docs) {
+        c.ready(o).await;
+        assert_eq!(post_doc(&c, &o.eid(), d).await, 200);
+    }
+    let e0 = g.shards[0].eid();
+    let manifest = GroupPost::Manifest(g.signed.clone());
+    assert_eq!(code(&post_group(&c, &e0, &manifest).await), (200, None));
+    let amend = |cause: AmendCause, state: u8, urls: Vec<String>| {
+        let a = GroupAmend {
+            group_id: g.manifest.group_id,
+            manifest_digest: g.digest(),
+            index: 0,
+            attempt: 1,
+            prev_election_id: e0,
+            prev_state: state,
+            cause,
+            election_id: [0x45; 32],
+            params_digest: [0x46; 32],
+            urls,
+        };
+        GroupPost::Amend {
+            manifest: g.signed.clone(),
+            amend: sign_amend(&a, &organizer(), &mut rng(85)).unwrap(),
+        }
+    };
+    let here = || vec![hub_url(&c)];
+    // A rerun on a hub the manifest does not list is refused before anything else.
+    let r = post_group(
+        &c,
+        &e0,
+        &amend(
+            AmendCause::Unavailable,
+            0,
+            vec!["https://other.example".into()],
+        ),
+    )
+    .await;
+    assert_eq!(code(&r), (400, Some(ErrorCode::BadRequest)));
+    assert!(detail(&r).contains("not listed"), "{}", detail(&r));
+    // Before its end, a shard without a close request is not `closed early`.
+    let ready = state_code(ElectionState::Ready);
+    let r = post_group(&c, &e0, &amend(AmendCause::ClosedEarly, ready, here())).await;
+    assert_eq!(
+        code(&r),
+        (409, Some(ErrorCode::InvalidState)),
+        "{}",
+        detail(&r)
+    );
+    // Once it finished with its manifest, no cause replaces it.
+    c.http
+        .wait_state(&e0, T, |s| s == ElectionState::Finished)
+        .await;
+    let finished = state_code(ElectionState::Finished);
+    for (cause, state) in [
+        (AmendCause::ClosedEarly, finished),
+        (AmendCause::Unavailable, finished),
+        (AmendCause::NoManifest, finished),
+        (
+            AmendCause::Failed,
+            state_code(ElectionState::Failed(FailReason::TallyTimeout)),
+        ),
+    ] {
+        let r = post_group(&c, &e0, &amend(cause, state, here())).await;
+        assert_eq!(
+            code(&r),
+            (409, Some(ErrorCode::InvalidState)),
+            "{cause:?}: {}",
+            detail(&r)
+        );
+    }
+    // Eight signed results at most per election.
+    for i in 0..8u8 {
+        let result = GroupPost::Result {
+            manifest: g.signed.clone(),
+            result: sign_result(
+                &g.manifest,
+                &g.digest(),
+                &[i; 32],
+                &organizer(),
+                &mut rng(86),
+            )
+            .unwrap(),
+        };
+        assert_eq!(
+            code(&post_group(&c, &e0, &result).await),
+            (200, None),
+            "result {i}"
+        );
+    }
+    let ninth = GroupPost::Result {
+        manifest: g.signed.clone(),
+        result: sign_result(
+            &g.manifest,
+            &g.digest(),
+            &[9; 32],
+            &organizer(),
+            &mut rng(87),
+        )
+        .unwrap(),
+    };
+    assert_eq!(
+        code(&post_group(&c, &e0, &ninth).await),
+        (409, Some(ErrorCode::Conflict))
+    );
+    c.kill().await;
 }

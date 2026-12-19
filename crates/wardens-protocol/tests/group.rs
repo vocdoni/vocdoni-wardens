@@ -284,11 +284,13 @@ fn amend(m: &GroupManifest) -> GroupAmend {
 fn amendment_round_trips_and_is_bound_to_its_manifest() {
     let m = manifest();
     let d = manifest_digest(&m.canonical());
-    let a = amend(&m);
+    let mut a = amend(&m);
     assert_eq!(
         GroupAmend::decode(&a.canonical(), UrlPolicy::default()).unwrap(),
         a
     );
+    // A rerun runs on a hub the manifest lists.
+    a.urls = vec!["https://hub-1.example/".into()];
     let obj = sign_amend(&a, &organizer(), &mut rng()).unwrap();
     assert_eq!(open_amend(&obj, &m, &d, UrlPolicy::default()).unwrap(), a);
     // Another manifest of the same group (other election ids) is another digest.
@@ -581,3 +583,46 @@ const VECTOR_AMEND: &str = concat!(
     "65",
 );
 const VECTOR_TRANSCRIPT: &str = "4880f084fc2dea3eca1f645cba0d45b82dbd5dde24f4222d18e2951975fe0caf";
+
+/// R17 (gate G1): a shard is rerun at most `MAX_RERUNS` times, and only on a hub the manifest
+/// lists.
+#[test]
+fn reruns_are_bounded_and_stay_on_the_manifest_hubs() {
+    let m = manifest();
+    let d = manifest_digest(&m.canonical());
+    let p = UrlPolicy::default();
+    let mut a = amend(&m);
+    a.attempt = MAX_RERUNS;
+    a.urls = vec!["https://hub-2.example/".into()];
+    let obj = sign_amend(&a, &organizer(), &mut rng()).unwrap();
+    assert_eq!(open_amend(&obj, &m, &d, p).unwrap(), a);
+    a.attempt = MAX_RERUNS + 1;
+    assert_eq!(
+        GroupAmend::decode(&a.canonical(), p),
+        Err(GroupError::Attempt)
+    );
+    let mut foreign = amend(&m);
+    foreign.urls = vec![
+        "https://hub-2.example/".into(),
+        "https://elsewhere.example".into(),
+    ];
+    let obj = sign_amend(&foreign, &organizer(), &mut rng()).unwrap();
+    assert_eq!(
+        open_amend(&obj, &m, &d, p),
+        Err(GroupError::ForeignHub("https://elsewhere.example".into()))
+    );
+}
+
+/// The prefix-absorbing shard rule gives `shard_of` exactly (gate G11).
+#[test]
+fn the_shard_rule_stream_equals_shard_of() {
+    let m = manifest();
+    let rule = ShardRule::new(&m.organizer_pk, &m.group_nonce, 7);
+    for b in 0..=255u8 {
+        let v = [b; 32];
+        assert_eq!(
+            rule.of(&v),
+            shard_of(&m.organizer_pk, &m.group_nonce, &v, 7)
+        );
+    }
+}

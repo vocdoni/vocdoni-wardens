@@ -26,7 +26,7 @@ BEGIN SELECT RAISE(ABORT, 'group claims are written once'); END;
 
 -- Manifests (ref empty), amendments (ref = u16 LE attempt) and signed results (ref = the
 -- transcript) the hub accepted for an election; `ends_at` is a manifest's `end` (unix s),
--- `subject` the election an amendment creates.
+-- `subject` the election an amendment creates, `digest` a manifest's digest (copies group by it).
 CREATE TABLE IF NOT EXISTS group_objects (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     kind        TEXT NOT NULL CHECK (kind IN ('manifest', 'amend', 'result')),
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS group_objects (
     attempt     INTEGER NOT NULL,
     ends_at     INTEGER,
     subject     BLOB,
+    digest      BLOB,
     bytes       BLOB NOT NULL,
     sig         BLOB NOT NULL,
     stored_at   INTEGER NOT NULL,
@@ -304,8 +305,8 @@ pub fn put_group_objects(
         let ends_at = o.ends_at.map(|e| i64::try_from(e).unwrap_or(i64::MAX));
         tx.execute(
             "INSERT INTO group_objects (election_id, kind, ref, group_id, shard, attempt,
-                 ends_at, subject, bytes, sig, stored_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 ends_at, subject, digest, bytes, sig, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 eid.as_slice(),
                 kind,
@@ -315,6 +316,8 @@ pub fn put_group_objects(
                 o.attempt,
                 ends_at,
                 o.subject.as_ref().map(|s| s.as_slice()),
+                (o.kind == GroupKind::Manifest)
+                    .then(|| wardens_protocol::group::manifest_digest(&o.object.bytes).to_vec()),
                 o.object.bytes,
                 o.object.sig,
                 now
@@ -368,9 +371,12 @@ pub fn group_objects_of(
     conn: &Connection,
     gid: &Digest,
 ) -> Result<Vec<GroupObject>, HubStoreError> {
+    // A manifest is stored once per shard election: its copies group by digest, never bytes.
     let mut stmt = conn.prepare_cached(
-        "SELECT kind, bytes, min(sig) FROM group_objects WHERE group_id = ?1
-         AND kind IN ('manifest', 'amend') GROUP BY kind, bytes ORDER BY min(rowid)",
+        "SELECT kind, bytes, sig FROM group_objects WHERE rowid IN
+         (SELECT min(rowid) FROM group_objects WHERE group_id = ?1
+          AND kind IN ('manifest', 'amend') GROUP BY kind, coalesce(digest, bytes))
+         ORDER BY rowid",
     )?;
     objects_from(&mut stmt, gid)
 }

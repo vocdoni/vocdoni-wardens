@@ -32,6 +32,8 @@ pub const RULE_HASH: u8 = 0x01;
 pub const RULE_DISTRICT: u8 = 0x02;
 /// A close issued earlier than `end` minus this is early; wardens close on their own from then.
 pub const EARLY_CLOSE_SLACK: u64 = 60;
+/// Reruns of one shard at most (ruling R17): attempts are `1..=MAX_RERUNS`.
+pub const MAX_RERUNS: u16 = 3;
 /// Default shortest time between an amendment's post and its rerun's `start`.
 pub const AMEND_LEAD: u64 = 24 * 3600;
 
@@ -70,8 +72,10 @@ pub enum GroupError {
     OtherGroup,
     #[error("shard index out of range")]
     Index,
-    #[error("an amendment's attempt starts at 1")]
+    #[error("an amendment's attempt is 1 to 3")]
     Attempt,
+    #[error("rerun hub {0:?} is not listed in the manifest")]
+    ForeignHub(String),
     #[error("unknown election state code")]
     State,
     #[error("unknown amendment cause, or a state that does not fit it")]
@@ -286,13 +290,36 @@ pub fn group_id(organizer_pk: &[u8], group_nonce: &[u8; 32], roll: &Digest) -> D
 /// `u64_le(H("group-shard", var(organizer_pk) || group_nonce || voter_id)[0..8]) mod S`. Keyed
 /// by the nonce, which the organizer draws after the roll is frozen; nobody can check that.
 pub fn shard_of(organizer_pk: &[u8], group_nonce: &[u8; 32], voter: &VoterId, shards: u16) -> u16 {
-    let mut w = Writer::with_capacity(4 + organizer_pk.len() + 64);
-    w.var_bytes(organizer_pk).raw(group_nonce).raw(voter);
-    let d = h(ht::GROUP_SHARD, &[&w.finish()]);
-    let mut first = [0u8; 8];
-    first.copy_from_slice(d.first_chunk::<8>().unwrap_or(&[0; 8]));
-    let v = u64::from_le_bytes(first) % u64::from(shards.max(1));
-    u16::try_from(v).unwrap_or(0)
+    ShardRule::new(organizer_pk, group_nonce, shards).of(voter)
+}
+
+/// [`shard_of`] for many voters of one group: the organizer key and nonce are absorbed once.
+#[derive(Clone)]
+pub struct ShardRule {
+    prefix: HashStream,
+    shards: u16,
+}
+
+impl ShardRule {
+    pub fn new(organizer_pk: &[u8], group_nonce: &[u8; 32], shards: u16) -> ShardRule {
+        let mut prefix = HashStream::new(ht::GROUP_SHARD);
+        let len = u32::try_from(organizer_pk.len()).unwrap_or(u32::MAX);
+        prefix
+            .update(&len.to_le_bytes())
+            .update(organizer_pk)
+            .update(group_nonce);
+        ShardRule {
+            prefix,
+            shards: shards.max(1),
+        }
+    }
+
+    pub fn of(&self, voter: &VoterId) -> u16 {
+        let d = self.prefix.clone().update(voter).finalize();
+        let first = *d.first_chunk::<8>().unwrap_or(&[0; 8]);
+        let v = u64::from_le_bytes(first) % u64::from(self.shards);
+        u16::try_from(v).unwrap_or(0)
+    }
 }
 
 /// `H("group-manifest", canonical)`: with the group id, how links, receipts and audits name it.
@@ -643,7 +670,7 @@ impl GroupAmend {
         let manifest_digest = r.array()?;
         let index = u16::from_le_bytes(r.array()?);
         let attempt = u16::from_le_bytes(r.array()?);
-        if attempt == 0 {
+        if attempt == 0 || attempt > MAX_RERUNS {
             return Err(GroupError::Attempt);
         }
         let prev_election_id = r.array()?;
@@ -704,6 +731,13 @@ pub fn open_amend(
     }
     if a.index >= m.shard_count() {
         return Err(GroupError::Index);
+    }
+    if let Some(u) = a
+        .urls
+        .iter()
+        .find(|u| !m.shards.iter().any(|s| s.urls.contains(*u)))
+    {
+        return Err(GroupError::ForeignHub(u.clone()));
     }
     verify_sig(&m.organizer_pk, st::GROUP_AMEND, obj)?;
     Ok(a)

@@ -884,8 +884,12 @@ result = group_id || manifest_digest || transcript
   `election_id`. `cause`: `1` failed (`prev_state` MUST be a `Failed` state), `2` no manifest at
   its hub by `start`, `3` closed early, `4` hub unavailable. `prev_state` is the replaced
   election's state code (`1` key ceremony, `2` ready, `3` closing, `4` tallying, `5` finished,
-  `6`-`8` failed by ceremony timeout, tally timeout, inconsistency; `0` unknown). Attempt 0, an
-  unknown cause or state, and `election_id = prev_election_id` are refused.
+  `6`-`8` failed by ceremony timeout, tally timeout, inconsistency; `0` unknown). An attempt
+  outside `1..=MAX_RERUNS` (3), an unknown cause or state, and `election_id = prev_election_id`
+  are refused, and a reader refuses an amendment whose URLs are not all listed in the manifest:
+  a rerun runs on a hub of the group.
+- A shard that finished with its manifest is never replaced, whatever the cause (ruling R17):
+  its tally is the group's.
 - The rerun election has the census root and size of the shard and the common wardens params; it
   has its own window and MAY add the verified flag and its `ballot_rules`.
 - `result`, signed under `organizer-request/group-result`, states a transcript the organizer
@@ -899,7 +903,8 @@ kept through every purge, and the group a stored v2 description claims in `group
 
 - `POST /v1/elections/{id}/group` takes a postcard `GroupPost`: a manifest, an amendment with its
   manifest, or a signed result with its manifest (at most 4 MiB). Signatures and the bindings
-  are checked first, the census last, on the blocking pool, two at once per process.
+  are checked first, the census last, on the blocking pool, two at once per process; a request
+  that waits more than 5 s for a seat is `Busy`. The clock is read again after the census check.
 - A **manifest** is accepted when it decodes and verifies, its organizer is the election's, it
   lists this election at index `i`, the stored params have that params digest, census root and
   size, `start` and `end`, and the common wardens params (the policy part is the verifier's), the
@@ -914,11 +919,13 @@ kept through every purge, and the group a stored v2 description claims in `group
   before its `start`, and its `end` is not before the manifest's; under the hash rule the census
   is checked as above. The hub stores the manifest and the amendment under it. The hub of the
   replaced election (`id = prev_election_id`) accepts it when that election is the shard's current
-  attempt (listed at the index for attempt 1, else the election of attempt − 1 here) and its
-  stored state fits the cause: the stated `Failed` state, or past its `start` with no manifest;
-  `closed early` and `unavailable` are the organizer's statement, which audits check. The hub
-  keeps one amendment per group, shard and attempt: another one is `Conflict`.
-- A **result** is stored under an election that holds that manifest, once per transcript.
+  attempt (listed at the index for attempt 1, else the election of attempt − 1 here), it did not
+  finish with its manifest, and its stored state fits the cause: the stated `Failed` state; past
+  its `start` with no manifest; a stored close request issued before `end − 60 s` (closed early);
+  not `Finished` (unavailable). The hub keeps one amendment per group, shard and attempt: another
+  one is `Conflict`.
+- A **result** is stored under an election that holds that manifest, once per transcript, at most
+  8 per election (`Conflict` beyond).
 - `POST /batches` of an election whose stored description is v2 and that holds no manifest is
   refused `NotOpen` ("group not published"). `POST /close` of an election that claims a group or
   holds a group object is refused `BadRequest` ("shard of a group"): shards close at `end` only.

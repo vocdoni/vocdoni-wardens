@@ -983,7 +983,7 @@ mod tests {
             cause: AmendCause::Failed,
             election_id: [new; 32],
             params_digest: [0; 32],
-            urls: vec![format!("https://r{new}.example")],
+            urls: vec!["https://a.example".into()],
         }
     }
 

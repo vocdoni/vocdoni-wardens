@@ -8,8 +8,8 @@ use tokio::sync::Semaphore;
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::group::{
-    AmendCause, GroupAmend, GroupError, GroupManifest, RULE_HASH, check_shard_params, open_amend,
-    open_manifest, open_result, state_of_code,
+    AmendCause, EARLY_CLOSE_SLACK, GroupAmend, GroupError, GroupManifest, RULE_HASH, ShardRule,
+    check_shard_params, open_amend, open_manifest, open_result, state_of_code,
 };
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
@@ -25,6 +25,10 @@ pub(super) const MAX_GROUP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Hash-rule census checks (up to 10^6 hashes each) running at once, per process.
 static CENSUS_CHECKS: Semaphore = Semaphore::const_new(2);
+/// Longest wait for a census check seat before `Busy`.
+const CENSUS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Signed results one election keeps; more would let anyone with the key grow the hub's rows.
+pub(super) const MAX_RESULTS: usize = 8;
 
 fn bad(e: GroupError) -> ApiErr {
     match e {
@@ -134,18 +138,14 @@ async fn check_census(
     if m.rule != RULE_HASH {
         return Ok(());
     }
-    let _seat = CENSUS_CHECKS
-        .acquire()
-        .await
-        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    let seat = tokio::time::timeout(CENSUS_WAIT, CENSUS_CHECKS.acquire()).await;
+    let _seat = match seat {
+        Ok(s) => s.map_err(|e| err(ErrorCode::Internal, e.to_string()))?,
+        Err(_) => return Err(err(ErrorCode::Busy, "census checks are busy")),
+    };
     let census = app.db.query(move |c| store::census_list(c, &eid)).await?;
-    let (pk, nonce, s) = (m.organizer_pk.clone(), m.group_nonce, m.shard_count());
-    let fits = blocking(move || {
-        census
-            .iter()
-            .all(|e| wardens_protocol::group::shard_of(&pk, &nonce, &e.voter_id, s) == index)
-    })
-    .await?;
+    let rule = ShardRule::new(&m.organizer_pk, &m.group_nonce, m.shard_count());
+    let fits = blocking(move || census.iter().all(|e| rule.of(&e.voter_id) == index)).await?;
     if !fits {
         return Err(err(ErrorCode::BadRequest, "census not of this shard"));
     }
@@ -248,6 +248,13 @@ pub(super) async fn post_group(
                 ));
             }
             check_census(&app, eid, &m, index).await?;
+            // The census check may have waited: `start` may have passed meanwhile.
+            if now_secs() >= params.start {
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "a manifest is refused from the shard's start",
+                ));
+            }
             vec![row]
         }
         Role::Rerun { m, a } => {
@@ -272,6 +279,12 @@ pub(super) async fn post_group(
                 app.config.group_amend_lead.as_secs(),
             )?;
             check_census(&app, eid, &m, a.index).await?;
+            if now_secs() >= params.start {
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "a rerun is posted before its start",
+                ));
+            }
             rows
         }
         Role::Replaced { m, a } => {
@@ -294,6 +307,23 @@ pub(super) async fn post_group(
                 return Err(err(
                     ErrorCode::BadRequest,
                     "this election holds no manifest of this group",
+                ));
+            }
+            let (held, t) = (
+                app.db.query(move |c| store::group_objects(c, &eid)).await?,
+                transcript,
+            );
+            let results: Vec<_> = held
+                .iter()
+                .filter(|o| o.kind == GroupKind::Result)
+                .collect();
+            let same = results
+                .iter()
+                .any(|o| o.object.bytes.get(64..) == Some(t.as_slice()));
+            if !same && results.len() >= MAX_RESULTS {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "this election holds the most signed results it keeps",
                 ));
             }
             vec![NewGroupObject {
@@ -345,9 +375,9 @@ fn check_rerun_window(
     Ok(())
 }
 
-/// The election held here is the one the amendment replaces, at its index, and its stored
-/// state fits the cause: `Failed` as stated, or past its `start` with no manifest; the other
-/// causes are the organizer's statement, which audits check.
+/// The election held here is the one the amendment replaces, at its index; it never finished
+/// with its manifest (ruling R17) and its stored state fits the cause: the stated failure, past
+/// `start` with no manifest, a stored close request before `end − 60 s`, or not finished.
 async fn check_replaced(
     app: &AppState,
     eid: ElectionId,
@@ -369,21 +399,31 @@ async fn check_replaced(
             "this election is not the shard's current attempt",
         ));
     }
-    let (state, manifest) = app
+    let (state, manifest, close) = app
         .db
         .query(move |c| {
             Ok((
                 store::election_state(c, &eid)?,
                 store::group_manifest(c, &eid)?,
+                store::close_request(c, &eid)?,
             ))
         })
         .await?;
+    let finished = state == Some(ElectionState::Finished);
+    if finished && manifest.is_some() {
+        return Err(err(
+            ErrorCode::InvalidState,
+            "a shard that finished with its manifest is never replaced",
+        ));
+    }
+    let early_at = params.end.saturating_sub(EARLY_CLOSE_SLACK);
     let fits = match a.cause {
         AmendCause::Failed => {
             matches!(state, Some(ElectionState::Failed(_))) && state == state_of_code(a.prev_state)
         }
         AmendCause::NoManifest => now_secs() >= params.start && manifest.is_none(),
-        AmendCause::ClosedEarly | AmendCause::Unavailable => true,
+        AmendCause::ClosedEarly => close.is_some_and(|(_, c)| c.issued_at < early_at),
+        AmendCause::Unavailable => !finished,
     };
     if !fits {
         return Err(err(
