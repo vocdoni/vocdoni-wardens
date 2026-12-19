@@ -1006,7 +1006,12 @@ delete. Packages logged or held before schema 20 keep their bytes inline (`log_p
 `log_voters`, `log_proofs`; `quarantine` columns), and every reader takes both forms: `GET
 /batches/{n}/packages` copies each stored envelope into `postcard(entry) || varint(k) ||
 envelopes` without decoding it, and `GET /batches/{n}` decodes each and adds its proof, so both
-answer the bytes they answered before. Reads do not hash a body; one that does not decode fails
+answer the bytes they answered before. The ciphertexts of a body go with it: `cts` holds one
+row per package and member in a rowid table, appended in arrival order and found by `body_id`
+(`cts_by_body`), deleted with the body (`ON DELETE CASCADE`) and by election at the terminal state
+(`cts_by_election`), so storing a ballot's ν ciphertexts appends them instead of rebalancing a
+leaf per ballot; rows of packages logged before schema 20 have no body and are found by digest
+(a partial index). Reads do not hash a body; one that does not decode fails
 the read that decodes it and counts in `body_corrupt_total`, and a queued or held one is refused
 like a package with damaged ciphertexts. The writer never runs SQLite's automatic checkpoint
 (`wal_autocheckpoint = 0`, a WAL hook): a checkpoint task with its own connection runs `PASSIVE`
@@ -2487,9 +2492,11 @@ deleting the rows of a terminal election, except a complaint a frozen Ready list
 from 19 they add `ballot_bodies` with its triggers, the `elections` columns `body_rows` and
 `body_bytes`, the columns `body_id`, `head` and `pkg_len` of `log_packages` and `quarantine` with
 an index on each `body_id`, recreate `quarantine_final`, and rename the queue
-`ingest_queue_v19` and create the new `ingest_queue` (version 20). Then, before `open` returns,
-the old queue's rows and the inline held packages move into bodies, at most 64 MiB a
-transaction with a WAL checkpoint and a progress line after each; a cut upgrade goes on at the
+`ingest_queue_v19` and create the new `ingest_queue`, and rename `cts` `cts_v19` and create the
+new `cts` (version 20). Then, before `open` returns, the old queue's rows and the inline held
+packages move into bodies with their ciphertexts, then the ciphertexts of logged packages move
+to `cts` without a body, at most 64 MiB a transaction with `secure_delete` on (the old copies are
+zeroed), a WAL checkpoint and a progress line after each; a cut upgrade goes on at the
 next start, and an upgrade with envelopes to move is refused, the file unchanged, with less than
 2 GiB plus 64 MiB free. `wardens-hub --data-dir <dir> --check-upgrade` prints what a start would
 do (the version, the queued and held envelopes and bytes to move, the free space and what is

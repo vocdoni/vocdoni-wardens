@@ -719,6 +719,48 @@ fn past_the_forced_bound_the_writer_checkpoints() {
     sound(&conn);
 }
 
+/// Lever (a), SPEC.md "Custody": a ballot's ciphertexts are appended under its body, in
+/// arrival order, and read by it; none is keyed by digest alone. The bytes it saves are the cost
+/// test's (`store_once_cost.rs`).
+#[test]
+fn a_ballots_ciphertexts_are_appended_under_its_body() {
+    let (_, mut conn) = store("cts_append");
+    let small = |i: u32| {
+        let mut r = row_of(0, 0, 10, HEADER_LEN, false);
+        r.digest[..4].copy_from_slice(&i.to_le_bytes());
+        r.digest[4..8].copy_from_slice(&i.wrapping_mul(2_654_435_761).to_le_bytes());
+        (r.voter_id, r.nonce) = (r.digest, r.digest);
+        r.cts = (1..=5u8).map(|k| vec![k; 1088]).collect();
+        r
+    };
+    for chunk in (0..2_000u32).collect::<Vec<_>>().chunks(1024) {
+        enqueue(&mut conn, chunk.iter().map(|i| small(*i)).collect());
+    }
+    let ids: Vec<(i64, i64, i64)> = conn
+        .prepare("SELECT id, body_id, idx FROM cts ORDER BY id LIMIT 10")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let first = ids[0].1;
+    let want: Vec<(i64, i64)> = (0..10).map(|k| (first + k / 5, k % 5 + 1)).collect();
+    assert_eq!(ids.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), want);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM cts WHERE body_id IS NULL"),
+        0
+    );
+    let plan: Vec<String> = conn
+        .prepare("EXPLAIN QUERY PLAN SELECT idx, ct FROM cts WHERE body_id = ?1 ORDER BY idx")
+        .unwrap()
+        .query_map([1], |r| r.get(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(plan.iter().any(|p| p.contains("cts_by_body")), "{plan:?}");
+    sound(&conn);
+}
+
 /// A body is written once: the trigger refuses any update.
 #[test]
 fn a_body_is_written_once() {

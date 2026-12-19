@@ -11,8 +11,8 @@ use wardens_protocol::wire::{
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use super::{
-    HubStoreError, behind, d32, decode_body, head_of, held_cast_at, in_quarantine, insert_body,
-    insert_cts, logged_cast_at, nonce_in_quarantine, package_cts, rejected_count, stored_cast_at,
+    HubStoreError, behind, body_cts, d32, decode_body, head_of, held_cast_at, in_quarantine,
+    insert_body, insert_cts, logged_cast_at, nonce_in_quarantine, rejected_count, stored_cast_at,
     voter_slots,
 };
 
@@ -532,7 +532,7 @@ fn insert(
             },
         });
     }
-    insert_cts(tx, e, &row.digest, &row.cts)?;
+    insert_cts(tx, body, e, &row.digest, &row.cts)?;
     tx.prepare_cached("DELETE FROM ingest_refused WHERE election_id = ?1 AND pkg_digest = ?2")?
         .execute(params![e, d])?;
     let queued = SubmitOutcome::Queued { seq: *seq };
@@ -621,7 +621,7 @@ pub fn load_queued(
             continue;
         };
         let digest = d32(d)?;
-        let cts = match package_cts(conn, eid, &digest, nu) {
+        let cts = match body_cts(conn, body_id, nu) {
             Err(HubStoreError::Corrupt(why)) => {
                 tracing::error!(package = ?digest, why, "queued package ciphertexts damaged, not offered");
                 damaged.push(*seq);
@@ -713,13 +713,8 @@ fn refuse_in(
     let Some(d) = d else {
         return Ok(None);
     };
-    // The ciphertexts of a digest the log or the quarantine holds are theirs, not the row's.
-    tx.prepare_cached(
-        "DELETE FROM cts WHERE election_id = ?1 AND pkg_digest = ?2
-         AND NOT EXISTS (SELECT 1 FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2)
-         AND NOT EXISTS (SELECT 1 FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2)",
-    )?
-    .execute(params![e, d])?;
+    // Its ciphertexts went with its body (`ON DELETE CASCADE`); a logged or held package of
+    // the same digest has its own body and keeps them.
     tx.prepare_cached(
         "INSERT OR REPLACE INTO ingest_refused (election_id, pkg_digest, code, at)
          VALUES (?1, ?2, ?3, ?4)",

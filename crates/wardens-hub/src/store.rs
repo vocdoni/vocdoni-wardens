@@ -486,36 +486,68 @@ pub fn parse_logged(params: &ElectionParams, bytes: &[u8]) -> Result<Package, Pa
     parse_package(params, bytes)
 }
 
-/// Stores package `digest`'s ciphertexts `cts[i - 1]`, in the caller's transaction.
+/// Stores the ciphertexts `cts[i - 1]` of package `digest` under its `body`, in the caller's
+/// transaction: appended, so a ballot's rows go to the end of the table (SPEC.md "Custody").
 fn insert_cts(
     tx: &rusqlite::Transaction<'_>,
+    body: i64,
     eid: &[u8],
     digest: &Digest,
     cts: &[Vec<u8>],
 ) -> Result<(), HubStoreError> {
     let mut stmt = tx.prepare_cached(
-        "INSERT OR IGNORE INTO cts (election_id, pkg_digest, idx, ct) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     for (i, ct) in (1u8..).zip(cts) {
-        stmt.execute(params![eid, digest.as_slice(), i, ct])?;
+        stmt.execute(params![eid, digest.as_slice(), i, ct, body])?;
     }
     Ok(())
 }
 
-/// The ciphertexts `ct_1..ct_ν` the hub holds for package `digest`, in index order. Anything
-/// but exactly indices `1..=nu` is corruption: a gap would hand a ciphertext to the wrong warden.
+/// The ciphertexts `ct_1..ct_ν` of the package in `body`, in index order; see [`package_cts`].
+pub fn body_cts(conn: &Connection, body: i64, nu: u8) -> Result<Vec<Vec<u8>>, HubStoreError> {
+    let mut stmt =
+        conn.prepare_cached("SELECT idx, ct FROM cts WHERE body_id = ?1 ORDER BY idx")?;
+    let rows = stmt.query_map([body], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    indexed_cts(rows, nu)
+}
+
+/// The ciphertexts `ct_1..ct_ν` the hub holds for package `digest`, in index order: by the body
+/// of its queue, held or logged row, else (logged before schema 20) by digest. Anything but
+/// exactly indices `1..=nu` is corruption: a gap would hand a ciphertext to the wrong warden.
 pub fn package_cts(
     conn: &Connection,
     eid: &ElectionId,
     digest: &Digest,
     nu: u8,
 ) -> Result<Vec<Vec<u8>>, HubStoreError> {
+    let body: Option<i64> = conn
+        .prepare_cached(
+            "SELECT coalesce(
+                 (SELECT body_id FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2),
+                 (SELECT body_id FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2),
+                 (SELECT body_id FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2))",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))?;
+    if let Some(body) = body {
+        return body_cts(conn, body, nu);
+    }
     let mut stmt = conn.prepare_cached(
-        "SELECT idx, ct FROM cts WHERE election_id = ?1 AND pkg_digest = ?2 ORDER BY idx",
+        "SELECT idx, ct FROM cts WHERE body_id IS NULL AND election_id = ?1 AND pkg_digest = ?2
+         ORDER BY idx",
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), digest.as_slice()], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
     })?;
+    indexed_cts(rows, nu)
+}
+
+fn indexed_cts(
+    rows: impl Iterator<Item = rusqlite::Result<(i64, Vec<u8>)>>,
+    nu: u8,
+) -> Result<Vec<Vec<u8>>, HubStoreError> {
     let mut out = Vec::with_capacity(usize::from(nu));
     for (want, row) in (1i64..).zip(rows) {
         let (idx, ct) = row?;
@@ -1327,7 +1359,9 @@ fn insert_held(
         (drop_superseded(tx, eid, &q.voter_id, cast_at)?, "held")
     };
     // The queue row's body moves to the quarantine row; a package dropped on arrival has none.
-    let body = match (later, queued_ref(tx, eid, &q.digest)?) {
+    let queued = queued_ref(tx, eid, &q.digest)?;
+    let fresh_body = !later && queued.is_none();
+    let body = match (later, queued) {
         (true, _) => None,
         (false, Some(r)) => Some(r),
         (false, None) => {
@@ -1365,13 +1399,10 @@ fn insert_held(
             pkg_len
         ],
     )?;
-    if later {
-        // Dropped on arrival: the ciphertexts it had while queued go now (SPEC.md "Secrets and
-        // backups").
-        tx.prepare_cached("DELETE FROM cts WHERE election_id = ?1 AND pkg_digest = ?2")?
-            .execute(params![eid.as_slice(), q.digest.as_slice()])?;
-    } else {
-        insert_cts(tx, eid.as_slice(), &q.digest, q.cts)?;
+    // Dropped on arrival, the ciphertexts it had while queued go with its queue row's body
+    // below (SPEC.md "Secrets and backups"); a body written here gets them now.
+    if let (Some(id), true) = (body_id, fresh_body) {
+        insert_cts(tx, id, eid.as_slice(), &q.digest, q.cts)?;
     }
     #[cfg(feature = "test-hooks")]
     crate::hooks::store_fault(crate::hooks::StoreFault::HoldAfterRow)?;
@@ -1485,7 +1516,9 @@ pub fn load_held(
             _ => inline,
         };
         // A package with damaged ciphertexts is not offered; the rest of the window is.
-        let cts = match package_cts(conn, eid, d, nu) {
+        let cts = match body_id
+            .map_or_else(|| package_cts(conn, eid, d, nu), |b| body_cts(conn, b, nu))
+        {
             Err(HubStoreError::Corrupt(why)) => {
                 tracing::error!(package = ?d, why, "held package ciphertexts damaged, not offered");
                 continue;
@@ -2494,8 +2527,7 @@ pub fn commit_batch(
                  nonce, cast_at, bytes, body_id, head, pkg_len)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, X'', ?8, ?9, ?10)",
         )?;
-        let mut held_cts =
-            tx.prepare("SELECT count(*) FROM cts WHERE election_id = ?1 AND pkg_digest = ?2")?;
+        let mut held_cts = tx.prepare("SELECT count(*) FROM cts WHERE body_id = ?1")?;
         let mut logged_voter = tx.prepare(
             "SELECT 1 FROM log_packages WHERE election_id = ?1 AND voter_id = ?2 LIMIT 1",
         )?;
@@ -2542,7 +2574,7 @@ pub fn commit_batch(
                 Some(r) => r,
                 None => held_ref(&tx, &inflight_eid, d)?.ok_or(HubStoreError::Corrupt("ref"))?,
             };
-            let held: i64 = held_cts.query_row(params![eid, d.as_slice()], |r| r.get(0))?;
+            let held: i64 = held_cts.query_row([body], |r| r.get(0))?;
             if usize::try_from(held).ok() != Some(cts.len()) {
                 return Err(HubStoreError::Corrupt("cts"));
             }
@@ -2827,9 +2859,11 @@ pub fn own_cts_of_batch(
         Some(_) => {}
     }
     let mut stmt = tx.prepare(
-        "SELECT p.pkg_digest, c.ct FROM log_packages p
-         LEFT JOIN cts c ON c.election_id = p.election_id AND c.pkg_digest = p.pkg_digest
-             AND c.idx = ?3
+        "SELECT p.pkg_digest, coalesce(
+             (SELECT ct FROM cts WHERE body_id = p.body_id AND idx = ?3),
+             (SELECT ct FROM cts WHERE body_id IS NULL AND election_id = p.election_id
+                 AND pkg_digest = p.pkg_digest AND idx = ?3))
+         FROM log_packages p
          WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), n, index], |r| {

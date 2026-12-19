@@ -100,6 +100,61 @@ WHEN OLD.state != 'held' OR NEW.offered < OLD.offered
 BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
 "#;
 
+/// The private ciphertexts at schema 20 (SPEC.md "Custody"): one row per package and member,
+/// appended in arrival order and found by the package's body; rows from before schema 20 keep
+/// `body_id` NULL and are found by digest. The custody triggers keep their schema 19 rules.
+pub const CTS_20: &str = r#"
+CREATE TABLE IF NOT EXISTS cts (
+    id          INTEGER PRIMARY KEY,
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    ct          BLOB NOT NULL CHECK (length(ct) = 1088),
+    body_id     INTEGER REFERENCES ballot_bodies(id) ON DELETE CASCADE
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS cts_by_body ON cts(body_id, idx);
+CREATE UNIQUE INDEX IF NOT EXISTS cts_by_digest ON cts(election_id, pkg_digest, idx)
+    WHERE body_id IS NULL;
+CREATE INDEX IF NOT EXISTS cts_by_election ON cts(election_id);
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_terminal AFTER UPDATE OF state ON elections
+WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id; END;
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_not_held AFTER UPDATE OF state ON quarantine
+WHEN NEW.state IN ('dropped', 'rejected')
+BEGIN
+    DELETE FROM cts WHERE body_id = OLD.body_id;
+    DELETE FROM cts WHERE body_id IS NULL AND election_id = NEW.election_id
+        AND pkg_digest = NEW.pkg_digest;
+END;
+CREATE TRIGGER IF NOT EXISTS cts_live_only BEFORE INSERT ON cts
+WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
+    AND state IN ('key_ceremony', 'ready', 'closing', 'tallying'))
+BEGIN SELECT RAISE(ABORT, 'no ciphertext of a terminal election is written'); END;
+"#;
+
+/// The ciphertext table and triggers of schemas 16 to 19, which `downgrade_to_19` recreates.
+const CTS_19: &str = r#"
+CREATE TABLE IF NOT EXISTS cts (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    ct          BLOB NOT NULL CHECK (length(ct) = 1088),
+    PRIMARY KEY (election_id, pkg_digest, idx)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_terminal AFTER UPDATE OF state ON elections
+WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id; END;
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_not_held AFTER UPDATE OF state ON quarantine
+WHEN NEW.state IN ('dropped', 'rejected')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id AND pkg_digest = NEW.pkg_digest; END;
+CREATE TRIGGER IF NOT EXISTS cts_live_only BEFORE INSERT ON cts
+WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
+    AND state IN ('key_ceremony', 'ready', 'closing', 'tallying'))
+BEGIN SELECT RAISE(ABORT, 'no ciphertext of a terminal election is written'); END;
+"#;
+
+const CTS_TRIGGERS: &str = "DROP TRIGGER cts_gone_when_terminal; DROP TRIGGER cts_gone_when_not_held; DROP TRIGGER cts_live_only;";
+
 /// The schema 20 queue: no envelope bytes, a body reference, `head` and `pkg_len`; `bytes`
 /// stays the `envelope_bytes` the caps count. Its triggers are those of schema 18 plus one.
 pub const QUEUE_20: &str = r#"
@@ -321,7 +376,8 @@ pub fn body_violations(conn: &Connection) -> Result<Vec<String>, HubStoreError> 
 }
 
 /// Schema 19 to 20, step 1, inside `open`'s transaction: the old queue becomes
-/// `ingest_queue_v19` (its counts are rebuilt as its rows move) and the new objects are created.
+/// `ingest_queue_v19` (its counts rebuilt as its rows move), the old `cts` `cts_v19`, and the
+/// new objects are created.
 pub(super) fn migrate_19_to_20(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
     tx.execute_batch(QUEUE_19_OBJECTS)?;
     tx.execute_batch(
@@ -333,6 +389,9 @@ pub(super) fn migrate_19_to_20(tx: &rusqlite::Transaction<'_>) -> Result<(), Hub
     tx.execute_batch("DROP TRIGGER quarantine_final")?;
     tx.execute_batch(QUARANTINE_FINAL_20)?;
     tx.execute_batch(QUEUE_20)?;
+    tx.execute_batch(CTS_TRIGGERS)?;
+    tx.execute_batch("ALTER TABLE cts RENAME TO cts_v19")?;
+    tx.execute_batch(CTS_20)?;
     Ok(())
 }
 
@@ -377,9 +436,49 @@ fn nu_of(
     digest: &[u8],
 ) -> Result<usize, HubStoreError> {
     let n: i64 = tx
-        .prepare_cached("SELECT count(*) FROM cts WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .prepare_cached(&format!(
+            "SELECT count(*) FROM {} WHERE election_id = ?1 AND pkg_digest = ?2",
+            legacy_table(tx)?
+        ))?
         .query_row(params![eid, digest], |r| r.get(0))?;
     Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Where ciphertexts without a body are: `cts_v19` during the upgrade, then `cts` rows with no
+/// body (an inline held row written after the upgrade, by hand or by a test, moves later).
+fn legacy_table(tx: &rusqlite::Transaction<'_>) -> Result<&'static str, HubStoreError> {
+    Ok(if has_table(tx, "cts_v19")? {
+        "cts_v19"
+    } else {
+        "(SELECT * FROM cts WHERE body_id IS NULL)"
+    })
+}
+
+/// Moves package `digest`'s ciphertexts from `cts_v19` to `cts`, under `body` (None: logged
+/// before schema 20, found by digest).
+fn move_cts(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &[u8],
+    digest: &[u8],
+    body: Option<i64>,
+) -> Result<(), HubStoreError> {
+    if !has_table(tx, "cts_v19")? {
+        tx.prepare_cached(
+            "UPDATE cts SET body_id = ?3
+             WHERE body_id IS NULL AND election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .execute(params![eid, digest, body])?;
+        return Ok(());
+    }
+    tx.prepare_cached(
+        "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id)
+         SELECT election_id, pkg_digest, idx, ct, ?3 FROM cts_v19
+         WHERE election_id = ?1 AND pkg_digest = ?2 ORDER BY idx",
+    )?
+    .execute(params![eid, digest, body])?;
+    tx.prepare_cached("DELETE FROM cts_v19 WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .execute(params![eid, digest])?;
+    Ok(())
 }
 
 /// Step 2 of the upgrade to 20, resumable: old queue rows, then inline held packages, move into
@@ -390,12 +489,27 @@ pub fn move_into_bodies(
     chunk: u64,
     max_chunks: Option<usize>,
 ) -> Result<bool, HubStoreError> {
+    // The old ciphertext rows are private: the pages they leave are zeroed.
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let out = move_chunks(conn, chunk, max_chunks);
+    conn.pragma_update(None, "secure_delete", "OFF")?;
+    out
+}
+
+fn move_chunks(
+    conn: &mut Connection,
+    chunk: u64,
+    max_chunks: Option<usize>,
+) -> Result<bool, HubStoreError> {
     let mut done_chunks = 0usize;
     loop {
         let (queue, held, bytes) = pending_moves(conn)?;
-        if queue == 0 && held == 0 {
-            if has_table(conn, "ingest_queue_v19")? {
-                conn.execute_batch("DROP TABLE ingest_queue_v19")?;
+        let legacy = legacy_cts(conn)?;
+        if queue == 0 && held == 0 && legacy == 0 {
+            for t in ["ingest_queue_v19", "cts_v19"] {
+                if has_table(conn, t)? {
+                    conn.execute_batch(&format!("DROP TABLE {t}"))?;
+                }
             }
             return Ok(true);
         }
@@ -405,8 +519,10 @@ pub fn move_into_bodies(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let moved = if queue > 0 {
             move_queue_chunk(&tx, chunk)?
-        } else {
+        } else if held > 0 {
             move_held_chunk(&tx, chunk)?
+        } else {
+            move_legacy_cts_chunk(&tx, chunk)?
         };
         tx.commit()?;
         done_chunks += 1;
@@ -414,11 +530,39 @@ pub fn move_into_bodies(
             moved,
             queue_rows = queue,
             held_rows = held,
+            legacy_cts_rows = legacy,
             bytes,
             "schema 20: envelopes moved into ballot bodies (rows and bytes before this step)"
         );
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     }
+}
+
+/// Rows of `cts_v19` left: the ciphertexts of packages logged before schema 20.
+fn legacy_cts(conn: &Connection) -> Result<u64, HubStoreError> {
+    if !has_table(conn, "cts_v19")? {
+        return Ok(0);
+    }
+    let n: i64 = conn.query_row("SELECT count(*) FROM cts_v19", [], |r| r.get(0))?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// Moves up to `chunk` bytes of `cts_v19` rows to `cts` with no body; those of an election no
+/// longer live are deleted (the terminal deletion of an earlier run did not finish).
+fn move_legacy_cts_chunk(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u64, HubStoreError> {
+    tx.execute_batch(
+        "DELETE FROM cts_v19 WHERE election_id NOT IN (SELECT election_id FROM elections
+             WHERE state IN ('key_ceremony', 'ready', 'closing', 'tallying'))",
+    )?;
+    let rows = i64::try_from(chunk / 1088).unwrap_or(i64::MAX).max(1);
+    let keys: Vec<(Vec<u8>, Vec<u8>)> = tx
+        .prepare("SELECT DISTINCT election_id, pkg_digest FROM cts_v19 LIMIT ?1")?
+        .query_map([rows / 16 + 1], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (eid, d) in &keys {
+        move_cts(tx, eid, d, None)?;
+    }
+    Ok(keys.len() as u64)
 }
 
 /// Moves the oldest rows of `ingest_queue_v19`, up to `chunk` bytes (at least one row).
@@ -472,6 +616,7 @@ fn move_queue_chunk(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u64, H
         let (eid, seq, digest) = (&old.0, old.1, &old.2);
         let head = head_of(&env.package, nu_of(tx, eid, digest)?);
         let body = insert_body(tx, eid, &env)?;
+        move_cts(tx, eid, digest, Some(body))?;
         tx.prepare_cached(
             "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
                  received_at, bytes, state, batch_pos, body_id, head, pkg_len)
@@ -527,6 +672,7 @@ fn move_held_chunk(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u64, Hu
         total = total.saturating_add(size);
         let head = head_of(&env.package, nu_of(tx, &eid, &digest)?);
         let body = insert_body(tx, &eid, &env)?;
+        move_cts(tx, &eid, &digest, Some(body))?;
         tx.prepare_cached(
             "UPDATE quarantine SET body_id = ?3, head = ?4, pkg_len = ?5, package = X'',
                  proof = X'', voter_pk = X'', voter_sig = X'', csp_sig = NULL
@@ -639,7 +785,11 @@ pub fn downgrade_to_19(path: &std::path::Path, chunk: u64) -> Result<(), HubStor
         ));
     }
     let live = downgrade_blockers(&conn)?;
-    let queued: i64 = conn.query_row("SELECT count(*) FROM ingest_queue", [], |r| r.get(0))?;
+    let queued: i64 = conn.query_row(
+        "SELECT (SELECT count(*) FROM ingest_queue) + (SELECT count(*) FROM cts)",
+        [],
+        |r| r.get(0),
+    )?;
     if live > 0 || queued > 0 {
         return Err(HubStoreError::Schema(format!(
             "{live} live elections hold ballots and {queued} envelopes are queued: \
@@ -650,6 +800,8 @@ pub fn downgrade_to_19(path: &std::path::Path, chunk: u64) -> Result<(), HubStor
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(CTS_TRIGGERS)?;
+    tx.execute_batch("DROP TABLE cts")?;
     tx.execute_batch(
         "DROP TRIGGER ingest_queue_body_freed;
          DROP TRIGGER ingest_queue_open_only;
@@ -681,6 +833,7 @@ pub fn downgrade_to_19(path: &std::path::Path, chunk: u64) -> Result<(), HubStor
     )?;
     tx.execute_batch(QUEUE_19)?;
     tx.execute_batch(QUARANTINE_FINAL_19)?;
+    tx.execute_batch(CTS_19)?;
     tx.pragma_update(None, "user_version", 19)?;
     tx.commit()?;
     Ok(())

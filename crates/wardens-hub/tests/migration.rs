@@ -662,3 +662,62 @@ fn the_upgrade_check_reports_and_changes_nothing() {
         .unwrap();
     assert!(hub_store::check_upgrade(&path).unwrap().refused());
 }
+
+/// Lever (a), SPEC.md "Custody": the ciphertexts of a package logged before schema 20 move to
+/// `cts` keyed by digest and still answer the member's fetch; the old copies are zeroed, so
+/// each ciphertext is in the file once.
+#[test]
+fn ciphertexts_logged_before_20_are_kept_by_digest_and_zeroed_where_they_were() {
+    let path = v16_copy("cts_legacy").join("hub.db");
+    let eid = v19_with_queue(&path, 1);
+    let c = Connection::open(&path).unwrap();
+    let e = v19_envelope(7);
+    c.execute_batch(&format!(
+        "INSERT INTO log_entries VALUES (x'{h}', 0, x'{z}', x'{z}', 1, x'00', x'{z}', 0)",
+        h = wardens_protocol::wire::hex32(&eid),
+        z = "00".repeat(32)
+    ))
+    .unwrap();
+    c.execute(
+        "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce,
+             cast_at, bytes) VALUES (?1, 0, 0, ?2, ?2, ?2, 10, ?3)",
+        params![eid.as_slice(), [7u8; 32].as_slice(), e.package],
+    )
+    .unwrap();
+    let ct = vec![0xC7u8; 1088];
+    for i in 1..=2u8 {
+        c.execute(
+            "INSERT INTO cts VALUES (?1, ?2, ?3, ?4)",
+            params![eid.as_slice(), [7u8; 32].as_slice(), i, ct],
+        )
+        .unwrap();
+    }
+    drop(c);
+    let conn = hub_store::open(&path).unwrap();
+    assert!(!has_table(&conn, "cts_v19"));
+    let legacy: i64 = conn
+        .query_row("SELECT count(*) FROM cts WHERE body_id IS NULL", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let bodied: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM cts WHERE body_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (legacy, bodied),
+        (2, 4),
+        "logged by digest; queued and held under bodies"
+    );
+    assert_eq!(
+        hub_store::package_cts(&conn, &eid, &[7; 32], 2).unwrap(),
+        [ct.clone(), ct.clone()]
+    );
+    drop(conn);
+    let bytes = std::fs::read(&path).unwrap();
+    let copies = bytes.windows(1088).filter(|w| *w == ct.as_slice()).count();
+    assert_eq!(copies, 2, "one copy of each of the two rows");
+}

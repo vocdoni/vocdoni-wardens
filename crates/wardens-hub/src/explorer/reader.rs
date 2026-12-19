@@ -21,10 +21,12 @@ pub const WAIT: Duration = Duration::from_secs(2);
 /// SQLite VM instructions between two calls of the progress handler.
 const PROGRESS_OPS: i32 = 1000;
 
-/// Only what a SELECT needs, and never a column of `cts` (private per-warden ciphertexts).
+/// Only what a SELECT needs, and never a column of `cts` or `cts_v19` (private ciphertexts).
 fn authorize(ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
-        AuthAction::Read { table_name, .. } if table_name.eq_ignore_ascii_case("cts") => {
+        AuthAction::Read { table_name, .. }
+            if table_name.to_ascii_lowercase().starts_with("cts") =>
+        {
             Authorization::Deny
         }
         AuthAction::Read { .. }
