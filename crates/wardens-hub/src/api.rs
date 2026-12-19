@@ -811,10 +811,9 @@ async fn submit_batch(
         .into_response())
 }
 
-/// Close-time admission (SPEC.md "Ingest queue"): within `close_guard` of `end`, the most rows
-/// the election's queue may hold to drain by `end + close_drain` at its measured rate (at least
-/// `close_guard_floor`), after one more custody round. `None` before then or before a batch
-/// was logged since start-up.
+/// Close-time admission (SPEC.md "Ingest queue"): within `close_guard` of `end`, the most rows the
+/// queue may hold to drain by `end + close_drain` at its measured rate, after one custody round.
+/// `None` before then or before a batch was logged since start-up.
 fn close_cap(app: &AppState, eid: &ElectionId, end: u64) -> Option<u64> {
     let c = &app.config;
     let now = u64::try_from(now_ms()).unwrap_or(0);
@@ -845,10 +844,9 @@ const BATCH_PREFIX_BYTES: usize = 64 * 1024;
 /// A refused body is drained while frames keep coming at least this often.
 const DRAIN_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Reads a batch body and returns it with its budget and envelope count. The first frames, up
-/// to the id and the count, are read under a [`BATCH_PREFIX_BYTES`] share of the body budget
-/// within `SMALL_BODY_TIMEOUT`; a wrong id, or a count of 0 or over `max_batch`, is answered
-/// without the rest of the budget, once the rest of the body, up to its cap, is drained unread.
+/// Reads a batch body with its budget and envelope count (SPEC.md "Ingest queue"): the id and the
+/// count come under a [`BATCH_PREFIX_BYTES`] share; a wrong id or a count of 0 or over `max_batch`
+/// is answered without the rest of the budget, the rest of the body drained unread.
 async fn read_batch_body(
     app: &AppState,
     headers: &HeaderMap,

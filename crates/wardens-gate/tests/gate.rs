@@ -770,10 +770,9 @@ fn set_info(hub: &Hub, p: &ElectionParams, end: u64, state: ElectionState) {
     e.info = encode(&info).unwrap();
 }
 
-/// SPEC.md "Retention": after an election's end the sweep deletes its bindings and its
-/// invitation and per-address counters once the hub reports it terminal, or at
-/// `end + MAX_TALLY_DEADLINE` whatever the hub answers; before the end nothing goes, whatever
-/// the hub says; past months' counters go.
+/// SPEC.md "Retention": after `end` an election's bindings and counters go once the hub reports
+/// it terminal, or at `end + MAX_TALLY_DEADLINE` anyway; before `end` nothing goes; past months'
+/// counters go.
 #[tokio::test]
 async fn the_sweep_forgets_ended_elections_and_past_months() {
     use wardens_protocol::params::MAX_TALLY_DEADLINE;

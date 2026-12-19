@@ -107,10 +107,9 @@ pub fn unpurged(conn: &Connection) -> Result<Vec<ElectionId>, HubStoreError> {
     Ok(out)
 }
 
-/// The purge, in this order: `(statement, rows per transaction, Finished only)`. Every row
-/// stays within about 64 MiB a transaction (a quarantine row holds a package and its proof, a
-/// complaint its proof, a Ready one entry per package it lists). A Failed election keeps its
-/// Readys, reports, refused partials and warden flags: they show why it failed.
+/// The purge, in order: `(statement, rows per transaction, Finished only)`, about 64 MiB a
+/// transaction at most. A Failed election keeps its Readys, reports, refused partials and warden
+/// flags: they show why it failed.
 const PURGE: [(&str, u32, bool); 9] = [
     (
         "DELETE FROM ingest_refused WHERE election_id = ?1 AND pkg_digest IN
@@ -241,10 +240,9 @@ pub struct Vacuumed {
     pub after: u64,
 }
 
-/// `wardens-hub --vacuum`, offline: switches the file to incremental auto-vacuum and rewrites
-/// it with the temporary copy in the data directory (SPEC.md "Retention"). Refused while an
-/// election is not terminal (the copy would hold its ciphertexts), or with less free space than
-/// twice the file.
+/// `wardens-hub --vacuum`, offline (SPEC.md "Retention"): switches the file to incremental
+/// auto-vacuum and rewrites it. Refused while an election is not terminal (the copy would hold
+/// its ciphertexts) or with less free space than twice the file.
 pub fn vacuum(path: &std::path::Path) -> Result<Vacuumed, HubStoreError> {
     let refuse = |why: String| HubStoreError::Schema(format!("vacuum refused: {why}"));
     let _lock = super::lock_data_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;

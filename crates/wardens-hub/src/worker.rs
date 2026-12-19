@@ -3395,10 +3395,9 @@ impl Worker {
         }
     }
 
-    /// Unverified, theta partials in since `reached`: whether to finish now (SPEC.md "Election states").
-    /// Yes once every member answered or is away past `reconnect_grace` (a restart counts as
-    /// a fresh connection), else at `reached + max(partial_grace, 2 x (reached - tallying))`,
-    /// never past the tally deadline.
+    /// Unverified, theta partials in since `reached`: whether to finish now (SPEC.md "Election
+    /// states"): once every member answered or is away past `reconnect_grace`, else at
+    /// `reached + max(partial_grace, 2 x (reached - tallying))`, never past the tally deadline.
     async fn partial_grace_over(
         &self,
         now: i64,
