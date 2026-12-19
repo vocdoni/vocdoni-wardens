@@ -138,7 +138,8 @@ replaces it; never replace a warden or its database while an election it serves 
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
 to 18 to schema 19 on start, and this warden a schema 14 one to 15. The previous hub release
 cannot open schema 19: to go back, stop the hub and run `wardens-hub --downgrade-schema 18
---data-dir ...`; schema 18 goes back to 17 the same way once the ingest queue is empty. The
+--data-dir ...`; schema 18 goes back to 17 the same way once the ingest queue is empty. A warden
+goes back with `warden downgrade-schema --data-dir ...`, stopped; never replace its `warden.db`. The
 hub, every warden, the SDKs and the web apps speak protocol 11 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.

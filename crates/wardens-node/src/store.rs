@@ -337,6 +337,22 @@ fn erasing<T>(
     out
 }
 
+/// `warden downgrade-schema`, warden stopped: takes a version 15 file back to 14 in one
+/// transaction, so the previous release opens it; a purged election is purged again (at once).
+pub fn downgrade_to_14(path: &std::path::Path) -> Result<(), StoreError> {
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != NODE_SCHEMA_VERSION {
+        return Err(StoreError::Schema(format!(
+            "version {version}: only a version {NODE_SCHEMA_VERSION} file goes back to 14"
+        )));
+    }
+    tx.execute_batch("ALTER TABLE elections DROP COLUMN purged; PRAGMA user_version = 14;")?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Upper bound of the WAL file after a checkpoint, in bytes (as the hub's).
 pub const JOURNAL_SIZE_LIMIT: i64 = 256 * 1024 * 1024;
 

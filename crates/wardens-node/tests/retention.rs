@@ -410,3 +410,45 @@ async fn a_destroyed_election_binds_no_manifest_and_signs_no_report() {
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_manifest"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
 }
+
+/// `warden downgrade-schema` (SPEC.md "Signals, timeouts and versions"): a version 15 file with a
+/// live and a purged election goes back to exactly the schema 14 columns; the next open migrates
+/// again, the live seed still works and the purged election is purged again in one transaction.
+#[tokio::test]
+async fn a_schema_15_file_goes_back_to_14_and_migrates_again() {
+    let mut h = Harness::new("downgrade_15", election(&[0, 1, 2], 2, 2, 1, 3, 99));
+    h.ready().await;
+    let b = h.ballot(0, &[1]);
+    h.commit(vec![b]).await;
+    h.node.idle().await;
+    let gone = [0x53; 32];
+    synthetic(&h.db(), gone, 10);
+    assert_eq!(h.node.purge_destroyed().unwrap(), vec![gone]);
+    assert!(wardens_node::downgrade_schema(&h.dir).is_ok());
+    let columns = |c: &rusqlite::Connection| -> Vec<String> {
+        c.prepare("SELECT name FROM pragma_table_info('elections') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let fresh = rusqlite::Connection::open_in_memory().unwrap();
+    fresh.execute_batch(store::NODE_SCHEMA).unwrap();
+    assert_eq!(columns(&h.db()), columns(&fresh));
+    assert_eq!(pragma(&h.db(), "user_version"), 14);
+    assert!(matches!(
+        wardens_node::downgrade_schema(&h.dir),
+        Err(wardens_node::NodeError::Store(StoreError::Schema(_)))
+    ));
+    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    assert_eq!(pragma(&h.db(), "user_version"), NODE_SCHEMA_VERSION);
+    let mut c = store::open(&h.dir.join(wardens_node::DB_FILE)).unwrap();
+    assert!(
+        store::purge_step(&mut c, &gone).unwrap(),
+        "nothing left to purge"
+    );
+    drop(c);
+    let b = h.ballot(1, &[1]);
+    h.commit(vec![b]).await;
+}

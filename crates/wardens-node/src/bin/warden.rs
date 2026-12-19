@@ -45,6 +45,11 @@ enum Cmd {
         #[arg(long)]
         data_dir: PathBuf,
     },
+    /// Offline, warden stopped: takes warden.db back to schema 14 for the previous release.
+    DowngradeSchema {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
 }
 
 async fn stop_signal() {
@@ -84,6 +89,10 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Vacuum { data_dir } => {
             let v = wardens_node::vacuum(&data_dir).context("vacuum")?;
             println!("warden.db: {} -> {} bytes", v.before, v.after);
+        }
+        Cmd::DowngradeSchema { data_dir } => {
+            wardens_node::downgrade_schema(&data_dir).context("downgrade")?;
+            println!("warden.db is at schema 14");
         }
         Cmd::Run {
             data_dir,

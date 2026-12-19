@@ -44,6 +44,11 @@ pub enum Cmd {
         #[arg(long)]
         data_dir: PathBuf,
     },
+    /// Offline, warden stopped: takes warden.db back to schema 14 for the previous release.
+    DowngradeSchema {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
