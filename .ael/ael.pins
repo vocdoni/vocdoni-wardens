@@ -28,7 +28,7 @@
         "crates::wardens-hub::tests::groups::a_failed_shard_is_rerun_once_per_attempt": {
           "file": "crates/wardens-hub/tests/groups.rs",
           "signature_hash": "d30d9aebc86f65c0b9ba995bf8767c780cddcc49ce064d63cf020b37b37433c4",
-          "body_hash": "f54f9f00d08ddf3cd1861642a302b4d51395444c81cfe5c9f0b74c814f6080d1"
+          "body_hash": "190d9723e31b1bd914f39ca995cafbae488b07aeffef15e9f85c6c0307d76321"
         },
         "crates::wardens-hub::tests::groups::a_manifest_is_checked_stored_once_and_opens_its_shard": {
           "file": "crates/wardens-hub/tests/groups.rs",
@@ -115,7 +115,7 @@
         "crates::wardens-e2e::tests::e2e::groups::a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun": {
           "file": "crates/wardens-e2e/tests/e2e/groups.rs",
           "signature_hash": "ae628deca5bdfd96300b13b1ffab961199f57f6f0aab45b18c12b96456339992",
-          "body_hash": "eb81993e0189ddde038697f298b6141179d7cb1634c7b841be31d9fcb76b5ffe"
+          "body_hash": "a309aad992592ac6785253f9e77189f555140a3540ab70d59f7779d45a80fee5"
         },
         "crates::wardens-hub::tests::groups::a_manifest_is_checked_stored_once_and_opens_its_shard": {
           "file": "crates/wardens-hub/tests/groups.rs",
