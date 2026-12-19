@@ -10,6 +10,8 @@ use wardens_protocol::params::{ElectionParams, Eligibility, MAX_FIELDS};
 pub use wardens_protocol::metadata::{MAX_METADATA_BYTES, MAX_TITLE_CHARS, metadata_nonce};
 
 pub const VERSION: u64 = 1;
+/// The version of a shard's description: [`VERSION`]'s document with a required `group`.
+pub const VERSION_GROUP: u64 = 2;
 pub const MAX_DESCRIPTION_CHARS: usize = 4000;
 pub const MAX_QUESTION_TITLE_CHARS: usize = 200;
 pub const MAX_QUESTION_DESCRIPTION_CHARS: usize = 2000;
@@ -64,7 +66,20 @@ pub struct Question {
     pub blank: Option<bool>,
 }
 
-/// The stored document. Serde refuses unknown and repeated keys.
+/// The group a shard's description (`v: 2`) binds its election to: the election id then fixes
+/// the group, its index, the shard count and the attempt (0 = the original).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupRef {
+    /// The group id, 64 lowercase hex characters.
+    pub id: String,
+    pub shard: u16,
+    pub shards: u16,
+    pub attempt: u16,
+}
+
+/// The stored document, `v: 1`, or `v: 2` with `group` (SPEC.md "Election groups"). Serde
+/// refuses unknown and repeated keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetadataV1 {
@@ -76,9 +91,12 @@ pub struct MetadataV1 {
     pub access: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupRef>,
 }
 
-/// What an organizer writes: a document without `v` and `salt`, which [`build_metadata`] adds.
+/// What an organizer writes: a document without `v` and `salt`, which [`build_metadata`] adds;
+/// with `group` it is a shard's (`v: 2`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetadataDraft {
@@ -88,6 +106,8 @@ pub struct MetadataDraft {
     pub access: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -297,11 +317,47 @@ fn check_questions(questions: &[Question]) -> Result<Layout, MetadataError> {
     layout_of(questions)
 }
 
+/// A `v: 2` document's group: a lowercase hex id, `shard < shards ≤ 1024`, census access.
+fn check_group(doc: &MetadataV1) -> Result<(), MetadataError> {
+    match (doc.v, &doc.group) {
+        (VERSION, None) => Ok(()),
+        (VERSION, Some(_)) => Err(field("group", "is for version 2 only")),
+        (_, None) => Err(field("group", "is required in version 2")),
+        (_, Some(g)) => {
+            let hex_ok = g.id.len() == 64
+                && g.id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !hex_ok {
+                return Err(field("group.id", "must be 64 lowercase hex characters"));
+            }
+            if g.shards == 0 || g.shards > wardens_protocol::group::MAX_SHARDS {
+                return Err(field("group.shards", "must be 1 to 1024"));
+            }
+            if g.shard >= g.shards {
+                return Err(field("group.shard", "must be below shards"));
+            }
+            if doc.access == Access::Open {
+                return Err(field("access", "a group shard is census only"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The group a valid document binds its election to: `(group id, shard, shards, attempt)`.
+pub fn group_of(doc: &MetadataV1) -> Option<(Digest, u16, u16, u16)> {
+    let g = doc.group.as_ref()?;
+    let id = wardens_protocol::wire::parse_hex32(&g.id).ok()?;
+    Some((id, g.shard, g.shards, g.attempt))
+}
+
 /// The document's own rules, without the params; returns its layout.
 pub fn check_document(doc: &MetadataV1) -> Result<Layout, MetadataError> {
-    if doc.v != VERSION {
+    if doc.v != VERSION && doc.v != VERSION_GROUP {
         return Err(MetadataError::Version(doc.v));
     }
+    check_group(doc)?;
     if doc.salt.len() != SALT_HEX_LEN
         || !doc
             .salt
@@ -374,8 +430,8 @@ pub fn validate_metadata(
     Ok((doc, layout))
 }
 
-/// The document of `draft` with `v = 1` and a fresh 16-byte `salt` from `rng`, so two elections
-/// never share an id; its bytes, nonce and layout.
+/// The document of `draft` with `v = 1` (`v = 2` with a group) and a fresh 16-byte `salt` from
+/// `rng`, so two elections never share an id; its bytes, nonce and layout.
 pub fn build_metadata<R: CryptoRng + ?Sized>(
     draft: MetadataDraft,
     rng: &mut R,
@@ -383,13 +439,18 @@ pub fn build_metadata<R: CryptoRng + ?Sized>(
     let mut salt = [0u8; SALT_HEX_LEN / 2];
     rng.fill_bytes(&mut salt);
     let doc = MetadataV1 {
-        v: VERSION,
+        v: if draft.group.is_some() {
+            VERSION_GROUP
+        } else {
+            VERSION
+        },
         salt: hex::encode(salt),
         title: draft.title,
         description: draft.description,
         questions: draft.questions,
         access: draft.access,
         gate: draft.gate,
+        group: draft.group,
     };
     let bytes = serde_json::to_vec(&doc).map_err(|e| MetadataError::Json(e.to_string()))?;
     let (_, layout) = parse_metadata(&bytes)?;

@@ -682,11 +682,15 @@ election without a description keeps a random nonce. The hub stores the bytes wh
 nonce, once ([Explorer API](#135-explorer-api)); a reader recomputes the hash before showing them.
 
 `MetadataV1` (`wardens_sdk::metadata`): `{ v: 1, salt, title, description, questions, access,
-gate? }`, each question `{ title, description, type, options, min?, max?, blank? }`, each option
+gate? }`, or a shard's description `{ v: 2, ..., group: { id, shard, shards, attempt } }`
+([Election groups](#54-election-groups)), each question `{ title, description, type, options, min?, max?, blank? }`, each option
 `{ title, description }`. `validate_metadata(bytes, params)` accepts a document only if:
 
 - the hash of the bytes is `params.organizer_nonce`, the bytes are UTF-8 and parse as this object
-  with no unknown or repeated key, and `v = 1`;
+  with no unknown or repeated key, and `v = 1` without `group` or `v = 2` with it;
+- in `v = 2`, `group.id` is 64 lowercase hex characters (the group id), `1 ≤ shards ≤ 1024`,
+  `shard < shards`, `attempt` a u16 (0 for the original election, `k` for the k-th rerun), and
+  `access` is not `open`; the election id then fixes its group, index, shard count and attempt;
 - `salt` is 32 lowercase hex characters (16 random bytes, drawn by `build_metadata`, so two
   elections never share an id);
 - every text is free of C0 and C1 controls and of the bidi controls U+202A-202E and U+2066-2069,
@@ -702,7 +706,10 @@ gate? }`, each question `{ title, description, type, options, min?, max?, blank?
 - the layout below gives `params.num_fields` fields and `params.max_value`.
 
 A document that fails is treated as absent: readers show `Field i` and say the description does
-not match the election, never its labels.
+not match the election, never its labels. Readers that predate version 2 treat a shard's
+description as absent. A reader shows a shard's group label only after a manifest with the pinned
+digest, signed by the election's organizer, lists this election at this index (or an amendment
+does); before that it says the election "claims a group (unverified)".
 
 Layout: questions in order, one field per option, the blank option (`blank: true`) last in its
 question. `single` and `multiple` fields take 0 or 1; a `ranked` question of `n` options gives

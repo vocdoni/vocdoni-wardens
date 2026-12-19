@@ -8,7 +8,7 @@ use wardens_protocol::credential::CspPublicKey;
 use wardens_protocol::params::{ElectionParams, Eligibility, PARAMS_VERSION, compute_election_id};
 use wardens_sdk::metadata::{
     Access, MetadataDraft, MetadataError, QuestionType, build_metadata, decode_tally,
-    encode_answers, gate_url_ok, metadata_nonce, parse_metadata, validate_metadata,
+    encode_answers, gate_url_ok, group_of, metadata_nonce, parse_metadata, validate_metadata,
 };
 
 fn draft(v: Value) -> MetadataDraft {
@@ -225,11 +225,21 @@ fn each_document_rule_refuses() {
 
 #[test]
 fn version_salt_bytes_and_keys_are_strict() {
+    let mut v3: Value = serde_json::from_slice(&doc_bytes(base())).unwrap();
+    v3["v"] = json!(3);
+    assert_eq!(
+        parse_metadata(&serde_json::to_vec(&v3).unwrap()).unwrap_err(),
+        MetadataError::Version(3)
+    );
+    // Version 2 is a shard's description: without its group it is refused.
     let mut v2: Value = serde_json::from_slice(&doc_bytes(base())).unwrap();
     v2["v"] = json!(2);
     assert_eq!(
         parse_metadata(&serde_json::to_vec(&v2).unwrap()).unwrap_err(),
-        MetadataError::Version(2)
+        MetadataError::Field {
+            path: "group".into(),
+            reason: "is required in version 2"
+        }
     );
     for salt in [
         "00112233445566778899AABBCCDDEEFF",
@@ -393,4 +403,104 @@ fn a_tally_that_breaks_the_rules_is_inconsistent() {
             .all(|q| q.consistent && q.options.iter().all(|o| o.share.is_none()))
     );
     assert!(decode_tally(&l, &params, &[0; 8], 0).is_err());
+}
+
+fn group_ref() -> Value {
+    json!({"id": "ab".repeat(32), "shard": 2, "shards": 4, "attempt": 0})
+}
+
+/// A shard's description (`v: 2`, SPEC.md "Election groups"): built with its group, read back,
+/// bound to the params like any other, and its group named by `group_of`.
+#[test]
+fn v2_document_carries_its_group_and_binds_like_v1() {
+    let mut d = base();
+    d["group"] = group_ref();
+    let built = build_metadata(draft(d), &mut ChaCha20Rng::seed_from_u64(3)).unwrap();
+    let (doc, _) = parse_metadata(&built.bytes).unwrap();
+    assert_eq!(doc.v, 2);
+    assert_eq!(group_of(&doc), Some(([0xab; 32], 2, 4, 0)));
+    let params = params_for(built.nonce, 9, 2, false);
+    assert!(validate_metadata(&built.bytes, &params).is_ok());
+    // Without a group the same draft is version 1 and names no group.
+    let built = build_metadata(draft(base()), &mut ChaCha20Rng::seed_from_u64(3)).unwrap();
+    let (doc, _) = parse_metadata(&built.bytes).unwrap();
+    assert_eq!((doc.v, group_of(&doc)), (1, None));
+}
+
+#[test]
+fn v2_refusals() {
+    let v2 = || {
+        let mut v: Value = serde_json::from_slice(&doc_bytes(base())).unwrap();
+        v["v"] = json!(2);
+        v["group"] = group_ref();
+        v
+    };
+    assert!(parse_metadata(&serde_json::to_vec(&v2()).unwrap()).is_ok());
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(&str, Edit)> = vec![
+        ("group in v1", Box::new(|v| v["v"] = json!(1))),
+        (
+            "upper-case id",
+            Box::new(|v| v["group"]["id"] = json!("AB".repeat(32))),
+        ),
+        ("short id", Box::new(|v| v["group"]["id"] = json!("ab"))),
+        ("0 shards", Box::new(|v| v["group"]["shards"] = json!(0))),
+        (
+            "1025 shards",
+            Box::new(|v| v["group"]["shards"] = json!(1025)),
+        ),
+        (
+            "shard = shards",
+            Box::new(|v| v["group"]["shard"] = json!(4)),
+        ),
+        (
+            "negative attempt",
+            Box::new(|v| v["group"]["attempt"] = json!(-1)),
+        ),
+        (
+            "attempt over u16",
+            Box::new(|v| v["group"]["attempt"] = json!(65536)),
+        ),
+        (
+            "missing attempt",
+            Box::new(|v| {
+                v["group"].as_object_mut().unwrap().remove("attempt");
+            }),
+        ),
+        (
+            "unknown group key",
+            Box::new(|v| v["group"]["rule"] = json!(1)),
+        ),
+        (
+            "group not an object",
+            Box::new(|v| v["group"] = json!("ab")),
+        ),
+        (
+            "open access",
+            Box::new(|v| {
+                v["access"] = json!("open");
+                v["gate"] = json!("https://gate.example");
+            }),
+        ),
+    ];
+    for (name, edit) in cases {
+        let mut v = v2();
+        edit(&mut v);
+        assert!(
+            parse_metadata(&serde_json::to_vec(&v).unwrap()).is_err(),
+            "{name} was accepted"
+        );
+    }
+    // Repeated keys, at the top and inside the group.
+    let text = serde_json::to_string(&v2()).unwrap();
+    let twice = text.replacen("\"group\":", "\"group\":{},\"group\":", 1);
+    assert!(matches!(
+        parse_metadata(twice.as_bytes()),
+        Err(MetadataError::Json(_))
+    ));
+    let twice = text.replacen("\"shard\":2", "\"shard\":2,\"shard\":1", 1);
+    assert!(matches!(
+        parse_metadata(twice.as_bytes()),
+        Err(MetadataError::Json(_))
+    ));
 }
