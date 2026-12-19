@@ -2567,6 +2567,9 @@ impl Condition for Token {
 - A verified election's ballot policy caps the weight (`max_weight`): a weight above it leaves that
   voter unable to vote (a census with one is refused at creation). `max_value` is the per-ballot
   maximum at that weight, and `max_value × N < p` for the voter cap `N`.
+- Groups are census mode only ([Election groups](#54-election-groups)). A CSP that issues for a
+  shard election MUST scope identities by the group id in its v2 description: scoped by election
+  id, one person takes one credential per shard, so S votes.
 
 ### 12.6 Test vectors
 
@@ -3430,6 +3433,20 @@ stay consistent and the tally moves by that amount. `verify_election` rejects a 
 `max_value` times the exact size of the counted set, which catches a large out-of-range value but
 not a small one.
 
+In a group ([Election groups](#54-election-groups)) every hub of the group is trusted for the
+liveness of all its shards: a warden runs one node per hub under one key, and the session answer
+signs `challenge || warden_id` without the hub, so hub A can relay hub B's challenge and hold that
+warden's session at B, stalling a shard there. It cannot forge an ack or read a ballot. In an
+unverified group one modified client can fail its shard (`Failed(Inconsistent)`); the group is
+`Incomplete` until an amendment reruns that shard. A rerun is voted with the other shards' results
+public, and an organizer with a shard's hub can cause one: every rerun and its cause is in the
+outcome and the transcript. Honest hubs close no shard and serve no result before `end`; wardens
+do not know groups, so a hub that forwards the organizer's signed close can close a shard early,
+and only observers that watched before `end` detect it. The params flag `no_early_close` (wardens
+refuse a signed close before `end − 60 s`) comes with the session-hub binding in the next protocol
+version, before regional rollouts. "Before `start`" of a manifest is each hub's word: no warden
+witnesses it; the pinned digest decides which manifest is the group.
+
 ### 15.3 Privacy
 
 Fewer than θ wardens, together with the hub and all public data, learn only the per-field tally of
@@ -3438,6 +3455,12 @@ the counted set. The claim is computational and holds under the conditions of th
 published beyond the wardens' `(S_i, R_i)`. The adversary sees every public commitment and every
 published `R_i`, and the hiding argument accounts for that. Superseded and excluded ballots enter
 no sum.
+
+In a group each shard's tally and turnout are public: that is the owner's ruling, as in district
+results of a national election. Under the district rule the organizer chooses the partition, so it
+chooses whose aggregate is revealed; a unanimous shard reveals every vote in it. The floors of
+[Election groups](#54-election-groups) (1,000 voters per shard, a district shard at least 1/8 of the
+mean) and the `SmallShard` warning bound this, they do not remove it.
 
 With one honest counted voter the argument fails: subtracting the corrupted voters' randomness from
 `R_i` reveals that ballot's `r_i` for every publishing warden, and the public `t1_i` then reveals its
@@ -3586,6 +3609,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 ### 15.5 Limits
 
 - ν ≤ 16 and `nf` ≤ 64 (a verified ballot: up to 64 fields in at most 24 lanes).
+- A group holds at most 1,024 shards of 1,000 to `MAX_CENSUS` voters; each shard has one hub that
+  keeps its log, and its outage disenfranchises that shard while it lasts (mirrors serve reads
+  only). `TurnoutOutlier` and the longest gap between logged ballots surface it.
 - Ciphertext availability rests on the hub. A copy of the public log no longer lets a warden open
   a batch it missed: it needs its own ciphertexts from the hub, over its session, until the
   terminal state ([Custody](#25-custody)).

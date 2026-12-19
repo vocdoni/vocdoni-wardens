@@ -23,6 +23,25 @@
         }
       }
     },
+    "invariant.group_objects_are_written_once": {
+      "verifier_symbols": {
+        "crates::wardens-hub::tests::groups::a_failed_shard_is_rerun_once_per_attempt": {
+          "file": "crates/wardens-hub/tests/groups.rs",
+          "signature_hash": "d30d9aebc86f65c0b9ba995bf8767c780cddcc49ce064d63cf020b37b37433c4",
+          "body_hash": "f54f9f00d08ddf3cd1861642a302b4d51395444c81cfe5c9f0b74c814f6080d1"
+        },
+        "crates::wardens-hub::tests::groups::a_manifest_is_checked_stored_once_and_opens_its_shard": {
+          "file": "crates/wardens-hub/tests/groups.rs",
+          "signature_hash": "b539dc3efeeb3d8a1554c981ed1abbde8f49f9d557885a3404b4beb3818780a2",
+          "body_hash": "36b1629e68be4914b84c3bcfc14c6f5b713813199c7e9a24ba9dbb916971e747"
+        },
+        "crates::wardens-hub::tests::groups::group_objects_are_written_once_and_claims_are_backfilled_by_the_migration": {
+          "file": "crates/wardens-hub/tests/groups.rs",
+          "signature_hash": "7f8ddd01f5e743c844906e2c046718062c14935174a07d1e09f5a2c3a34ae642",
+          "body_hash": "ab1071583d788e8ce1ffb0e176c1f10f8072b253c71fb702d0b47b8f4a7d9778"
+        }
+      }
+    },
     "invariant.hub_keeps_the_audit_core": {
       "verifier_symbols": {
         "crates::wardens-e2e::tests::e2e::verified_tally::verified_tally_and_voter_receipts": {
@@ -88,6 +107,20 @@
           "file": "crates/wardens-sdk-wasm/tests/fixtures.rs",
           "signature_hash": "98fa29ce86f7ee8e12658922511e460ba6b1ed5c84b152a68646e044bc0724bc",
           "body_hash": "91948f59d7e18b77dd333072717048073a3d702bc2bc4b56451e598f1b06e3d4"
+        }
+      }
+    },
+    "invariant.shards_wait_for_their_group": {
+      "verifier_symbols": {
+        "crates::wardens-e2e::tests::e2e::groups::a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun": {
+          "file": "crates/wardens-e2e/tests/e2e/groups.rs",
+          "signature_hash": "ae628deca5bdfd96300b13b1ffab961199f57f6f0aab45b18c12b96456339992",
+          "body_hash": "eb81993e0189ddde038697f298b6141179d7cb1634c7b841be31d9fcb76b5ffe"
+        },
+        "crates::wardens-hub::tests::groups::a_manifest_is_checked_stored_once_and_opens_its_shard": {
+          "file": "crates/wardens-hub/tests/groups.rs",
+          "signature_hash": "b539dc3efeeb3d8a1554c981ed1abbde8f49f9d557885a3404b4beb3818780a2",
+          "body_hash": "36b1629e68be4914b84c3bcfc14c6f5b713813199c7e9a24ba9dbb916971e747"
         }
       }
     },

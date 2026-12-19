@@ -35,6 +35,12 @@ ael.Requirement("browser_clients") {
     statement = "Browser and Node applications read, verify, organize and vote through a TypeScript SDK that runs the Rust code in WebAssembly."
 }
 
+ael.Requirement("election_groups") {
+    title = "National votes as groups of shard elections"
+    statement = "A vote larger than one election runs as census shard elections under one organizer-signed manifest pinned by its digest, and anyone sums the covered shards and names every shard not covered against a wardens list they trust."
+    description = "Group id, manifest, rerun amendments and transcript in wardens-protocol; hub rules, verify_group and the CLI in SPEC.md section 5.4."
+}
+
 ael.Invariant("private_ciphertexts_stay_private") {
     title = "Ciphertexts never served publicly"
     category = "security"
@@ -48,6 +54,22 @@ ael.Invariant("hub_keeps_the_audit_core") {
     category = "security"
     statement = "After an election's terminal state the hub's purge leaves exactly its audit core: log, voters, ballot proofs, frozen sets, freeze, partials and result, and the complaints a frozen Ready lists."
     description = "Refusals, the quarantine and unfrozen reports go; a Failed election keeps why it failed. The full audit and both receipt checks pass afterwards."
+    scope = [ref.component("hub")]
+}
+
+ael.Invariant("group_objects_are_written_once") {
+    title = "Group objects are written once and kept"
+    category = "security"
+    statement = "A hub stores a group manifest, a rerun amendment or a signed result only after checking its signature and bindings, never changes or deletes one, keeps one amendment per group, shard and attempt, and keeps them through every purge."
+    description = "A second manifest under one group id is listed beside the first; the digest a reader pins says which one is the group."
+    scope = [ref.component("hub")]
+}
+
+ael.Invariant("shards_wait_for_their_group") {
+    title = "A shard neither opens nor closes outside its group"
+    category = "security"
+    statement = "An honest hub takes no ballot for a shard before its manifest is stored, refuses the organizer's close of a shard, and serves no shard result before the later of its end and its manifest's end."
+    description = "Wardens do not know groups: a hub that forwards a close is caught only by observers that watched before the end."
     scope = [ref.component("hub")]
 }
 
@@ -132,8 +154,13 @@ ael.Component("hub") {
         ael.Use(ref.component("crypto")) {purpose = "Signature checks"}
     ]
     forbids = [ael.Forbid(ref.component("sdk")) {reason = "The server never depends on client code."}]
-    satisfies = [ref.requirement("public_read_api"), ref.requirement("post_election_retention")]
-    preserves = [ref.invariant("private_ciphertexts_stay_private"), ref.invariant("hub_keeps_the_audit_core")]
+    satisfies = [ref.requirement("public_read_api"), ref.requirement("post_election_retention"), ref.requirement("election_groups")]
+    preserves = [
+        ref.invariant("private_ciphertexts_stay_private")
+        ref.invariant("hub_keeps_the_audit_core")
+        ref.invariant("group_objects_are_written_once")
+        ref.invariant("shards_wait_for_their_group")
+    ]
 }
 
 ael.Component("warden") {
@@ -192,7 +219,7 @@ ael.Component("sdk") {
         ael.Forbid(ref.component("hub")) {reason = "Clients talk to the hub over HTTP only."}
         ael.Forbid(ref.component("warden")) {reason = "Clients talk to wardens through the hub only."}
     ]
-    satisfies = [ref.requirement("universal_verifiability")]
+    satisfies = [ref.requirement("universal_verifiability"), ref.requirement("election_groups")]
 }
 
 ael.Component("sdk_wasm") {
@@ -200,7 +227,7 @@ ael.Component("sdk_wasm") {
     statement = "Exposes the Rust SDK's verification, organizer, voter and CSP logic to JavaScript with typed reports."
     runtime = "wasm32_module_and_rlib"
     uses = [ref.component("sdk"), ref.component("protocol"), ref.component("circuit"), ref.component("complaint"), ref.component("ballot")]
-    satisfies = [ref.requirement("universal_verifiability"), ref.requirement("browser_clients")]
+    satisfies = [ref.requirement("universal_verifiability"), ref.requirement("browser_clients"), ref.requirement("election_groups")]
     preserves = [ref.invariant("refuted_means_proven_wrong"), ref.invariant("registry_is_not_a_trust_anchor")]
 }
 
@@ -216,7 +243,7 @@ ael.Component("cli") {
     statement = "Verifies an election or a receipt natively and prints the same report as the WebAssembly verifier."
     runtime = "rust_binary_wardens_cli"
     uses = [ael.Use(ref.component("sdk_wasm")) {purpose = "Native verify_election and check_receipt and their Report"}]
-    satisfies = [ref.requirement("universal_verifiability")]
+    satisfies = [ref.requirement("universal_verifiability"), ref.requirement("election_groups")]
 }
 
 ael.Component("sim") {
@@ -456,6 +483,21 @@ impl.Bind(ref.invariant("hub_keeps_the_audit_core")) {
         impl.symbol("a_finished_election_keeps_exactly_the_audit_core", "crates/wardens-hub/tests/retention.rs", "Every purged table holds only audit-core rows; the triggers refuse a live election's and a listed complaint")
         impl.symbol("a_failed_election_keeps_why_it_failed", "crates/wardens-hub/tests/retention.rs", "A Failed election keeps its Readys, reports, refused partials and flags")
         impl.symbol("verified_tally_and_voter_receipts", "crates/wardens-e2e/tests/e2e/verified_tally.rs", "The full audit with ballot proofs and both receipt checks pass on the purged hub")
+    ]
+}
+
+impl.Bind(ref.invariant("group_objects_are_written_once")) {
+    verified_by = [
+        impl.symbol("a_manifest_is_checked_stored_once_and_opens_its_shard", "crates/wardens-hub/tests/groups.rs", "Every refusal of a manifest, the same bytes again 200, other bytes 409, two manifests listed under one group id")
+        impl.symbol("a_failed_shard_is_rerun_once_per_attempt", "crates/wardens-hub/tests/groups.rs", "An amendment accepted once per attempt at both hubs, the refusals of a fork, a gap, another census and a cause that does not fit, kept through the purge and a restart")
+        impl.symbol("group_objects_are_written_once_and_claims_are_backfilled_by_the_migration", "crates/wardens-hub/tests/groups.rs", "The triggers refuse an update or delete; the migration backfills claims; a file with group objects does not go back to 20")
+    ]
+}
+
+impl.Bind(ref.invariant("shards_wait_for_their_group")) {
+    verified_by = [
+        impl.symbol("a_manifest_is_checked_stored_once_and_opens_its_shard", "crates/wardens-hub/tests/groups.rs", "Ballots NotOpen without a manifest, close refused, results embargoed before the end")
+        impl.symbol("a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun", "crates/wardens-e2e/tests/e2e/groups.rs", "Real hubs and wardens: no early close or result, and an early close seen by a watcher is never counted")
     ]
 }
 

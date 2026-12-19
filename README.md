@@ -33,6 +33,10 @@ specifies how it works.
   outcome per envelope), forms batches from its durable queue whatever the clients send, and
   clients follow each ballot to `logged`, certified from the batch's digests, or `refused`
   ([Ingest queue](SPEC.md#65-ingest-queue)).
+- Election groups: a vote larger than one election (one million voters) runs as census shard
+  elections on several hubs under one organizer-signed manifest; `verify group` sums the covered
+  shards and names every shard and voter not covered, and a failed shard is rerun alone
+  ([Election groups](SPEC.md#54-election-groups)).
 - Public explorer: a JSON API on the hub, a [web explorer](#explorer) that re-checks elections and
   receipts in the browser, a [TypeScript SDK](#typescript-sdk) and a [CLI verifier](#cli).
 
