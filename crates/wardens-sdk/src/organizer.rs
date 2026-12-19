@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use wardens_ballot::params::StarkElectionParams;
 use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::ceremony::VerifiedKeySet;
@@ -42,48 +43,47 @@ impl Organizer {
         &self.sk
     }
 
-    /// Fills, validates, signs and POSTs the params, the census sorted by id without repeats.
-    /// Weights must be 1 in an unverified election and within the ballot policy's `max_weight`
-    /// in a verified one, or those voters cannot vote.
+    /// Fills, validates, signs and POSTs the params with their ballot policy and the census,
+    /// sorted by id without repeats; a weight above `spec.max_weight` is refused before sending.
     pub async fn create_election(
         &self,
         spec: ElectionSpec,
         census: Vec<CensusEntry>,
         trusted: &TrustedWardens,
-    ) -> Result<ElectionParams, SdkError> {
+    ) -> Result<StarkElectionParams, SdkError> {
         let census = flow::sorted_census(census)?;
-        let params = self
+        let policy = self
             .prepare(spec, census_eligibility(&census)?, trusted)
             .await?;
-        self.submit(&params, census).await?;
-        Ok(params)
+        self.submit(&policy, census).await?;
+        Ok(policy)
     }
 
     /// A CSP election (SPEC.md "Census and CSP modes"): no census; a voter is eligible with a
-    /// credential of `csp_pk`, and at most `max_voters` distinct voters can vote. A verified
-    /// election's `ballot_rules` must be derived with `max_voters` as its voter cap.
+    /// credential of `csp_pk`, and at most `max_voters` distinct voters can vote, the voter cap
+    /// the ballot rules are derived with.
     pub async fn create_csp_election(
         &self,
         spec: ElectionSpec,
         csp_pk: CspPublicKey,
         max_voters: u32,
         trusted: &TrustedWardens,
-    ) -> Result<ElectionParams, SdkError> {
+    ) -> Result<StarkElectionParams, SdkError> {
         let eligibility = Eligibility::Csp { csp_pk, max_voters };
-        let params = self.prepare(spec, eligibility, trusted).await?;
-        self.submit(&params, Vec::new()).await?;
-        Ok(params)
+        let policy = self.prepare(spec, eligibility, trusted).await?;
+        self.submit(&policy, Vec::new()).await?;
+        Ok(policy)
     }
 
-    /// The params of a new election, validated against `trusted` and the clock, not yet sent:
-    /// a fresh nonce (so a fresh election id) and, without `spec.committee`, the default
-    /// committee. A verified election's policy is installed for this id before [`Self::submit`].
+    /// The policy of a new election, its params validated against `trusted` and the clock, not
+    /// yet sent: a fresh nonce (so a fresh election id) and, without `spec.committee`, the
+    /// default committee.
     pub async fn prepare(
         &self,
         spec: ElectionSpec,
         eligibility: Eligibility,
         trusted: &TrustedWardens,
-    ) -> Result<ElectionParams, SdkError> {
+    ) -> Result<StarkElectionParams, SdkError> {
         let wardens = match spec.committee {
             Some(_) => None,
             None => Some(self.client.wardens().await?),
@@ -99,16 +99,18 @@ impl Organizer {
         )
     }
 
-    /// Signs and POSTs `params` (from [`Self::prepare`]) with `census`, sorted by id without
-    /// repeats, which must match their census root; empty in CSP mode.
+    /// Signs and POSTs the params of `policy` (from [`Self::prepare`]) with the policy and
+    /// `census`, sorted by id without repeats, which must match their census root and pass the
+    /// policy's weight bound; empty in CSP mode.
     pub async fn submit(
         &self,
-        params: &ElectionParams,
+        policy: &StarkElectionParams,
         census: Vec<CensusEntry>,
     ) -> Result<(), SdkError> {
-        let census = flow::check_prepared(params, census, self.sk.public_key().as_bytes())?;
+        let params = &policy.wardens;
+        let census = flow::check_prepared(policy, census, self.sk.public_key().as_bytes())?;
         let organizer_sig = flow::create_signing(params).sign(&self.sk, &mut os_rng())?;
-        let req = flow::create_request(params, census, organizer_sig)?;
+        let req = flow::create_request(policy, census, organizer_sig)?;
         let resp = self.client.create_election(&req).await?;
         flow::check_created(&resp, params)?;
         if let Ok(mut m) = self.created.lock() {

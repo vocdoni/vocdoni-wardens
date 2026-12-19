@@ -4,6 +4,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand_core::CryptoRng;
+use wardens_ballot::packing::wardens_shape;
 use wardens_crypto::os_rng;
 use wardens_protocol::group::{
     AmendCause, GroupAmend, GroupCommon, GroupManifest, ShardEntry, SignedGroupObject, UrlPolicy,
@@ -16,7 +17,7 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::GroupPost;
 use wardens_protocol::{Digest, ElectionId};
 
-use super::{GroupView, HubDirectory, Observation, current_attempt};
+use super::{GroupView, HubDirectory, Observation, current_attempt, group_rules};
 use crate::error::SdkError;
 use crate::flow::{ElectionSpec, census_eligibility, sorted_census};
 use crate::metadata::{GroupRef, MetadataDraft, build_metadata};
@@ -53,8 +54,6 @@ pub struct GroupSpec {
     pub election: ElectionSpec,
     /// The description each shard gets, with its group added.
     pub draft: MetadataDraft,
-    /// A verified group's ballot mode and weight bound, as [`GroupCommon::policy`].
-    pub policy: Vec<u8>,
 }
 
 /// One shard to create: its census and the URLs of its hub.
@@ -84,28 +83,40 @@ impl CreatedGroup {
     }
 }
 
-fn common_of(spec: &GroupSpec) -> Result<GroupCommon, SdkError> {
+/// The params every shard shares. The packing follows each shard's voter cap, so every census
+/// size must give the same lane count and maximum.
+fn common_of(spec: &GroupSpec, sizes: &[u32]) -> Result<GroupCommon, SdkError> {
     let e = &spec.election;
     let committee = e
         .committee
         .clone()
         .ok_or(SdkError::InvalidInput("a group needs a fixed committee"))?;
-    let mut flags = 0;
+    let mut flags = FLAG_VERIFIED;
     if e.allow_theta_one {
         flags |= FLAG_ALLOW_THETA_ONE;
     }
-    if e.verified {
-        flags |= FLAG_VERIFIED;
+    let mut shapes = sizes
+        .iter()
+        .map(|&n| wardens_shape(&e.mode, e.max_weight, n));
+    let shape = shapes
+        .next()
+        .ok_or(SdkError::InvalidInput("a group needs at least one shard"))??;
+    for s in shapes {
+        if s? != shape {
+            return Err(SdkError::InvalidInput(
+                "shard census sizes give different packings: the common params differ",
+            ));
+        }
     }
     Ok(GroupCommon {
         nu: e.nu,
         theta: e.theta,
         quorum_q: e.quorum_q,
-        num_fields: e.num_fields,
-        max_value: e.max_value,
+        num_fields: shape.0,
+        max_value: shape.1,
         flags,
         committee,
-        policy: spec.policy.clone(),
+        policy: group_rules(&e.mode, e.max_weight)?,
     })
 }
 
@@ -150,6 +161,7 @@ pub async fn create_group_with<R: CryptoRng + ?Sized>(
         });
         censuses.push(census);
     }
+    let sizes: Vec<u32> = entries.iter().map(|e| e.size).collect();
     let mut manifest = GroupManifest {
         group_id: [0; 32],
         group_nonce: spec.nonce,
@@ -157,7 +169,7 @@ pub async fn create_group_with<R: CryptoRng + ?Sized>(
         start: spec.election.start,
         end: spec.election.end,
         rule: spec.rule,
-        common: common_of(spec)?,
+        common: common_of(spec, &sizes)?,
         shards: entries,
     };
     manifest.group_id = manifest.compute_group_id();
@@ -209,16 +221,22 @@ async fn create_shard<R: CryptoRng + ?Sized>(
     draft.group = Some(group);
     let built =
         build_metadata(draft, rng).map_err(|_| SdkError::InvalidInput("shard description"))?;
+    // A description its election's mode does not enforce would read as absent everywhere.
+    if built.mode != spec.election.mode {
+        return Err(SdkError::InvalidInput(
+            "the shard description's layout is not the group's ballot mode",
+        ));
+    }
     let mut election = spec.election.clone();
     election.organizer_nonce = Some(built.nonce);
-    let params = org
+    let policy = org
         .prepare(election, census_eligibility(&census)?, trusted)
         .await?;
-    org.submit(&params, census).await?;
+    org.submit(&policy, census).await?;
     org.client()
-        .post_metadata(&params.election_id, built.bytes)
+        .post_metadata(&policy.wardens.election_id, built.bytes)
         .await?;
-    Ok(params)
+    Ok(policy.wardens)
 }
 
 /// Reruns shard `index` of `group` (SPEC.md "Election groups"): a new election on `org`'s hub

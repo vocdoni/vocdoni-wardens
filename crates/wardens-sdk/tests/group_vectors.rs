@@ -1,6 +1,6 @@
 //! Group vectors the TypeScript conformance suite reproduces through the wasm (S2 AC1, AC2): a
 //! manifest's canonical bytes, roll, group id and digest, the shard rule, an amendment and a
-//! transcript, and v2 descriptions each Rust and JS reader accepts or refuses alike.
+//! transcript, and v4 descriptions each Rust and JS reader accepts or refuses alike.
 //! `UPDATE_VECTORS=1` rewrites the committed file.
 use std::path::PathBuf;
 
@@ -39,9 +39,9 @@ fn manifest() -> GroupManifest {
             quorum_q: 2,
             num_fields: 2,
             max_value: 1,
-            flags: 0,
+            flags: wardens_protocol::params::FLAG_VERIFIED,
             committee: vec![[0xa1; 32], [0xa2; 32], [0xa3; 32]],
-            policy: Vec::new(),
+            policy: vec![0x50; 8],
         },
         shards: vec![shard(1, 1_000), shard(2, 1_500)],
     };
@@ -49,15 +49,15 @@ fn manifest() -> GroupManifest {
     m
 }
 
-/// A v2 description of the fixture's questions with `edit` applied to its JSON.
+/// A v4 description of the fixture's ballot with `edit` applied to its JSON.
 fn doc(edit: &dyn Fn(&mut Value)) -> String {
     let mut v = json!({
-        "v": 2,
+        "v": 4,
         "salt": "00112233445566778899aabbccddeeff",
         "title": "National vote, shard 2",
         "description": "",
-        "questions": [{"title": "Yes or no", "description": "", "type": "single",
-            "options": [{"title": "Yes", "description": ""}, {"title": "No", "description": ""}]}],
+        "layout": {"type": "single",
+            "options": [{"title": "Yes", "description": ""}, {"title": "No", "description": ""}]},
         "access": "links",
         "group": {"id": "ab".repeat(32), "shard": 1, "shards": 2, "attempt": 0}
     });
@@ -125,7 +125,8 @@ fn generate() -> String {
     case("missing group", &|v| {
         v.as_object_mut().unwrap().remove("group");
     });
-    case("group in v1", &|v| v["v"] = json!(1));
+    case("group in v3", &|v| v["v"] = json!(3));
+    case("version 2", &|v| v["v"] = json!(2));
     case("shard = shards", &|v| v["group"]["shard"] = json!(2));
     case("upper-case id", &|v| {
         v["group"]["id"] = json!("AB".repeat(32))
@@ -159,7 +160,7 @@ fn generate() -> String {
             "records": records.iter().map(record_json).collect::<Vec<_>>(),
             "digest": hex::encode(group_transcript(&digest, &records)),
         },
-        "metadataV2": docs,
+        "metadataV4": docs,
     });
     serde_json::to_string_pretty(&v).unwrap() + "\n"
 }
@@ -181,7 +182,7 @@ fn group_vectors_regenerate_identically_and_match_the_committed_file() {
 #[test]
 fn the_vectors_accept_only_the_valid_description() {
     let v: Value = serde_json::from_str(&generate()).unwrap();
-    let docs = v["metadataV2"].as_array().unwrap();
+    let docs = v["metadataV4"].as_array().unwrap();
     let ok: Vec<&str> = docs
         .iter()
         .filter(|d| d["ok"] == json!(true))

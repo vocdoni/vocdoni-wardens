@@ -20,7 +20,6 @@ pub struct Covered {
     pub counted_digest: Digest,
     pub tally: Vec<u64>,
     pub consistency: Consistency,
-    pub verified: bool,
 }
 
 /// One shard after its checks: covered when `covered` is set and `reason` is not.
@@ -178,19 +177,17 @@ impl ShardResult {
 }
 
 /// `results` (one per shard, in index order) as the group's outcome: covered tallies summed in
-/// u128, `Complete` only with every shard covered and every unverified one `Consistent`.
+/// u128, `Complete` only with every shard covered. A `NoCrossCheck` shard counts: every ballot
+/// in it is proven.
 pub fn judge(m: &GroupManifest, digest: Digest, results: Vec<ShardResult>) -> GroupOutcome {
     let nf = usize::from(m.common.num_fields);
     let mut totals = vec![0u128; nf];
-    let (mut not_covered, mut voters_not_covered, mut unchecked) = (Vec::new(), 0u64, Vec::new());
+    let (mut not_covered, mut voters_not_covered) = (Vec::new(), 0u64);
     for r in &results {
         match (&r.reason, &r.covered) {
             (None, Some(c)) => {
                 for (t, v) in totals.iter_mut().zip(&c.tally) {
                     *t += u128::from(*v);
-                }
-                if !c.verified && c.consistency != Consistency::Consistent {
-                    unchecked.push(r.index);
                 }
             }
             (reason, _) => {
@@ -209,11 +206,6 @@ pub fn judge(m: &GroupManifest, digest: Digest, results: Vec<ShardResult>) -> Gr
         GroupStatus::Incomplete {
             not_covered,
             voters_not_covered,
-            reruns,
-        }
-    } else if !unchecked.is_empty() {
-        GroupStatus::CompleteUnchecked {
-            no_cross_check: unchecked,
             reruns,
         }
     } else {
@@ -305,9 +297,9 @@ mod tests {
                 quorum_q: 2,
                 num_fields: 2,
                 max_value: 1,
-                flags: 0,
+                flags: wardens_protocol::params::FLAG_VERIFIED,
                 committee: vec![[1; 32], [2; 32], [3; 32]],
-                policy: Vec::new(),
+                policy: vec![1],
             },
             shards: sizes
                 .iter()
@@ -337,7 +329,6 @@ mod tests {
             counted_digest: [6; 32],
             tally,
             consistency: c,
-            verified: false,
         });
         r
     }
@@ -356,21 +347,17 @@ mod tests {
         assert!(o.warnings.is_empty());
     }
 
+    /// Every ballot of a shard is proven, so a tally of exactly θ partials needs no cross-check.
     #[test]
-    fn a_no_cross_check_shard_is_complete_unchecked() {
+    fn a_no_cross_check_shard_is_complete() {
         let m = manifest(RULE_DISTRICT, &[1_000, 1_000]);
         let rs = vec![
             covered(0, 1_000, vec![1, 0], 1_000, Consistency::Consistent),
             covered(1, 1_000, vec![0, 1], 1_000, Consistency::NoCrossCheck),
         ];
         let o = judge(&m, [9; 32], rs);
-        assert_eq!(
-            o.status,
-            GroupStatus::CompleteUnchecked {
-                no_cross_check: vec![1],
-                reruns: vec![]
-            }
-        );
+        assert_eq!(o.status, GroupStatus::Complete { reruns: vec![] });
+        assert_eq!(o.totals, vec![1, 1]);
         assert!(o.signable);
     }
 

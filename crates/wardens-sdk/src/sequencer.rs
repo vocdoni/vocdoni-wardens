@@ -107,9 +107,9 @@ pub enum Fate {
         certificate: CustodyCertificate,
         log_head: Digest,
     },
-    /// Verified elections: held in quarantine by these committee indices.
+    /// Held in quarantine by these committee indices.
     Quarantined { nacked_by: Vec<u8> },
-    /// Verified elections: rejected by a valid complaint of warden `index`.
+    /// Rejected by a valid complaint of warden `index`.
     Rejected { index: u8 },
     /// Taken out of the queue, or refused when it was sent.
     Refused(AdmissionError),

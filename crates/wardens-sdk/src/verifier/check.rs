@@ -19,8 +19,8 @@ use wardens_protocol::parallel;
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    CommitmentSums, Consistency, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, TallyOutcome, counted_set, tally_partials,
+    CommitmentSums, Consistency, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
+    TallyOutcome, counted_set, tally_partials,
 };
 use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
@@ -29,7 +29,8 @@ use wardens_protocol::{Digest, ElectionId};
 use super::{CountedView, VerifiedOutcome};
 use crate::error::VerifyError;
 
-/// What a verified election is checked with, besides its plain data.
+/// What an election is checked with besides its plain data: its freeze evidence, the complaint
+/// verifier and, unless the caller skips them, the ballot proof validator.
 pub(super) struct TallyCheck<'a> {
     pub request: Option<&'a FreezeRequest>,
     pub certificate: Option<&'a FreezeCertificate>,
@@ -65,16 +66,6 @@ pub(crate) fn check_key_set(
         .verify_create_sig(organizer_sig)
         .map_err(VerifyError::OrganizerSignature)?;
     Ok(vks)
-}
-
-/// A verified election is checked with its freeze evidence, an unverified one without.
-pub(super) fn check_mode(params: &ElectionParams, with_evidence: bool) -> Result<(), VerifyError> {
-    match (params.verified(), with_evidence) {
-        (false, true) => Err(VerifyError::NotVerifiedElection),
-        // Its plain data lacks the freeze request a verified election is checked with.
-        (true, false) => Err(VerifyError::MissingFreezeRequest),
-        _ => Ok(()),
-    }
 }
 
 /// The log against the manifest: positions, the head chain from the key set's genesis and every
@@ -177,7 +168,7 @@ pub(super) fn check_batch(
 }
 
 /// A logged package read again after the first pass: subtracted from the commitment sums
-/// (superseded) or checked against its complaints (excluded, verified elections).
+/// (superseded) or checked against its complaints (excluded).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Revisit {
     pub position: u32,
@@ -195,7 +186,7 @@ pub(super) struct Stream<'a> {
     vks: &'a VerifiedKeySet,
     trusted: &'a TrustedWardens,
     served: Served<'a>,
-    tally: Option<TallyCheck<'a>>,
+    tally: TallyCheck<'a>,
     set: &'a ExclusionSet,
     excluded: BTreeSet<Digest>,
     census: Option<Census>,
@@ -210,14 +201,14 @@ pub(super) struct Stream<'a> {
 }
 
 impl<'a> Stream<'a> {
-    /// The first pass past the key set and the log ([`check_key_set`], [`check_mode`],
-    /// [`check_log`]): census, exclusion set, freeze evidence and every partial and abstain
-    /// signature, before any batch is read.
+    /// The first pass past the key set and the log ([`check_key_set`], [`check_log`]): census,
+    /// exclusion set, freeze evidence and every partial and abstain signature, before any batch
+    /// is read.
     pub fn begin(
         vks: &'a VerifiedKeySet,
         trusted: &'a TrustedWardens,
         served: Served<'a>,
-        tally: Option<TallyCheck<'a>>,
+        tally: TallyCheck<'a>,
     ) -> Result<Self, VerifyError> {
         let params = &vks.params;
         let eid = &params.election_id;
@@ -239,16 +230,7 @@ impl<'a> Stream<'a> {
         if set.election_id != *eid || set.manifest_head != manifest_head {
             return Err(VerifyError::ManifestHeadMismatch);
         }
-        match &tally {
-            Some(t) => check_freeze_evidence(params, trusted, served.manifest, set, t)?,
-            None => check_reports(
-                params,
-                trusted,
-                manifest_head,
-                set,
-                &served.exclusions.frozen_reports,
-            )?,
-        }
+        check_freeze_evidence(params, trusted, served.manifest, set, &tally)?;
         check_records(params, trusted, manifest_head, set, served.result)?;
         Ok(Stream {
             vks,
@@ -284,7 +266,7 @@ impl<'a> Stream<'a> {
         self.next += 1;
         let batch_no = entry.batch_no;
         check_batch(params, entry, envelopes, self.threads)?;
-        let validator = self.tally.as_ref().and_then(|t| t.validator);
+        let validator = self.tally.validator;
         if validator.is_some() && envelopes.iter().any(|e| e.validity_proof.is_none()) {
             return Err(VerifyError::MissingBallotProofs);
         }
@@ -334,8 +316,8 @@ impl<'a> Stream<'a> {
         Ok(())
     }
 
-    /// After the last batch: no repeated package, the counted set (within the voter cap), a
-    /// verified election's Ready lists and freeze against it. Returns the batches to read again.
+    /// After the last batch: no repeated package, the counted set (within the voter cap), the
+    /// Ready lists and the freeze against it. Returns the batches to read again.
     pub fn settle(&mut self) -> Result<Plan, VerifyError> {
         let params = &self.vks.params;
         let eid = params.election_id;
@@ -356,27 +338,28 @@ impl<'a> Stream<'a> {
         self.nonces = Vec::new();
         // Over the voter cap the election is invalid: no bound on the result holds.
         let counted = counted_set(params, &self.log, &self.excluded)?;
-        if let Some(t) = &self.tally {
-            let req = t.request.ok_or(VerifyError::MissingFreezeRequest)?;
-            let cert = t.certificate.ok_or(VerifyError::MissingFreezeCertificate)?;
-            let cx = FreezeContext {
-                params,
-                trusted: self.trusted,
-                log: &self.log,
-            };
-            let requested = req.check_lists(&cx)?;
-            // The sums are complete only after the batches read again: `finish` checks them.
-            let want = Freeze {
-                election_id: eid,
-                batch_count: self.served.manifest.batch_count,
-                manifest_head: self.served.manifest.manifest_head,
-                exclusion_digest: self.set.exclusion_digest,
-                counted_set_digest: counted_set_digest(&eid, &counted),
-                sums_digest: cert.freeze.sums_digest,
-            };
-            if cert.freeze != want || requested != want {
-                return Err(VerifyError::FreezeMismatch);
-            }
+        let req = self
+            .tally
+            .request
+            .ok_or(VerifyError::MissingFreezeRequest)?;
+        let cert = (self.tally.certificate).ok_or(VerifyError::MissingFreezeCertificate)?;
+        let cx = FreezeContext {
+            params,
+            trusted: self.trusted,
+            log: &self.log,
+        };
+        let requested = req.check_lists(&cx)?;
+        // The sums are complete only after the batches read again: `finish` checks them.
+        let want = Freeze {
+            election_id: eid,
+            batch_count: self.served.manifest.batch_count,
+            manifest_head: self.served.manifest.manifest_head,
+            exclusion_digest: self.set.exclusion_digest,
+            counted_set_digest: counted_set_digest(&eid, &counted),
+            sums_digest: cert.freeze.sums_digest,
+        };
+        if cert.freeze != want || requested != want {
+            return Err(VerifyError::FreezeMismatch);
         }
         // `counted` follows the log's order, so one walk finds the packages outside it.
         let mut plan: Plan = Vec::new();
@@ -390,9 +373,6 @@ impl<'a> Stream<'a> {
                 continue;
             }
             let prove = self.excluded.contains(&p.digest);
-            if prove && self.tally.is_none() {
-                continue;
-            }
             let r = Revisit {
                 position: p.position,
                 digest: p.digest,
@@ -441,8 +421,7 @@ impl<'a> Stream<'a> {
     /// The Ready listings of excluded package `d`, in Ready order.
     pub fn listings(&self, d: &Digest) -> Vec<(u8, ReadyEntry)> {
         self.tally
-            .as_ref()
-            .and_then(|t| t.request)
+            .request
             .map(|req| {
                 req.readys
                     .iter()
@@ -452,14 +431,14 @@ impl<'a> Stream<'a> {
             .unwrap_or_default()
     }
 
-    /// The checker of a verified election's complaints.
-    pub fn complaints(&self) -> Option<Complaints<'_>> {
-        self.tally.as_ref().map(|t| Complaints {
+    /// The checker of the election's complaints.
+    pub fn complaints(&self) -> Complaints<'_> {
+        Complaints {
             params: &self.vks.params,
             matrix: &self.matrix,
             key_set: self.served.key_set,
-            verifier: t.complaints,
-        })
+            verifier: self.tally.complaints,
+        }
     }
 
     /// Excluded package `d` has one valid complaint.
@@ -472,9 +451,7 @@ impl<'a> Stream<'a> {
     pub fn finish(self) -> Result<(VerifiedOutcome, CountedView), VerifyError> {
         let params = &self.vks.params;
         let eid = params.election_id;
-        if self.tally.is_some()
-            && let Some(d) = self.excluded.iter().find(|d| !self.proven.contains(*d))
-        {
+        if let Some(d) = self.excluded.iter().find(|d| !self.proven.contains(*d)) {
             return Err(unproven(*d).into());
         }
         let count = u64::try_from(self.counted.len()).unwrap_or(u64::MAX);
@@ -485,7 +462,7 @@ impl<'a> Stream<'a> {
             });
         }
         // The certified sums are the ones a light check uses: r wardens signed them.
-        if let Some(cert) = self.tally.as_ref().and_then(|t| t.certificate) {
+        if let Some(cert) = self.tally.certificate {
             cert.freeze.check_sums(&self.sums.to_commitment_sums())?;
         }
         let csd = counted_set_digest(&eid, &self.counted);
@@ -508,10 +485,9 @@ impl<'a> Stream<'a> {
             partials: res.partials.len(),
             state: res.state,
         };
-        let verified = self.tally.is_some();
         let out = match res.state {
             ElectionState::Finished => {
-                let computed = check_finished(params, res, self.counted.len(), verified)?;
+                let computed = check_finished(params, res, self.counted.len())?;
                 outcome(computed.tally, computed.consistency)
             }
             ElectionState::Failed(FailReason::Inconsistent) => {
@@ -536,7 +512,7 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// Checks one complaint of a verified election against the logged package and the key set.
+/// Checks one complaint against the logged package and the key set.
 pub(super) struct Complaints<'a> {
     params: &'a ElectionParams,
     matrix: &'a Matrix,
@@ -585,7 +561,7 @@ enum Fail {
     Proof(ValidityError),
 }
 
-/// A verified election's freeze request and certificate against the manifest and exclusion set;
+/// The freeze request and certificate against the manifest and exclusion set;
 /// the certificate's signatures here, its counted-set digest once the batches give the set.
 fn check_freeze_evidence(
     params: &ElectionParams,
@@ -606,49 +582,15 @@ fn check_freeze_evidence(
     Ok(())
 }
 
-/// An unverified election's exclusion set: the union of at least θ frozen reports of distinct
-/// wardens, each signed and bound to the manifest.
-fn check_reports(
-    params: &ElectionParams,
-    trusted: &TrustedWardens,
-    manifest_head: Digest,
-    set: &ExclusionSet,
-    reports: &[ExclusionReport],
-) -> Result<(), VerifyError> {
-    let mut seen = BTreeSet::new();
-    for r in reports {
-        r.verify(params, trusted)?;
-        if r.manifest_head != manifest_head {
-            return Err(VerifyError::ManifestHeadMismatch);
-        }
-        if !seen.insert(r.index) {
-            return Err(VerifyError::DuplicateReport(r.index));
-        }
-    }
-    // The hub freezes `X` only with at least θ reports (SPEC.md "What if wardens are down?").
-    if seen.len() < usize::from(params.theta) {
-        return Err(VerifyError::TooFewReports {
-            got: seen.len(),
-            theta: params.theta,
-        });
-    }
-    let recomputed = ExclusionSet::from_reports(params.election_id, manifest_head, reports);
-    if recomputed != *set {
-        return Err(VerifyError::ExclusionNotUnion);
-    }
-    Ok(())
-}
-
 /// A finished election's published result: the tally its partials (aggregates checked already)
 /// give, within its range; a certified empty counted set needs no partial, its tally is zero.
 pub(super) fn check_finished(
     params: &ElectionParams,
     res: &ResultResponse,
     counted: usize,
-    verified: bool,
 ) -> Result<TallyOutcome, VerifyError> {
     let published = res.result.as_ref().ok_or(VerifyError::MissingResult)?;
-    let computed = if verified && counted == 0 && res.partials.is_empty() {
+    let computed = if counted == 0 && res.partials.is_empty() {
         TallyOutcome {
             tally: vec![0; usize::from(params.num_fields)],
             consistency: Consistency::Consistent,
@@ -827,9 +769,8 @@ pub(super) fn election_matrix(params: &ElectionParams) -> Result<Matrix, VerifyE
     })
 }
 
-/// No ballot proof bounds a voter's values, so a modified client can push a field tally past
-/// what honest ballots allow. Each of the `counted` ballots adds at most `max_value` per field,
-/// so `tally[f] <= max_value * |C|` (SPEC.md "Who is trusted for what").
+/// Each of the `counted` ballots adds at most the lane maximum `max_value` per field, so
+/// `tally[f] <= max_value * |C|`; a tally past it means a proof or an opening was unsound.
 fn check_tally_bound(
     params: &ElectionParams,
     counted: usize,
@@ -868,7 +809,7 @@ mod tests {
             max_value: 10,
             start: 0,
             end: 1,
-            flags: 0,
+            flags: wardens_protocol::params::FLAG_VERIFIED,
             organizer_pk: Vec::new(),
             eligibility: Eligibility::Census {
                 root: [0; 32],

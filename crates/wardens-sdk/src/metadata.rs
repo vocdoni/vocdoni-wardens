@@ -1,25 +1,32 @@
-//! Election descriptions (SPEC.md "Election metadata"): the `MetadataV1` document, its binding
-//! to the params, the field layout it implies, ballot encoding and result reading. The wasm
-//! exports, the CLI and the gate all call these; nothing else interprets a document.
+//! Election descriptions (SPEC.md "Election metadata"): the version 3 document (4 for a
+//! shard), its binding to the election's id and ballot policy, the ballot mode its layout
+//! implies, ballot encoding and result reading. The wasm exports, the CLI and the gate all call
+//! these; nothing else interprets a document.
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::params::StarkElectionParams;
 use wardens_protocol::Digest;
 use wardens_protocol::metadata::plain_text_len;
-use wardens_protocol::params::{ElectionParams, Eligibility, MAX_FIELDS};
+use wardens_protocol::params::Eligibility;
 
 pub use wardens_protocol::metadata::{MAX_METADATA_BYTES, MAX_TITLE_CHARS, metadata_nonce};
 
-pub const VERSION: u64 = 1;
+/// Versions 1 and 2 described stock elections' fields; a reader treats them as absent.
+pub const VERSION: u64 = 3;
 /// The version of a shard's description: [`VERSION`]'s document with a required `group`.
-pub const VERSION_GROUP: u64 = 2;
+pub const VERSION_GROUP: u64 = 4;
 pub const MAX_DESCRIPTION_CHARS: usize = 4000;
-pub const MAX_QUESTION_TITLE_CHARS: usize = 200;
-pub const MAX_QUESTION_DESCRIPTION_CHARS: usize = 2000;
+pub const MAX_STATEMENT_TITLE_CHARS: usize = 200;
+pub const MAX_STATEMENT_DESCRIPTION_CHARS: usize = 2000;
 pub const MAX_OPTION_TITLE_CHARS: usize = 120;
 pub const MAX_OPTION_DESCRIPTION_CHARS: usize = 1000;
-pub const MAX_QUESTIONS: usize = 8;
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 12;
+pub const MIN_STATEMENTS: usize = 2;
+pub const MAX_STATEMENTS: usize = 64;
+/// Upper bound of `groupSize`, a presentation hint (after Davinci) that no check reads.
+pub const MAX_GROUP_SIZE: u8 = 64;
 pub const MAX_GATE_URL_BYTES: usize = 256;
 /// Hex characters of `salt` (16 random bytes).
 pub const SALT_HEX_LEN: usize = 32;
@@ -35,12 +42,18 @@ pub enum Access {
     Open,
 }
 
+/// The four ballot layouts an election can have; each is exactly one ballot mode ([`mode_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum QuestionType {
+pub enum LayoutKind {
+    /// One option of n, or the blank option (last field) when the layout has one.
     Single,
+    /// `min..=max` distinct options of n; no blank option (`min = 0` allows none).
     Multiple,
+    /// Every option ranked: the first gets n − 1 points, the last 0 (a Borda count).
     Ranked,
+    /// k statements, each approved (1) or not (0).
+    Yesno,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,23 +63,30 @@ pub struct AnswerOption {
     pub description: String,
 }
 
+/// The ballot of a document, tagged by `type`. The election's title and description are the
+/// question; a `yesno` layout lists statements instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Question {
-    pub title: String,
-    pub description: String,
-    #[serde(rename = "type")]
-    pub kind: QuestionType,
-    pub options: Vec<AnswerOption>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blank: Option<bool>,
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum BallotLayout {
+    Single {
+        options: Vec<AnswerOption>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blank: Option<bool>,
+    },
+    Multiple {
+        options: Vec<AnswerOption>,
+        min: u32,
+        max: u32,
+    },
+    Ranked {
+        options: Vec<AnswerOption>,
+    },
+    Yesno {
+        statements: Vec<AnswerOption>,
+    },
 }
 
-/// The group a shard's description (`v: 2`) binds its election to: the election id then fixes
+/// The group a shard's description (`v: 4`) binds its election to: the election id then fixes
 /// the group, its index, the shard count and the attempt (0 = the original).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,16 +98,18 @@ pub struct GroupRef {
     pub attempt: u16,
 }
 
-/// The stored document, `v: 1`, or `v: 2` with `group` (SPEC.md "Election groups"). Serde
+/// The stored document, `v: 3`, or `v: 4` with `group` (SPEC.md "Election groups"). Serde
 /// refuses unknown and repeated keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MetadataV1 {
+pub struct Metadata {
     pub v: u64,
     pub salt: String,
     pub title: String,
     pub description: String,
-    pub questions: Vec<Question>,
+    pub layout: BallotLayout,
+    #[serde(rename = "groupSize", default, skip_serializing_if = "Option::is_none")]
+    pub group_size: Option<u8>,
     pub access: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
@@ -96,13 +118,15 @@ pub struct MetadataV1 {
 }
 
 /// What an organizer writes: a document without `v` and `salt`, which [`build_metadata`] adds;
-/// with `group` it is a shard's (`v: 2`).
+/// with `group` it is a shard's (`v: 4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetadataDraft {
     pub title: String,
     pub description: String,
-    pub questions: Vec<Question>,
+    pub layout: BallotLayout,
+    #[serde(rename = "groupSize", default, skip_serializing_if = "Option::is_none")]
+    pub group_size: Option<u8>,
     pub access: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
@@ -116,29 +140,24 @@ pub enum MetadataError {
     TooLarge,
     #[error("document is not UTF-8")]
     NotUtf8,
-    #[error("document is not a MetadataV1 JSON object: {0}")]
+    #[error("document is not a version 3 JSON object: {0}")]
     Json(String),
     #[error("unsupported version {0}")]
     Version(u64),
     #[error("{path}: {reason}")]
     Field { path: String, reason: &'static str },
-    #[error("the description lays out {got} fields, the params {params}")]
-    NumFields { got: usize, params: u8 },
-    #[error("the description's largest value is {got}, the params' max_value {params}")]
-    MaxValue { got: u64, params: u64 },
+    #[error("the description's layout is not the election's ballot mode")]
+    Mode,
     #[error("access {0:?} does not match the params' eligibility")]
     Access(Access),
     #[error("the document's hash is not the params' organizer nonce")]
     NonceMismatch,
-    #[error("answer to question {question}: {reason}")]
-    Answer {
-        question: usize,
-        reason: &'static str,
-    },
-    #[error("{0} answers for {1} questions")]
-    AnswerCount(usize, usize),
-    #[error("tally has {got} fields, the params {params}")]
-    TallyLength { got: usize, params: u8 },
+    #[error("answer: {0}")]
+    Answer(&'static str),
+    #[error("tally has {got} lanes, the policy {policy}")]
+    TallyLength { got: usize, policy: u8 },
+    #[error("tally: {0}")]
+    Tally(String),
 }
 
 fn field(path: impl Into<String>, reason: &'static str) -> MetadataError {
@@ -148,33 +167,29 @@ fn field(path: impl Into<String>, reason: &'static str) -> MetadataError {
     }
 }
 
-/// One question's place in the ballot: fields `first..first + fields`, the blank option last.
+/// A document's ballot as the checks read it: the layout, its choices (options or statements),
+/// whether a blank option ends the fields, and `min..=max` choices (`multiple`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QuestionLayout {
-    pub kind: QuestionType,
-    pub first: usize,
-    /// Options plus the blank option.
-    pub fields: usize,
+pub struct Layout {
+    pub kind: LayoutKind,
+    pub choices: usize,
     pub blank: bool,
     pub min: u32,
     pub max: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Layout {
+    /// Choices plus the blank option: the ballot's fields.
     pub num_fields: usize,
-    pub max_value: u64,
-    pub questions: Vec<QuestionLayout>,
+    pub group_size: Option<u8>,
 }
 
-/// The document's bytes and the nonce to put in `ElectionSpec::organizer_nonce`.
+/// The document's bytes and the nonce to put in `ElectionSpec::organizer_nonce`; `mode` is
+/// [`mode_of`] its layout, the `ElectionSpec::mode` the election must take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltMetadata {
     pub bytes: Vec<u8>,
     pub nonce: Digest,
     pub layout: Layout,
+    pub mode: BallotMode,
 }
 
 fn text(path: &str, s: &str, min: usize, max: usize, newline: bool) -> Result<(), MetadataError> {
@@ -221,108 +236,146 @@ fn host_of(authority: &str) -> Option<&str> {
     (port_ok && !host.is_empty()).then_some(host)
 }
 
-/// The layout of a structurally valid document's questions; refuses more than `MAX_FIELDS`.
-fn layout_of(questions: &[Question]) -> Result<Layout, MetadataError> {
-    let mut first = 0usize;
-    let mut max_value = 0u64;
-    let mut out = Vec::with_capacity(questions.len());
-    for q in questions {
-        let blank = q.blank == Some(true);
-        let n = q.options.len();
-        let fields = n + usize::from(blank);
-        let (min, max, top) = match q.kind {
-            QuestionType::Single => (1, 1, 1),
-            QuestionType::Multiple => (q.min.unwrap_or(1), q.max.unwrap_or(n as u32), 1),
-            QuestionType::Ranked => (n as u32, n as u32, n as u64 - 1),
-        };
-        max_value = max_value.max(top);
-        out.push(QuestionLayout {
-            kind: q.kind,
-            first,
-            fields,
-            blank,
-            min,
-            max,
-        });
-        first += fields;
-    }
-    if first > usize::from(MAX_FIELDS) {
-        return Err(field("questions", "lay out more than 64 fields"));
-    }
-    Ok(Layout {
-        num_fields: first,
+/// The ballot mode a layout's election must have (SPEC.md "Election metadata"): unweighted,
+/// cost exponent 1, with the field range and sum bounds of its layout.
+pub fn mode_of(layout: &Layout) -> BallotMode {
+    let n = layout.num_fields as u64;
+    let (max_value, unique, min_sum, max_sum) = match layout.kind {
+        LayoutKind::Single => (1, false, 1, 1),
+        LayoutKind::Multiple => (1, false, u64::from(layout.min), u64::from(layout.max)),
+        LayoutKind::Ranked => {
+            let points = n * n.saturating_sub(1) / 2;
+            (n.saturating_sub(1), true, points, points)
+        }
+        LayoutKind::Yesno => (1, false, 0, n),
+    };
+    BallotMode {
+        num_fields: u8::try_from(layout.num_fields).unwrap_or(u8::MAX),
+        min_value: 0,
         max_value,
-        questions: out,
+        unique_values: unique,
+        cost_exponent: 1,
+        max_value_sum: max_sum,
+        min_value_sum: min_sum,
+        cost_from_weight: false,
+        weighted: false,
+    }
+}
+
+/// The layout of a `<kind>:<n>` string (`single:4`, `multiple:6`, `ranked:5`, `yesno:8`): no
+/// blank option, `multiple` allows `0..=n` choices. For tools that pick a mode by name; the
+/// size is checked as a document's would be.
+pub fn parse_layout_spec(spec: &str) -> Result<Layout, MetadataError> {
+    let bad = || field("layout", "expected <single|multiple|ranked|yesno>:<n>");
+    let (kind, n) = spec.split_once(':').ok_or_else(bad)?;
+    let n: usize = n.parse().map_err(|_| bad())?;
+    let kind: LayoutKind =
+        serde_json::from_value(serde_json::Value::String(kind.into())).map_err(|_| bad())?;
+    let (lo, hi) = match kind {
+        LayoutKind::Yesno => (MIN_STATEMENTS, MAX_STATEMENTS),
+        _ => (MIN_OPTIONS, MAX_OPTIONS),
+    };
+    if !(lo..=hi).contains(&n) {
+        return Err(field("layout", "holds too few or too many entries"));
+    }
+    let k = n as u32;
+    let (min, max) = match kind {
+        LayoutKind::Single => (1, 1),
+        LayoutKind::Multiple | LayoutKind::Yesno => (0, k),
+        LayoutKind::Ranked => (k, k),
+    };
+    Ok(Layout {
+        kind,
+        choices: n,
+        blank: false,
+        min,
+        max,
+        num_fields: n,
+        group_size: None,
     })
 }
 
-fn check_questions(questions: &[Question]) -> Result<Layout, MetadataError> {
-    if questions.is_empty() || questions.len() > MAX_QUESTIONS {
-        return Err(field("questions", "must hold 1 to 8 questions"));
+fn check_choices(
+    path: &str,
+    list: &[AnswerOption],
+    (min, max): (usize, usize),
+    (title, description): (usize, usize),
+) -> Result<(), MetadataError> {
+    if !(min..=max).contains(&list.len()) {
+        return Err(field(path, "holds too few or too many entries"));
     }
-    for (i, q) in questions.iter().enumerate() {
-        let p = format!("questions[{i}]");
+    for (j, o) in list.iter().enumerate() {
+        text(&format!("{path}[{j}].title"), &o.title, 1, title, false)?;
         text(
-            &format!("{p}.title"),
-            &q.title,
-            1,
-            MAX_QUESTION_TITLE_CHARS,
-            false,
-        )?;
-        text(
-            &format!("{p}.description"),
-            &q.description,
+            &format!("{path}[{j}].description"),
+            &o.description,
             0,
-            MAX_QUESTION_DESCRIPTION_CHARS,
+            description,
             true,
         )?;
-        let n = q.options.len();
-        if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&n) {
-            return Err(field(format!("{p}.options"), "must hold 2 to 12 options"));
-        }
-        for (j, o) in q.options.iter().enumerate() {
-            let op = format!("{p}.options[{j}]");
-            text(
-                &format!("{op}.title"),
-                &o.title,
-                1,
-                MAX_OPTION_TITLE_CHARS,
-                false,
-            )?;
-            text(
-                &format!("{op}.description"),
-                &o.description,
-                0,
-                MAX_OPTION_DESCRIPTION_CHARS,
-                true,
-            )?;
-        }
-        match q.kind {
-            QuestionType::Multiple => {
-                let min = q.min.unwrap_or(1);
-                let max = q.max.unwrap_or(n as u32);
-                if min < 1 || min > max || max as usize > n {
-                    return Err(field(p, "needs 1 <= min <= max <= options"));
-                }
-            }
-            _ if q.min.is_some() || q.max.is_some() => {
-                return Err(field(p, "min and max are for multiple questions only"));
-            }
-            _ => {}
-        }
-        if q.kind == QuestionType::Ranked && q.blank.is_some() {
-            return Err(field(p, "a ranked question has no blank option"));
-        }
     }
-    layout_of(questions)
+    Ok(())
 }
 
-/// A `v: 2` document's group: a lowercase hex id, `shard < shards ≤ 1024`, census access.
-fn check_group(doc: &MetadataV1) -> Result<(), MetadataError> {
+/// The layout of a document's ballot, once its own rules pass.
+fn check_layout(layout: &BallotLayout, group_size: Option<u8>) -> Result<Layout, MetadataError> {
+    if group_size.is_some_and(|g| g == 0 || g > MAX_GROUP_SIZE) {
+        return Err(field("groupSize", "must be 1 to 64"));
+    }
+    let options = (MIN_OPTIONS, MAX_OPTIONS);
+    let option_text = (MAX_OPTION_TITLE_CHARS, MAX_OPTION_DESCRIPTION_CHARS);
+    let (kind, choices, blank, min, max) = match layout {
+        BallotLayout::Single { options: o, blank } => {
+            check_choices("layout.options", o, options, option_text)?;
+            (LayoutKind::Single, o.len(), *blank == Some(true), 1, 1)
+        }
+        BallotLayout::Multiple {
+            options: o,
+            min,
+            max,
+        } => {
+            check_choices("layout.options", o, options, option_text)?;
+            if *max < 1 || min > max || *max as usize > o.len() {
+                return Err(field(
+                    "layout",
+                    "needs 0 <= min <= max <= options and max >= 1",
+                ));
+            }
+            (LayoutKind::Multiple, o.len(), false, *min, *max)
+        }
+        BallotLayout::Ranked { options: o } => {
+            check_choices("layout.options", o, options, option_text)?;
+            let n = o.len() as u32;
+            (LayoutKind::Ranked, o.len(), false, n, n)
+        }
+        BallotLayout::Yesno { statements } => {
+            check_choices(
+                "layout.statements",
+                statements,
+                (MIN_STATEMENTS, MAX_STATEMENTS),
+                (MAX_STATEMENT_TITLE_CHARS, MAX_STATEMENT_DESCRIPTION_CHARS),
+            )?;
+            let k = statements.len() as u32;
+            (LayoutKind::Yesno, statements.len(), false, 0, k)
+        }
+    };
+    Ok(Layout {
+        kind,
+        choices,
+        blank,
+        min,
+        max,
+        num_fields: choices + usize::from(blank),
+        group_size,
+    })
+}
+
+/// A `v: 4` document's group: a lowercase hex id, `shard < shards ≤ 1024`, census access.
+fn check_group(doc: &Metadata) -> Result<(), MetadataError> {
     match (doc.v, &doc.group) {
         (VERSION, None) => Ok(()),
-        (VERSION, Some(_)) => Err(field("group", "is for version 2 only")),
-        (_, None) => Err(field("group", "is required in version 2")),
+        (VERSION, Some(_)) => Err(field("group", "is for version 4 only")),
+        (_, None) => Err(field("group", "is required in version 4")),
         (_, Some(g)) => {
             let hex_ok = g.id.len() == 64
                 && g.id
@@ -346,14 +399,15 @@ fn check_group(doc: &MetadataV1) -> Result<(), MetadataError> {
 }
 
 /// The group a valid document binds its election to: `(group id, shard, shards, attempt)`.
-pub fn group_of(doc: &MetadataV1) -> Option<(Digest, u16, u16, u16)> {
+pub fn group_of(doc: &Metadata) -> Option<(Digest, u16, u16, u16)> {
     let g = doc.group.as_ref()?;
     let id = wardens_protocol::wire::parse_hex32(&g.id).ok()?;
     Some((id, g.shard, g.shards, g.attempt))
 }
 
-/// The document's own rules, without the params; returns its layout.
-pub fn check_document(doc: &MetadataV1) -> Result<Layout, MetadataError> {
+/// The document's own rules, without the election; returns its layout. Versions 1 and 2 are
+/// refused: their fields were a stock election's.
+pub fn check_document(doc: &Metadata) -> Result<Layout, MetadataError> {
     if doc.v != VERSION && doc.v != VERSION_GROUP {
         return Err(MetadataError::Version(doc.v));
     }
@@ -381,29 +435,30 @@ pub fn check_document(doc: &MetadataV1) -> Result<Layout, MetadataError> {
         (_, Some(_)) => return Err(field("gate", "is for open access only")),
         (_, None) => {}
     }
-    check_questions(&doc.questions)
+    check_layout(&doc.layout, doc.group_size)
 }
 
-/// Parses `bytes` as a document and checks its own rules: size, UTF-8, a `MetadataV1` object
+/// Parses `bytes` as a document and checks its own rules: size, UTF-8, a [`Metadata`] object
 /// with no unknown or repeated key, then [`check_document`].
-pub fn parse_metadata(bytes: &[u8]) -> Result<(MetadataV1, Layout), MetadataError> {
+pub fn parse_metadata(bytes: &[u8]) -> Result<(Metadata, Layout), MetadataError> {
     if bytes.len() > MAX_METADATA_BYTES {
         return Err(MetadataError::TooLarge);
     }
     std::str::from_utf8(bytes).map_err(|_| MetadataError::NotUtf8)?;
-    let doc: MetadataV1 =
+    let doc: Metadata =
         serde_json::from_slice(bytes).map_err(|e| MetadataError::Json(e.to_string()))?;
     let layout = check_document(&doc)?;
     Ok((doc, layout))
 }
 
-/// `bytes` as the description of the election of `params` (authenticated by the caller): the
-/// hash is the params' nonce, the document is valid, its layout is the params' fields and
-/// largest value, and open access goes with CSP eligibility. Any failure means "no description".
+/// `bytes` as the description of `policy`'s election (`policy` already bound to the signed
+/// params): its hash is the nonce, its layout's [`mode_of`] is the policy's mode field for field,
+/// and open access goes with CSP eligibility. Any failure means "no description".
 pub fn validate_metadata(
     bytes: &[u8],
-    params: &ElectionParams,
-) -> Result<(MetadataV1, Layout), MetadataError> {
+    policy: &StarkElectionParams,
+) -> Result<(Metadata, Layout), MetadataError> {
+    let params = &policy.wardens;
     if bytes.len() > MAX_METADATA_BYTES {
         return Err(MetadataError::TooLarge);
     }
@@ -411,17 +466,8 @@ pub fn validate_metadata(
         return Err(MetadataError::NonceMismatch);
     }
     let (doc, layout) = parse_metadata(bytes)?;
-    if layout.num_fields != usize::from(params.num_fields) {
-        return Err(MetadataError::NumFields {
-            got: layout.num_fields,
-            params: params.num_fields,
-        });
-    }
-    if layout.max_value != params.max_value {
-        return Err(MetadataError::MaxValue {
-            got: layout.max_value,
-            params: params.max_value,
-        });
+    if policy.mode != mode_of(&layout) {
+        return Err(MetadataError::Mode);
     }
     let csp = matches!(params.eligibility, Eligibility::Csp { .. });
     if (doc.access == Access::Open) != csp {
@@ -430,15 +476,15 @@ pub fn validate_metadata(
     Ok((doc, layout))
 }
 
-/// The document of `draft` with `v = 1` (`v = 2` with a group) and a fresh 16-byte `salt` from
-/// `rng`, so two elections never share an id; its bytes, nonce and layout.
+/// The document of `draft` with `v = 3` (`v = 4` with a group) and a fresh 16-byte `salt` from
+/// `rng`, so two elections never share an id; its bytes, nonce, layout and ballot mode.
 pub fn build_metadata<R: CryptoRng + ?Sized>(
     draft: MetadataDraft,
     rng: &mut R,
 ) -> Result<BuiltMetadata, MetadataError> {
     let mut salt = [0u8; SALT_HEX_LEN / 2];
     rng.fill_bytes(&mut salt);
-    let doc = MetadataV1 {
+    let doc = Metadata {
         v: if draft.group.is_some() {
             VERSION_GROUP
         } else {
@@ -447,7 +493,8 @@ pub fn build_metadata<R: CryptoRng + ?Sized>(
         salt: hex::encode(salt),
         title: draft.title,
         description: draft.description,
-        questions: draft.questions,
+        layout: draft.layout,
+        group_size: draft.group_size,
         access: draft.access,
         gate: draft.gate,
         group: draft.group,
@@ -456,59 +503,44 @@ pub fn build_metadata<R: CryptoRng + ?Sized>(
     let (_, layout) = parse_metadata(&bytes)?;
     Ok(BuiltMetadata {
         nonce: metadata_nonce(&bytes),
+        mode: mode_of(&layout),
         bytes,
         layout,
     })
 }
 
-/// The ballot field values of `answers`, one list of option indices per question (the blank
-/// option is index `options.len()`): single = one index; multiple = `min..=max` distinct
-/// options, or the blank option alone; ranked = every option once, first = `n - 1` points.
-pub fn encode_answers(layout: &Layout, answers: &[Vec<u32>]) -> Result<Vec<u64>, MetadataError> {
-    if answers.len() != layout.questions.len() {
-        return Err(MetadataError::AnswerCount(
-            answers.len(),
-            layout.questions.len(),
-        ));
+/// The ballot field values of `answer`, choice indices (the blank option is index `choices`):
+/// single = one index; multiple = `min..=max` distinct options; ranked = every option once,
+/// first = `n − 1` points; yesno = the approved statements, any number.
+pub fn encode_answers(layout: &Layout, answer: &[u32]) -> Result<Vec<u64>, MetadataError> {
+    let mut seen = vec![false; layout.num_fields];
+    for &i in answer {
+        match seen.get_mut(i as usize) {
+            Some(s) if !*s => *s = true,
+            Some(_) => return Err(MetadataError::Answer("a choice is made twice")),
+            None => return Err(MetadataError::Answer("no such choice")),
+        }
+    }
+    let n = layout.choices;
+    let count = answer.len();
+    match layout.kind {
+        LayoutKind::Single if count != 1 => {
+            return Err(MetadataError::Answer("choose exactly one option"));
+        }
+        LayoutKind::Multiple if count < layout.min as usize || count > layout.max as usize => {
+            return Err(MetadataError::Answer("too few or too many options"));
+        }
+        LayoutKind::Ranked if count != n => return Err(MetadataError::Answer("rank every option")),
+        _ => {}
     }
     let mut votes = vec![0u64; layout.num_fields];
-    for (qi, (q, a)) in layout.questions.iter().zip(answers).enumerate() {
-        let bad = |reason| MetadataError::Answer {
-            question: qi,
-            reason,
+    for (rank, &i) in answer.iter().enumerate() {
+        let v = match layout.kind {
+            LayoutKind::Ranked => (n - 1 - rank) as u64,
+            _ => 1,
         };
-        let n = q.fields - usize::from(q.blank);
-        let mut seen = vec![false; q.fields];
-        for &i in a {
-            let i = i as usize;
-            match seen.get_mut(i) {
-                Some(s) if !*s => *s = true,
-                Some(_) => return Err(bad("an option is chosen twice")),
-                None => return Err(bad("no such option")),
-            }
-        }
-        let blank_alone = q.blank && a.len() == 1 && a.first() == Some(&(n as u32));
-        match q.kind {
-            QuestionType::Single if a.len() != 1 => return Err(bad("choose exactly one option")),
-            QuestionType::Multiple if !blank_alone => {
-                if a.iter().any(|&i| i as usize >= n) {
-                    return Err(bad("the blank option goes alone"));
-                }
-                if a.len() < q.min as usize || a.len() > q.max as usize {
-                    return Err(bad("too few or too many options"));
-                }
-            }
-            QuestionType::Ranked if a.len() != n => return Err(bad("rank every option")),
-            _ => {}
-        }
-        for (rank, &i) in a.iter().enumerate() {
-            let v = match q.kind {
-                QuestionType::Ranked => (n - 1 - rank) as u64,
-                _ => 1,
-            };
-            if let Some(slot) = votes.get_mut(q.first + i as usize) {
-                *slot = v;
-            }
+        if let Some(slot) = votes.get_mut(i as usize) {
+            *slot = v;
         }
     }
     Ok(votes)
@@ -517,81 +549,83 @@ pub fn encode_answers(layout: &Layout, answers: &[Vec<u32>]) -> Result<Vec<u64>,
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionTally {
+    /// Ballots that chose it (single, multiple), its points (ranked) or its approvals (yesno).
     pub value: u64,
-    /// `value / Σ` (single) or `value / counted` (multiple); `None` for ranked questions, a
-    /// question whose total is 0 and a question that fails its sum check.
+    /// `value / Σ` (single) or `value / counted` (multiple, yesno); `None` for ranked, a total
+    /// of 0 and a tally that fails its sum check.
     pub share: Option<f64>,
+    /// Yesno: counted ballots that did not approve it, which cannot tell "no" from blank.
+    pub not_approved: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QuestionTally {
-    pub kind: QuestionType,
-    /// One entry per field of the question, the blank option last.
+pub struct LayoutTally {
+    pub kind: LayoutKind,
+    /// One entry per field, the blank option last.
     pub options: Vec<OptionTally>,
     pub blank: bool,
-    /// The sum check passed. It proves nothing: a cheat can keep the sums right.
+    /// The sum checks of SPEC.md "Election metadata" passed; the ballot proofs make them hold
+    /// for honest wardens, so a failure means a proof or an opening was unsound.
     pub consistent: bool,
 }
 
-/// The tally of `params` per question, with the sum checks of SPEC.md "Election metadata" for
-/// `counted` ballots of weight 1. `layout` must be the one [`validate_metadata`] returned.
+/// The lane tally of `policy`'s election read per layout field, with the sum checks for
+/// `counted` ballots. `layout` must be the one [`validate_metadata`] returned for `policy`.
 pub fn decode_tally(
     layout: &Layout,
-    params: &ElectionParams,
-    tally: &[u64],
+    policy: &StarkElectionParams,
+    lanes: &[u64],
     counted: u64,
-) -> Result<Vec<QuestionTally>, MetadataError> {
-    if tally.len() != usize::from(params.num_fields) || layout.num_fields != tally.len() {
+) -> Result<LayoutTally, MetadataError> {
+    let packing = policy.packing();
+    if lanes.len() != usize::from(packing.lanes) {
         return Err(MetadataError::TallyLength {
-            got: tally.len(),
-            params: params.num_fields,
+            got: lanes.len(),
+            policy: packing.lanes,
         });
     }
+    if layout.num_fields != usize::from(policy.mode.num_fields) {
+        return Err(MetadataError::Mode);
+    }
+    let values = packing
+        .decode_tally(policy.mode.num_fields, lanes)
+        .map_err(|e| MetadataError::Tally(e.to_string()))?;
     let c = u128::from(counted);
-    let mut out = Vec::with_capacity(layout.questions.len());
-    for q in &layout.questions {
-        let values = tally
-            .get(q.first..q.first + q.fields)
-            .ok_or(MetadataError::TallyLength {
-                got: tally.len(),
-                params: params.num_fields,
-            })?;
-        let n = (q.fields - usize::from(q.blank)) as u128;
-        let sum: u128 = values.iter().map(|&v| u128::from(v)).sum();
-        let cap = match q.kind {
-            QuestionType::Ranked => c * n.saturating_sub(1),
-            _ => c,
-        };
-        let in_range = values.iter().all(|&v| u128::from(v) <= cap);
-        let sum_ok = match q.kind {
-            QuestionType::Single => sum == c,
-            QuestionType::Ranked => sum == c * n * n.saturating_sub(1) / 2,
-            // A blank ballot adds 1 to the question, which min >= 1 already allows.
-            QuestionType::Multiple => {
-                let lo = if q.blank { c } else { c * u128::from(q.min) };
-                lo <= sum && sum <= c * u128::from(q.max)
-            }
-        };
-        let consistent = in_range && sum_ok;
-        let denom = match q.kind {
-            QuestionType::Single => sum,
-            QuestionType::Multiple => c,
-            QuestionType::Ranked => 0,
-        };
-        let shares = consistent && sum > 0 && denom > 0;
-        out.push(QuestionTally {
-            kind: q.kind,
-            options: values
-                .iter()
-                .map(|&v| OptionTally {
-                    value: v,
-                    share: shares.then(|| v as f64 / denom as f64),
-                })
-                .collect(),
-            blank: q.blank,
-            consistent,
-        });
-    }
-    Ok(out)
+    let n = layout.choices as u128;
+    let sum: u128 = values.iter().map(|&v| u128::from(v)).sum();
+    let cap = match layout.kind {
+        LayoutKind::Ranked => c * n.saturating_sub(1),
+        _ => c,
+    };
+    let in_range = values.iter().all(|&v| u128::from(v) <= cap);
+    let sum_ok = match layout.kind {
+        LayoutKind::Single => sum == c,
+        LayoutKind::Ranked => sum == c * n * n.saturating_sub(1) / 2,
+        LayoutKind::Multiple => {
+            c * u128::from(layout.min) <= sum && sum <= c * u128::from(layout.max)
+        }
+        LayoutKind::Yesno => true,
+    };
+    let consistent = in_range && sum_ok;
+    let denom = match layout.kind {
+        LayoutKind::Single => sum,
+        LayoutKind::Multiple | LayoutKind::Yesno => c,
+        LayoutKind::Ranked => 0,
+    };
+    let shares = consistent && sum > 0 && denom > 0;
+    let yesno = layout.kind == LayoutKind::Yesno;
+    Ok(LayoutTally {
+        kind: layout.kind,
+        options: values
+            .iter()
+            .map(|&v| OptionTally {
+                value: v,
+                share: shares.then(|| v as f64 / denom as f64),
+                not_approved: (yesno && consistent).then(|| counted - v),
+            })
+            .collect(),
+        blank: layout.blank,
+        consistent,
+    })
 }

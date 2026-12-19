@@ -1,4 +1,4 @@
-//! `verify_election_with` (progress, receipt fates, authenticated params), the recorded
+//! `verify_election_with` (progress, receipt fates, authenticated params, ballot proofs), the recorded
 //! transcript and its replay, `GET` retries of `Busy` and `Unavailable`, and the policy route.
 mod common;
 use std::collections::HashMap;
@@ -7,13 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
+use wardens_ballot::testing::DigestBoundProof;
+use wardens_ballot::validator::PolicyValidator;
 use wardens_crypto::Fp;
 use wardens_protocol::package::{full_pkg_digest, parse_full_package};
 use wardens_protocol::wire::{ApiError, ErrorCode, encode, routes};
 use wardens_sdk::client::{GET_TRIES, MAX_POLICY_BYTES};
 use wardens_sdk::{
     CheckOptions, HubClient, Phase, Progress, ReceiptStatus, SdkError, Transcript, VerifyError,
-    verify_election, verify_election_with,
+    verify_election_with, verify_verified_election,
 };
 
 fn client(url: &str) -> HubClient {
@@ -48,7 +50,7 @@ fn voter_at(e: &Election, batch: usize, position: usize) -> [u8; 32] {
 async fn a_check_reports_progress_params_and_receipt_fates() {
     let e = election();
     let id = e.params.election_id;
-    let (url, _) = serve_election(&e.data, None).await;
+    let (url, _) = serve_election(&e.data, Some(&e.evidence)).await;
     let c = client(&url);
     let seen = Mutex::new(Vec::new());
     let progress = |p: Progress| seen.lock().unwrap().push(p);
@@ -71,7 +73,7 @@ async fn a_check_reports_progress_params_and_receipt_fates() {
         let opts = CheckOptions {
             receipt: Some(receipt),
             progress: Some(&progress),
-            ..CheckOptions::default()
+            ..CheckOptions::new(&e.complaints)
         };
         let checked = verify_election_with(&c, &id, &e.trusted, opts)
             .await
@@ -102,6 +104,39 @@ async fn a_check_reports_progress_params_and_receipt_fates() {
     }
 }
 
+/// With a validator every ballot proof is checked, and counted in the progress; a proof that
+/// does not bind its package is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_with_a_validator_checks_every_ballot_proof() {
+    let e = election();
+    let id = e.params.election_id;
+    let v = DigestBoundProof::new();
+    v.register(&e.policy).unwrap();
+    let (url, _) = serve_election(&e.data, Some(&e.evidence)).await;
+    let seen = Mutex::new(Vec::new());
+    let progress = |p: Progress| seen.lock().unwrap().push(p.proofs_checked);
+    let opts = CheckOptions {
+        validator: Some(&v),
+        progress: Some(&progress),
+        ..CheckOptions::new(&e.complaints)
+    };
+    let checked = verify_election_with(&client(&url), &id, &e.trusted, opts).await;
+    assert_eq!(checked.unwrap().unwrap().outcome.tally, e.expected_tally);
+    assert_eq!(*seen.lock().unwrap(), vec![3, 5, 5]);
+    let mut bad = e.data.clone();
+    bad.batches[1][0].validity_proof = Some(vec![0; 32]);
+    let (url, _) = serve_election(&bad, Some(&e.evidence)).await;
+    let opts = CheckOptions {
+        validator: Some(&v),
+        ..CheckOptions::new(&e.complaints)
+    };
+    let r = verify_election_with(&client(&url), &id, &e.trusted, opts).await;
+    assert!(
+        matches!(r, Ok(Err(VerifyError::BallotProof { batch_no: 1, .. }))),
+        "{r:?}"
+    );
+}
+
 /// The inner result is the verdict on served data, the outer one a failed fetch; an election
 /// without a manifest is `NotClosed`.
 #[tokio::test]
@@ -113,33 +148,44 @@ async fn verdicts_and_failed_fetches_stay_apart() {
     let p = &e.data.result.partials[1];
     let sums = shifted_sums(p, 0, Fp::ONE);
     tampered.result.partials[1] = forge_partial(p, &sums, &p.randomness, &e.wardens[1]);
-    let (url, _) = serve_election(&tampered, None).await;
-    let r = verify_election_with(&client(&url), &id, &e.trusted, CheckOptions::default())
-        .await
-        .unwrap();
+    let (url, _) = serve_election(&tampered, Some(&e.evidence)).await;
+    let r = verify_election_with(
+        &client(&url),
+        &id,
+        &e.trusted,
+        CheckOptions::new(&e.complaints),
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(r, Err(VerifyError::BadAggregate { index: 2, .. })),
         "{r:?}"
     );
 
-    let mut m = election_routes(&e.data, None);
+    let mut m = election_routes(&e.data, Some(&e.evidence));
     m.remove(&format!("GET {}", routes::manifest(&id)));
     m.insert(
         format!("GET {}", routes::manifest(&id)),
         api_err(ErrorCode::NotFound),
     );
     let url = serve(static_routes(m)).await;
-    let r = verify_election_with(&client(&url), &id, &e.trusted, CheckOptions::default()).await;
+    let r = verify_election_with(
+        &client(&url),
+        &id,
+        &e.trusted,
+        CheckOptions::new(&e.complaints),
+    )
+    .await;
     assert!(matches!(r, Err(SdkError::NotClosed)), "{r:?}");
 }
 
-/// `pinned` compares the served params in any mode, a stock election's included, before anything
-/// but the election is read: equal params verify, other params are `ParamsMismatch`.
+/// `pinned` compares the served params before anything but the election is read: equal params
+/// verify, other params are `ParamsMismatch`.
 #[tokio::test]
-async fn pinned_params_are_compared_first_in_any_mode() {
+async fn pinned_params_are_compared_first() {
     let e = election();
     let id = e.params.election_id;
-    let routes_all = election_routes(&e.data, None);
+    let routes_all = election_routes(&e.data, Some(&e.evidence));
     let mut t = Transcript::new();
     for (k, v) in &routes_all {
         t.responses
@@ -147,7 +193,7 @@ async fn pinned_params_are_compared_first_in_any_mode() {
     }
     let opts = |p| CheckOptions {
         pinned: Some(p),
-        ..CheckOptions::default()
+        ..CheckOptions::new(&e.complaints)
     };
     let replay = HubClient::replay(t.clone());
     let r = verify_election_with(&replay, &id, &e.trusted, opts(&e.params)).await;
@@ -172,9 +218,11 @@ async fn pinned_params_are_compared_first_in_any_mode() {
 async fn a_recorded_transcript_replays_the_same_check() {
     let e = election();
     let id = e.params.election_id;
-    let (url, _) = serve_election(&e.data, None).await;
+    let (url, _) = serve_election(&e.data, Some(&e.evidence)).await;
     let c = client(&url).recording();
-    let live = verify_election(&c, &id, &e.trusted).await.unwrap();
+    let live = verify_verified_election(&c, &id, &e.trusted, &e.complaints, None)
+        .await
+        .unwrap();
     let t = c.transcript().unwrap();
     assert!(t.responses.contains_key(&routes::log(&id)));
     assert_eq!(
@@ -186,7 +234,9 @@ async fn a_recorded_transcript_replays_the_same_check() {
     assert_eq!(back, t);
     let replay = HubClient::replay(back);
     assert_eq!(
-        verify_election(&replay, &id, &e.trusted).await.unwrap(),
+        verify_verified_election(&replay, &id, &e.trusted, &e.complaints, None)
+            .await
+            .unwrap(),
         live
     );
     assert!(replay.bytes_received() > 0);
@@ -219,9 +269,15 @@ fn check_futures_are_send() {
     let progress = |_: Progress| {};
     let opts = CheckOptions {
         progress: Some(&progress),
-        ..CheckOptions::default()
+        ..CheckOptions::new(&e.complaints)
     };
-    send(verify_election(&c, &id, &e.trusted));
+    send(verify_verified_election(
+        &c,
+        &id,
+        &e.trusted,
+        &e.complaints,
+        None,
+    ));
     send(verify_election_with(&c, &id, &e.trusted, opts));
 }
 

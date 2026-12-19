@@ -42,8 +42,7 @@ use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse}
 use wardens_sdk::{
     ElectionData, HubClient, LightEvidence, NotCounted, ReceiptError, SdkError, TallyEvidence,
     VerifiedElectionData, VerifyError, fetch_verified_key_set, verify_ballot_counted,
-    verify_ballot_counted_light_data, verify_election_data, verify_verified_election,
-    verify_verified_election_data,
+    verify_ballot_counted_light_data, verify_verified_election, verify_verified_election_data,
 };
 
 const NU: u8 = 3;
@@ -76,6 +75,18 @@ impl BallotValidator for TagValidator {
         (proof == Some(ballot_tag(p, weight).as_slice()))
             .then_some(())
             .ok_or(ValidityError::Invalid("tag".into()))
+    }
+
+    fn serves(&self, _: &ElectionParams) -> Result<(), ValidityError> {
+        Ok(())
+    }
+
+    fn max_weight(&self, _: &ElectionParams) -> Option<u64> {
+        Some(HEAVY)
+    }
+
+    fn check_census(&self, _: &ElectionParams, _: &[CensusEntry]) -> Result<(), ValidityError> {
+        Ok(())
     }
 }
 
@@ -389,11 +400,7 @@ fn build(variant: Variant) -> Fixture {
         log,
         batches,
         manifest,
-        exclusions: ExclusionsResponse {
-            frozen_reports: Vec::new(),
-            late_reports: Vec::new(),
-            set: Some(set),
-        },
+        exclusions: ExclusionsResponse { set: Some(set) },
         result: ResultResponse {
             state: ElectionState::Finished,
             result: Some(ElectionResult {
@@ -486,11 +493,16 @@ fn a_verified_election_verifies_and_can_be_audited() {
         Some(&TagValidator),
     );
     assert_eq!(audited.unwrap().tally, vec![2]);
-    // Without its freeze evidence, the plain check refuses it.
-    assert_eq!(
-        verify_election_data(&f.data.data, &f.params.election_id, &f.trusted),
-        Err(VerifyError::MissingFreezeRequest)
-    );
+    // Without its freeze evidence, the check refuses it.
+    let bare = VerifiedElectionData {
+        data: f.data.data.clone(),
+        evidence: TallyEvidence {
+            request: None,
+            complaints: BTreeMap::new(),
+            certificate: None,
+        },
+    };
+    assert_eq!(check(&bare), Err(VerifyError::MissingFreezeRequest));
 }
 
 #[test]
@@ -660,9 +672,9 @@ fn exactly_theta_valid_aggregates_give_the_tally() {
 }
 
 /// θ partials, one a validly signed lie whose tally is the published one: no cross-check exists,
-/// and the aggregate check refuses it, in a verified and in an unverified election.
+/// and the aggregate check refuses it, in this fixture's election and in the shared one.
 #[test]
-fn forged_aggregate_is_rejected_in_both_modes() {
+fn forged_aggregate_is_rejected_in_both_fixtures() {
     let f = fixture();
     let plain = common::election();
     for lie in [lie_in_s, lie_in_r] {
@@ -675,7 +687,7 @@ fn forged_aggregate_is_rejected_in_both_modes() {
         let mut d = plain.data.clone();
         let i = theta_with_a_lie(&mut d.result, &plain.params, lie);
         assert!(matches!(
-            verify_election_data(&d, &plain.params.election_id, &plain.trusted),
+            plain.check(&d),
             Err(VerifyError::BadAggregate { index, .. }) if index == i
         ));
     }

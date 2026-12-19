@@ -54,9 +54,9 @@ async fn the_watcher_follows_a_rerun_after_the_group_ended() {
             quorum_q: 2,
             num_fields: 1,
             max_value: 1,
-            flags: 0,
+            flags: wardens_protocol::params::FLAG_VERIFIED,
             committee: vec![[1; 32], [2; 32], [3; 32]],
-            policy: Vec::new(),
+            policy: vec![1],
         },
         shards: vec![ShardEntry {
             census_root: [0; 32],

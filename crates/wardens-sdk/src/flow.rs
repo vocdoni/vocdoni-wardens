@@ -2,13 +2,15 @@
 //! checks the response received. No IO and no clock (`now` is a parameter); randomness comes
 //! from the caller's `rng`. The native clients and the WASM exports both call these.
 use rand_core::CryptoRng;
-use wardens_crypto::lattice::Matrix;
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::packing::wardens_shape;
+use wardens_ballot::params::{StarkElectionParams, ballot_rules};
 use wardens_crypto::{CryptoError, UserPublicKey, UserSigningKey};
 use wardens_protocol::batch::log_head_next;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::{Credential, credential_tuple};
 use wardens_protocol::error::CustodyError;
-use wardens_protocol::package::{BallotEnvelope, build_package, full_pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, full_pkg_digest};
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
     SignedClose, TrustedWardens, census_root, close_body, compute_election_id, extend_body,
@@ -44,16 +46,14 @@ pub struct ElectionSpec {
     pub nu: u8,
     pub theta: u8,
     pub quorum_q: u8,
-    pub num_fields: u8,
-    pub max_value: u64,
+    /// The ballot rules every ballot proof enforces; the params' `num_fields`, `max_value` and
+    /// `ballot_rules` derive from it, `max_weight` and the voter cap (SPEC.md "Ballot policy").
+    pub mode: BallotMode,
+    /// The largest census or credential weight a ballot may carry.
+    pub max_weight: u64,
     pub start: u64,
     pub end: u64,
     pub allow_theta_one: bool,
-    /// Verified mode (`FLAG_VERIFIED`): every ballot needs a validity proof that the hub and
-    /// every warden check.
-    pub verified: bool,
-    /// `ElectionParams::ballot_rules`: the digest of the rules the ballot validator enforces.
-    pub ballot_rules: Digest,
     /// `None`: the connected trusted wardens in ascending `WardenId` order, first `nu`.
     pub committee: Option<Vec<WardenId>>,
     /// `None`: a random nonce. An election with a description passes
@@ -120,8 +120,9 @@ pub fn default_committee(
     Ok(ids)
 }
 
-/// The params of a new election, validated against `trusted` at `now`: `spec.organizer_nonce` or
-/// one from `rng`, and, without `spec.committee`, the [`default_committee`] of `wardens`.
+/// The policy of a new election, its params validated against `trusted` at `now`, with the nonce
+/// of `spec` or of `rng` and, without `spec.committee`, the [`default_committee`] of `wardens`.
+/// A packing over 24 lanes is `PolicyError::Lanes`, refused before anything is signed.
 pub fn prepare<R: CryptoRng + ?Sized>(
     spec: ElectionSpec,
     wardens: Option<&WardensResponse>,
@@ -130,7 +131,7 @@ pub fn prepare<R: CryptoRng + ?Sized>(
     trusted: &TrustedWardens,
     now: u64,
     rng: &mut R,
-) -> Result<ElectionParams, SdkError> {
+) -> Result<StarkElectionParams, SdkError> {
     let committee = match (spec.committee, wardens) {
         (Some(c), _) => c,
         (None, Some(w)) => default_committee(w, spec.nu, trusted)?,
@@ -141,44 +142,53 @@ pub fn prepare<R: CryptoRng + ?Sized>(
         rng.fill_bytes(&mut n);
         n
     });
-    let params = ElectionParams {
+    let mut params = ElectionParams {
         version: PARAMS_VERSION,
         election_id: compute_election_id(organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu: spec.nu,
         theta: spec.theta,
         quorum_q: spec.quorum_q,
-        num_fields: spec.num_fields,
-        max_value: spec.max_value,
+        num_fields: 0,
+        max_value: 0,
         start: spec.start,
         end: spec.end,
-        flags: if spec.allow_theta_one {
-            FLAG_ALLOW_THETA_ONE
-        } else {
-            0
-        } | if spec.verified { FLAG_VERIFIED } else { 0 },
+        flags: FLAG_VERIFIED
+            | if spec.allow_theta_one {
+                FLAG_ALLOW_THETA_ONE
+            } else {
+                0
+            },
         organizer_pk: organizer_pk.to_vec(),
         eligibility,
-        ballot_rules: spec.ballot_rules,
+        ballot_rules: [0; 32],
         committee,
     };
-    params.validate(trusted, Some(now))?;
-    Ok(params)
+    // The rules depend on the voter cap, so they follow the eligibility.
+    let cap = params.voter_cap();
+    (params.num_fields, params.max_value) = wardens_shape(&spec.mode, spec.max_weight, cap)?;
+    params.ballot_rules = ballot_rules(&spec.mode, spec.max_weight, cap)?;
+    let policy = StarkElectionParams::new(params, spec.mode, spec.max_weight)?;
+    policy.wardens.validate(trusted, Some(now))?;
+    Ok(policy)
 }
 
-/// The census to send with `params`, sorted by id without repeats: it must match their census
-/// root, or be empty in CSP mode; `params` must be `organizer_pk`'s.
+/// The census to send with `policy`, sorted by id without repeats: it must match the params'
+/// census root and pass the policy's weight bound, or be empty in CSP mode; the params must be
+/// `organizer_pk`'s.
 pub fn check_prepared(
-    params: &ElectionParams,
+    policy: &StarkElectionParams,
     census: Vec<CensusEntry>,
     organizer_pk: &[u8],
 ) -> Result<Vec<CensusEntry>, SdkError> {
     let census = sorted_census(census)?;
+    let params = &policy.wardens;
     if params.organizer_pk != organizer_pk {
         return Err(SdkError::InvalidInput("params of another organizer"));
     }
     if params.csp_key().is_none() {
         params.check_census(&census)?;
+        policy.check_census(&census)?;
     } else if !census.is_empty() {
         return Err(SdkError::InvalidInput("a CSP election has no census"));
     }
@@ -192,17 +202,20 @@ pub fn create_signing(params: &ElectionParams) -> Signing {
     }
 }
 
-/// `POST /v1/elections`, once `organizer_sig` covers `params` under their organizer key.
+/// `POST /v1/elections`, once `organizer_sig` covers the policy's params under their organizer
+/// key. The policy bytes go last; the signed `ballot_rules` bind them.
 pub fn create_request(
-    params: &ElectionParams,
+    policy: &StarkElectionParams,
     census: Vec<CensusEntry>,
     organizer_sig: Vec<u8>,
 ) -> Result<CreateElection, SdkError> {
+    let params = &policy.wardens;
     params.verify_create_sig(&organizer_sig)?;
     Ok(CreateElection {
         params: params.clone(),
         census,
         organizer_sig,
+        policy: policy.encode(),
     })
 }
 
@@ -311,32 +324,8 @@ pub fn credential_weight(
     Ok(credential.verify(csp_pk, &params.election_id, voter_id)?)
 }
 
-/// An unverified CSP election's ballot weight, [`credential_weight`], which must be 1. A verified
-/// election is refused; SPEC.md "CSP ballots" gives its path.
-pub fn stock_csp_weight(
-    params: &ElectionParams,
-    credential: &Credential,
-    voter_id: &VoterId,
-) -> Result<u64, SdkError> {
-    if params.csp_key().is_none() {
-        return Err(SdkError::InvalidInput("not a CSP election"));
-    }
-    if params.verified() {
-        return Err(SdkError::InvalidInput(
-            "a verified election's ballot needs a proof: wardens_circuit::voter::build_ballot",
-        ));
-    }
-    let weight = credential_weight(params, credential, voter_id)?;
-    if weight != 1 {
-        return Err(SdkError::InvalidInput(
-            "an unverified election takes credentials of weight 1 only",
-        ));
-    }
-    Ok(weight)
-}
-
-/// A built ballot waiting for the voter's signature: the full-form package, the validity proof
-/// of a verified election and the CSP credential's signature.
+/// A built ballot waiting for the voter's signature: the full-form package, its validity proof
+/// and the CSP credential's signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingBallot {
     pub package: Vec<u8>,
@@ -378,25 +367,6 @@ impl PendingBallot {
         env.csp_sig = self.csp_sig;
         Ok(env)
     }
-}
-
-/// An unverified election's ballot: range-checks `votes` (count and `<= max_value`) and builds
-/// the package binding `weight` and `cast_at` with `rng`. `matrix` is the election's.
-pub fn prepare_ballot<R: CryptoRng + ?Sized>(
-    keys: &VerifiedKeySet,
-    matrix: &Matrix,
-    voter_id: &VoterId,
-    votes: &[u64],
-    weight: u64,
-    cast_at: u64,
-    rng: &mut R,
-) -> Result<PendingBallot, SdkError> {
-    let package = build_package(keys, matrix, voter_id, weight, cast_at, votes, rng)?;
-    Ok(PendingBallot {
-        package,
-        validity_proof: None,
-        csp_sig: None,
-    })
 }
 
 /// `envelopes` must fit one batch the hub accepts.
@@ -453,8 +423,11 @@ mod tests {
 
     use rand::rngs::ChaCha20Rng;
     use rand::{Rng, SeedableRng};
+    use wardens_ballot::params::PolicyError;
+    use wardens_crypto::lattice::Matrix;
     use wardens_crypto::{KemSeed, WardenSigningKey};
     use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
+    use wardens_protocol::package::build_package;
     use wardens_protocol::params::{sign_close, sign_create, sign_extend, voter_id, warden_id};
     use wardens_protocol::state::ElectionState;
     use wardens_protocol::wire::WardenInfo;
@@ -473,8 +446,24 @@ mod tests {
         wardens: Vec<WardenSigningKey>,
         trusted: TrustedWardens,
         info: ElectionInfo,
+        policy: StarkElectionParams,
         keys: VerifiedKeySet,
         matrix: Matrix,
+    }
+
+    /// Two fields of 0..=10 summing to at most 20, unweighted.
+    fn mode() -> BallotMode {
+        BallotMode {
+            num_fields: 2,
+            min_value: 0,
+            max_value: 10,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: 20,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: false,
+        }
     }
 
     fn spec(committee: Option<Vec<WardenId>>) -> ElectionSpec {
@@ -482,13 +471,11 @@ mod tests {
             nu: 3,
             theta: 2,
             quorum_q: 2,
-            num_fields: 2,
-            max_value: 10,
+            mode: mode(),
+            max_weight: 1,
             start: NOW,
             end: NOW + 1_000,
             allow_theta_one: false,
-            verified: false,
-            ballot_rules: [0x52; 32],
             committee,
             organizer_nonce: None,
         }
@@ -516,7 +503,7 @@ mod tests {
                 census_eligibility(&[CensusEntry::unit(voter_id(voter.public_key().as_bytes()))])
                     .unwrap();
             let pk = organizer.public_key().as_bytes().to_vec();
-            let params = prepare(
+            let policy = prepare(
                 spec(Some(committee)),
                 None,
                 eligibility,
@@ -526,6 +513,7 @@ mod tests {
                 &mut r,
             )
             .unwrap();
+            let params = policy.wardens.clone();
             let keys = (0..3u8)
                 .map(|i| {
                     let seed = KemSeed::generate(&mut r);
@@ -554,6 +542,7 @@ mod tests {
                 wardens,
                 trusted,
                 info,
+                policy,
                 keys,
                 matrix,
             }
@@ -599,6 +588,8 @@ mod tests {
         committee.sort_unstable();
         let mut nonce = [0u8; 32];
         rng(1).fill_bytes(&mut nonce);
+        // The shape and rules derive from the mode at the census's voter cap (1).
+        let (num_fields, max_value) = wardens_shape(&mode(), 1, 1).unwrap();
         let want = ElectionParams {
             version: PARAMS_VERSION,
             election_id: compute_election_id(&pk, &nonce),
@@ -606,17 +597,18 @@ mod tests {
             nu: 3,
             theta: 2,
             quorum_q: 2,
-            num_fields: 2,
-            max_value: 10,
+            num_fields,
+            max_value,
             start: NOW,
             end: NOW + 1_000,
-            flags: 0,
+            flags: FLAG_VERIFIED,
             organizer_pk: pk.clone(),
             eligibility: elig.clone(),
-            ballot_rules: [0x52; 32],
+            ballot_rules: ballot_rules(&mode(), 1, 1).unwrap(),
             committee,
         };
-        assert_eq!(got, want);
+        assert_eq!(got.wardens, want);
+        assert_eq!((got.mode, got.max_weight), (mode(), 1));
 
         // A given nonce is used as is and draws nothing from the rng.
         let mut given = spec(None);
@@ -631,7 +623,8 @@ mod tests {
             NOW,
             &mut r,
         )
-        .unwrap();
+        .unwrap()
+        .wardens;
         assert_eq!(fixed.organizer_nonce, [0x4D; 32]);
         assert_eq!(fixed.election_id, compute_election_id(&pk, &[0x4D; 32]));
         let mut next = [0u8; 32];
@@ -671,34 +664,114 @@ mod tests {
         ));
     }
 
+    /// Every prepared election is verified, whatever the spec says about θ, and its policy
+    /// binds the params it returns.
     #[test]
-    fn create_request_carries_the_protocol_signature() {
+    fn every_prepared_election_is_verified_with_its_policy() {
+        let f = fixture();
+        let pk = f.organizer.public_key().as_bytes().to_vec();
+        let elig = census_eligibility(&census(f)).unwrap();
+        let mut theta_one = spec(Some(f.info.params.committee.clone()));
+        theta_one.allow_theta_one = true;
+        for s in [spec(Some(f.info.params.committee.clone())), theta_one] {
+            let one = s.allow_theta_one;
+            let p = prepare(s, None, elig.clone(), &pk, &f.trusted, NOW, &mut rng(9)).unwrap();
+            assert_eq!(p.wardens.flags & FLAG_VERIFIED, FLAG_VERIFIED);
+            assert_eq!(p.wardens.flags & FLAG_ALLOW_THETA_ONE != 0, one);
+            assert_eq!(StarkElectionParams::decode(&p.encode()), Ok(p.clone()));
+            assert_eq!(p.wardens.ballot_rules, p.rules_digest());
+        }
+    }
+
+    /// A mode whose packing needs 25 lanes is refused before anything is signed, as is any
+    /// mode the policy refuses.
+    #[test]
+    fn a_mode_over_24_lanes_is_refused_before_signing() {
+        let f = fixture();
+        let pk = f.organizer.public_key().as_bytes().to_vec();
+        let elig = census_eligibility(&census(f)).unwrap();
+        let committee = Some(f.info.params.committee.clone());
+        // Weighted 0..=1 at a 2^31 weight bound needs a 63-bit lane per field.
+        let mut wide = spec(committee.clone());
+        wide.mode = BallotMode {
+            num_fields: 25,
+            max_value: 1,
+            max_value_sum: 25,
+            weighted: true,
+            ..mode()
+        };
+        wide.max_weight = 1 << 31;
+        let got = prepare(
+            wide.clone(),
+            None,
+            elig.clone(),
+            &pk,
+            &f.trusted,
+            NOW,
+            &mut rng(1),
+        );
+        assert!(
+            matches!(got, Err(SdkError::Policy(PolicyError::Lanes))),
+            "{got:?}"
+        );
+        wide.mode.num_fields = 24;
+        wide.mode.max_value_sum = 24;
+        let p = prepare(wide, None, elig.clone(), &pk, &f.trusted, NOW, &mut rng(1)).unwrap();
+        assert_eq!(p.wardens.num_fields, 24);
+        let mut bad = spec(committee);
+        bad.mode.max_value_sum = 0;
+        assert!(matches!(
+            prepare(bad, None, elig, &pk, &f.trusted, NOW, &mut rng(1)),
+            Err(SdkError::Policy(PolicyError::MaxValueSum))
+        ));
+    }
+
+    #[test]
+    fn create_request_carries_the_protocol_signature_and_the_policy() {
         let f = fixture();
         let params = &f.info.params;
         let pk = f.organizer.public_key().as_bytes().to_vec();
-        let census = check_prepared(params, census(f), &pk).unwrap();
+        let census = check_prepared(&f.policy, census(f), &pk).unwrap();
         let sig = create_signing(params)
             .sign(&f.organizer, &mut rng(2))
             .unwrap();
         assert_eq!(sig, sign_create(params, &f.organizer, &mut rng(2)).unwrap());
-        let req = create_request(params, census.clone(), sig.clone()).unwrap();
+        let req = create_request(&f.policy, census.clone(), sig.clone()).unwrap();
         assert_eq!(
             req,
             CreateElection {
                 params: params.clone(),
                 census: census.clone(),
-                organizer_sig: sig,
+                organizer_sig: sig.clone(),
+                policy: f.policy.encode(),
             }
         );
+        // The policy is the body's last field: the encoding ends with its length and bytes.
+        let body = wardens_protocol::wire::encode(&req).unwrap();
+        assert!(body.ends_with(&f.policy.encode()));
+        assert!(f.policy.encode().len() <= wardens_ballot::params::MAX_POLICY_LEN);
         // A signature by another key, or over other params, is refused before any POST.
         let other = create_signing(params).sign(&f.voter, &mut rng(2)).unwrap();
-        assert!(create_request(params, census.clone(), other).is_err());
+        assert!(create_request(&f.policy, census.clone(), other).is_err());
         let voter_pk = f.voter.public_key().as_bytes().to_vec();
         assert!(matches!(
-            check_prepared(params, census.clone(), &voter_pk),
+            check_prepared(&f.policy, census.clone(), &voter_pk),
             Err(SdkError::InvalidInput(_))
         ));
-        assert!(check_prepared(params, Vec::new(), &pk).is_err());
+        assert!(check_prepared(&f.policy, Vec::new(), &pk).is_err());
+        // A weight above the policy's bound is refused before any POST.
+        let heavy = vec![CensusEntry {
+            weight: 2,
+            ..census[0]
+        }];
+        let mut p = params.clone();
+        p.eligibility = census_eligibility(&heavy).unwrap();
+        let mut heavy_policy = f.policy.clone();
+        heavy_policy.wardens = p;
+        assert!(matches!(
+            check_prepared(&heavy_policy, heavy, &pk),
+            Err(SdkError::Policy(PolicyError::CensusWeight))
+        ));
 
         let mut resp = CreateElectionResponse {
             election_id: params.election_id,
@@ -752,6 +825,8 @@ mod tests {
         assert!(extend_request(&id, NOW + 9, sig, &voter_pk).is_err());
     }
 
+    /// A proven package, signed through `PendingBallot`, is the envelope the protocol signs
+    /// under the same stream, with its proof and credential riding along.
     #[test]
     fn ballot_is_the_protocol_package_signed_with_the_same_stream() {
         let f = fixture();
@@ -759,9 +834,15 @@ mod tests {
         let vid = voter_id(f.voter.public_key().as_bytes());
         let pk = f.voter.public_key().as_bytes().to_vec();
         let at = cast_at(params, NOW + 7);
+        let lanes = vec![3; usize::from(params.num_fields)];
+        let pending = |r: &mut ChaCha20Rng| PendingBallot {
+            package: build_package(&f.keys, &f.matrix, &vid, 1, at, &lanes, r).unwrap(),
+            validity_proof: Some(vec![7]),
+            csp_sig: None,
+        };
 
         let mut r = rng(5);
-        let pending = prepare_ballot(&f.keys, &f.matrix, &vid, &[3, 4], 1, at, &mut r).unwrap();
+        let pending = pending(&mut r);
         let sig = pending
             .signing(params)
             .unwrap()
@@ -770,12 +851,17 @@ mod tests {
         let env = pending.clone().finish(params, pk.clone(), sig).unwrap();
 
         let mut r = rng(5);
-        let package = build_package(&f.keys, &f.matrix, &vid, 1, at, &[3, 4], &mut r).unwrap();
-        let want = BallotEnvelope::sign(params, package, &f.voter, &mut r).unwrap();
+        let package = build_package(&f.keys, &f.matrix, &vid, 1, at, &lanes, &mut r).unwrap();
+        let mut want = BallotEnvelope::sign(params, package, &f.voter, &mut r).unwrap();
+        want.validity_proof = Some(vec![7]);
         assert_eq!(env, want);
 
         // A signature over another package is refused; a proof and credential ride along.
-        let other = prepare_ballot(&f.keys, &f.matrix, &vid, &[3, 4], 1, at, &mut r).unwrap();
+        let other = PendingBallot {
+            package: build_package(&f.keys, &f.matrix, &vid, 1, at, &lanes, &mut r).unwrap(),
+            validity_proof: None,
+            csp_sig: None,
+        };
         let sig = other
             .signing(params)
             .unwrap()
@@ -795,10 +881,6 @@ mod tests {
             (env.validity_proof, env.csp_sig),
             (Some(vec![1]), Some(vec![2]))
         );
-        assert!(matches!(
-            prepare_ballot(&f.keys, &f.matrix, &vid, &[3, 11], 1, at, &mut r),
-            Err(SdkError::Package(_))
-        ));
     }
 
     #[test]

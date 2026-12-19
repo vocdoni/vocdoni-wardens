@@ -1,5 +1,6 @@
 //! Typed SDK errors.
 use thiserror::Error;
+use wardens_ballot::params::PolicyError;
 use wardens_crypto::CryptoError;
 use wardens_protocol::credential::CredentialError;
 use wardens_protocol::error::{
@@ -31,14 +32,8 @@ pub enum VerifyError {
     CertHead,
     #[error("no exclusion set published")]
     MissingExclusionSet,
-    #[error("exclusion set does not recompute from the frozen reports")]
-    ExclusionNotUnion,
-    #[error("exclusion set or report is bound to another manifest head")]
+    #[error("exclusion set is bound to another manifest head")]
     ManifestHeadMismatch,
-    #[error("duplicate exclusion report from index {0}")]
-    DuplicateReport(u8),
-    #[error("{got} frozen exclusion reports, theta is {theta}")]
-    TooFewReports { got: usize, theta: u8 },
     #[error("tally of field {field} is {value}, above the bound {bound} honest ballots allow")]
     TallyOutOfRange {
         field: usize,
@@ -59,8 +54,6 @@ pub enum VerifyError {
     ResultMismatch,
     #[error("failed state claimed but the partials are consistent")]
     FailureNotProven,
-    #[error("not a verified election")]
-    NotVerifiedElection,
     #[error("no freeze certificate published")]
     MissingFreezeCertificate,
     #[error("no freeze request published")]
@@ -100,7 +93,7 @@ pub enum VerifyError {
 pub enum NotCounted {
     #[error("a later package of the same voter replaced it")]
     Superseded,
-    /// In a verified election: a warden proved it unopenable with a valid complaint.
+    /// A warden proved it unopenable with a valid complaint.
     #[error("it is in the exclusion set")]
     Excluded,
     /// Light check: the certified counted set does not hold it; the full check says whether
@@ -141,6 +134,10 @@ pub enum SdkError {
     Verify(#[from] VerifyError),
     #[error("params: {0}")]
     Params(#[from] ParamsError),
+    /// The ballot policy is refused: an invalid mode, a packing over 24 lanes, or policy bytes
+    /// that do not bind the election's signed params.
+    #[error("ballot policy: {0}")]
+    Policy(#[from] PolicyError),
     #[error("package: {0}")]
     Package(#[from] PackageError),
     #[error("crypto: {0}")]

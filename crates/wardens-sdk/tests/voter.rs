@@ -1,14 +1,17 @@
-//! A voter refuses any key set that fails local verification.
+//! A voter refuses any key set that fails local verification and signs only proven ballots;
+//! the test builders of `wardens_ballot::testing` break a share or a ciphertext as asked.
 mod common;
 use std::collections::HashMap;
 use std::time::Duration;
 
 use common::*;
+use wardens_ballot::testing::{fake_ballot, fake_ballot_corrupt_ct, fake_ballot_off_polynomial};
 use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
 use wardens_protocol::error::{CeremonyError, ParamsError};
 use wardens_protocol::params::{TrustedWardens, sign_create};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{ElectionInfo, encode, routes};
+use wardens_sdk::flow::PendingBallot;
 use wardens_sdk::{
     HubClient, SdkError, VerifyError, Voter, VoterPolicy, fetch_verified_key_set,
     fetch_verified_key_set_with_policy,
@@ -135,7 +138,7 @@ fn theta_one_key_set() -> (ElectionKeySet, Vec<u8>) {
     let e = election();
     let mut params = e.params.clone();
     params.theta = 1;
-    params.flags = wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
+    params.flags |= wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
     params.validate(&e.trusted, None).unwrap();
     let mut r = rng(77);
     let keys = (1..=NU)
@@ -177,36 +180,37 @@ async fn voter_refuses_theta_one_unless_opted_in() {
     assert_eq!(vks.params.theta, 1);
 }
 
+/// The voter signs only a proven ballot: a package without its validity proof is refused, since
+/// the hub and every warden would refuse it.
 #[test]
-fn voter_range_checks_votes() {
+fn the_voter_signs_only_a_proven_ballot() {
     let e = election();
     let v = Voter::new(voter_sk(0));
-    assert!(v.build_ballot(&e.verified, &[1, 2]).is_ok());
-    // Above max_value.
+    let pending = |proof: Option<Vec<u8>>| {
+        let env = fake_ballot(
+            &e.verified,
+            &e.matrix,
+            &voter_sk(0),
+            &[1, 2],
+            1,
+            e.params.start,
+            &mut rng(4),
+        )
+        .unwrap();
+        PendingBallot {
+            package: env.package,
+            validity_proof: proof.or(env.validity_proof),
+            csp_sig: None,
+        }
+    };
+    let mut bare = pending(None);
+    bare.validity_proof = None;
     assert!(matches!(
-        v.build_ballot(&e.verified, &[1, common::MAX_VALUE + 1]),
-        Err(SdkError::Package(_))
+        v.sign(&e.params, bare),
+        Err(SdkError::InvalidInput(_))
     ));
-    // Wrong number of fields.
-    assert!(matches!(
-        v.build_ballot(&e.verified, &[1]),
-        Err(SdkError::Package(_))
-    ));
-    assert!(matches!(
-        v.build_ballot(&e.verified, &[1, 2, 3]),
-        Err(SdkError::Package(_))
-    ));
-    // Boundary value passes.
-    assert!(v.build_ballot(&e.verified, &[0, common::MAX_VALUE]).is_ok());
-}
-
-#[test]
-fn ballot_is_signed_and_uses_fresh_randomness() {
-    let e = election();
-    let v = Voter::new(voter_sk(0));
-    let a = v.build_ballot(&e.verified, &[1, 2]).unwrap();
-    let b = v.build_ballot(&e.verified, &[1, 2]).unwrap();
-    assert_ne!(a.package, b.package);
+    let a = v.sign(&e.params, pending(None)).unwrap();
+    assert_eq!(a.validity_proof, pending(None).validity_proof);
     let pk = wardens_crypto::UserPublicKey::from_bytes(&a.voter_pk).unwrap();
     pk.verify(
         "ballot",
@@ -236,44 +240,16 @@ fn opened(
     check_full_share(params, &matrix, i, &dk, &pkg).map(|o| o.s.to_vec())
 }
 
-/// One voter alternating between two elections gets each election's matrix: every package
-/// opens for every warden of its own election.
 #[test]
-fn voter_uses_the_matrix_of_each_ballots_election() {
-    use wardens_protocol::params::compute_election_id;
-    let e = election();
-    let mut params = e.params.clone();
-    params.organizer_nonce = [0x43; 32];
-    params.election_id = compute_election_id(&params.organizer_pk, &params.organizer_nonce);
-    let mut r = rng(78);
-    let keys = (1..=NU)
-        .map(|i| {
-            let n = usize::from(i) - 1;
-            WardenElectionKey::create(&params, i, &e.seeds[n], &e.wardens[n], &mut r).unwrap()
-        })
-        .collect();
-    let other = ElectionKeySet { params, keys }
-        .verify(&e.trusted, None)
-        .unwrap();
-    let v = Voter::new(voter_sk(0));
-    for keys in [&e.verified, &other, &e.verified] {
-        let env = v.build_ballot(keys, &[1, 2]).unwrap();
-        for i in 1..=NU {
-            let s = opened(&keys.params, &e.seeds, &env.package, i).unwrap();
-            assert_eq!(s.len(), 2);
-        }
-    }
-}
-
-#[cfg(feature = "test-hooks")]
-#[test]
-fn off_polynomial_hook_opens_but_leaves_the_polynomial() {
+fn off_polynomial_builder_opens_but_leaves_the_polynomial() {
     use wardens_crypto::{Fp, interpolate_at};
     let e = election();
-    let v = Voter::new(voter_sk(0));
-    let env = v
-        .build_ballot_off_polynomial(&e.verified, &[1, 2], &[3])
-        .unwrap();
+    let at = e.params.start;
+    let build = |votes: &[u64], indices: &[u8]| {
+        let sk = voter_sk(0);
+        fake_ballot_off_polynomial(&e.verified, &e.matrix, &sk, votes, indices, at, &mut rng(5))
+    };
+    let env = build(&[1, 2], &[3]).unwrap();
     let shares: Vec<Vec<Fp>> = (1..=NU)
         .map(|i| opened(&e.params, &e.seeds, &env.package, i).unwrap())
         .collect();
@@ -284,25 +260,28 @@ fn off_polynomial_hook_opens_but_leaves_the_polynomial() {
         let on_line = interpolate_at(&line, Fp::from_canonical(3).unwrap()).unwrap();
         assert_eq!(shares[2][f], on_line + Fp::ONE);
     }
-    assert!(matches!(
-        v.build_ballot_off_polynomial(&e.verified, &[1, 2], &[9]),
-        Err(SdkError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        v.build_ballot_off_polynomial(&e.verified, &[1, common::MAX_VALUE + 1], &[3]),
-        Err(SdkError::Package(_))
-    ));
+    assert!(build(&[1, 2], &[9]).is_err());
+    assert!(build(&[1], &[3]).is_err());
 }
 
-#[cfg(feature = "test-hooks")]
 #[test]
-fn corrupt_ct_hook_breaks_only_that_warden() {
+fn corrupt_ct_builder_breaks_only_that_warden() {
     use wardens_protocol::error::OpenError;
     let e = election();
-    let v = Voter::new(voter_sk(0));
-    let env = v
-        .build_ballot_corrupt_ct(&e.verified, &[1, 2], &[2, 3])
-        .unwrap();
+    let at = e.params.start;
+    let build = |indices: &[u8]| {
+        let sk = voter_sk(0);
+        fake_ballot_corrupt_ct(
+            &e.verified,
+            &e.matrix,
+            &sk,
+            &[1, 2],
+            indices,
+            at,
+            &mut rng(6),
+        )
+    };
+    let env = build(&[2, 3]).unwrap();
     for i in 1..=common::NU {
         let r = opened(&e.params, &e.seeds, &env.package, i);
         if i == 1 {
@@ -311,8 +290,5 @@ fn corrupt_ct_hook_breaks_only_that_warden() {
             assert!(matches!(r, Err(OpenError::BadTransport)));
         }
     }
-    assert!(matches!(
-        v.build_ballot_corrupt_ct(&e.verified, &[1, 2], &[9]),
-        Err(SdkError::InvalidInput(_))
-    ));
+    assert!(build(&[9]).is_err());
 }
