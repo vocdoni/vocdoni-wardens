@@ -452,9 +452,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     })
 }
 
-/// Logs the ingest metrics of each minute.
 /// The checkpoint task (SPEC.md "Ingest queue", Storage): every 100 ms, a PASSIVE checkpoint on
-/// its own connection once the writer's WAL holds 64 MiB not yet checkpointed.
+/// its own connection once 64 MiB of WAL wait; once the WAL holds 256 MiB, a RESTART after it.
 async fn checkpoints(app: AppState, conn: rusqlite::Connection) {
     let conn = Arc::new(Mutex::new(conn));
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -464,7 +463,7 @@ async fn checkpoints(app: AppState, conn: rusqlite::Connection) {
             _ = app.dead.wait() => return,
             _ = tick.tick() => {}
         }
-        if app.wal.pending_bytes() < store::WAL_POLICY.passive {
+        if !app.wal.due(store::WAL_POLICY) {
             continue;
         }
         let (c, w) = (conn.clone(), app.wal.clone());
@@ -478,9 +477,16 @@ async fn checkpoints(app: AppState, conn: rusqlite::Connection) {
             Ok(Err(e)) => tracing::warn!(error = %e, "WAL checkpoint failed"),
             Err(e) => tracing::warn!(error = %e, "WAL checkpoint task failed"),
         }
+        if store::restart_due(&app.wal, store::WAL_POLICY) {
+            let w = app.wal.clone();
+            if let Err(e) = app.db.write(move |c| store::restart_wal(c, &w)).await {
+                tracing::warn!(error = %e, "WAL restart failed");
+            }
+        }
     }
 }
 
+/// Logs the ingest metrics of each minute.
 async fn metrics_minutes(app: AppState) {
     let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
     minute.tick().await;

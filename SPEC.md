@@ -1017,10 +1017,12 @@ leaf per ballot; rows of packages logged before schema 20 have no body and are f
 (a partial index). Reads do not hash a body; one that does not decode fails
 the read that decodes it and counts in `body_corrupt_total`, and a queued or held one is refused
 like a package with damaged ciphertexts. The writer never runs SQLite's automatic checkpoint
-(`wal_autocheckpoint = 0`, a WAL hook): a checkpoint task with its own connection runs `PASSIVE`
-checkpoints, polling every 100 ms, once the WAL holds 64 MiB not yet checkpointed, and the
-writer forces a `RESTART` checkpoint after a commit only when the WAL passes 512 MiB
-(`wal_forced_checkpoints`). `wardens-hub --data-dir <dir> --check-bodies [election]`,
+(`wal_autocheckpoint = 0`, a WAL hook): a checkpoint task with its own connection, polling every
+100 ms, runs a `PASSIVE` checkpoint once the WAL holds 64 MiB not yet checkpointed; under steady
+writes `PASSIVE` never lets the WAL start over, so once it holds 256 MiB the task follows its
+`PASSIVE` with a `RESTART` as a writer job between two transactions, which copies only what came
+since and makes the next commit start the WAL over (`wal_restarts`); the writer forces a
+`RESTART` after a commit only when the WAL passes 512 MiB (`wal_forced_checkpoints`). `wardens-hub --data-dir <dir> --check-bodies [election]`,
 offline and read-only, decodes every referenced body (of one election or all), compares its
 package's `pkg-digest` with its row's, checks that each body has exactly one referencing row,
 lists what fails and exits non-zero if anything does. A body is never repaired in place: a
@@ -2581,8 +2583,8 @@ residual bound under [Proven complaints](#10-proven-complaints).
   last 1,024 enqueue group commits and the last 1,024 batch commits, how many and the median, p99
   and maximum of the milliseconds each transaction held the writer (`enqueue_hold_ms`,
   `commit_hold_ms`), the ballot bodies stored and their bytes, and the bodies found damaged since
-  start-up (`body_corrupt_total`), and the WAL checkpoints of the checkpoint task and those the
-  writer forced ([Ingest queue](#65-ingest-queue)). Each batch is logged at `debug`, and the totals
+  start-up (`body_corrupt_total`), and the WAL checkpoints of the checkpoint task, its `RESTART`s
+  and those the writer forced ([Ingest queue](#65-ingest-queue)). Each batch is logged at `debug`, and the totals
   of each minute at `info`, the writer holds with them.
 - A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
   the batch size, and one more signature for each complaint upload and progress report. One warden acks at most about `cores / 0.12` batches per second across all its

@@ -693,6 +693,7 @@ fn the_writer_leaves_checkpoints_to_the_checkpoint_task() {
     let watch = Arc::new(hub_store::WalWatch::default());
     let policy = hub_store::WalPolicy {
         passive: 8 << 20,
+        restart: 1 << 30,
         forced: 1 << 30,
     };
     hub_store::install_wal_hook(&mut conn, watch.clone(), policy).unwrap();
@@ -719,6 +720,39 @@ fn the_writer_leaves_checkpoints_to_the_checkpoint_task() {
     assert!(main(&path) > before, "the writer checkpointed");
 }
 
+/// Lever (c): past the restart bound the checkpoint task copies the WAL (PASSIVE), then a
+/// RESTART between two writer transactions makes the next commit start it over, so the writer
+/// never reaches its forced bound.
+#[test]
+fn past_the_restart_bound_the_wal_starts_over() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (path, mut conn) = store("wal_restart");
+    let watch = Arc::new(hub_store::WalWatch::default());
+    let policy = hub_store::WalPolicy {
+        passive: 1 << 30,
+        restart: 4 << 20,
+        forced: 1 << 30,
+    };
+    hub_store::install_wal_hook(&mut conn, watch.clone(), policy).unwrap();
+    fill(&mut conn, 0, 6 << 20);
+    let before = watch.frames.load(Relaxed);
+    let task = hub_store::open_checkpointer(&path).unwrap();
+    assert!(hub_store::restart_due(&watch, policy));
+    assert!(hub_store::passive_checkpoint(&task, &watch, policy).unwrap());
+    assert!(hub_store::restart_wal(&conn, &watch).unwrap());
+    fill(&mut conn, 10_000, 100_000);
+    let after = watch.frames.load(Relaxed);
+    assert!(
+        after < before / 4,
+        "the WAL started over: {before} then {after} frames"
+    );
+    assert_eq!(
+        (watch.restarts.load(Relaxed), watch.forced.load(Relaxed)),
+        (1, 0)
+    );
+    sound(&conn);
+}
+
 /// F7: past the forced bound the writer's commit runs a RESTART checkpoint itself, counted.
 #[test]
 fn past_the_forced_bound_the_writer_checkpoints() {
@@ -727,6 +761,7 @@ fn past_the_forced_bound_the_writer_checkpoints() {
     let watch = Arc::new(hub_store::WalWatch::default());
     let policy = hub_store::WalPolicy {
         passive: 1 << 30,
+        restart: 1 << 30,
         forced: 4 << 20,
     };
     hub_store::install_wal_hook(&mut conn, watch.clone(), policy).unwrap();

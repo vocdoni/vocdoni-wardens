@@ -961,12 +961,14 @@ export interface components {
       enqueueHold: components['schemas']['Holds'];
       /**
        * Format: int64
-       * @description Checkpoints since start-up: PASSIVE ones by the checkpoint task, RESTART ones the writer
-       *     forced past 512 MiB of WAL.
+       * @description Checkpoints since start-up: PASSIVE ones by the checkpoint task, its RESTART writer jobs
+       *     (at 256 MiB of WAL), and the RESTARTs the writer forced past 512 MiB.
        */
       walCheckpoints: number;
       /** Format: int64 */
       walForcedCheckpoints: number;
+      /** Format: int64 */
+      walRestarts: number;
     };
   };
   responses: never;

@@ -115,9 +115,10 @@ pub struct WriterView {
     pub body_bytes: u64,
     /// Bodies found damaged by a read that decodes them, since start-up.
     pub body_corrupt_total: u64,
-    /// Checkpoints since start-up: PASSIVE ones by the checkpoint task, RESTART ones the writer
-    /// forced past 512 MiB of WAL.
+    /// Checkpoints since start-up: PASSIVE ones by the checkpoint task, its RESTART writer jobs
+    /// (at 256 MiB of WAL), and the RESTARTs the writer forced past 512 MiB.
     pub wal_checkpoints: u64,
+    pub wal_restarts: u64,
     pub wal_forced_checkpoints: u64,
 }
 

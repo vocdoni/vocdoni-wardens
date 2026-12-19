@@ -1363,5 +1363,6 @@ async fn metrics_report_batch_phases_and_member_pushes() {
     assert!(w["bodyBytes"].as_u64().unwrap() > 0, "{w}");
     assert_eq!(w["walForcedCheckpoints"], 0, "{w}");
     assert!(w["walCheckpoints"].is_u64(), "{w}");
+    assert_eq!(w["walRestarts"], 0, "{w}");
     c.kill().await;
 }

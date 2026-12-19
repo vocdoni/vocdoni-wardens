@@ -3121,6 +3121,7 @@
           "bodyBytes",
           "bodyCorruptTotal",
           "walCheckpoints",
+          "walRestarts",
           "walForcedCheckpoints"
         ],
         "properties": {
@@ -3152,10 +3153,15 @@
           "walCheckpoints": {
             "type": "integer",
             "format": "int64",
-            "description": "Checkpoints since start-up: PASSIVE ones by the checkpoint task, RESTART ones the writer\nforced past 512 MiB of WAL.",
+            "description": "Checkpoints since start-up: PASSIVE ones by the checkpoint task, its RESTART writer jobs\n(at 256 MiB of WAL), and the RESTARTs the writer forced past 512 MiB.",
             "minimum": 0
           },
           "walForcedCheckpoints": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "walRestarts": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
