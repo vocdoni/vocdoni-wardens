@@ -398,7 +398,14 @@ target/release/wardens-cli verify election --hub http://127.0.0.1:8700 --trusted
   --election <election id hex> [--proofs]
 target/release/wardens-cli verify receipt --hub http://127.0.0.1:8700 --trusted $D/trusted.txt \
   --receipt receipt.json   # or --code <the 130-character verification code>
+target/release/wardens-cli verify group --hub https://hub.example --trusted $D/trusted.txt \
+  --group <group id hex> --manifest-digest <the published manifest digest hex>
 ```
+
+A national vote runs as a group of shard elections ([Election groups](SPEC.md#54-election-groups)):
+`verify group` checks every shard against the manifest digest the organizer published, sums the
+covered tallies and names every shard and voter it could not count; `watch group`, run from
+before `start`, records any shard closed early.
 
 `--trusted` is the trusted list of [Running the hub and wardens by hand](#running-the-hub-and-wardens-by-hand);
 `receipt.json` is `{"electionId", "pkgDigest", "paramsHex"}`, as `castBallot` returns it, and
@@ -565,7 +572,7 @@ BENCHMARK.md refreshes.
 | `wardens-wasm` | The WASM ballot prover and its Node harnesses |
 | `wardens-verified` | The verified-mode binaries `wardens-hub-verified` and `warden-verified` |
 | `wardens-sdk-wasm` | The SDK's WebAssembly and native exports: keys, organizer and voter operations, the whole-election and receipt verifier |
-| `wardens-cli` | `wardens-cli verify election` and `verify receipt` |
+| `wardens-cli` | `wardens-cli verify election`, `verify receipt`, `verify group` and `watch group` |
 | `wardens-e2e-verified` | End-to-end tests of verified elections |
 
 The JavaScript side is a pnpm workspace: `packages/wardens-sdk-js` (the [TypeScript SDK](#typescript-sdk)),

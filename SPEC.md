@@ -2975,6 +2975,9 @@ the browser verifier (`wardens-sdk-wasm`):
 ```text
 wardens-cli verify election --hub URL --trusted FILE --election ID [--proofs]
 wardens-cli verify receipt  --hub URL --trusted FILE (--receipt FILE | --code CODE)
+wardens-cli verify group    --hub URL --group ID --manifest-digest HEX --trusted FILE [--proofs]
+                            [--parallel N] [--observations FILE] [--dev]
+wardens-cli watch group     --hub URL --group ID --manifest-digest HEX [--interval S] [--dev]
 ```
 
 `--trusted` is the trusted list of [Registry and trusted list](#131-registry-and-trusted-list).
@@ -2983,6 +2986,13 @@ The receipt file is `{"electionId", "pkgDigest", "paramsHex"}`; `--code` takes a
 the same `Report` the SDKs return. The exit code is 0 for `verified` (for a receipt: verified and
 counted), 1 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything
 else, so a script can tell a bad hub from a failed run and a counted ballot from one that is not.
+`verify group` reads the manifest with the pinned digest from `--hub` and runs
+[the verification of a group](#verification-of-a-group); it prints `{verdict, error,
+trustedListSha256, outcome}` with `verdict` `complete` (exit 0), `complete_unchecked` (3),
+`incomplete` (1) or `error` (2): a manifest that does not verify or is not the pinned one, an
+unreadable input. An `incomplete` outcome's `totals` are a partial sum. `watch group` polls every
+shard until `end − 60 s` and prints the observations `verify group --observations` takes. `--dev`
+accepts `http` hub URLs on loopback hosts.
 A receipt whose params are not the election's authenticated params gives `incomplete` with
 `errorCode: "receipt_params_mismatch"`, never `refuted`: a receipt is unsigned, so anyone could
 write one that makes an honest election look refuted. The native check has none of the

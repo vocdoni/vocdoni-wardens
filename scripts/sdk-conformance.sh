@@ -14,6 +14,8 @@ pnpm=${PNPM:-pnpm}
 
 cargo test --release --locked -p wardens-sdk-wasm --test vectors
 cargo test --release --locked -p wardens-sdk --test metadata_vectors
+cargo test --release --locked -p wardens-sdk --test group_vectors
+cargo test --release --locked -p wardens-sdk-wasm --test group
 
 if [ "${1:-}" = "--rust-only" ]; then
   exit 0

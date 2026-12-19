@@ -1,12 +1,14 @@
-//! `wardens-cli verify election|receipt`: the SDK's checks, natively. The Report JSON goes to
-//! stdout; the exit code is 0 on `verified` (for a receipt, also counted), 1 on `refuted`, 3 on
-//! `verified` with the receipt proven not counted, 2 on anything else.
+//! `wardens-cli verify election|receipt|group` and `watch group`: the SDK's checks, natively.
+//! The JSON report goes to stdout; the exit code is 0 on `verified` (for a receipt, also
+//! counted; for a group, `complete`), 1 on `refuted` (a group: `incomplete`), 3 on `verified`
+//! with the receipt proven not counted (a group: `complete_unchecked`), 2 on anything else.
 #![forbid(unsafe_code)]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
+use wardens_sdk_wasm::group::{GroupReport, verify_group, watch_group};
 use wardens_sdk_wasm::{
     CheckKind, Report, Verdict, check_receipt, check_receipt_code, verify_election,
 };
@@ -23,9 +25,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Verify an election or a receipt against a trusted warden list.
+    /// Verify an election, a receipt or a group against a trusted warden list.
     #[command(subcommand)]
     Verify(Verify),
+    /// Watch a group until its end and report any shard seen closing early.
+    #[command(subcommand)]
+    Watch(Watch),
+}
+
+/// Names a group and pins its manifest (SPEC.md "Election groups").
+#[derive(clap::Args)]
+struct GroupArgs {
+    /// Base URL of a hub of the group: it serves the manifest.
+    #[arg(long)]
+    hub: String,
+    /// Group id, 32-byte hex.
+    #[arg(long)]
+    group: String,
+    /// The manifest digest the organizer published, 32-byte hex.
+    #[arg(long)]
+    manifest_digest: String,
+    /// Accept `http` hub URLs on loopback hosts (development only).
+    #[arg(long)]
+    dev: bool,
+}
+
+#[derive(Subcommand)]
+enum Watch {
+    /// Poll every shard until `end − 60 s`; print what was seen as JSON for `verify group
+    /// --observations`.
+    Group {
+        #[command(flatten)]
+        group: GroupArgs,
+        /// Seconds between polls.
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -60,6 +95,23 @@ enum Verify {
         #[arg(long)]
         code: Option<String>,
     },
+    /// Check every shard of a group and sum the covered tallies.
+    Group {
+        #[command(flatten)]
+        group: GroupArgs,
+        /// Trusted warden list file (README format).
+        #[arg(long)]
+        trusted: PathBuf,
+        /// Also check every ballot proof (verified shards).
+        #[arg(long)]
+        proofs: bool,
+        /// Shards checked at once.
+        #[arg(long, default_value_t = 4)]
+        parallel: usize,
+        /// A `watch group` report: shards it saw closing early are `closed_early`.
+        #[arg(long)]
+        observations: Option<PathBuf>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -79,13 +131,103 @@ fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(e) => return fail(format!("runtime: {e}")),
     };
-    let report = rt.block_on(run(cli.command));
-    println!("{}", report.to_json());
-    exit_code(&report)
+    match cli.command {
+        Command::Verify(Verify::Group {
+            group,
+            trusted,
+            proofs,
+            parallel,
+            observations,
+        }) => {
+            let r = rt.block_on(group_report(
+                group,
+                &trusted,
+                proofs,
+                parallel,
+                observations,
+            ));
+            println!("{}", r.to_json());
+            group_exit_code(&r)
+        }
+        Command::Watch(Watch::Group { group, interval }) => {
+            let seen = rt.block_on(watch_group(
+                &group.hub,
+                &group.group,
+                &group.manifest_digest,
+                std::time::Duration::from_secs(interval.max(1)),
+                group.dev,
+                |o| {
+                    eprintln!(
+                        "shard {} {}: {} at {}",
+                        o.index,
+                        hex(&o.election_id),
+                        o.what,
+                        o.at
+                    )
+                },
+            ));
+            match seen {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        Command::Verify(v) => {
+            let report = rt.block_on(run(v));
+            println!("{}", report.to_json());
+            exit_code(&report)
+        }
+    }
 }
 
-async fn run(command: Command) -> Report {
-    let Command::Verify(v) = command;
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+async fn group_report(
+    g: GroupArgs,
+    trusted: &Path,
+    proofs: bool,
+    parallel: usize,
+    observations: Option<PathBuf>,
+) -> GroupReport {
+    let inputs = read(trusted).and_then(|t| Ok((t, observations.map(|p| read(&p)).transpose()?)));
+    match inputs {
+        Ok((list, seen)) => {
+            verify_group(
+                &g.hub,
+                &g.group,
+                &g.manifest_digest,
+                &list,
+                proofs,
+                parallel,
+                seen.as_deref(),
+                g.dev,
+            )
+            .await
+        }
+        Err(e) => GroupReport {
+            verdict: "error",
+            error: Some(e),
+            trusted_list_sha256: None,
+            outcome: None,
+        },
+    }
+}
+
+/// 0 complete, 3 complete with unchecked shards, 1 incomplete, 2 an error.
+fn group_exit_code(r: &GroupReport) -> ExitCode {
+    match r.verdict {
+        "complete" => ExitCode::SUCCESS,
+        "complete_unchecked" => ExitCode::from(3),
+        "incomplete" => ExitCode::from(1),
+        _ => ExitCode::from(2),
+    }
+}
+
+async fn run(v: Verify) -> Report {
     match v {
         Verify::Election {
             hub,
@@ -142,6 +284,13 @@ async fn run(command: Command) -> Report {
                 Err(e) => input_error(&hub, "", "", CheckKind::Light, e),
             }
         }
+        Verify::Group { group, .. } => input_error(
+            &group.hub,
+            "",
+            "",
+            CheckKind::Full,
+            "a group check prints a group report".into(),
+        ),
     }
 }
 

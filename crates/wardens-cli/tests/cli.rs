@@ -321,3 +321,113 @@ fn tempdir(tag: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&d).unwrap();
     d
 }
+
+/// A two-shard group whose shards' hub is down, served by a hub that holds its manifest.
+async fn unreachable_group() -> (String, String, String) {
+    use wardens_crypto::UserSigningKey;
+    use wardens_protocol::group::{
+        GroupCommon, GroupManifest, RULE_HASH, ShardEntry, manifest_digest, sign_manifest,
+    };
+    use wardens_protocol::wire::{GroupKind, GroupObject, GroupObjectsResponse};
+    let sk = UserSigningKey::from_seed(&[3; 32]);
+    let mut m = GroupManifest {
+        group_id: [0; 32],
+        group_nonce: [4; 32],
+        organizer_pk: sk.public_key().as_bytes().to_vec(),
+        start: 1,
+        end: 2,
+        rule: RULE_HASH,
+        common: GroupCommon {
+            nu: 3,
+            theta: 2,
+            quorum_q: 2,
+            num_fields: 1,
+            max_value: 1,
+            flags: 0,
+            committee: vec![[1; 32], [2; 32], [3; 32]],
+            policy: Vec::new(),
+        },
+        shards: (0..2u8)
+            .map(|i| ShardEntry {
+                census_root: [i; 32],
+                size: 1_000,
+                election_id: [0x10 + i; 32],
+                params_digest: [0; 32],
+                urls: vec![s("http://127.0.0.1:9")],
+            })
+            .collect(),
+    };
+    m.group_id = m.compute_group_id();
+    let signed = sign_manifest(&m, &sk, &mut common::rng(5)).unwrap();
+    let objects = GroupObjectsResponse {
+        objects: vec![GroupObject {
+            kind: GroupKind::Manifest,
+            object: signed.clone(),
+        }],
+    };
+    let routes = HashMap::from([(
+        format!("GET {}", routes::groups(&m.group_id)),
+        (200, encode(&objects).unwrap()),
+    )]);
+    let hub = serve(static_routes(routes)).await;
+    (hub, hex(&m.group_id), hex(&manifest_digest(&signed.bytes)))
+}
+
+fn trusted_list(dir: &Path) -> String {
+    let list: String = (0..5)
+        .map(|i| format!("{} w{i}\n", hex(warden_sk(i).public_key().as_bytes())))
+        .collect();
+    write(dir, "trusted.txt", &list)
+}
+
+/// S2: `verify group` reports every shard it could not check and exits 1; a wrong pin, an
+/// unreadable list or a refused `http` URL without `--dev` is an error, exit 2.
+#[tokio::test]
+async fn verify_group_reports_unreachable_shards_and_refuses_a_wrong_pin() {
+    let (hub, gid, digest) = unreachable_group().await;
+    let dir = tempdir("group");
+    let trusted = trusted_list(&dir);
+    let args = |digest: &str, dev: bool| {
+        let mut a = vec![
+            s("verify"),
+            s("group"),
+            s("--hub"),
+            hub.clone(),
+            s("--group"),
+            gid.clone(),
+            s("--manifest-digest"),
+            digest.to_string(),
+            s("--trusted"),
+            trusted.clone(),
+        ];
+        if dev {
+            a.push(s("--dev"));
+        }
+        a
+    };
+    let (code, r) = cli(args(&digest, true)).await;
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (1, Some("incomplete")),
+        "{r}"
+    );
+    let gaps = r["outcome"]["status"]["notCovered"].as_array().unwrap();
+    assert_eq!(gaps.len(), 2);
+    assert!(
+        gaps.iter().all(|g| g["reason"]["kind"] == "unavailable"),
+        "{r}"
+    );
+    assert_eq!(r["outcome"]["status"]["votersNotCovered"], 2_000);
+    let (code, r) = cli(args(&"00".repeat(32), true)).await;
+    assert_eq!((code, r["verdict"].as_str()), (2, Some("error")), "{r}");
+    let (code, r) = cli(args(&digest, false)).await;
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (2, Some("error")),
+        "http needs --dev: {r}"
+    );
+    let mut bad = args(&digest, true);
+    bad[9] = s("/nonexistent/trusted.txt");
+    let (code, r) = cli(bad).await;
+    assert_eq!((code, r["verdict"].as_str()), (2, Some("error")), "{r}");
+}

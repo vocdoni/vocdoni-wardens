@@ -68,6 +68,13 @@ pub use metadata::{
     receipt_code_resolve, tally_decode,
 };
 
+// Election groups: a group as served, the shard rule, the vectors' checks and `verify_group`.
+pub mod group;
+pub use group::{
+    GroupReport, StarkPolicy, group_amend_decode, group_manifest_check, group_open, group_shard_of,
+    group_transcript_hex,
+};
+
 // Verifier: the whole-election check and the light receipt check, with their JSON report.
 #[cfg(target_arch = "wasm32")]
 mod js;
