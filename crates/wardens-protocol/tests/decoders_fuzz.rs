@@ -4,6 +4,7 @@ use proptest::prelude::*;
 use wardens_crypto::lattice::{R_BYTES, R_LEN};
 use wardens_protocol::complaint::{decode_complaint, encode_complaint};
 use wardens_protocol::error::DecodeError;
+use wardens_protocol::group::{GroupAmend, GroupCommon, GroupManifest, UrlPolicy};
 use wardens_protocol::package::{
     HEADER_LEN, PACKAGE_VERSION, PackageForm, PackageLayout, parse_full_package, parse_package,
 };
@@ -48,9 +49,17 @@ proptest! {
             ElectionInfo, CensusResponse, SubmitBatch, CloseElection,
             CloseResponse, LogResponse, BatchResponse, ManifestResponse, ExclusionsResponse,
             ResultResponse, WardensResponse, ApiError, SubmitResponse, PackageStatus,
-            QueueStatus, BatchDigestsResponse);
+            QueueStatus, BatchDigestsResponse, GroupPost, GroupObjectsResponse);
         let _ = peek_envelope_count(&bytes);
         let _ = parse_hex32(&String::from_utf8_lossy(&bytes));
+    }
+
+    #[test]
+    fn fuzz_group_decoders(bytes in proptest::collection::vec(any::<u8>(), 0..2400)) {
+        let p = UrlPolicy { loopback_http: true };
+        let _ = GroupManifest::decode(&bytes, p);
+        let _ = GroupAmend::decode(&bytes, p);
+        let _ = GroupCommon::decode(&bytes);
     }
 
     #[test]

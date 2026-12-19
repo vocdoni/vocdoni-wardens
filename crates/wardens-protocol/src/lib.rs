@@ -21,6 +21,7 @@ pub mod credential;
 pub mod encoding;
 pub mod error;
 pub mod freeze;
+pub mod group;
 pub mod metadata;
 pub mod package;
 pub mod parallel;

@@ -11,6 +11,7 @@ use crate::complaint::{Ready, ReadyProgress};
 use crate::counted::CountedProof;
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
+use crate::group::SignedGroupObject;
 use crate::package::BallotEnvelope;
 use crate::params::{CensusEntry, ElectionParams, SignedClose};
 use crate::state::{ElectionState, FailReason};
@@ -95,6 +96,10 @@ pub mod routes {
     pub const METADATA: &str = "/v1/elections/{id}/metadata";
     pub const WARDENS: &str = "/v1/wardens";
     pub const SESSION: &str = "/v1/wardens/session";
+    /// POST a group manifest, amendment or result for this election; GET its group objects.
+    pub const GROUP: &str = "/v1/elections/{id}/group";
+    /// Every manifest and amendment a hub holds for a group id.
+    pub const GROUPS: &str = "/v1/groups/{groupId}";
 
     pub fn election(id: &ElectionId) -> String {
         format!("/v1/elections/{}", hex32(id))
@@ -161,6 +166,12 @@ pub mod routes {
     }
     pub fn metadata(id: &ElectionId) -> String {
         format!("{}/metadata", election(id))
+    }
+    pub fn group(id: &ElectionId) -> String {
+        format!("{}/group", election(id))
+    }
+    pub fn groups(group_id: &[u8; 32]) -> String {
+        format!("/v1/groups/{}", hex32(group_id))
     }
 }
 
@@ -574,6 +585,42 @@ pub struct ElectionInfo {
     pub log_head: Option<Digest>,
     /// As in `TallyStart`, for a warden that missed it.
     pub close_sig: Option<SignedClose>,
+}
+
+/// The kind of a stored group object (SPEC.md "Election groups").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupKind {
+    Manifest,
+    Amend,
+    Result,
+}
+
+/// One group object a hub serves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupObject {
+    pub kind: GroupKind,
+    pub object: SignedGroupObject,
+}
+
+/// `POST /v1/elections/{id}/group`: an amendment or a result travels with the manifest it
+/// names, so a hub that holds no shard of the group yet can check it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupPost {
+    Manifest(SignedGroupObject),
+    Amend {
+        manifest: SignedGroupObject,
+        amend: SignedGroupObject,
+    },
+    Result {
+        manifest: SignedGroupObject,
+        result: SignedGroupObject,
+    },
+}
+
+/// `GET /v1/elections/{id}/group` and `GET /v1/groups/{groupId}`, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupObjectsResponse {
+    pub objects: Vec<GroupObject>,
 }
 
 /// `GET /v1/elections/{id}/census`.

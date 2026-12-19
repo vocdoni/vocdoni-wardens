@@ -45,6 +45,18 @@ pub mod hash {
     pub const ELECTION_METADATA: &str = "election-metadata";
     /// The digest of a gate invitation list (`wardens_sdk::gate::invitations_body`).
     pub const GATE_INVITATIONS: &str = "gate-invitations";
+    /// A group's partition and window (`crate::group::group_roll`).
+    pub const GROUP_ROLL: &str = "group-roll";
+    /// A group's id over its organizer, nonce and roll (`crate::group::group_id`).
+    pub const GROUP_ID: &str = "group-id";
+    /// The hash rule's shard of a voter (`crate::group::shard_of`).
+    pub const GROUP_SHARD: &str = "group-shard";
+    /// The digest that pins a group manifest (`crate::group::manifest_digest`).
+    pub const GROUP_MANIFEST: &str = "group-manifest";
+    /// A group's final-state transcript (`crate::group::group_transcript`).
+    pub const GROUP_RESULT: &str = "group-result";
+    /// The params every original shard shares (`crate::group::GroupCommon::digest`).
+    pub const GROUP_COMMON: &str = "group-common";
 }
 
 /// Tags of signed messages `"vocdoni-wardens v1 " + tag || 0x00 || body`.
@@ -77,6 +89,12 @@ pub mod sig {
     pub const CSP_CREDENTIAL: &str = "csp-credential";
     /// An organizer's invitation request to a mail gate (`wardens_sdk::gate::invitations_body`).
     pub const GATE_INVITATIONS: &str = "gate/invitations";
+    /// A group manifest (`crate::group::sign_manifest`).
+    pub const GROUP: &str = "organizer-request/group";
+    /// A shard's rerun (`crate::group::sign_amend`).
+    pub const GROUP_AMEND: &str = "organizer-request/group-amend";
+    /// A group's transcript (`crate::group::sign_result`).
+    pub const GROUP_RESULT: &str = "organizer-request/group-result";
 }
 
 /// Every tag above, hash and signature alike; they share one namespace under the prefix.
@@ -110,6 +128,12 @@ pub const ALL: &[&str] = &[
     hash::BALLOT_HEDGE,
     hash::ELECTION_METADATA,
     hash::GATE_INVITATIONS,
+    hash::GROUP_ROLL,
+    hash::GROUP_ID,
+    hash::GROUP_SHARD,
+    hash::GROUP_MANIFEST,
+    hash::GROUP_RESULT,
+    hash::GROUP_COMMON,
     sig::CREATE,
     sig::CLOSE,
     sig::CLOSE_AT,
@@ -129,6 +153,9 @@ pub const ALL: &[&str] = &[
     sig::EXTEND,
     sig::CSP_CREDENTIAL,
     sig::GATE_INVITATIONS,
+    sig::GROUP,
+    sig::GROUP_AMEND,
+    sig::GROUP_RESULT,
 ];
 
 #[cfg(test)]
@@ -181,5 +208,19 @@ mod tests {
         assert_eq!(super::hash::ELECTION_METADATA, "election-metadata");
         assert_eq!(super::hash::GATE_INVITATIONS, "gate-invitations");
         assert_eq!(super::sig::GATE_INVITATIONS, "gate/invitations");
+    }
+
+    /// The group tags browsers and other hubs hash and verify keep their strings.
+    #[test]
+    fn group_tags_are_pinned() {
+        assert_eq!(super::hash::GROUP_ROLL, "group-roll");
+        assert_eq!(super::hash::GROUP_ID, "group-id");
+        assert_eq!(super::hash::GROUP_SHARD, "group-shard");
+        assert_eq!(super::hash::GROUP_MANIFEST, "group-manifest");
+        assert_eq!(super::hash::GROUP_RESULT, "group-result");
+        assert_eq!(super::hash::GROUP_COMMON, "group-common");
+        assert_eq!(super::sig::GROUP, "organizer-request/group");
+        assert_eq!(super::sig::GROUP_AMEND, "organizer-request/group-amend");
+        assert_eq!(super::sig::GROUP_RESULT, "organizer-request/group-result");
     }
 }

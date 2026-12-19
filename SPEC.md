@@ -32,6 +32,7 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [5.1 Census and CSP modes](#51-census-and-csp-modes)
   - [5.2 Eligibility check](#52-eligibility-check)
   - [5.3 Voter cap](#53-voter-cap)
+  - [5.4 Election groups](#54-election-groups)
 - [6. Tally](#6-tally)
   - [6.1 Aggregate check](#61-aggregate-check)
   - [6.2 What if wardens are down?](#62-what-if-wardens-are-down)
@@ -558,6 +559,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
+| `GROUP_VERSION` | 1 | `wardens_protocol::group` | The group manifest and the rerun amendment ([Election groups](#54-election-groups)) |
 | `HUB_SCHEMA_VERSION` | 20 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference |
 | `NODE_SCHEMA_VERSION` | 16 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`) |
 
@@ -593,9 +595,9 @@ stored election, signature and proof.
 
 | Kind | Tags (`wardens_protocol::tags`) |
 |---|---|
-| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer`, `election-metadata` (an election description's nonce), `gate-invitations` (a gate invitation list) |
+| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer`, `election-metadata` (an election description's nonce), `gate-invitations` (a gate invitation list), `group-roll`, `group-id`, `group-shard`, `group-manifest`, `group-common` and `group-result` ([Election groups](#54-election-groups)) |
 | Hash, local or prover only | `offer-check` (a warden's cache of checked envelopes, never on the wire), `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
-| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential`, `gate/invitations` |
+| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential`, `gate/invitations`, `organizer-request/group`, `organizer-request/group-amend`, `organizer-request/group-result` |
 | Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums) |
 
 ### 4.3 Ballot package
@@ -810,6 +812,92 @@ The cap is a safety bound, not fair admission: a compromised CSP can fill the fr
 valid ballots from keys it controls, and the hub chooses which valid voters reach the log first.
 The organizer SHOULD size `max_voters` for the expected turnout with some margin; a larger cap widens the packing slots
 (`B = bitlen(N · S_max)`), so a verified election may need more lanes ([Packing](#85-packing)).
+
+### 5.4 Election groups
+
+One election holds at most `MAX_CENSUS` voters. A larger electorate votes as a **group**: `S`
+census elections, the **shards**, each an ordinary election with its own params, log and tally on
+one hub, under one organizer key, one committee and one window. A group adds signed objects and
+rules around the shards; no warden message, package or param changes, and wardens never see a
+group (`wardens_protocol::group`, `GROUP_VERSION = 1`). Version 1 groups are census mode only: one
+person would get one CSP credential per shard, so a decoder refuses any eligibility but `0x01`.
+
+#### Group id and manifest
+
+All integers are little-endian, `var(x) = u32(len) || x`.
+
+```
+common      = u8(ν) || u8(θ) || u8(q) || u8(nf) || u64(max_value) || u8(flags)
+              || ν × warden_id || var(policy)
+roll        = H("group-roll", u8(rule) || u8(0x01) || u64(start) || u64(end)
+              || H("group-common", common) || u16(S) || S × (census_root || u32(size)))
+group_id    = H("group-id", var(organizer_pk) || group_nonce (32) || roll)
+shard_of(v) = u64_le(H("group-shard", var(organizer_pk) || group_nonce || voter_id)[0..8]) mod S
+manifest    = u8(1) || group_id || group_nonce || var(organizer_pk) || u64(start) || u64(end)
+              || u8(rule) || u8(0x01) || u64(roll_size) || var(common) || u16(S)
+              || S × (census_root || u32(size) || election_id || params_digest || u8(n)
+                      || n × var(hub_url))
+manifest_digest = H("group-manifest", manifest)
+```
+
+- `common` is what every original shard shares: its wardens params, the committee in params order,
+  and `policy`, empty in a stock group and in a verified one the ballot mode and weight bound
+  (`postcard(BallotMode) || u64(max_weight)`), at most 512 bytes. `ballot_rules` differs per shard,
+  since it depends on the voter cap.
+- `rule` `0x01` (hash): shard `i` holds exactly the voters with `shard_of = i`. `rule` `0x02`
+  (district): any disjoint partition. `roll_size = Σ size` for both. `shard_of` is keyed by the
+  nonce, not by `group_id`, which depends on the partition. The organizer MUST draw `group_nonce`
+  after the roll is frozen; nobody can check that: by trying nonces it can co-locate a few chosen
+  voters, which with shards of 1,000 or more reveals nothing.
+- The decoder (`GroupManifest::decode`) refuses: a version other than 1, an organizer key that is
+  not 1,952 bytes, `start ≥ end`, an unknown rule, eligibility other than `0x01`, `S = 0` or
+  `S > 1024`, a repeated election id, a shard of fewer than `MIN_SHARD_VOTERS = 1,000` or more
+  than `MAX_CENSUS` voters, `roll_size ≠ Σ size`, under the district rule a smallest shard with
+  `8 · S · size < roll_size`, a shard with no URL or more than 4, a URL that is not
+  `https://host[:port][/path]` of at most 256 bytes without credentials, query or fragment
+  (`http` on a loopback host only for readers run with a dev flag), a `group_id` that does not
+  recompute, and trailing bytes.
+- Up to 4 URLs per shard are mirrors or front ends of the one hub that keeps its log; readers try
+  them in order.
+- The organizer signs the manifest bytes under `organizer-request/group` (ML-DSA-65). A group is
+  named everywhere by `(group_id, manifest_digest)`; the digest is published before `start`, and
+  every link, receipt page and audit pins it. Several manifests can exist for one group id (other
+  election ids, same roll): the pinned digest says which one is the group.
+
+#### Rerun amendment and result
+
+```
+amend  = u8(1) || group_id || manifest_digest || u16(index) || u16(attempt) || prev_election_id
+         || u8(prev_state) || u8(cause) || election_id || params_digest || u8(n) || n × var(hub_url)
+result = group_id || manifest_digest || transcript
+```
+
+- An amendment, signed under `organizer-request/group-amend`, replaces the election at `index`
+  (the original for `attempt = 1`, else attempt − 1, named `prev_election_id`) with
+  `election_id`. `cause`: `1` failed (`prev_state` MUST be a `Failed` state), `2` no manifest at
+  its hub by `start`, `3` closed early, `4` hub unavailable. `prev_state` is the replaced
+  election's state code (`1` key ceremony, `2` ready, `3` closing, `4` tallying, `5` finished,
+  `6`-`8` failed by ceremony timeout, tally timeout, inconsistency; `0` unknown). Attempt 0, an
+  unknown cause or state, and `election_id = prev_election_id` are refused.
+- The rerun election has the census root and size of the shard and the common wardens params; it
+  has its own window and MAY add the verified flag and its `ballot_rules`.
+- `result`, signed under `organizer-request/group-result`, states a transcript the organizer
+  computed ([Transcript](#transcript)); only a complete outcome has one.
+
+#### Transcript
+
+A group's final state is one digest that two auditors compare:
+
+```
+transcript = H("group-result", manifest_digest || S × (u8(code) || u16(attempts)
+             || attempts × (election_id || u8(state)) [|| log_head || manifest_head
+             || counted_digest || u32(len) || len × u64(tally)]))
+```
+
+`code` is `0` covered, `1` failed, `2` unfinished, `3` unavailable, `4` closed early, `5` invalid;
+`attempts` lists the original election and every rerun of the shard in order, each with its state
+code (`0` when unknown); the bracket is hashed for a covered shard only: its last log head, final
+manifest head, counted-set digest (`counted_set_digest`) and tally.
 
 ## 6. Tally
 
