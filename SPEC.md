@@ -2468,7 +2468,8 @@ hub.db: until its store is open, migrated and swept and its elections are resume
 `GET /v1/health` answers 200 with `{"status":"starting"|"migrating","step":...,"secs":...}`,
 plus `done` and `total` rows where the step knows them (the schema DDL does not, moving envelopes
 into bodies does), and every other route, a warden's session included, answers the same 503
-`Unavailable`, which wardens retry like any refused session. A ready hub answers
+`Unavailable`, which wardens retry like any refused session. Each route keeps the CORS policy
+it has once ready: the read or the write origins, none for the session. A ready hub answers
 `{"status":"ok"}`. Meanwhile the hub logs the step at `info` every 10 s with its rows done, rate
 and time left. A start-up that fails stops listening, waits at most 5 s for open requests and
 exits non-zero with its own error, its data directory unlocked. The hub's timeouts are flags:

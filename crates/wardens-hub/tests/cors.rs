@@ -417,3 +417,69 @@ async fn metadata_preflight_uses_the_write_cors() {
     assert_eq!(acao.as_deref(), Some(WRITE));
     h.kill().await;
 }
+
+/// The `access-control-allow-origin` each route and origin gets, as one list: reads, POSTs,
+/// their preflights and the session route, from the read origin `r` and the write origin `w`.
+async fn cors_map(addr: std::net::SocketAddr, r: &str, w: &str) -> Vec<(String, Option<String>)> {
+    let eid = [7u8; 32];
+    let preflight = [("access-control-request-method", "POST")];
+    let mut out = Vec::new();
+    for origin in [r, w] {
+        for (method, path, extra) in [
+            (Method::GET, routes::HEALTH.to_string(), &[][..]),
+            (Method::GET, routes::election(&eid), &[][..]),
+            (Method::GET, routes::metadata(&eid), &[][..]),
+            (Method::POST, routes::ELECTIONS.to_string(), &[][..]),
+            (Method::POST, routes::batches(&eid), &[][..]),
+            (
+                Method::OPTIONS,
+                routes::ELECTIONS.to_string(),
+                &preflight[..],
+            ),
+            (Method::OPTIONS, routes::metadata(&eid), &preflight[..]),
+            (Method::GET, routes::SESSION.to_string(), &[][..]),
+        ] {
+            let (_, acao, _) = cors_of(addr, method.clone(), &path, origin, extra).await;
+            out.push((format!("{method} {path} from {origin}"), acao));
+        }
+    }
+    out
+}
+
+/// SPEC.md "CORS": while a hub migrates, every route keeps the read or write policy it has once
+/// ready (the session route none), with write-only and with distinct origins.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_starting_hub_keeps_each_routes_cors_policy() {
+    let (r, w) = ("http://reader.test", "http://writer.test");
+    for (name, reads) in [
+        ("cors_start_write_only", vec![]),
+        ("cors_start_split", vec![r.into()]),
+    ] {
+        let dir = tmpdir(name);
+        drop(wardens_hub::store::open(&dir.join("hub.db")).unwrap());
+        wardens_hub::store::downgrade_to_19(
+            &dir.join("hub.db"),
+            wardens_hub::store::MOVE_CHUNK_BYTES,
+        )
+        .unwrap();
+        let mut cfg = hub_config(&dir, 1);
+        cfg.cors_origins = reads;
+        cfg.cors_write_origins = vec![w.into()];
+        cfg.migration_delay = Some(Duration::from_secs(5));
+        let starting = wardens_hub::start(cfg).await.unwrap();
+        let addr = starting.addr;
+        let migrating = || starting.progress().status == wardens_hub::startup::Phase::Migrating;
+        wait_for(Duration::from_secs(5), || async {
+            migrating().then_some(())
+        })
+        .await
+        .expect("no migration");
+        let during = cors_map(addr, r, w).await;
+        assert!(migrating(), "the map was not read during the migration");
+        let hub = starting.ready().await.unwrap();
+        let ready = cors_map(addr, r, w).await;
+        assert_eq!(during, ready, "{name}");
+        hub.kill().await;
+    }
+}

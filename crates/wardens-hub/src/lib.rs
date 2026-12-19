@@ -366,7 +366,7 @@ pub async fn start(config: HubConfig) -> Result<Starting, HubError> {
     {
         progress.migration_delay = config.migration_delay;
     }
-    let gate = startup::Gate::new(progress.clone(), cors.clone());
+    let gate = startup::Gate::new(progress.clone(), cors.clone(), write_cors.clone());
     let ready = gate.ready.clone();
     let dead = Dead::new();
     let stop = dead.clone();

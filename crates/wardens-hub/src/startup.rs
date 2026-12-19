@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use serde::Serialize;
 use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
@@ -152,18 +154,36 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    pub(crate) fn new(progress: Progress, cors: Option<CorsLayer>) -> Gate {
-        let health = axum::routing::get(move || {
+    /// Each route keeps the CORS policy it has once the hub is ready (`api::router`).
+    pub(crate) fn new(
+        progress: Progress,
+        cors: Option<CorsLayer>,
+        write_cors: Option<CorsLayer>,
+    ) -> Gate {
+        let health = get(move || {
             let p = progress.clone();
             async move { axum::Json(p.snapshot()).into_response() }
         });
-        let starting = Router::new()
+        let refuse = || async { starting_refusal() };
+        let read = Router::new()
             .route(routes::HEALTH, health)
-            .fallback(|| async { starting_refusal() });
-        let starting = match cors {
-            Some(cors) => starting.layer(cors),
-            None => starting,
-        };
+            .route(routes::METADATA, get(refuse))
+            .fallback(refuse);
+        let mut posts = Router::new();
+        for path in [
+            routes::ELECTIONS,
+            routes::BATCHES,
+            routes::CLOSE,
+            routes::EXTEND,
+        ] {
+            posts = posts.route(path, post(refuse));
+        }
+        let posts = posts.route(
+            routes::METADATA,
+            post(refuse).options(|| async { StatusCode::NO_CONTENT }),
+        );
+        let session = Router::new().route(routes::SESSION, get(refuse));
+        let starting = crate::api::layered(session, posts, read, cors, write_cors);
         Gate {
             ready: Arc::default(),
             starting,

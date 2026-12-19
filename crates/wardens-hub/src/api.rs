@@ -65,10 +65,6 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
         .nest(crate::explorer::PREFIX, crate::explorer::router())
         // Inside the layer, so a browser can read it.
         .fallback(no_route);
-    let read = match cors {
-        Some(cors) => read.layer(cors),
-        None => read,
-    };
     let posts = Router::new()
         .route(routes::ELECTIONS, post(create_election))
         .route(routes::BATCHES, post(submit_batch))
@@ -81,16 +77,29 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
             post(post_metadata).options(|| async { StatusCode::NO_CONTENT }),
         )
         .layer(DefaultBodyLimit::disable());
+    let session = Router::new().route(routes::SESSION, get(sessions::ws_handler));
+    layered(session, posts, read, cors, write_cors).with_state(app)
+}
+
+/// `read` under `cors` and `posts` under `write_cors`, merged with `session`, which never carries
+/// CORS headers; the start-up's router (`startup::Gate`) has the same shape.
+pub(crate) fn layered<S: Clone + Send + Sync + 'static>(
+    session: Router<S>,
+    posts: Router<S>,
+    read: Router<S>,
+    cors: Option<CorsLayer>,
+    write_cors: Option<CorsLayer>,
+) -> Router<S> {
+    let read = match cors {
+        Some(cors) => read.layer(cors),
+        None => read,
+    };
     // Handler errors and body-limit refusals come out through the layer, so they carry the headers.
     let posts = match write_cors {
         Some(cors) => posts.layer(cors),
         None => posts,
     };
-    Router::new()
-        .route(routes::SESSION, get(sessions::ws_handler))
-        .merge(posts)
-        .merge(read)
-        .with_state(app)
+    session.merge(posts).merge(read)
 }
 
 /// Axum's empty 404, or the explorer's JSON one under its prefix.
