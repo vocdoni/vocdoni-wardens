@@ -999,7 +999,11 @@ delete. Packages logged or held before schema 20 keep their bytes inline (`log_p
 envelopes` without decoding it, and `GET /batches/{n}` decodes each and adds its proof, so both
 answer the bytes they answered before. Reads do not hash a body; one that does not decode fails
 the read that decodes it and counts in `body_corrupt_total`, and a queued or held one is refused
-like a package with damaged ciphertexts. `wardens-hub --data-dir <dir> --check-bodies [election]`,
+like a package with damaged ciphertexts. The writer never runs SQLite's automatic checkpoint
+(`wal_autocheckpoint = 0`, a WAL hook): a checkpoint task with its own connection runs `PASSIVE`
+checkpoints, polling every 100 ms, once the WAL holds 64 MiB not yet checkpointed, and the
+writer forces a `RESTART` checkpoint after a commit only when the WAL passes 512 MiB
+(`wal_forced_checkpoints`). `wardens-hub --data-dir <dir> --check-bodies [election]`,
 offline and read-only, decodes every referenced body (of one election or all), compares its
 package's `pkg-digest` with its row's, checks that each body has exactly one referencing row,
 lists what fails and exits non-zero if anything does. A body is never repaired in place: a
@@ -2553,8 +2557,9 @@ residual bound under [Proven complaints](#10-proven-complaints).
   last 1,024 enqueue group commits and the last 1,024 batch commits, how many and the median, p99
   and maximum of the milliseconds each transaction held the writer (`enqueue_hold_ms`,
   `commit_hold_ms`), the ballot bodies stored and their bytes, and the bodies found damaged since
-  start-up (`body_corrupt_total`, [Ingest queue](#65-ingest-queue)). Each batch is logged at
-  `debug`, and the totals of each minute at `info`, the writer holds with them.
+  start-up (`body_corrupt_total`), and the WAL checkpoints of the checkpoint task and those the
+  writer forced ([Ingest queue](#65-ingest-queue)). Each batch is logged at `debug`, and the totals
+  of each minute at `info`, the writer holds with them.
 - A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
   the batch size, and one more signature for each complaint upload and progress report. One warden acks at most about `cores / 0.12` batches per second across all its
   elections, so use large batches (256 or more) and give each warden its own machine.

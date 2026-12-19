@@ -125,6 +125,8 @@ pub struct AppInner {
     pub config: HubConfig,
     pub registry: Registry,
     pub db: Db,
+    /// The writer's WAL as its hook saw it, for the checkpoint task and the metrics route.
+    pub wal: Arc<store::WalWatch>,
     pub sessions: Sessions,
     /// From `HubConfig::validator`, `NoProofValidator` by default.
     pub validator: Arc<dyn BallotValidator>,
@@ -342,9 +344,13 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let budget = config.explorer_work_budget;
     #[cfg(feature = "test-hooks")]
     let explorer_delay = config.explorer_query_delay;
-    let (conn, readers, explorer) = tokio::task::spawn_blocking(move || {
+    let wal = Arc::new(store::WalWatch::default());
+    let watch = wal.clone();
+    let (conn, readers, explorer, checkpointer) = tokio::task::spawn_blocking(move || {
         let mut conn = store::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        store::install_wal_hook(&mut conn, watch, store::WAL_POLICY)?;
+        let checkpointer = store::open_checkpointer(&path)?;
         store::sync_wardens(&mut conn, &rows)?;
         let readers = (0..store::READ_CONNECTIONS)
             .map(|_| store::open_reader(&path))
@@ -352,7 +358,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         let explorer = explorer::reader::Readers::open(&path, budget)?;
         #[cfg(feature = "test-hooks")]
         let explorer = explorer.with_delay(explorer_delay);
-        Ok::<_, store::HubStoreError>((conn, readers, explorer))
+        Ok::<_, store::HubStoreError>((conn, readers, explorer, checkpointer))
     })
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
@@ -391,6 +397,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         config,
         registry,
         db,
+        wal,
         sessions: Sessions::default(),
         validator,
         dead,
@@ -416,6 +423,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     ingest::read_disk(&app).await;
     app.track(tokio::spawn(ingest::run(app.clone())));
     app.track(tokio::spawn(metrics_minutes(app.clone())));
+    app.track(tokio::spawn(checkpoints(app.clone(), checkpointer)));
     let eids = app.db.read(store::non_terminal_elections).await?;
     for eid in eids {
         let h = spawn_worker(app.clone(), eid);
@@ -445,6 +453,34 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
 }
 
 /// Logs the ingest metrics of each minute.
+/// The checkpoint task (SPEC.md "Ingest queue", Storage): every 100 ms, a PASSIVE checkpoint on
+/// its own connection once the writer's WAL holds 64 MiB not yet checkpointed.
+async fn checkpoints(app: AppState, conn: rusqlite::Connection) {
+    let conn = Arc::new(Mutex::new(conn));
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            biased;
+            _ = app.dead.wait() => return,
+            _ = tick.tick() => {}
+        }
+        if app.wal.pending_bytes() < store::WAL_POLICY.passive {
+            continue;
+        }
+        let (c, w) = (conn.clone(), app.wal.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            let c = c.lock().unwrap_or_else(|p| p.into_inner());
+            store::passive_checkpoint(&c, &w, store::WAL_POLICY)
+        })
+        .await;
+        match r {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "WAL checkpoint failed"),
+            Err(e) => tracing::warn!(error = %e, "WAL checkpoint task failed"),
+        }
+    }
+}
+
 async fn metrics_minutes(app: AppState) {
     let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
     minute.tick().await;

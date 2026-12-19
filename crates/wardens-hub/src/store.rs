@@ -30,6 +30,8 @@ mod queue;
 pub use queue::*;
 mod retention;
 pub use retention::*;
+mod wal;
+pub use wal::*;
 
 pub const HUB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS wardens (
@@ -557,7 +559,8 @@ pub fn open_upgrading(
     // for its own transaction (SPEC.md "Secrets and backups").
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    // The queue writes each ballot twice; a checkpointed WAL is truncated back to this size.
+    // A checkpointed WAL is truncated back to this size (the hub's writer checkpoints at most
+    // every 64 MiB, `WAL_POLICY`).
     conn.pragma_update(None, "journal_size_limit", 256 * 1024 * 1024)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;

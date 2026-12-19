@@ -103,6 +103,9 @@ async fn metrics(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
     Query::parse(q.as_deref(), &[])?;
     let mut view = app.metrics.view();
     (view.writer.body_rows, view.writer.body_bytes) = app.explorer.read(sql::body_totals).await?;
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    view.writer.wal_checkpoints = app.wal.passive.load(ordering);
+    view.writer.wal_forced_checkpoints = app.wal.forced.load(ordering);
     json(&view)
 }
 

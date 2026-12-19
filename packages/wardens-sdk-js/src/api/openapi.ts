@@ -959,6 +959,14 @@ export interface components {
       commitHold: components['schemas']['Holds'];
       /** @description Enqueue group commits (`enqueue_hold_ms`). */
       enqueueHold: components['schemas']['Holds'];
+      /**
+       * Format: int64
+       * @description Checkpoints since start-up: PASSIVE ones by the checkpoint task, RESTART ones the writer
+       *     forced past 512 MiB of WAL.
+       */
+      walCheckpoints: number;
+      /** Format: int64 */
+      walForcedCheckpoints: number;
     };
   };
   responses: never;

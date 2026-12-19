@@ -1,6 +1,8 @@
 //! What one ballot costs the hub's single writer (SPEC.md "Ingest queue"): bytes written per
 //! ballot and how long the enqueue and commit transactions hold the writer, on a `hub.db` that
 //! already logs `STORE_ONCE_COST_ROWS` ballots. Ignored: run it in release on a roomy disk.
+//! `STORE_ONCE_COST_CHECKPOINT=task` checkpoints as the hub does (the writer's WAL hook and a
+//! checkpoint thread); by default SQLite's automatic checkpoint runs in the writer.
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -174,6 +176,23 @@ fn bytes_written_per_ballot_and_writer_hold() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("hub.db");
     let mut conn = hub_store::open(&path).unwrap();
+    let task = std::env::var("STORE_ONCE_COST_CHECKPOINT").is_ok_and(|m| m == "task");
+    let watch = Arc::new(hub_store::WalWatch::default());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checkpointer = task.then(|| {
+        hub_store::install_wal_hook(&mut conn, watch.clone(), hub_store::WAL_POLICY).unwrap();
+        let (c, w, stop) = (
+            hub_store::open_checkpointer(&path).unwrap(),
+            watch.clone(),
+            stop.clone(),
+        );
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                hub_store::passive_checkpoint(&c, &w, hub_store::WAL_POLICY).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    });
     conn.execute(
         "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis)
          VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
@@ -228,6 +247,10 @@ fn bytes_written_per_ballot_and_writer_hold() {
             );
         }
     }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = checkpointer {
+        t.join().unwrap();
+    }
     let after = io();
     let ballots = (MEASURED_ROUNDS * BATCH) as u64;
     let (wchar, written) = (
@@ -268,6 +291,12 @@ fn bytes_written_per_ballot_and_writer_hold() {
         pct(&mut commit_ms, 99),
         pct(&mut commit_ms, 100),
         started.elapsed(),
+    );
+    let line = format!(
+        "{line} | checkpoints {} | passive {} forced {}",
+        if task { "task" } else { "auto" },
+        watch.passive.load(std::sync::atomic::Ordering::Relaxed),
+        watch.forced.load(std::sync::atomic::Ordering::Relaxed)
     );
     eprintln!("{line} | probe autocheckpoint {ckpt}");
     if let Ok(report) = std::env::var("STORE_ONCE_COST_REPORT") {

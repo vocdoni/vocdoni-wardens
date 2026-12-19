@@ -649,6 +649,76 @@ fn the_body_check_finds_a_body_that_is_not_its_package() {
     );
 }
 
+/// `len` bytes of envelopes of new voters, enqueued 64 at a time.
+fn fill(conn: &mut Connection, from: u32, len: usize) {
+    let n = len.div_ceil(57_000) as u32;
+    for chunk in (from..from + n).collect::<Vec<_>>().chunks(64) {
+        let rows = (chunk.iter())
+            .map(|i| {
+                let mut r = row_of(0, 0, 10, 57_000, false);
+                r.digest[..4].copy_from_slice(&i.to_le_bytes());
+                (r.voter_id, r.nonce) = (r.digest, r.digest);
+                r
+            })
+            .collect();
+        enqueue(conn, rows);
+    }
+}
+
+/// F7: with the WAL hook the writer never runs SQLite's automatic checkpoint (1,000 pages):
+/// 20 MB of commits stay in the WAL, and the checkpoint task's PASSIVE step on its own
+/// connection moves them, once its threshold is passed.
+#[test]
+fn the_writer_leaves_checkpoints_to_the_checkpoint_task() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (path, mut conn) = store("wal_task");
+    let watch = Arc::new(hub_store::WalWatch::default());
+    let policy = hub_store::WalPolicy {
+        passive: 8 << 20,
+        forced: 1 << 30,
+    };
+    hub_store::install_wal_hook(&mut conn, watch.clone(), policy).unwrap();
+    let main = |p: &std::path::Path| std::fs::metadata(p).unwrap().len();
+    let before = main(&path);
+    fill(&mut conn, 0, 20 << 20);
+    assert!(watch.frames.load(Relaxed) > 1_000, "{watch:?}");
+    assert_eq!(main(&path), before, "no checkpoint ran in the writer");
+    let task = hub_store::open_checkpointer(&path).unwrap();
+    assert!(hub_store::passive_checkpoint(&task, &watch, policy).unwrap());
+    assert!(main(&path) > before + (16 << 20), "the task checkpointed");
+    assert!(
+        !hub_store::passive_checkpoint(&task, &watch, policy).unwrap(),
+        "nothing pending"
+    );
+    assert_eq!(
+        (watch.passive.load(Relaxed), watch.forced.load(Relaxed)),
+        (1, 0)
+    );
+    // Kill counterpart: without the hook, SQLite's own checkpoint runs in the writer.
+    let (path, mut conn) = store("wal_auto");
+    let before = main(&path);
+    fill(&mut conn, 0, 20 << 20);
+    assert!(main(&path) > before, "the writer checkpointed");
+}
+
+/// F7: past the forced bound the writer's commit runs a RESTART checkpoint itself, counted.
+#[test]
+fn past_the_forced_bound_the_writer_checkpoints() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (path, mut conn) = store("wal_forced");
+    let watch = Arc::new(hub_store::WalWatch::default());
+    let policy = hub_store::WalPolicy {
+        passive: 1 << 30,
+        forced: 4 << 20,
+    };
+    hub_store::install_wal_hook(&mut conn, watch.clone(), policy).unwrap();
+    let before = std::fs::metadata(&path).unwrap().len();
+    fill(&mut conn, 0, 6 << 20);
+    assert!(watch.forced.load(Relaxed) >= 1, "{watch:?}");
+    assert!(std::fs::metadata(&path).unwrap().len() > before);
+    sound(&conn);
+}
+
 /// A body is written once: the trigger refuses any update.
 #[test]
 fn a_body_is_written_once() {
