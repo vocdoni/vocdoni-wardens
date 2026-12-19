@@ -703,3 +703,17 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
     assert!(api.log(&eid(), 3).await.unwrap().entries.is_empty());
     assert!(matches!(api.log(&eid(), 0).await, Err(NodeError::Http(_))));
 }
+
+/// A hub that does not answer is `Unreachable` (an outage, logged once); an answer the warden
+/// cannot use stays `Http` (the test above).
+#[tokio::test]
+async fn a_hub_that_does_not_answer_is_unreachable() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let api = HttpHubApi::new(&format!("http://{addr}"), Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        api.election(&eid()).await,
+        Err(NodeError::Unreachable(_))
+    ));
+}

@@ -80,11 +80,24 @@ pub enum CatchUpOutcome {
     Unsynced,
 }
 
+/// No answer from the hub, or its `Unavailable` while it starts or stops: an outage, not a
+/// fault of the answer.
+pub(crate) fn unreachable(e: &NodeError) -> bool {
+    matches!(
+        e,
+        NodeError::Unreachable(_)
+            | NodeError::Hub {
+                code: ErrorCode::Unavailable,
+                ..
+            }
+    )
+}
+
 impl Core {
     /// Logs a failed step of `eid`: one that could not reach the hub at `warn` only as the
     /// first of an outage, else at `debug`; any other failure at `warn`.
     pub(crate) fn hub_failed(&self, eid: &ElectionId, e: &NodeError, what: &str) {
-        if !matches!(e, NodeError::Http(_)) {
+        if !unreachable(e) {
             tracing::warn!(election = %hex32(eid), error = %e, "{what}");
         } else if self.hub_reach.failed() {
             tracing::warn!(election = %hex32(eid), error = %e, "{what}; hub unreachable, further failures at debug until it answers");
@@ -263,13 +276,13 @@ impl<A: HubApi> Node<A> {
     ) -> (Vec<WardenToHub>, CatchUpOutcome) {
         let mut outcome = CatchUpOutcome::Unsynced;
         let r = self.reconcile_inner(*eid, hint, &mut outcome).await;
-        if !matches!(r, Err(NodeError::Http(_))) {
+        if !r.as_ref().is_err_and(unreachable) {
             *streak = FailureStreak::default();
         }
         match r {
             Ok(v) => (v, outcome),
             Err(NodeError::Stopped) => (Vec::new(), CatchUpOutcome::Unsynced),
-            Err(e @ NodeError::Http(_)) => {
+            Err(e) if unreachable(&e) => {
                 streak.note();
                 self.core
                     .hub_failed(eid, &e, "reconciliation step failed: hub unreachable");

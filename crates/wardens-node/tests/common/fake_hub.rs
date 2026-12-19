@@ -27,6 +27,8 @@ pub struct State {
     pub manifest: Option<FinalManifest>,
     pub set: Option<ExclusionSet>,
     pub unreachable: bool,
+    /// Answers a status that is not an `ApiError`, as a proxy in front of a hub can.
+    pub bad_answer: bool,
     pub log_calls: usize,
     /// The `from` of each `GET /log`, in order.
     pub log_from: Vec<u32>,
@@ -65,7 +67,10 @@ impl FakeHub {
     fn check(&self, id: &ElectionId) -> Result<(), NodeError> {
         self.with(|s| {
             if s.unreachable {
-                return Err(NodeError::Http("connection refused (fake)".into()));
+                return Err(NodeError::Unreachable("connection refused (fake)".into()));
+            }
+            if s.bad_answer {
+                return Err(NodeError::Http("hub answered HTTP 502 (fake)".into()));
             }
             match &s.info {
                 Some(i) if i.params.election_id == *id => Ok(()),
@@ -91,7 +96,7 @@ impl HubApi for FakeHub {
     async fn census(&self, id: &ElectionId) -> Result<Vec<CensusEntry>, NodeError> {
         self.with(|s| {
             if s.unreachable {
-                return Err(NodeError::Http("connection refused (fake)".into()));
+                return Err(NodeError::Unreachable("connection refused (fake)".into()));
             }
             s.censuses.get(id).cloned().ok_or(NodeError::Hub {
                 code: ErrorCode::NotFound,
@@ -209,7 +214,7 @@ impl HubApi for FakeHub {
             s.cts_calls.push(n);
             if s.cts_lost > 0 {
                 s.cts_lost -= 1;
-                return Err(NodeError::Http("session lost (fake)".into()));
+                return Err(NodeError::Unreachable("session lost (fake)".into()));
             }
             let params = &s.info.as_ref().unwrap().params;
             let (entry, packages) = match (s.log.get(n as usize), s.full.get(n as usize)) {

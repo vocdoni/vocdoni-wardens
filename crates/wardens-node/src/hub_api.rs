@@ -148,7 +148,7 @@ impl HttpHubApi {
             .get(format!("{}{path}", self.base))
             .send()
             .await
-            .map_err(|e| NodeError::Http(e.to_string()))?;
+            .map_err(|e| NodeError::Unreachable(e.to_string()))?;
         let status = resp.status();
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(NodeError::Http("response body too large".into()));
@@ -157,7 +157,7 @@ impl HttpHubApi {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| NodeError::Http(e.to_string()))?
+            .map_err(|e| NodeError::Unreachable(e.to_string()))?
         {
             if body.len() + chunk.len() > max {
                 return Err(NodeError::Http("response body too large".into()));
@@ -268,7 +268,7 @@ impl HubApi for HttpHubApi {
             Some(_) => Err(NodeError::Verify(
                 "hub answered a fetch with another message".into(),
             )),
-            None => Err(NodeError::Http(
+            None => Err(NodeError::Unreachable(
                 "no session, or no answer to the ciphertext fetch in time".into(),
             )),
         }

@@ -267,6 +267,7 @@ impl<A: HubApi> Node<A> {
                 Ok(f) => break f,
                 Err(
                     NodeError::Http(_)
+                    | NodeError::Unreachable(_)
                     | NodeError::Hub {
                         code: ErrorCode::Busy,
                         ..

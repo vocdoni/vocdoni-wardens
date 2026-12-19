@@ -371,6 +371,27 @@ fn an_outage_warns_once_and_logs_its_end_once() {
     assert_eq!(r.outages(), 2);
 }
 
+/// A hub that answers, even with a status or body the warden cannot use, is not an outage: such
+/// failures stay at `warn` each time.
+#[tokio::test]
+async fn a_bad_answer_is_not_an_outage() {
+    let mut h = Harness::new(
+        "reconcile_bad_answer",
+        election(&[0, 1, 2], 2, 2, 1, 3, 101),
+    );
+    h.ready().await;
+    let eid = h.e.eid();
+    h.hub.with(|s| s.bad_answer = true);
+    for _ in 0..3 {
+        h.node.reconcile_hinted(&eid, None).await;
+    }
+    assert_eq!(h.node.hub_outages(), 0);
+    h.hub
+        .with(|s| (s.bad_answer, s.unreachable) = (false, true));
+    h.node.reconcile_hinted(&eid, None).await;
+    assert_eq!(h.node.hub_outages(), 1);
+}
+
 #[tokio::test]
 async fn reconcile_warns_once_per_outage_whatever_the_failures() {
     let mut h = Harness::new("reconcile_outage", election(&[0, 1, 2], 2, 2, 1, 3, 98));

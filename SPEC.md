@@ -849,9 +849,11 @@ What a warden does when it comes back:
 
 - It restarts from its sqlite database and its seed file, reconnects to the hub (retrying every
   100 ms to 5 s) and asks for the state of each open election. It repeats that poll every 30 s.
-  A poll, catch-up or ciphertext repair that cannot reach the hub is logged at `warn` once per
-  outage, on its first failure whatever the election, then at `debug`; the first answer after
-  it logs `hub reachable again after <s>s` at `info`. An election whose seed is destroyed is
+  A poll, catch-up or ciphertext repair that gets no answer from the hub (no connection, a
+  failed send or read, no session), or its `Unavailable` while it starts or stops, is logged at
+  `warn` once per outage, on its first failure whatever the election, then at `debug`; the first
+  answer after it logs `hub reachable again after <s>s` at `info`. An answer the warden cannot
+  use (another status, too large, not decodable) is logged at `warn` each time. An election whose seed is destroyed is
   never polled.
 - During voting it catches up. It asks for the log entries after its own
   (`GET /v1/elections/{id}/log?from=<local count>`) and downloads the batches it missed from the
