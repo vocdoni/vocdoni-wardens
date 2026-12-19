@@ -2,12 +2,12 @@
 //! migrates in place with its live seeds usable; `vacuum` switches an existing file to
 //! incremental auto-vacuum, refused while an election holds a seed; every seed-destruction path
 //! ends in a purge that leaves only the minimal record, in bounded, resumable transactions; an
-//! unreachable hub is logged quietly at first.
+//! unreachable hub is logged at `warn` once per outage.
 mod common;
 
 use common::*;
 use rusqlite::params;
-use wardens_node::reconcile::FailureStreak;
+use wardens_node::reconcile::{FailureStreak, HubReach};
 use wardens_node::store::{self, AUTO_VACUUM_INCREMENTAL, NODE_SCHEMA_VERSION, StoreError};
 use wardens_protocol::ElectionId;
 use wardens_protocol::state::{ElectionState, FailReason};
@@ -360,10 +360,37 @@ async fn the_purge_gives_the_space_back() {
 }
 
 #[test]
-fn an_unreachable_hub_warns_on_the_sixth_failure_and_every_twentieth_after() {
-    let mut s = FailureStreak::default();
-    let warned: Vec<u32> = (1..=50u32).filter(|_| s.note()).collect();
-    assert_eq!(warned, vec![6, 26, 46]);
+fn an_outage_warns_once_and_logs_its_end_once() {
+    let r = HubReach::default();
+    assert_eq!(r.reached(), None, "a reached hub ends no outage");
+    let warned: Vec<u32> = (1..=50u32).filter(|_| r.failed()).collect();
+    assert_eq!(warned, vec![1], "only the first failure of an outage warns");
+    assert!(r.reached().is_some(), "the first answer ends the outage");
+    assert_eq!(r.reached(), None);
+    assert!(r.failed(), "a new outage warns again");
+    assert_eq!(r.outages(), 2);
+}
+
+#[tokio::test]
+async fn reconcile_warns_once_per_outage_whatever_the_failures() {
+    let mut h = Harness::new("reconcile_outage", election(&[0, 1, 2], 2, 2, 1, 3, 98));
+    h.ready().await;
+    let eid = h.e.eid();
+    h.hub.with(|s| s.unreachable = true);
+    for _ in 0..7 {
+        h.node.reconcile_hinted(&eid, None).await;
+        h.node.reconcile_all().await;
+    }
+    assert_eq!(h.node.hub_outages(), 1);
+    h.hub.with(|s| s.unreachable = false);
+    h.node.reconcile_hinted(&eid, None).await;
+    h.hub.with(|s| s.unreachable = true);
+    h.node.reconcile_hinted(&eid, None).await;
+    assert_eq!(
+        h.node.hub_outages(),
+        2,
+        "an answer between failures starts a new outage"
+    );
 }
 
 #[tokio::test]

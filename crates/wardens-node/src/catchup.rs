@@ -97,7 +97,8 @@ impl<A: HubApi> Node<A> {
         // Checked apart from the public log, whose sync a failed repair does not hold up: own
         // ciphertexts missing here are fetched again, and the next poll retries what failed.
         if let Err(e) = self.repair_own_cts(&row).await {
-            tracing::warn!(election = %hex32(&eid), error = %e, "own ciphertext repair failed");
+            self.core
+                .hub_failed(&eid, &e, "own ciphertext repair failed");
         }
         // Nothing new: the hub's log is where the local verified log already is (no GET /log).
         if (info.batch_count, info.log_head) == (count, Some(local_head)) {

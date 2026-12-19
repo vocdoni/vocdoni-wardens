@@ -157,6 +157,8 @@ pub(crate) struct Core {
     pub(crate) purge_wake: tokio::sync::Notify,
     /// Held by the one purge running.
     purge_lock: Mutex<()>,
+    /// Outages of the hub, for their log lines.
+    pub(crate) hub_reach: reconcile::HubReach,
     #[cfg(feature = "test-hooks")]
     pub(crate) hooks: hooks::NodeHooks,
     #[cfg(feature = "test-hooks")]
@@ -940,6 +942,7 @@ impl<A: HubApi> Node<A> {
                 seed_lock: Mutex::default(),
                 purge_wake: tokio::sync::Notify::new(),
                 purge_lock: Mutex::default(),
+                hub_reach: Default::default(),
                 #[cfg(feature = "test-hooks")]
                 hooks: hooks::NodeHooks::default(),
                 #[cfg(feature = "test-hooks")]
@@ -1052,6 +1055,11 @@ impl<A: HubApi> Node<A> {
 
     pub fn metrics(&self) -> Snapshot {
         self.core.metrics.snapshot()
+    }
+
+    /// Hub outages seen since start-up, each logged once at `warn`.
+    pub fn hub_outages(&self) -> u64 {
+        self.core.hub_reach.outages()
     }
 
     /// True after `kill` or a crash point: the node sends and stores nothing more.

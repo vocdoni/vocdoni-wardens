@@ -23,19 +23,47 @@ pub struct LiveHint {
     pub queued: usize,
 }
 
-/// Transport failures in a row logged at `debug` before the first `warn`.
-pub const QUIET_FAILURES: u32 = 5;
-
 /// Consecutive reconcile steps of one election that failed to reach the hub (SPEC.md
 /// "Reconciliation"); kept by the election's session worker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FailureStreak(pub u32);
 
 impl FailureStreak {
-    /// Counts one transport failure; `true` when it logs at `warn`: the 6th and every 20th after.
-    pub fn note(&mut self) -> bool {
+    /// Counts one transport failure.
+    pub fn note(&mut self) {
         self.0 = self.0.saturating_add(1);
-        self.0 > QUIET_FAILURES && (self.0 - QUIET_FAILURES - 1).is_multiple_of(20)
+    }
+}
+
+/// Whether the hub answers, across every election of this warden: an outage is logged at `warn`
+/// once, on its first failure, and its end once at `info` (SPEC.md "Reconciliation").
+#[derive(Debug, Default)]
+pub struct HubReach {
+    down_since: std::sync::Mutex<Option<std::time::Instant>>,
+    outages: std::sync::atomic::AtomicU64,
+}
+
+impl HubReach {
+    /// Counts one failure to reach the hub; `true` for the first of an outage.
+    pub fn failed(&self) -> bool {
+        let mut down = crate::locked(&self.down_since);
+        if down.is_some() {
+            return false;
+        }
+        *down = Some(std::time::Instant::now());
+        self.outages
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// The hub answered; how long it was unreachable when this ends an outage.
+    pub fn reached(&self) -> Option<std::time::Duration> {
+        crate::locked(&self.down_since).take().map(|t| t.elapsed())
+    }
+
+    /// Outages seen since start-up.
+    pub fn outages(&self) -> u64 {
+        self.outages.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -53,6 +81,29 @@ pub enum CatchUpOutcome {
 }
 
 impl Core {
+    /// Logs a failed step of `eid`: one that could not reach the hub at `warn` only as the
+    /// first of an outage, else at `debug`; any other failure at `warn`.
+    pub(crate) fn hub_failed(&self, eid: &ElectionId, e: &NodeError, what: &str) {
+        if !matches!(e, NodeError::Http(_)) {
+            tracing::warn!(election = %hex32(eid), error = %e, "{what}");
+        } else if self.hub_reach.failed() {
+            tracing::warn!(election = %hex32(eid), error = %e, "{what}; hub unreachable, further failures at debug until it answers");
+        } else {
+            tracing::debug!(election = %hex32(eid), error = %e, "{what}");
+        }
+    }
+
+    /// The hub answered a request: logs the end of an outage.
+    pub(crate) fn hub_answered(&self) {
+        if let Some(d) = self.hub_reach.reached() {
+            tracing::info!(
+                secs = d.as_secs(),
+                "hub reachable again after {}s",
+                d.as_secs()
+            );
+        }
+    }
+
     /// D8 destruction: records the terminal state (if given, dropping pending entries) and the
     /// destruction durably first, so no seed load starts after it; then zeroes, fsyncs and unlinks
     /// the seed and fsyncs the directory. Idempotent; a row-less id only loses its orphan seed.
@@ -202,8 +253,8 @@ impl<A: HubApi> Node<A> {
             .await
     }
 
-    /// As [`Self::reconcile_hinted`]; a hub that cannot be reached is logged at `debug` until
-    /// `streak`, the election's count of such failures in a row, says otherwise.
+    /// As [`Self::reconcile_hinted`]; `streak` counts the election's failures in a row to reach
+    /// the hub, which [`Core::hub_failed`] logs.
     pub async fn reconcile_counted(
         &self,
         eid: &ElectionId,
@@ -219,11 +270,9 @@ impl<A: HubApi> Node<A> {
             Ok(v) => (v, outcome),
             Err(NodeError::Stopped) => (Vec::new(), CatchUpOutcome::Unsynced),
             Err(e @ NodeError::Http(_)) => {
-                if streak.note() {
-                    tracing::warn!(election = %hex32(eid), error = %e, failures = streak.0, "reconciliation step failed: hub unreachable");
-                } else {
-                    tracing::debug!(election = %hex32(eid), error = %e, failures = streak.0, "reconciliation step failed: hub unreachable");
-                }
+                streak.note();
+                self.core
+                    .hub_failed(eid, &e, "reconciliation step failed: hub unreachable");
                 (Vec::new(), CatchUpOutcome::Unsynced)
             }
             Err(e) => {
@@ -258,6 +307,7 @@ impl<A: HubApi> Node<A> {
             return Ok(Vec::new());
         }
         let info = self.api.election(&eid).await?;
+        self.core.hub_answered();
         if info.state.is_terminal() {
             let (core, state, sig) = (self.core.clone(), info.state, info.close_sig);
             if !blocking(move || core.destroy_if_closed(&eid, state, sig.as_ref())).await? {
@@ -288,7 +338,8 @@ impl<A: HubApi> Node<A> {
         if matches!(info.state, ElectionState::Closing | ElectionState::Tallying)
             && let Err(e) = self.repair_own_cts(&row).await
         {
-            tracing::warn!(election = %hex32(&eid), error = %e, "own ciphertext repair failed");
+            self.core
+                .hub_failed(&eid, &e, "own ciphertext repair failed");
         }
         match info.state {
             ElectionState::KeyCeremony => Ok(Vec::new()),
