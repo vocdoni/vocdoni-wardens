@@ -90,9 +90,13 @@ struct Args {
     /// Tally deadline after close (default 3600).
     #[arg(long)]
     tally_deadline_secs: Option<u64>,
-    /// Grace after the theta-th partial (default 10).
+    /// Least grace after the theta-th partial for the other members (default 60).
     #[arg(long)]
     partial_grace_secs: Option<u64>,
+    /// Unverified elections: longest wait after a custody quorum for the other connected
+    /// members, in milliseconds (default 1000; 0 allowed).
+    #[arg(long)]
+    straggler_grace_ms: Option<u64>,
     /// An origin whose pages may read the GET routes (repeatable; `*` for any). Without it the
     /// hub sends no CORS headers.
     #[arg(long = "cors-origin", value_name = "ORIGIN")]
@@ -202,6 +206,9 @@ async fn main() -> anyhow::Result<()> {
     }
     cfg.batch_fill = args.batch_fill;
     secs(args.close_drain_secs, &mut cfg.close_drain);
+    if let Some(ms) = args.straggler_grace_ms {
+        cfg.straggler_grace = Duration::from_millis(ms);
+    }
     cfg.organizers = args.organizers;
     cfg.allow_any_organizer = args.allow_any_organizer;
     if let Some(n) = args.max_live_elections_per_organizer {

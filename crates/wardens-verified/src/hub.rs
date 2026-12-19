@@ -127,7 +127,7 @@ pub struct HubArgs {
     /// Tally deadline after close (default 3600).
     #[arg(long)]
     pub tally_deadline_secs: Option<u64>,
-    /// Grace after the theta-th partial (default 10).
+    /// Unverified elections only (unused here): least grace after the theta-th partial (default 60).
     #[arg(long)]
     pub partial_grace_secs: Option<u64>,
     /// A NACKed package without a valid complaint is offered again after this (default 120).

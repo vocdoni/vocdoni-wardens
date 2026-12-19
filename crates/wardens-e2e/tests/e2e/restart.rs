@@ -334,28 +334,31 @@ async fn restart_republishes_the_same_partial() {
     // the partial the hub holds stay byte-identical, and the election still finishes.
     let mut c = Cluster::start(
         "restart-partial",
-        ClusterConfig::new(
-            3,
-            HubTimeouts {
-                ack_timeout: Duration::from_secs(20),
-                ceremony_timeout: Duration::from_secs(30),
-                report_timeout: Duration::from_secs(10),
-                tally_deadline: Duration::from_secs(120),
-                // The hub waits for the third partial, so the restart happens in Tallying.
-                partial_grace: Duration::from_secs(15),
-                tick: Duration::from_millis(200),
-                auth_timeout: Duration::from_secs(60),
-                ready_deadline: Duration::from_secs(60),
-                transfer_idle: Duration::from_secs(60),
-                transfer_deadline: Duration::from_secs(900),
-                quarantine_timeout: Duration::from_secs(120),
-                nack_grace: Duration::from_millis(300),
-                reconnect_grace: Duration::from_secs(2),
-                progress_stall: Duration::from_secs(60),
-                offer_backoff: Duration::from_millis(500),
-                offer_backoff_max: Duration::from_secs(5),
-            },
-        ),
+        ClusterConfig {
+            hold_partial_grace: true,
+            ..ClusterConfig::new(
+                3,
+                HubTimeouts {
+                    ack_timeout: Duration::from_secs(20),
+                    ceremony_timeout: Duration::from_secs(30),
+                    report_timeout: Duration::from_secs(10),
+                    tally_deadline: Duration::from_secs(120),
+                    // The hub waits for the third partial, so the restart happens in Tallying.
+                    partial_grace: Duration::from_secs(15),
+                    tick: Duration::from_millis(200),
+                    auth_timeout: Duration::from_secs(60),
+                    ready_deadline: Duration::from_secs(60),
+                    transfer_idle: Duration::from_secs(60),
+                    transfer_deadline: Duration::from_secs(900),
+                    quarantine_timeout: Duration::from_secs(120),
+                    nack_grace: Duration::from_millis(300),
+                    reconnect_grace: Duration::from_secs(2),
+                    progress_stall: Duration::from_secs(60),
+                    offer_backoff: Duration::from_millis(500),
+                    offer_backoff_max: Duration::from_secs(5),
+                },
+            )
+        },
     )
     .await;
     let voters: Vec<u32> = (0..10).collect();

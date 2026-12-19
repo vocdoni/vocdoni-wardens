@@ -2839,6 +2839,19 @@ pub fn partials(conn: &Connection, eid: &ElectionId) -> Result<Vec<PartialResult
     Ok(out)
 }
 
+/// Committee indexes with a stored partial, abstain or rejected partial: they answered the tally.
+pub fn tally_answers(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<std::collections::BTreeSet<u8>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT idx FROM partials WHERE election_id = ?1 UNION SELECT idx FROM abstains
+         WHERE election_id = ?1 UNION SELECT idx FROM rejected_partials WHERE election_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, u8>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Stored abstains, `ORDER BY idx`.
 pub fn abstains(conn: &Connection, eid: &ElectionId) -> Result<Vec<Abstain>, HubStoreError> {
     let mut stmt =

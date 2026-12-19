@@ -574,8 +574,11 @@ async fn tally_scenario(
         .await;
     let n = tallies.iter().filter(|t| **t == Tally::Partial).count();
     wait_tally_inputs(&c, &org, n, 0).await;
-    // The theta-th valid partial is in: the result waits for the grace.
-    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
+    // The theta-th valid partial is in: the result waits for the grace while a connected
+    // member has not answered (SPEC.md "Election states").
+    if tallies.contains(&Tally::Silent) {
+        assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
+    }
     let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
     if let ElectionState::Failed(reason) = info.state {
         for w in &mut c.wardens {
@@ -1264,5 +1267,179 @@ async fn a_member_fetches_only_its_own_ciphertexts_over_its_session() {
         code(w1.send_initiated(fetch(eid, 0, d_b)).await),
         ErrorCode::InvalidState
     );
+    c.kill().await;
+}
+
+/// AC2 (SPEC.md "Election states"): an unverified batch commits once q acks are in plus at most
+/// `straggler_grace` for the other connected members, never `nack_grace`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unverified_batch_waits_the_straggler_grace_not_nack_grace() {
+    let cases = [
+        ("straggler_slow", 194, Duration::from_millis(300), 3),
+        ("straggler_late", 195, Duration::from_secs(5), 2),
+    ];
+    for (name, seed, delay, acks) in cases {
+        let c = Cluster::start(name, 3, |cfg| {
+            cfg.timeouts.nack_grace = Duration::from_secs(20);
+            cfg.straggler_grace = Duration::from_secs(1);
+        })
+        .await;
+        let mut org = Org::new(seed, &ElectionSpec::new(3, 2, 2, 1, 3));
+        let vks = c.ready(&mut org).await;
+        c.wardens[2].set_behavior(|b| b.ack_delay = delay);
+        let started = std::time::Instant::now();
+        let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[1])]);
+        let _ = c.http.submit_logged(&org.params, &batch).await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "{name}: {took:?}");
+        let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
+        assert_eq!(log.entries[0].cert.acks.len(), acks, "{name}");
+        c.kill().await;
+    }
+}
+
+/// AC2: a verified batch still waits `nack_grace` for a slow member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_verified_batch_still_waits_nack_grace() {
+    let (c, mut org, vks) = verified_with("straggler_verified", 196, [Tally::Partial; 4], |cfg| {
+        cfg.timeouts.nack_grace = Duration::from_secs(10);
+        cfg.straggler_grace = Duration::ZERO;
+    })
+    .await;
+    c.wardens[3].set_behavior(|b| b.ack_delay = Duration::from_secs(2));
+    let mut e = org.ballot(&vks, 0, &[1, 2]);
+    e.validity_proof = Some(vec![1]);
+    let _ = c
+        .http
+        .submit_logged(&org.params, &batch_of(org.eid(), vec![e]))
+        .await;
+    let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
+    assert_eq!(log.entries[0].cert.acks.len(), 4);
+    c.kill().await;
+}
+
+/// AC3 setup (SPEC.md "Election states"): nu 5, theta 3, unverified, two ballots logged; wardens 4 and
+/// 5 hold their partials back.
+async fn late_partials(
+    name: &str,
+    seed: u64,
+    tweak: impl FnOnce(&mut wardens_hub::HubConfig),
+) -> (Cluster, Org) {
+    let c = Cluster::start(name, 5, |cfg| {
+        cfg.timeouts.report_timeout = Duration::from_secs(1);
+        tweak(cfg);
+    })
+    .await;
+    let mut org = Org::new(seed, &ElectionSpec::new(5, 3, 3, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let ballots = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[0])];
+    let _ = c
+        .http
+        .submit_logged(&org.params, &batch_of(org.eid(), ballots))
+        .await;
+    for w in &c.wardens[3..] {
+        w.set_behavior(|b| b.tally = Tally::Silent);
+    }
+    (c, org)
+}
+
+async fn close_now(c: &Cluster, org: &mut Org) {
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+}
+
+async fn frozen_set(c: &Cluster, org: &Org) -> ExclusionSet {
+    let ex: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
+    ex.set.expect("the exclusion set is frozen")
+}
+
+/// Sends the held-back partials of wardens 4 and 5.
+async fn send_late(c: &Cluster, set: &ExclusionSet) {
+    for w in &c.wardens[3..] {
+        let m = w.tally_msg(set, Tally::Partial).unwrap();
+        assert_eq!(w.send_initiated(m).await, Some(HubToWarden::Ok));
+    }
+}
+
+async fn finished(c: &Cluster, org: &Org, partials: usize, consistency: Consistency) {
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    let r = result(c, org).await;
+    assert_eq!(r.partials.len(), partials);
+    assert_eq!(r.result.unwrap().consistency, consistency);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn partials_arriving_within_the_grace_are_all_counted() {
+    let (c, mut org) = late_partials("grace_late", 190, |cfg| {
+        cfg.timeouts.partial_grace = Duration::from_secs(10);
+    })
+    .await;
+    close_now(&c, &mut org).await;
+    wait_tally_inputs(&c, &org, 3, 0).await;
+    let set = frozen_set(&c, &org).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
+    send_late(&c, &set).await;
+    finished(&c, &org, 5, Consistency::Consistent).await;
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_member_away_before_the_tally_is_not_waited_for() {
+    let (mut c, mut org) = late_partials("grace_away", 191, |cfg| {
+        cfg.timeouts.partial_grace = Duration::from_secs(60);
+    })
+    .await;
+    c.wardens[3].set_behavior(|b| b.tally = Tally::Partial);
+    c.wardens[4].disconnect();
+    // Past reconnect_grace (2 s in the test timeouts).
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let started = std::time::Instant::now();
+    close_now(&c, &mut org).await;
+    finished(&c, &org, 4, Consistency::Consistent).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn silent_connected_members_are_waited_for_until_the_bound() {
+    let (c, mut org) = late_partials("grace_silent", 192, |cfg| {
+        cfg.timeouts.partial_grace = Duration::from_secs(3);
+    })
+    .await;
+    close_now(&c, &mut org).await;
+    wait_tally_inputs(&c, &org, 3, 0).await;
+    let started = std::time::Instant::now();
+    finished(&c, &org, 3, Consistency::NoCrossCheck).await;
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_restart_after_the_theta_th_partial_still_waits() {
+    let tweak = |cfg: &mut wardens_hub::HubConfig| {
+        cfg.timeouts.report_timeout = Duration::from_secs(1);
+        cfg.timeouts.partial_grace = Duration::from_secs(10);
+    };
+    let (mut c, mut org) = late_partials("grace_restart", 193, tweak).await;
+    close_now(&c, &mut org).await;
+    wait_tally_inputs(&c, &org, 3, 0).await;
+    let set = frozen_set(&c, &org).await;
+    c.restart(tweak).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
+    send_late(&c, &set).await;
+    finished(&c, &org, 5, Consistency::Consistent).await;
     c.kill().await;
 }

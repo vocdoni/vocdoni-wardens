@@ -122,6 +122,8 @@ pub struct ClusterConfig {
     pub complaint_provers: Vec<(usize, Arc<dyn wardens_protocol::complaint::ComplaintProver>)>,
     /// Every warden's proving budget (`None`: the machine's default).
     pub proving_slots: Option<usize>,
+    /// The hub waits out the whole partial grace, so a test acts while it is `Tallying`.
+    pub hold_partial_grace: bool,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -160,6 +162,7 @@ impl ClusterConfig {
             complaints: false,
             complaint_provers: Vec::new(),
             proving_slots: None,
+            hold_partial_grace: false,
         }
     }
 }
@@ -295,6 +298,7 @@ impl Cluster {
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
         hub_config.skip_admission = cfg.skip_admission;
+        hub_config.hold_partial_grace = cfg.hold_partial_grace;
         let seeds: SeedLog = Arc::default();
         let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
         hub_config.complaint_verifier = complaint_verifier.clone();

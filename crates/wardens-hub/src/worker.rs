@@ -303,6 +303,8 @@ struct Worker {
     state: ElectionState,
     created_at: i64,
     closing_at: Option<i64>,
+    /// When this worker froze the exclusion set (ms); not kept across a restart.
+    tallying_at: Option<i64>,
     theta_reached_at: Option<i64>,
     inflight: Option<InFlight>,
     close_pending: bool,
@@ -430,6 +432,7 @@ impl Worker {
             state: e.state,
             created_at: e.created_at,
             closing_at: e.closing_at,
+            tallying_at: None,
             theta_reached_at: e.theta_reached_at,
             app,
             eid,
@@ -1665,22 +1668,28 @@ impl Worker {
             if inf.acks.contains_key(&i) || inf.nacked.contains(&i) {
                 self.silent.remove(&i);
             } else if self.app.sessions.is_connected(m) && !self.nacks_ignored(i) {
-                *self.silent.entry(i).or_insert(0) += 1;
+                let n = self.silent.entry(i).or_insert(0);
+                *n += 1;
+                // Once per spell: from here on the member is not waited for.
+                if *n == self.app.config.silent_batches {
+                    tracing::warn!(election = %hex32(&self.eid), index = i, batches = *n, "connected warden missing from certificates in a row; no longer waited for");
+                }
             }
         }
     }
 
     /// Ack loop of the batch in flight; acks and NACKs are verified off the executor, `Close`
     /// and a closing tick set `close_pending`. It ends once q acks cannot come, and after the
-    /// quorum of a first offer waits `nack_grace` for members that still answer
-    /// (SPEC.md "Admission-time complaints").
+    /// quorum of a first offer waits for members that still answer: `nack_grace` in a verified
+    /// election (SPEC.md "Admission-time complaints"), `straggler_grace` in an unverified one.
     async fn await_quorum(&mut self) -> Result<BatchEnd, Stop> {
         let mut quorum_at: Option<Instant> = None;
         self.just_rejected = None;
         let silent_max = self.app.config.silent_batches;
         let grace = match self.inflight.as_ref() {
             Some(inf) if inf.readmission => std::time::Duration::ZERO,
-            _ => self.app.config.timeouts.nack_grace,
+            _ if self.params.verified() => self.app.config.timeouts.nack_grace,
+            _ => self.app.config.straggler_grace,
         };
         loop {
             let Some(deadline) = self.inflight.as_ref().map(|i| i.deadline) else {
@@ -2639,6 +2648,7 @@ impl Worker {
             Err(e) => return self.db_failed("freeze", &e),
         };
         self.state = ElectionState::Tallying;
+        self.tallying_at = Some(now);
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
         if verified {
             crash_point!(self, AfterFreezeReadys);
@@ -3286,7 +3296,10 @@ impl Worker {
                     }
                 }
             };
-            if now < reached.saturating_add(ms(self.app.config.timeouts.partial_grace)) {
+            if !self
+                .partial_grace_over(now, reached, partials.len())
+                .await?
+            {
                 return Ok(());
             }
         }
@@ -3311,6 +3324,54 @@ impl Worker {
             }
             Err(reason) => self.fail(reason).await,
         }
+    }
+
+    /// Unverified, theta partials in since `reached`: whether to finish now (SPEC.md "Election states").
+    /// Yes once every member answered or is away past `reconnect_grace` (a restart counts as
+    /// a fresh connection), else at `reached + max(partial_grace, 2 x (reached - tallying))`,
+    /// never past the tally deadline.
+    async fn partial_grace_over(
+        &self,
+        now: i64,
+        reached: i64,
+        partials: usize,
+    ) -> Result<bool, Stop> {
+        let eid = self.eid;
+        let answered = match self
+            .app
+            .db
+            .read(move |c| store::tally_answers(c, &eid))
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                self.db_failed("load tally answers", &e)?;
+                return Ok(false);
+            }
+        };
+        let t = self.app.config.timeouts;
+        let waited: Vec<u8> = (1..=self.params.nu)
+            .filter(|i| !answered.contains(i))
+            .filter(|i| {
+                (self.params.member(*i))
+                    .is_some_and(|m| self.app.sessions.connected_within(m, t.reconnect_grace))
+            })
+            .collect();
+        let closing_at = self.closing_at.unwrap_or(reached);
+        let since = self.tallying_at.unwrap_or(closing_at);
+        let grace = ms(t.partial_grace).max(reached.saturating_sub(since).saturating_mul(2));
+        let until = reached
+            .saturating_add(grace)
+            .min(self.tally_deadline(closing_at));
+        #[cfg(feature = "test-hooks")]
+        let waited_out = !waited.is_empty() || self.app.config.hold_partial_grace;
+        #[cfg(not(feature = "test-hooks"))]
+        let waited_out = !waited.is_empty();
+        if waited_out && now < until {
+            return Ok(false);
+        }
+        tracing::info!(election = %self.eid_hex(), grace_ms = grace, waited_for = ?waited, partials, "partial grace over");
+        Ok(true)
     }
 
     /// A verified election whose certified counted set is empty: a zero tally, no partial

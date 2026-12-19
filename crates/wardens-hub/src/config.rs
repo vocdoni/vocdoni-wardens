@@ -94,8 +94,9 @@ pub struct HubTimeouts {
     /// covers the acks and the wardens' re-decapsulation of the counted set. It never runs past
     /// `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first.
     pub tally_deadline: Duration,
-    /// Unverified elections: wait after the theta-th valid partial before computing the result,
-    /// so later partials cross-check it. A verified election finishes on the theta-th.
+    /// Unverified elections: least wait after the theta-th valid partial for the other connected
+    /// members, so later partials cross-check the result (SPEC.md "Election states"). A verified election
+    /// finishes on the theta-th.
     pub partial_grace: Duration,
     /// Scheduler period.
     pub tick: Duration,
@@ -134,7 +135,7 @@ impl Default for HubTimeouts {
             report_timeout: Duration::from_secs(30),
             ready_deadline: Duration::from_secs(1800),
             tally_deadline: Duration::from_secs(3600),
-            partial_grace: Duration::from_secs(10),
+            partial_grace: Duration::from_secs(60),
             tick: Duration::from_secs(1),
             auth_timeout: Duration::from_secs(10),
             transfer_idle: Duration::from_secs(60),
@@ -227,9 +228,12 @@ pub struct HubConfig {
     /// Verified elections: unreversed strikes (packages it NACKed, re-admitted and logged without
     /// its valid complaint; default 8) at which a warden's NACKs are ignored.
     pub max_unproven_nacks: u32,
-    /// Verified elections: first offers in a row a connected warden may leave unanswered before
-    /// it is no longer waited for, until it answers an offer within `nack_grace` (default 3).
+    /// First offers in a row a connected warden may leave unanswered before it is no longer
+    /// waited for, until it answers an offer within `nack_grace` (default 3).
     pub silent_batches: u32,
+    /// Unverified elections: after a custody quorum, the longest wait for the other connected
+    /// members (default 1 s; 0 allowed); it keeps slower wardens in step (SPEC.md "Election states").
+    pub straggler_grace: Duration,
     /// Verified elections: packages of one voter rejected by valid complaints (default 3)
     /// beyond which its packages are refused (`TooManyRejected`).
     pub max_rejected_per_voter: u32,
@@ -287,6 +291,10 @@ pub struct HubConfig {
     /// the explorer's admission. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub explorer_query_delay: Option<Duration>,
+    /// Test hook: an unverified tally waits out the whole partial grace even when every member
+    /// answered, so a test acts while the election is `Tallying`. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub hold_partial_grace: bool,
 }
 
 impl fmt::Debug for HubConfig {
@@ -324,6 +332,7 @@ impl fmt::Debug for HubConfig {
             .field("max_held_per_warden", &self.max_held_per_warden)
             .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("silent_batches", &self.silent_batches)
+            .field("straggler_grace", &self.straggler_grace)
             .field("max_rejected_per_voter", &self.max_rejected_per_voter)
             .field("organizers", &self.organizers)
             .field("allow_any_organizer", &self.allow_any_organizer)
@@ -350,7 +359,8 @@ impl fmt::Debug for HubConfig {
             .field("replay_logged", &self.replay_logged)
             .field("skip_admission", &self.skip_admission)
             .field("freeze_store_failures", &self.freeze_store_failures)
-            .field("explorer_query_delay", &self.explorer_query_delay);
+            .field("explorer_query_delay", &self.explorer_query_delay)
+            .field("hold_partial_grace", &self.hold_partial_grace);
         d.finish()
     }
 }
@@ -391,6 +401,7 @@ impl HubConfig {
             max_held_per_warden: 1_000,
             max_unproven_nacks: 8,
             silent_batches: 3,
+            straggler_grace: Duration::from_secs(1),
             max_rejected_per_voter: 3,
             organizers: None,
             allow_any_organizer: false,
@@ -418,6 +429,8 @@ impl HubConfig {
             freeze_store_failures: Default::default(),
             #[cfg(feature = "test-hooks")]
             explorer_query_delay: None,
+            #[cfg(feature = "test-hooks")]
+            hold_partial_grace: false,
         }
     }
 

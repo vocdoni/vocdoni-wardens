@@ -59,9 +59,13 @@ fn bound_digest(c: &Cluster, i: usize, eid: &[u8; 32]) -> Option<Vec<u8>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_e13a_conflicting_exclusion_set_after_publish() {
+    // Every warden answers at once: the hub would finish without the held grace.
     let c = Cluster::start(
         "e13a",
-        ClusterConfig::new(3, timeouts(Duration::from_secs(10))),
+        ClusterConfig {
+            hold_partial_grace: true,
+            ..ClusterConfig::new(3, timeouts(Duration::from_secs(10)))
+        },
     )
     .await;
     let voters: Vec<u32> = (0..10).collect();
