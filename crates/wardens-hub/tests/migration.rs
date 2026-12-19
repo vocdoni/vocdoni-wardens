@@ -721,3 +721,51 @@ fn ciphertexts_logged_before_20_are_kept_by_digest_and_zeroed_where_they_were() 
     let copies = bytes.windows(1088).filter(|w| *w == ct.as_slice()).count();
     assert_eq!(copies, 2, "one copy of each of the two rows");
 }
+
+/// Gate G1: a schema 19 file stopped in an election's close drain (close requested, three rows
+/// queued, one offered) upgrades: the rows move into bodies with their ciphertexts and are
+/// logged, and the election still takes no new ballot.
+#[test]
+fn a_queue_in_its_close_drain_moves_into_bodies() {
+    let path = v16_copy("bodies_close_drain").join("hub.db");
+    let eid = v19_with_queue(&path, 3);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE elections SET close_requested_at = 1 WHERE election_id = ?1",
+            [eid.as_slice()],
+        )
+        .unwrap();
+    let counters = queue_counters(&Connection::open(&path).unwrap(), &eid);
+    let mut c = hub_store::open(&path).unwrap();
+    assert!(!has_table(&c, "ingest_queue_v19"));
+    assert_eq!(queue_counters(&c, &eid), counters);
+    let under_bodies: i64 = c
+        .query_row(
+            "SELECT count(*) FROM cts c JOIN ingest_queue q ON q.body_id = c.body_id",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        under_bodies, 6,
+        "two ciphertexts under each of the three bodies"
+    );
+    commit_digests(&mut c, &eid, 0, &[1, 2, 3]);
+    assert_eq!(hub_store::log_entries(&c, &eid).unwrap().len(), 1);
+    assert!(
+        c.execute(
+            "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+                 received_at, bytes, state, body_id, head, pkg_len)
+             SELECT ?1, 9, zeroblob(32), x'09', x'09', 0, 0, 1, 'queued', id, x'00', 1
+             FROM ballot_bodies LIMIT 1",
+            [eid.as_slice()],
+        )
+        .is_err(),
+        "ingest_queue_open_only is back"
+    );
+    assert_eq!(
+        hub_store::body_violations(&c).unwrap(),
+        Vec::<String>::new()
+    );
+}

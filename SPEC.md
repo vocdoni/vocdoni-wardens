@@ -2498,8 +2498,8 @@ from 19 they add `ballot_bodies` with its triggers, the `elections` columns `bod
 `body_bytes`, the columns `body_id`, `head` and `pkg_len` of `log_packages` and `quarantine` with
 an index on each `body_id`, recreate `quarantine_final`, and rename the queue
 `ingest_queue_v19` and create the new `ingest_queue`, and rename `cts` `cts_v19` and create the
-new `cts` (version 20). Then, before `open` returns, the old queue's rows and the inline held
-packages move into bodies with their ciphertexts, then the ciphertexts of logged packages move
+new `cts` (version 20). Then, before `open` returns, the old queue's rows (those of an election
+in its close drain too) and the inline held packages move into bodies with their ciphertexts, then the ciphertexts of logged packages move
 to `cts` without a body, at most 64 MiB a transaction with `secure_delete` on (the old copies are
 zeroed), a WAL checkpoint and a progress line after each; a cut upgrade goes on at the
 next start, and an upgrade with envelopes to move is refused, the file unchanged, with less than

@@ -167,6 +167,15 @@ BEGIN SELECT RAISE(ABORT, 'no ciphertext of a terminal election is written'); EN
 
 const CTS_TRIGGERS: &str = "DROP TRIGGER cts_gone_when_terminal; DROP TRIGGER cts_gone_when_not_held; DROP TRIGGER cts_live_only;";
 
+/// Only an election that takes ballots queues one (part of the schema 20 queue; the upgrade
+/// lifts it while it moves the rows of an election in its close drain).
+const QUEUE_OPEN_ONLY: &str = r#"
+CREATE TRIGGER IF NOT EXISTS ingest_queue_open_only BEFORE INSERT ON ingest_queue
+WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
+    AND state = 'ready' AND close_requested_at IS NULL)
+BEGIN SELECT RAISE(ABORT, 'the election takes no ballot'); END;
+"#;
+
 /// The schema 20 queue: no envelope bytes, a body reference, `head` and `pkg_len`; `bytes`
 /// stays the `envelope_bytes` the caps count. Its triggers are those of schema 18 plus one.
 pub const QUEUE_20: &str = r#"
@@ -192,10 +201,6 @@ CREATE INDEX IF NOT EXISTS ingest_queue_by_state ON ingest_queue(election_id, st
 CREATE INDEX IF NOT EXISTS ingest_queue_by_voter ON ingest_queue(election_id, voter_id, cast_at);
 CREATE INDEX IF NOT EXISTS ingest_queue_by_body ON ingest_queue(body_id);
 
-CREATE TRIGGER IF NOT EXISTS ingest_queue_open_only BEFORE INSERT ON ingest_queue
-WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
-    AND state = 'ready' AND close_requested_at IS NULL)
-BEGIN SELECT RAISE(ABORT, 'the election takes no ballot'); END;
 CREATE TRIGGER IF NOT EXISTS ingest_queue_gone_when_terminal AFTER UPDATE OF state ON elections
 WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
 BEGIN DELETE FROM ingest_queue WHERE election_id = NEW.election_id; END;
@@ -477,6 +482,7 @@ pub(super) fn migrate_19_to_20(tx: &rusqlite::Transaction<'_>) -> Result<(), Hub
     tx.execute_batch("DROP TRIGGER quarantine_final")?;
     tx.execute_batch(QUARANTINE_FINAL_20)?;
     tx.execute_batch(QUEUE_20)?;
+    tx.execute_batch(QUEUE_OPEN_ONLY)?;
     tx.execute_batch(CTS_TRIGGERS)?;
     tx.execute_batch("ALTER TABLE cts RENAME TO cts_v19")?;
     tx.execute_batch(CTS_20)?;
@@ -653,8 +659,16 @@ fn move_legacy_cts_chunk(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u
     Ok(keys.len() as u64)
 }
 
-/// Moves the oldest rows of `ingest_queue_v19`, up to `chunk` bytes (at least one row).
+/// Moves the oldest rows of `ingest_queue_v19`, up to `chunk` bytes (at least one row), with
+/// `ingest_queue_open_only` lifted: a row may belong to an election in its close drain.
 fn move_queue_chunk(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u64, HubStoreError> {
+    tx.execute_batch("DROP TRIGGER ingest_queue_open_only")?;
+    let moved = move_queue_rows(tx, chunk)?;
+    tx.execute_batch(QUEUE_OPEN_ONLY)?;
+    Ok(moved)
+}
+
+fn move_queue_rows(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u64, HubStoreError> {
     type Old = (
         Vec<u8>,
         i64,
