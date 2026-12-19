@@ -464,6 +464,7 @@ impl.Bind(ref.invariant("wardens_keep_no_ballot_data")) {
         impl.symbol("every_destruction_path_ends_in_a_purge_to_the_minimal_record", "crates/wardens-node/tests/retention.rs", "Finished, Failed, expiry, start-up and reconcile each leave only the minimal record")
         impl.symbol("an_interrupted_purge_keeps_the_seed_destroyed_and_the_next_start_finishes_it", "crates/wardens-node/tests/retention.rs", "The seed goes first; a cut purge resumes")
         impl.symbol("a_destroyed_election_is_purged_and_leaves_no_session_entry", "crates/wardens-node/tests/session.rs", "The purge task runs and the session forgets the election")
+        impl.symbol("a_destroyed_election_binds_no_manifest_and_signs_no_report", "crates/wardens-node/tests/retention.rs", "A purged log never reads as an empty one: no manifest is bound, no report signed")
     ]
 }
 

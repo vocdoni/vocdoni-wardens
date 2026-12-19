@@ -93,6 +93,11 @@
     },
     "invariant.wardens_keep_no_ballot_data": {
       "verifier_symbols": {
+        "crates::wardens-node::tests::retention::a_destroyed_election_binds_no_manifest_and_signs_no_report": {
+          "file": "crates/wardens-node/tests/retention.rs",
+          "signature_hash": "d82eae747e3b4394b3f342d8a351d0069b3842e28de8619747e1f680858a84bb",
+          "body_hash": "d426e8be7901b75a470e16b682740ae4dff89ffecacd0745e852a1d28f99d672"
+        },
         "crates::wardens-node::tests::retention::an_interrupted_purge_keeps_the_seed_destroyed_and_the_next_start_finishes_it": {
           "file": "crates/wardens-node/tests/retention.rs",
           "signature_hash": "b8f0074b5d3c5e3f64190f2f1cb47656ea2e8bcd9cd6d61b68764bbe72254d8b",

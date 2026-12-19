@@ -485,6 +485,17 @@ impl<A: HubApi> Node<A> {
                 .await
             }
         };
+        // A destroyed election's log is purged: it is at no manifest (SPEC.md "Retention").
+        if self
+            .core
+            .db(move |c| store::secrets_destroyed(c, &eid))
+            .await?
+        {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "the election's seed is destroyed; its log is not kept",
+            ));
+        }
         if at(self).await? {
             return Ok(());
         }
@@ -553,6 +564,7 @@ impl<A: HubApi> Node<A> {
             .db(move |c| {
                 // Rechecked under the DB lock, so no commit lands between the check and the bind.
                 let at = store::election(c, &eid)?
+                    .filter(|r| !r.secrets_destroyed)
                     .and_then(|r| r.genesis)
                     .map(|g| store::committed_count_and_head(c, &eid, &g))
                     .transpose()?;

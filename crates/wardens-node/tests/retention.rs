@@ -378,3 +378,35 @@ async fn reconcile_counts_transport_failures_and_never_polls_a_destroyed_electio
     h.node.reconcile_counted(&eid, None, &mut streak).await;
     assert_eq!(streak.0, 0, "a destroyed election is not polled");
 }
+
+/// SPEC.md "Retention": a destroyed election binds no manifest and signs no report, so its
+/// purged log never reads as an empty one.
+#[tokio::test]
+async fn a_destroyed_election_binds_no_manifest_and_signs_no_report() {
+    use wardens_protocol::tally::FinalManifest;
+    let h = with_data("purged_no_manifest", 98).await;
+    let (eid, real) = (h.e.eid(), h.manifest());
+    let genesis = h.vks.as_ref().unwrap().genesis;
+    set_end(&h, now() as i64 - 60);
+    let failed = HubToWarden::ElectionFailed {
+        election_id: eid,
+        reason: FailReason::TallyTimeout,
+    };
+    assert_eq!(h.node.handle_push(failed).await, Some(WardenToHub::Ok));
+    assert_eq!(h.node.purge_destroyed().unwrap(), vec![eid]);
+    let empty = FinalManifest {
+        election_id: eid,
+        batch_count: 0,
+        manifest_head: genesis,
+    };
+    for manifest in [empty, real] {
+        let push = HubToWarden::TallyStart {
+            manifest,
+            close_sig: None,
+        };
+        let r = h.node.handle_push(push).await;
+        assert!(matches!(r, Some(WardenToHub::Error { .. })), "{r:?}");
+    }
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_manifest"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
+}

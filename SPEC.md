@@ -2741,7 +2741,9 @@ between them, so the custody of other elections goes on. Its last transaction se
 `elections.purged`; a purge cut short resumes at the next start-up or pass. The `elections` row
 and the publish-once rows (`tally_manifest`, `tally_exclusion`, `exclusion_report`,
 `tally_output`, `freeze_ack`, a few KB) stay: they stop the warden from acting on the election
-again or signing a second, different message. The warden then gives the space back by
+again or signing a second, different message. A destroyed election is at no manifest: a
+`TallyStart` for it is refused (`InvalidState`) before its purged log is read, so the warden never
+binds a manifest or signs a report over an empty log. The warden then gives the space back by
 `incremental_vacuum` steps of at most 16 MiB, logging any step over 1 s, and truncates its WAL.
 The session forgets the election's entries when its worker is released and when it is purged.
 After the purge a warden holds no ballot data of the election, and no longer re-derives the log
