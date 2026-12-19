@@ -617,6 +617,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       };
 
       await json('/explorer/v1/info', '/info');
+      await json('/explorer/v1/metrics', '/metrics');
       await json('/explorer/v1/openapi.json', '/openapi.json');
       const wardens = (await json('/explorer/v1/wardens', '/wardens?limit=100')) as {
         wardens: { wardenId: string }[];

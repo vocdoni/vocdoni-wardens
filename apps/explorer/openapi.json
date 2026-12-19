@@ -1013,6 +1013,36 @@
         }
       }
     },
+    "/explorer/v1/metrics": {
+      "get": {
+        "tags": [
+          "hub"
+        ],
+        "operationId": "metrics",
+        "responses": {
+          "200": {
+            "description": "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, and the last minute's totals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetricsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter was given",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/explorer/v1/openapi.json": {
       "get": {
         "tags": [
@@ -1563,6 +1593,73 @@
           }
         ],
         "description": "`GET /elections/{electionId}/batches/{batchNo}`."
+      },
+      "BatchPhases": {
+        "type": "object",
+        "description": "One logged batch, times from its formation in milliseconds.",
+        "required": [
+          "electionId",
+          "batchNo",
+          "k",
+          "formedMs",
+          "offeredMs",
+          "committedMs",
+          "acks"
+        ],
+        "properties": {
+          "acks": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "batchNo": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "committedMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "electionId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "firstAckMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "formedMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The rows read and checked, the offer encoded.",
+            "minimum": 0
+          },
+          "k": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "offeredMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The offer handed to every member's session.",
+            "minimum": 0
+          },
+          "quorumMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The q-th ack.",
+            "minimum": 0
+          }
+        }
       },
       "BatchesPage": {
         "type": "object",
@@ -2274,6 +2371,137 @@
           }
         }
       },
+      "MemberTotals": {
+        "type": "object",
+        "description": "Totals of one member since start-up (or over one minute in [`Minute`]).",
+        "required": [
+          "pushes",
+          "bytes",
+          "queuedMs",
+          "writeMs",
+          "acks"
+        ],
+        "properties": {
+          "acks": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pushes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "queuedMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "wardenId": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Hex32"
+              }
+            ]
+          },
+          "writeMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MetricsView": {
+        "type": "object",
+        "description": "`GET /explorer/v1/metrics`.",
+        "required": [
+          "batches",
+          "members",
+          "pushes"
+        ],
+        "properties": {
+          "batches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BatchPhases"
+            },
+            "description": "The last [`KEPT`] batches, oldest first."
+          },
+          "lastMinute": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Minute"
+              }
+            ]
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemberTotals"
+            }
+          },
+          "pushes": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Push"
+              }
+            },
+            "description": "Each member's last [`KEPT`] pushes, oldest first, in `members` order."
+          }
+        }
+      },
+      "Minute": {
+        "type": "object",
+        "description": "The batches logged in one minute and each member's pushes in it.",
+        "required": [
+          "batches",
+          "rows",
+          "maxCommittedMs",
+          "sumCommittedMs",
+          "members"
+        ],
+        "properties": {
+          "batches": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "maxCommittedMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemberTotals"
+            }
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sumCommittedMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "Pagination": {
         "type": "object",
         "description": "vocdoni-node's pagination: pages are 0-based, `lastPage` is 0 for an empty list.",
@@ -2431,6 +2659,42 @@
               "$ref": "#/components/schemas/Decimal"
             },
             "description": "Its share of each field's sum."
+          }
+        }
+      },
+      "Push": {
+        "type": "object",
+        "description": "One custody offer to one member: milliseconds queued on its session before the first byte\nwas written, milliseconds writing it, and its bytes.",
+        "required": [
+          "electionId",
+          "batchNo",
+          "bytes",
+          "queuedMs",
+          "writeMs"
+        ],
+        "properties": {
+          "batchNo": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "electionId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "queuedMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "writeMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

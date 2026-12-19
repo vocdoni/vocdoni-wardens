@@ -167,6 +167,9 @@ fn inflight(
         readmission: false,
         parked: Default::default(),
         deadline: tokio::time::Instant::now(),
+        offered_at: tokio::time::Instant::now(),
+        first_ack_at: None,
+        quorum_at: None,
         offer: None,
     }
 }

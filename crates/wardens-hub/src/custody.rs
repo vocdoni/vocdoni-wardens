@@ -28,6 +28,10 @@ pub struct InFlight {
     /// taken out (and parked) only if the offer can no longer reach q.
     pub parked: BTreeMap<wardens_protocol::Digest, i64>,
     pub deadline: tokio::time::Instant,
+    /// When the offer went to the sessions, and when its first and q-th acks were counted.
+    pub offered_at: tokio::time::Instant,
+    pub first_ack_at: Option<tokio::time::Instant>,
+    pub quorum_at: Option<tokio::time::Instant>,
     /// The offer as pushed, re-pushed to a member that reconnects with its own ciphertexts.
     pub offer: Option<crate::sessions::EncodedOffer>,
 }
@@ -62,7 +66,10 @@ impl InFlight {
             return AckOutcome::Ignored;
         }
         self.acks.insert(ack.index, ack);
+        let now = tokio::time::Instant::now();
+        self.first_ack_at.get_or_insert(now);
         if self.acks.len() >= usize::from(params.quorum_q) {
+            self.quorum_at.get_or_insert(now);
             AckOutcome::QuorumReached
         } else {
             AckOutcome::Recorded

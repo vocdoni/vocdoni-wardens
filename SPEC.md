@@ -2486,6 +2486,13 @@ residual bound under [Proven complaints](#10-proven-complaints).
 
 ### 13.4 Sizing under load
 
+- The hub measures its ingest (`GET /explorer/v1/metrics`). Per batch: the milliseconds from its
+  formation to the offer encoded, to the offer handed to every member's session, to the first
+  ack, to the q-th ack and to the commit, and its ack count. Per committee member and offer: the
+  bytes, the time the offer waited in the member's session queue before its first byte was written
+  and the time writing it, and the member's acks. A slow hub link shows as writing time for every
+  member; one slow session as queue time for one member only. Each batch is logged at `debug`,
+  and the totals of each minute at `info`.
 - A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
   the batch size, and one more signature for each complaint upload and progress report. One warden acks at most about `cores / 0.12` batches per second across all its
   elections, so use large batches (256 or more) and give each warden its own machine.
@@ -2544,6 +2551,7 @@ a hub test fails when the two differ and when a route is missing from it.
 | `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`, `electionCount` (committees it is on), `connectedSince` (the open session's start) and `lastSeen` (when the hub last recorded this warden: now while connected, else the end of its last session, or its start if the hub stopped uncleanly; `null` if never seen). Informational; never a trust anchor |
 | `/wardens/{wardenId}` | One registered warden as in the list; 4045 for an id not in the registry |
 | `/search?q=` | `q` is an election id or `<electionId>/<pkgDigest>`; the hits are `{type, electionId, pkgDigest?}` |
+| `/metrics` | Ingest metrics of this hub since it started, from memory ([Sizing under load](#134-sizing-under-load)): the last 64 batches' phase times, each committee member's totals and last 64 custody offers, and the last minute's totals |
 
 The API never serves a package, a proof, a complaint or a delivery ciphertext whole. A ballot's
 header and each `cd_i` are read out of the stored package by byte range, and the `cts` table is

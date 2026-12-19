@@ -41,11 +41,12 @@ const ROUTES: [&str; 13] = [
     "/openapi.json",
 ];
 
-/// The routes of an election's description, activity and a single warden.
-const MORE_ROUTES: [&str; 3] = [
+/// The routes of an election's description, activity, a single warden and the ingest metrics.
+const MORE_ROUTES: [&str; 4] = [
     "/elections/{electionId}/metadata",
     "/elections/{electionId}/activity",
     "/wardens/{wardenId}",
+    "/metrics",
 ];
 
 /// A legitimate packed lane maximum that an f64 rounds to ...464 (SPEC.md "Explorer API").
@@ -1293,5 +1294,51 @@ async fn no_explorer_answer_holds_a_ciphertext() {
         )
         .unwrap();
     assert_eq!(live, 4, "the queued package's ciphertexts are live");
+    c.kill().await;
+}
+
+/// SPEC.md "Sizing under load": `GET /metrics` reports a logged batch's phases in order, and each
+/// member's offer push (bytes, time queued and writing) and its ack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_report_batch_phases_and_member_pushes() {
+    let c = Cluster::start("explorer_metrics", 3, |_| {}).await;
+    let mut org = Org::new(301, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let ballot = org.ballot(&vks, 0, &[1]);
+    c.http
+        .submit_logged(&org.params, &org.batch(vec![ballot]))
+        .await;
+    let ex = Explorer::new(c.addr()).await;
+    let m = wait_for(Duration::from_secs(10), || {
+        let ex = &ex;
+        async move {
+            let m = ex.ok(MORE_ROUTES[3], "/metrics").await;
+            (m["batches"].as_array().unwrap().len() == 1).then_some(m)
+        }
+    })
+    .await
+    .expect("the batch is in the metrics");
+    let b = &m["batches"][0];
+    assert_eq!(b["electionId"], hex(&org.eid()));
+    assert_eq!((b["batchNo"].as_u64(), b["k"].as_u64()), (Some(0), Some(1)));
+    let at = |k: &str| b[k].as_u64().unwrap();
+    let phases = [
+        at("formedMs"),
+        at("offeredMs"),
+        at("firstAckMs"),
+        at("quorumMs"),
+        at("committedMs"),
+    ];
+    assert!(phases.windows(2).all(|w| w[0] <= w[1]), "{phases:?}");
+    let members = m["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3);
+    for (i, t) in members.iter().enumerate() {
+        assert_eq!(t["pushes"], 1, "{t}");
+        assert!(t["bytes"].as_u64().unwrap() > 0, "{t}");
+        let p = &m["pushes"][i][0];
+        assert_eq!((p["batchNo"].as_u64(), &p["bytes"]), (Some(0), &t["bytes"]));
+    }
+    let acks: u64 = members.iter().map(|t| t["acks"].as_u64().unwrap()).sum();
+    assert_eq!(acks, at("acks"));
     c.kill().await;
 }

@@ -96,6 +96,7 @@ impl EncodedPush {
 #[derive(Clone)]
 pub struct EncodedOffer {
     election: Option<ElectionId>,
+    batch_no: u32,
     head: Bytes,
     /// Per index - 1: the encoded `cts` and the transfer digest of `head || tail` if chunked.
     tails: Vec<(Bytes, Option<Digest>)>,
@@ -131,8 +132,12 @@ impl EncodedOffer {
             });
             tails.push((Bytes::from(tail), digest));
         }
+        let HubToWarden::CustodyOffer { batch_no, .. } = offer else {
+            return None;
+        };
         Some(EncodedOffer {
             election: push_election(offer),
+            batch_no: *batch_no,
             head: Bytes::from(head),
             tails,
         })
@@ -163,6 +168,9 @@ struct Outbound {
     msg: Bytes,
     tail: Bytes,
     digest: Option<Digest>,
+    /// A custody offer's election and batch, measured when written (SPEC.md "Sizing under load").
+    offer: Option<(ElectionId, u32)>,
+    queued_at: tokio::time::Instant,
 }
 
 /// The WebSocket messages of one queued push: the frame itself, or one frame per chunk.
@@ -262,6 +270,7 @@ impl Sessions {
             push.msg.clone(),
             Bytes::new(),
             push.digest,
+            None,
         )
     }
 
@@ -270,12 +279,14 @@ impl Sessions {
         let (tail, digest) = usize::from(index)
             .checked_sub(1)
             .and_then(|i| offer.tails.get(i))?;
+        let measured = offer.election.map(|e| (e, offer.batch_no));
         self.queue(
             id,
             offer.election,
             offer.head.clone(),
             tail.clone(),
             *digest,
+            measured,
         )
     }
 
@@ -286,6 +297,7 @@ impl Sessions {
         msg: Bytes,
         tail: Bytes,
         digest: Option<Digest>,
+        offer: Option<(ElectionId, u32)>,
     ) -> Option<u64> {
         let mut map = self.lock();
         let e = map.get_mut(id)?;
@@ -300,6 +312,8 @@ impl Sessions {
             msg,
             tail,
             digest,
+            offer,
+            queued_at: tokio::time::Instant::now(),
         };
         match e.tx.try_send(out) {
             Ok(()) => {
@@ -333,6 +347,8 @@ impl Sessions {
             msg: Bytes::from(accepted),
             tail: Bytes::new(),
             digest: None,
+            offer: None,
+            queued_at: tokio::time::Instant::now(),
         })
         .ok()?;
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -538,6 +554,7 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
             }
             out = rx.recv() => match out {
                 Some(out) => {
+                    let started = tokio::time::Instant::now();
                     let mut sent = true;
                     for bytes in wire_frames(&out) {
                         if !send_or_kicked(&mut sink, &kick, Message::Binary(bytes.into())).await {
@@ -547,6 +564,14 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                     }
                     if !sent {
                         break;
+                    }
+                    if let Some((eid, n)) = out.offer {
+                        let times = crate::metrics::PushTimes {
+                            bytes: (out.msg.len() + out.tail.len()) as u64,
+                            queued: started.saturating_duration_since(out.queued_at),
+                            writing: started.elapsed(),
+                        };
+                        app.metrics.push(&warden, &eid, n, times);
                     }
                 }
                 // Replaced by a newer session (or the hub dropped it).

@@ -833,6 +833,7 @@ impl Worker {
             if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
                 batch.envelopes = envelopes;
             }
+            let encoded_at = Instant::now();
             self.offer_frames.clear();
             self.refused_offer.clear();
             if let Some(push) = &push {
@@ -855,6 +856,9 @@ impl Worker {
                 readmission,
                 parked: BTreeMap::new(),
                 offer: push,
+                offered_at: Instant::now(),
+                first_ack_at: None,
+                quorum_at: None,
                 // An alone re-admission offer waits at most nack_grace
                 // (SPEC.md "Admission-time complaints").
                 deadline: Instant::now()
@@ -879,9 +883,28 @@ impl Worker {
                         return Ok((OfferEnd::Failed { refused: false }, isolated(&removed)));
                     };
                     let k = inf.k;
+                    let since =
+                        |t: Instant| crate::metrics::ms(t.saturating_duration_since(formed));
+                    let mut phases = crate::metrics::BatchPhases {
+                        election_id: crate::explorer::dto::Hex32::of(&self.eid),
+                        batch_no: n,
+                        k,
+                        formed_ms: since(encoded_at),
+                        offered_ms: since(inf.offered_at),
+                        first_ack_ms: inf.first_ack_at.map(since),
+                        quorum_ms: inf.quorum_at.map(since),
+                        committed_ms: 0,
+                        acks: u32::try_from(inf.acks.len()).unwrap_or(0),
+                    };
+                    let members: Vec<WardenId> = (inf.acks.keys())
+                        .filter_map(|i| self.params.member(*i).copied())
+                        .collect();
                     let end = self.commit(inf).await?;
                     if matches!(end, OfferEnd::Logged) {
                         self.note_logged(k, formed);
+                        phases.committed_ms = since(Instant::now());
+                        self.app.metrics.batch(phases);
+                        members.iter().for_each(|m| self.app.metrics.ack(m));
                     }
                     return Ok((end, isolated(&removed)));
                 }

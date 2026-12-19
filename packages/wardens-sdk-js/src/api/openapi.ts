@@ -196,6 +196,22 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/explorer/v1/metrics': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get: operations['metrics'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/explorer/v1/openapi.json': {
     parameters: {
       query?: never;
@@ -368,6 +384,35 @@ export interface components {
     BatchDetail: components['schemas']['Batch'] & {
       /** @description Committee indices of the certificate's acks, in its order. */
       signerIndices: number[];
+    };
+    /** @description One logged batch, times from its formation in milliseconds. */
+    BatchPhases: {
+      /** Format: int32 */
+      acks: number;
+      /** Format: int32 */
+      batchNo: number;
+      /** Format: int64 */
+      committedMs: number;
+      electionId: components['schemas']['Hex32'];
+      /** Format: int64 */
+      firstAckMs?: number | null;
+      /**
+       * Format: int64
+       * @description The rows read and checked, the offer encoded.
+       */
+      formedMs: number;
+      /** Format: int32 */
+      k: number;
+      /**
+       * Format: int64
+       * @description The offer handed to every member's session.
+       */
+      offeredMs: number;
+      /**
+       * Format: int64
+       * @description The q-th ack.
+       */
+      quorumMs?: number | null;
     };
     /** @description `GET /elections/{electionId}/batches`. */
     BatchesPage: {
@@ -634,6 +679,41 @@ export interface components {
       /** @description The eligibility weight the voter signed. */
       weight: components['schemas']['Decimal'];
     };
+    /** @description Totals of one member since start-up (or over one minute in [`Minute`]). */
+    MemberTotals: {
+      /** Format: int64 */
+      acks: number;
+      /** Format: int64 */
+      bytes: number;
+      /** Format: int64 */
+      pushes: number;
+      /** Format: int64 */
+      queuedMs: number;
+      wardenId?: null | components['schemas']['Hex32'];
+      /** Format: int64 */
+      writeMs: number;
+    };
+    /** @description `GET /explorer/v1/metrics`. */
+    MetricsView: {
+      /** @description The last [`KEPT`] batches, oldest first. */
+      batches: components['schemas']['BatchPhases'][];
+      lastMinute?: null | components['schemas']['Minute'];
+      members: components['schemas']['MemberTotals'][];
+      /** @description Each member's last [`KEPT`] pushes, oldest first, in `members` order. */
+      pushes: components['schemas']['Push'][][];
+    };
+    /** @description The batches logged in one minute and each member's pushes in it. */
+    Minute: {
+      /** Format: int64 */
+      batches: number;
+      /** Format: int64 */
+      maxCommittedMs: number;
+      members: components['schemas']['MemberTotals'][];
+      /** Format: int64 */
+      rows: number;
+      /** Format: int64 */
+      sumCommittedMs: number;
+    };
     /** @description vocdoni-node's pagination: pages are 0-based, `lastPage` is 0 for an empty list. */
     Pagination: {
       /**
@@ -694,6 +774,21 @@ export interface components {
       index: number;
       /** @description Its share of each field's sum. */
       sums: components['schemas']['Decimal'][];
+    };
+    /**
+     * @description One custody offer to one member: milliseconds queued on its session before the first byte
+     *     was written, milliseconds writing it, and its bytes.
+     */
+    Push: {
+      /** Format: int32 */
+      batchNo: number;
+      /** Format: int64 */
+      bytes: number;
+      electionId: components['schemas']['Hex32'];
+      /** Format: int64 */
+      queuedMs: number;
+      /** Format: int64 */
+      writeMs: number;
     };
     /** @description A package in the election's ingest queue, not logged yet. */
     QueuedBallot: {
@@ -1463,6 +1558,35 @@ export interface operations {
         headers: {
           /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorBody'];
+        };
+      };
+    };
+  };
+  metrics: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, and the last minute's totals */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['MetricsView'];
+        };
+      };
+      /** @description A query parameter was given */
+      400: {
+        headers: {
           [name: string]: unknown;
         };
         content: {
