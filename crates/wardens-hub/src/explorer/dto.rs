@@ -206,15 +206,13 @@ impl StateCounts {
 #[serde(rename_all = "camelCase")]
 pub struct Info {
     /// The hub-warden session protocol version.
-    #[schema(example = 11)]
+    #[schema(example = 12)]
     pub protocol_version: u16,
     /// The ballot envelope format version.
     #[schema(example = 2)]
     pub envelope_version: u8,
     #[schema(example = 18)]
     pub hub_schema_version: u32,
-    /// This hub has a ballot validator, so it serves verified elections only.
-    pub verified: bool,
     /// Registered wardens.
     pub wardens: u32,
     /// Registered wardens with an open session now.
@@ -240,8 +238,6 @@ pub struct ElectionSummary {
     pub num_fields: u8,
     pub max_value: Decimal,
     pub eligibility: EligibilityKind,
-    /// The params' verified flag (ballot and complaint proofs).
-    pub verified: bool,
     pub organizer_pk: HexBytes,
     /// Committed batches.
     pub batch_count: u64,
@@ -278,7 +274,6 @@ impl ElectionSummary {
                 Eligibility::Census { .. } => EligibilityKind::Census,
                 Eligibility::Csp { .. } => EligibilityKind::Csp,
             },
-            verified: p.verified(),
             organizer_pk: HexBytes::of(&p.organizer_pk),
             batch_count,
             ballot_count,

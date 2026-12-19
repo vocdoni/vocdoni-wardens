@@ -280,8 +280,8 @@ mod tests {
 
     #[test]
     fn every_envelope_is_checked_once_in_order() {
+        use wardens_ballot::testing::DigestBoundProof;
         use wardens_protocol::params::{Eligibility, PARAMS_VERSION};
-        use wardens_protocol::validator::NoProofValidator;
         let params = ElectionParams {
             version: PARAMS_VERSION,
             election_id: [1; 32],
@@ -315,9 +315,12 @@ mod tests {
             .collect();
         let one: Vec<_> = envs
             .iter()
-            .map(|e| check_one(&params, None, &NoProofValidator, e, 0))
+            .map(|e| check_one(&params, None, &DigestBoundProof::new(), e, 0))
             .collect();
-        assert_eq!(check_all(&params, None, &NoProofValidator, &envs, 0), one);
+        assert_eq!(
+            check_all(&params, None, &DigestBoundProof::new(), &envs, 0),
+            one
+        );
     }
 
     #[test]

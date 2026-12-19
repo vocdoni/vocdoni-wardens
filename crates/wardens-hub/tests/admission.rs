@@ -3,12 +3,14 @@
 mod common;
 
 use common::*;
+use wardens_ballot::testing::DigestBoundProof;
+use wardens_ballot::validator::PolicyValidator;
 use wardens_hub::admission::admit_each;
 use wardens_hub::store::QueueIn;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::Census;
 use wardens_protocol::params::ElectionParams;
-use wardens_protocol::validator::{BallotValidator, NoProofValidator};
+use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::AdmissionError;
 
 /// [`admit_each`] at `now`: the admitted envelopes in order, or every refusal by position.
@@ -52,6 +54,8 @@ async fn mixed_batch_keeps_order_and_duplicates() {
     let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 2, 60));
     let vks = c.ready(&mut org).await;
     let census = Census::new(unit_census(&org.census));
+    let fake = DigestBoundProof::new();
+    fake.register(&org.policy).unwrap();
 
     let mut envs: Vec<_> = (0..60).map(|v| org.ballot(&vks, v, &[1, 2])).collect();
     let mut expected = Vec::new();
@@ -65,18 +69,11 @@ async fn mixed_batch_keeps_order_and_duplicates() {
         expected.push((envs.len() as u32 - 1, AdmissionError::DuplicatePackage));
     }
 
-    let run = |e: &[_]| admit(&org.params, &census, &NoProofValidator, e);
+    let run = |e: &[_]| admit(&org.params, &census, &fake, e);
     let errs = run(&envs).unwrap_err();
     assert_eq!(errs, expected);
     assert_eq!(
-        admit_at(
-            &org.params,
-            &census,
-            &NoProofValidator,
-            envs.clone(),
-            now_s()
-        )
-        .unwrap_err(),
+        admit_at(&org.params, &census, &fake, envs.clone(), now_s()).unwrap_err(),
         expected
     );
     // The same verdicts, one envelope at a time (sequential path).
@@ -115,18 +112,12 @@ async fn mixed_batch_keeps_order_and_duplicates() {
     let ahead = org.ballot_at(&vks, 0, &[1, 2], now + CLOCK_SKEW + 1);
     let at_bound = org.ballot_at(&vks, 1, &[1, 2], now + CLOCK_SKEW);
     let batch = vec![at_bound.clone(), ahead.clone()];
-    let errs = admit_at(&org.params, &census, &NoProofValidator, batch, now);
+    let errs = admit_at(&org.params, &census, &fake, batch, now);
     assert_eq!(
         errs.unwrap_err(),
         vec![(1, AdmissionError::CastAtOutOfWindow)]
     );
-    let later = admit_at(
-        &org.params,
-        &census,
-        &NoProofValidator,
-        vec![ahead],
-        now + 1,
-    );
+    let later = admit_at(&org.params, &census, &fake, vec![ahead], now + 1);
     assert_eq!(later.unwrap().len(), 1);
     c.kill().await;
 }

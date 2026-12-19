@@ -278,9 +278,24 @@ impl HeavySeats {
     }
 }
 
-/// Largest policy the policy route serves: `wardens_ballot::params::MAX_POLICY_LEN`, pinned by a
-/// test in `wardens-verified` (the hub does not depend on the STARK crates).
-pub const MAX_POLICY_BYTES: usize = 8192;
+/// Largest policy `CreateElection` carries and the policy route serves.
+pub const MAX_POLICY_BYTES: usize = wardens_ballot::params::MAX_POLICY_LEN;
+
+/// The `wardens-protocol` header of a POST: a client of another protocol, which would expect
+/// another answer, is refused before its body is read and stores nothing.
+fn require_protocol(headers: &HeaderMap) -> Result<(), ApiErr> {
+    let version = headers
+        .get(PROTOCOL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u16>().ok());
+    if version != Some(PROTOCOL_VERSION) {
+        return Err(err(
+            ErrorCode::ProtocolVersion,
+            format!("send header {PROTOCOL_HEADER}: {PROTOCOL_VERSION}"),
+        ));
+    }
+    Ok(())
+}
 
 /// Reads a POST body of at most `limit` bytes (`BodyTooLarge` over it, AC-E20), its declared or
 /// maximal length first reserved in `body_budget` (`Busy` without room within `admission_wait`).
@@ -501,10 +516,13 @@ async fn health() -> Response {
 
 // ---------------------------------------------------------------- POST
 
-/// Cheap refusals first (SPEC.md "Limits"): the organizer allowlist before the census is decoded
-/// or any signature checked, then the stored id and the committee's sessions before the matrix
-/// and the census root.
+/// Cheap refusals first (SPEC.md "Limits", "Ballot policy"), each before the next: the protocol
+/// header, the organizer allowlist on the leading params, the body (a policy over
+/// `MAX_POLICY_BYTES` refused), the params, the stored id, the committee's sessions, the
+/// organizer signature; only then the policy against the signed params, the census, and its
+/// registration. Election and policy are stored in one transaction.
 async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: Body) -> ApiResult {
+    require_protocol(&headers)?;
     let (bytes, _budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
     // The params lead the body; the census after them is not decoded yet.
     let (params, _) = postcard::take_from_bytes::<ElectionParams>(&bytes)
@@ -517,34 +535,25 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     }
     drop(params);
     let req: CreateElection = decode_body(bytes).await?;
+    if req.policy.len() > MAX_POLICY_BYTES {
+        return Err(err(
+            ErrorCode::BadRequest,
+            "ballot policy over MAX_POLICY_LEN",
+        ));
+    }
     req.params
         .validate(&app.registry.trusted, Some(now_secs()))
         .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
-    app.validator
-        .serves(&req.params)
-        .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
-    if req.params.verified() && app.config.validator.is_none() {
-        return Err(err(
-            ErrorCode::InvalidParams,
-            "verified election, but this hub has no ballot validator",
-        ));
-    }
-    if req.params.verified() && app.config.complaint_verifier.is_none() {
-        return Err(err(
-            ErrorCode::InvalidParams,
-            "verified election, but this hub has no complaint verifier",
-        ));
-    }
     // SPEC.md "What a verified election still trusts": the freeze quorum leaves nu - r wardens
     // that may be silent, which covers theta - 1 silent (Byzantine) wardens only from
     // nu = 3(theta - 1) + 1 on.
     let (nu, theta) = (u32::from(req.params.nu), u32::from(req.params.theta));
-    if req.params.verified() && nu < 3 * theta.saturating_sub(1) + 1 {
+    if nu < 3 * theta.saturating_sub(1) + 1 {
         tracing::warn!(
             nu,
             theta,
             quorum = req.params.freeze_quorum(),
-            "verified election with nu < 3(theta - 1) + 1: theta - 1 silent wardens can stall the tally"
+            "election with nu < 3(theta - 1) + 1: theta - 1 silent wardens can stall the tally"
         );
     }
     let eid = req.params.election_id;
@@ -573,43 +582,64 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     })
     .await?;
     sig_ok.map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
+    // The policy is unsigned: only the one whose wardens params and rules the organizer signed
+    // passes. Nothing is registered or stored before this point.
+    let (req, policy) = blocking(move || {
+        let p = wardens_ballot::validator::policy_of(&req.params, &req.policy);
+        (req, p)
+    })
+    .await?;
+    let policy = policy.map_err(|e| err(ErrorCode::InvalidParams, format!("policy: {e}")))?;
     // Every package check and aggregate check of the election needs its matrix.
     blocking(move || Matrix::for_election(&eid))
         .await?
         .map_err(|e| err(ErrorCode::InvalidParams, format!("lattice matrix: {e}")))?;
-    // A CSP election has no census; a census election's must match its params, and no weight
-    // may be above what its ballot proofs can carry.
-    let (max_weight, validator) = (app.validator.max_weight(&req.params), app.validator.clone());
-    let (req, census_ok) = blocking(move || {
+    // A CSP election has no census; a census election's must match its params and the policy:
+    // no weight above `max_weight`, which no proof can carry, nor below the cheapest ballot.
+    let (req, policy, census_ok) = blocking(move || {
         let r = req
             .params
-            .check_creation_census(&req.census, max_weight)
+            .check_creation_census(&req.census, Some(policy.max_weight))
             .map_err(|e| e.to_string())
-            .and_then(|()| {
-                validator
-                    .check_census(&req.params, &req.census)
-                    .map_err(|e| e.to_string())
+            .and_then(|()| match req.params.csp_key() {
+                Some(_) => Ok(()),
+                None => policy.check_census(&req.census).map_err(|e| e.to_string()),
             });
-        (req, r)
+        (req, policy, r)
     })
     .await?;
     census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e))?;
     if app.dead.is_dead() {
         return Err(unavailable());
     }
+    app.validator
+        .register(&policy)
+        .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
     let CreateElection {
         params,
         census,
         organizer_sig,
+        policy,
     } = req;
     let (p, s, now) = (params.clone(), organizer_sig.clone(), now_ms());
     let caps = store::LiveCaps {
         per_organizer: app.config.max_live_elections_per_organizer,
         total: app.config.max_live_elections,
     };
-    app.db
-        .write(move |c| store::insert_election(c, &p, &s, &census, now, caps))
-        .await?;
+    let inserted = app
+        .db
+        .write(move |c| store::insert_election(c, &p, &s, &census, &policy, now, caps))
+        .await;
+    if let Err(e) = inserted {
+        // A registration without its row would outlive the request.
+        if !matches!(
+            app.db.query(move |c| store::election_state(c, &eid)).await,
+            Ok(Some(_))
+        ) {
+            app.validator.unregister(&eid);
+        }
+        return Err(e.into());
+    }
     tracing::info!(election = %wire::hex32(&eid), nu = params.nu, "election created: KeyCeremony");
     spawn_worker(app.clone(), eid);
     if let Some(push) = sessions::EncodedPush::new(&HubToWarden::KeyCeremonyRequest {
@@ -639,17 +669,7 @@ async fn submit_batch(
     if app.dead.is_dead() {
         return Err(unavailable());
     }
-    // A client of another protocol, which would expect another answer, stores nothing.
-    let version = headers
-        .get(PROTOCOL_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u16>().ok());
-    if version != Some(PROTOCOL_VERSION) {
-        return Err(err(
-            ErrorCode::ProtocolVersion,
-            format!("send header {PROTOCOL_HEADER}: {PROTOCOL_VERSION}"),
-        ));
-    }
+    require_protocol(&headers)?;
     declared_len(&headers, MAX_BODY_BYTES)?;
     // Only an election that takes ballots now gets its body read.
     if app.worker(&eid).is_none() {
@@ -797,9 +817,7 @@ async fn submit_batch(
             start: params.start,
             end: params.end,
             voter_cap: params.voter_cap(),
-            max_rejected: params
-                .verified()
-                .then_some(app.config.max_rejected_per_voter),
+            max_rejected: Some(app.config.max_rejected_per_voter),
             close_cap,
             rows: job_rows,
         };
@@ -1309,11 +1327,7 @@ async fn get_exclusions(State(app): State<AppState>, Path(id): Path<String>) -> 
             if store::election_state(c, &eid)?.is_none() {
                 return Ok(None);
             }
-            let (frozen, late): (Vec<_>, Vec<_>) =
-                store::reports(c, &eid)?.into_iter().partition(|(_, f)| *f);
             Ok(Some(ExclusionsResponse {
-                frozen_reports: frozen.into_iter().map(|(r, _)| r).collect(),
-                late_reports: late.into_iter().map(|(r, _)| r).collect(),
                 set: store::stored_exclusion_set(c, &eid)?,
             }))
         })
@@ -1565,16 +1579,16 @@ async fn extend_tally_deadline(
     }
 }
 
-/// The registered ballot policy of a verified election (`HubConfig::policy_source`), unsigned:
-/// a client binds it to the election's params before trusting it. 404 when none is registered.
+/// The ballot policy the election was created with, in every state, unsigned: a client binds it
+/// to the election's params before trusting it. 404 for an election migrated from schema 21,
+/// which has none.
 async fn get_policy(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
     let policy = app
-        .config
-        .policy_source
-        .as_ref()
-        .and_then(|source| source(&eid))
-        .ok_or_else(|| err(ErrorCode::NotFound, "no registered policy"))?;
+        .db
+        .query(move |c| store::stored_policy(c, &eid))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "no stored policy"))?;
     if policy.len() > MAX_POLICY_BYTES {
         return Err(err(
             ErrorCode::Internal,

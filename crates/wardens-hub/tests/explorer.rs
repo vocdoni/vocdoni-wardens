@@ -18,7 +18,7 @@ use wardens_protocol::complaint::{
 use wardens_protocol::package::{BallotEnvelope, Package, PackageLayout, parse_package};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::validator::{BallotValidator, ValidityError};
+use wardens_protocol::validator::ValidityError;
 use wardens_protocol::wire::{
     CloseResponse, ExclusionsResponse, HubToWarden, LogResponse, ManifestResponse, decode, hex32,
     routes,
@@ -51,14 +51,27 @@ const MORE_ROUTES: [&str; 5] = [
     "/groups/{groupId}",
 ];
 
-/// A legitimate packed lane maximum that an f64 rounds to ...464 (SPEC.md "Explorer API").
-const MAX_VALUE: u64 = 76_861_433_640_456_465;
+/// Two fields of `0..=10` packed into one lane for 3 voters: the lane maximum is
+/// `10·(2^60 − 1)/31`, above 2^53, which an f64 would round (SPEC.md "Explorer API").
+fn packed_mode() -> wardens_ballot::mode::BallotMode {
+    wardens_ballot::mode::BallotMode {
+        num_fields: 2,
+        min_value: 0,
+        max_value: 10,
+        unique_values: false,
+        cost_exponent: 1,
+        max_value_sum: 20,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: false,
+    }
+}
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// A census election (older, `MAX_VALUE`, one batch of two ballots) and a CSP election.
+/// A census election (older, of [`packed_mode`], one batch of two ballots) and a CSP election.
 struct Net {
     c: Cluster,
     ex: Explorer,
@@ -71,14 +84,13 @@ struct Net {
 async fn net(name: &str) -> Net {
     let c = Cluster::start(name, 3, |_| {}).await;
     let mut census = Org::new(301, &ElectionSpec::new(3, 2, 2, 2, 3));
-    census.params.max_value = MAX_VALUE;
+    census.with_mode(packed_mode(), 1);
+    assert!(census.params.max_value > 1 << 53);
     let vks = c.ready(&mut census).await;
     let mut csp = Org::new_csp(302, &ElectionSpec::new(3, 2, 2, 1, 2), 10);
     c.ready(&mut csp).await;
-    let b = [
-        census.ballot(&vks, 0, &[1, 2]),
-        census.ballot(&vks, 1, &[0, 1]),
-    ];
+    // One packed lane: both fields of each ballot in one value.
+    let b = [census.ballot(&vks, 0, &[1]), census.ballot(&vks, 1, &[33])];
     let logged = [census.digest(&b[0]), census.digest(&b[1])];
     c.http
         .submit_logged(&census.params, &census.batch(b.to_vec()))
@@ -109,10 +121,9 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let (ex, census, csp) = (&n.ex, hex32(&n.census.eid()), hex32(&n.csp.eid()));
 
     let info = ex.ok("/info", "/info").await;
-    assert_eq!(info["protocolVersion"], 11);
+    assert_eq!(info["protocolVersion"], 12);
     assert_eq!(info["envelopeVersion"], 2);
-    assert_eq!(info["hubSchemaVersion"], 21);
-    assert_eq!(info["verified"], false);
+    assert_eq!(info["hubSchemaVersion"], 22);
     assert_eq!(
         (info["wardens"].clone(), info["wardensConnected"].clone()),
         (3.into(), 3.into())
@@ -124,10 +135,10 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let all = ex.ok("/elections", "/elections").await;
     assert_eq!(ids(&all, "elections"), vec![csp.clone(), census.clone()]);
     let e = &all["elections"][1];
-    assert_eq!(e["maxValue"], MAX_VALUE.to_string());
+    assert_eq!(e["maxValue"], n.census.params.max_value.to_string());
     assert!(
         String::from_utf8_lossy(&serde_json::to_vec(&all).unwrap())
-            .contains("\"76861433640456465\"")
+            .contains(&format!("\"{}\"", n.census.params.max_value))
     );
     assert_eq!(
         (
@@ -205,7 +216,10 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     ] {
         assert_eq!(d[k], e[k], "{k}");
     }
-    assert_eq!(d["params"]["maxValue"], MAX_VALUE.to_string());
+    assert_eq!(
+        d["params"]["maxValue"],
+        n.census.params.max_value.to_string()
+    );
     assert_eq!(d["params"]["eligibility"]["type"], "census");
     assert_eq!(d["params"]["eligibility"]["size"], 3);
     assert_eq!(d["paramsHex"], hex(&n.census.params.canonical()));
@@ -560,7 +574,7 @@ async fn the_served_document_is_the_committed_one() {
     missing.as_object_mut().unwrap().remove("nextPage");
     assert!(ex.check(&schema("Pagination"), &missing, "$").is_err());
     for bad in [
-        serde_json::json!(MAX_VALUE),
+        serde_json::json!(76_861_433_640_456_465u64),
         "007".into(),
         "-1".into(),
         "1e3".into(),
@@ -596,12 +610,16 @@ fn cast_at(e: &BallotEnvelope) -> u64 {
     wardens_protocol::package::header_cast_at(&e.package).unwrap()
 }
 
-/// A finished stock election (voter 0 votes twice, voter 2 excluded) reads as its log and counted
+/// A finished election (voter 0 votes twice, voter 2 excluded by warden 1's complaint) reads as
+/// its log and counted
 /// set; then an older package of voter 0 is written after its final one, as a late re-admission
 /// would leave it, and only it reads superseded (SPEC.md "Ballot order").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_finished_election_reads_as_its_log_and_counted_set() {
-    let c = Cluster::start("explorer_finished", 3, |_| {}).await;
+    let c = Cluster::start("explorer_finished", 3, |cfg| {
+        cfg.complaint_verifier = Arc::new(AnyComplaint);
+    })
+    .await;
     let mut org = Org::new(311, &ElectionSpec::new(3, 2, 2, 2, 3));
     let vks = c.ready(&mut org).await;
     let start = vks.params.start;
@@ -620,11 +638,22 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
         .submit_logged(&org.params, &org.batch(b1.to_vec()))
         .await;
     let bad = org.digest(&b1[1]);
-    c.wardens[0].set_behavior(|b| b.report_bad = vec![bad]);
+    let blob = encode_complaint(&ComplaintClaim::Malformed, &org.ct(&b1[1], 1), &[7]);
+    let entry = wardens_protocol::complaint::ReadyEntry {
+        digest: bad,
+        proof_digest: complaint_digest(&blob),
+    };
+    c.wardens[0].set_behavior(|b| b.ready_entries = vec![entry]);
     let _: CloseResponse = c
         .http
         .post_ok(&routes::close(&org.eid()), &org.close())
         .await;
+    // Warden 1's Ready lists it; its complaint completes the Ready.
+    let up = upload(org.eid(), 1, bad, blob);
+    assert_eq!(
+        c.wardens[0].send_initiated(up).await,
+        Some(wardens_protocol::wire::HubToWarden::Ok)
+    );
     c.http
         .wait_state(&org.eid(), sc(Duration::from_secs(60)), |s| {
             s == ElectionState::Finished
@@ -793,7 +822,7 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
     let set = x.set.unwrap();
     assert_eq!(r["excludedCount"], 1);
     assert_eq!(r["exclusionDigest"], hex32(&set.exclusion_digest));
-    assert!(r["freeze"].is_null() && r["failure"].is_null());
+    assert!(!r["freeze"].is_null() && r["failure"].is_null());
     assert_eq!(r["abstains"], serde_json::json!([]));
     let x = ex.ok(ROUTES[8], &format!("{e}/exclusions")).await;
     assert_eq!(
@@ -805,8 +834,9 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
             .await,
         4043
     );
+    // Warden 1's complaint against voter 2's package, which its Ready lists.
     let cp = ex.ok(ROUTES[9], &format!("{e}/complaints")).await;
-    assert_eq!(cp["pagination"]["totalItems"], 0);
+    assert_eq!(cp["pagination"]["totalItems"], 1);
     let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
     let detail = ex.ok(ROUTES[2], &e).await;
     assert_eq!(detail["manifestHead"], hex32(&m.manifest.manifest_head));
@@ -1020,7 +1050,7 @@ async fn an_activity_read_over_the_work_budget_answers_5031() {
 /// Accepts every ballot proof.
 struct AnyProof;
 
-impl BallotValidator for AnyProof {
+impl ProofCheck for AnyProof {
     fn check(
         &self,
         _: &ElectionParams,
@@ -1057,8 +1087,8 @@ impl ComplaintVerifier for AnyComplaint {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_explorer_answer_holds_a_ciphertext() {
     let c = Cluster::start("explorer_private", 4, |cfg| {
-        cfg.validator = Some(Arc::new(AnyProof));
-        cfg.complaint_verifier = Some(Arc::new(AnyComplaint));
+        cfg.validator = with_policies(AnyProof);
+        cfg.complaint_verifier = Arc::new(AnyComplaint);
         // Room for the two held packages and, later, one more: the next is refused.
         cfg.max_quarantine = 2;
         cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
@@ -1066,7 +1096,7 @@ async fn no_explorer_answer_holds_a_ciphertext() {
     })
     .await;
     for w in &c.wardens {
-        w.set_behavior(|b| b.report = false);
+        w.set_behavior(|b| b.ready = false);
     }
     let mut org = Org::new(321, &ElectionSpec::new(4, 2, 3, 1, 8));
     org.params.flags |= FLAG_VERIFIED;

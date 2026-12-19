@@ -15,7 +15,7 @@ use wardens_protocol::package::Package;
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, ExclusionSet};
-use wardens_protocol::validator::{BallotValidator, ValidityError};
+use wardens_protocol::validator::ValidityError;
 #[cfg(feature = "test-hooks")]
 use wardens_protocol::wire::encode;
 use wardens_protocol::wire::{
@@ -265,94 +265,6 @@ async fn scheduler_closes_at_end_and_rejects_later_batches() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exclusion_freeze_ignores_late_reports_after_restart() {
-    use wardens_hub::hooks::{HubCrashPoint, HubHooks};
-    use wardens_protocol::tally::ExclusionReport;
-    let mut c = Cluster::start("life_late_report", 3, |cfg| {
-        cfg.timeouts.report_timeout = Duration::from_secs(1);
-        cfg.hooks = HubHooks {
-            crash_at: Some(HubCrashPoint::AfterFirstExclusionPush),
-        };
-    })
-    .await;
-    let mut org = Org::new(140, &ElectionSpec::new(3, 2, 2, 1, 3));
-    let vks = c.ready(&mut org).await;
-    let e0 = org.ballot(&vks, 0, &[2]);
-    let d0 = org.digest(&e0);
-    let batch = batch_of(org.eid(), vec![e0, org.ballot(&vks, 1, &[5])]);
-    let _ = c.http.submit_logged(&org.params, &batch).await;
-    c.wardens[2].set_behavior(|b| b.report = false);
-    let _: CloseResponse = c
-        .http
-        .post_ok(&routes::close(&org.eid()), &org.close())
-        .await;
-    // Two reports, then the report_timeout freeze; the hub dies right after the first push.
-    await_crash(&c).await;
-    let mut first_set = None;
-    for w in &mut c.wardens {
-        for m in w.drain_pushes() {
-            if let HubToWarden::ExclusionSet { set } = m {
-                assert!(
-                    first_set.is_none(),
-                    "only one ExclusionSet push before the crash"
-                );
-                first_set = Some(set);
-            }
-        }
-    }
-    let first_set = first_set.expect("one ExclusionSet push");
-    assert!(first_set.excluded.is_empty());
-
-    // Warden 3's late report flags a counted package: stored, never changes X.
-    let late = ExclusionReport::create(
-        org.eid(),
-        3,
-        first_set.manifest_head,
-        vec![d0],
-        c.wardens[2].sk(),
-        &mut rng(141),
-    )
-    .unwrap();
-    c.restart(|cfg| cfg.timeouts.partial_grace = Duration::from_secs(10))
-        .await;
-    let reply = c.wardens[2]
-        .send_initiated(WardenToHub::ExclusionReport(late.clone()))
-        .await;
-    assert_eq!(reply, Some(HubToWarden::Ok));
-    let ex: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
-    assert_eq!(ex.set.as_ref(), Some(&first_set));
-    assert_eq!(
-        ex.frozen_reports
-            .iter()
-            .map(|r| r.index)
-            .collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    assert_eq!(ex.late_reports, vec![late]);
-    // Every warden got the stored set again, unchanged.
-    for w in &mut c.wardens {
-        let m = w
-            .wait_push(Duration::from_secs(10), |m| {
-                matches!(m, HubToWarden::ExclusionSet { .. })
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            m,
-            HubToWarden::ExclusionSet {
-                set: first_set.clone()
-            }
-        );
-    }
-    c.http
-        .wait_state(&org.eid(), T, |s| s == ElectionState::Finished)
-        .await;
-    assert_eq!(result(&c, &org).await.result.unwrap().tally, vec![7]);
-    c.kill().await;
-}
-
-#[cfg(feature = "test-hooks")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_in_closing_and_tallying_resends_stored_bytes() {
     use wardens_hub::hooks::{HubCrashPoint, HubHooks};
     let mut c = Cluster::start("life_restart", 3, |cfg| {
@@ -386,15 +298,15 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
     assert!(firsts.windows(2).all(|p| p[0] == p[1]));
     let first = firsts.swap_remove(0);
 
-    // Restart in Closing: TallyStart is re-sent from the stored bytes; the freeze then crashes.
+    // Restart in Closing: TallyStart is re-sent from the stored bytes; the freeze then crashes
+    // before it is stored (`AfterFreezeReadys`).
     c.restart(|cfg| {
         cfg.hooks = HubHooks {
-            crash_at: Some(HubCrashPoint::AfterExclusionSetPush),
+            crash_at: Some(HubCrashPoint::AfterFreezeReadys),
         };
     })
     .await;
     await_crash(&c).await;
-    let mut sets = Vec::new();
     for w in &mut c.wardens {
         let pushes = w.drain_pushes();
         let ts: Vec<_> = pushes
@@ -403,16 +315,10 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
             .collect();
         assert_eq!(ts.len(), 1);
         assert_eq!(encode(ts[0]).unwrap(), first);
-        let es: Vec<_> = pushes
-            .into_iter()
-            .filter(|m| matches!(m, HubToWarden::ExclusionSet { .. }))
-            .collect();
-        assert_eq!(es.len(), 1);
-        sets.push(encode(&es[0]).unwrap());
     }
-    assert!(sets.windows(2).all(|p| p[0] == p[1]));
 
-    // Restart in Tallying: both are re-sent unchanged, then the tally completes.
+    // Restart in Tallying: TallyStart is re-sent unchanged, the freeze is stored and pushed,
+    // and the tally completes.
     c.restart(|_| {}).await;
     c.http
         .wait_state(&org.eid(), T, |s| s == ElectionState::Finished)
@@ -424,11 +330,11 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
             .find(|m| matches!(m, HubToWarden::TallyStart { .. }))
             .unwrap();
         assert_eq!(encode(ts).unwrap(), first);
-        let es = pushes
-            .iter()
-            .find(|m| matches!(m, HubToWarden::ExclusionSet { .. }))
-            .unwrap();
-        assert_eq!(encode(es).unwrap(), sets[0]);
+        assert!(
+            pushes
+                .iter()
+                .any(|m| matches!(m, HubToWarden::FreezeRequest { .. }))
+        );
     }
     let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
     let close_sig = c.http.info(&org.eid()).await.close_sig;
@@ -442,14 +348,6 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
         })
         .unwrap(),
         first
-    );
-    let ex: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
-    assert_eq!(
-        encode(&HubToWarden::ExclusionSet {
-            set: ex.set.unwrap()
-        })
-        .unwrap(),
-        sets[0]
     );
     assert_eq!(result(&c, &org).await.result.unwrap().tally, vec![3]);
     c.kill().await;
@@ -532,202 +430,14 @@ fn rejected(dir: &std::path::Path) -> Vec<(u8, String)> {
         .collect()
 }
 
-/// What one unverified tally scenario left: the result view, the final state, the rejected
-/// partials and how many times the hub built the commitment sums.
-struct Outcome {
-    result: ResultResponse,
-    state: ElectionState,
-    /// Read with the purge held: a finished election's refused partials are purged.
-    #[cfg(feature = "test-hooks")]
-    rejected: Vec<(u8, String)>,
-    #[cfg(feature = "test-hooks")]
-    sums_built: u64,
-}
-
-/// One unverified tally scenario (nu 3, theta 2, partial grace 10 s): wardens 0..3 publish per
-/// `tallies`; voter 2's shares lie on no common polynomial if `off_polynomial`.
-async fn tally_scenario(
-    name: &str,
-    seed: u64,
-    tallies: [Tally; 3],
-    off_polynomial: bool,
-) -> Outcome {
-    let mut c = Cluster::start(name, 3, |cfg| {
-        cfg.timeouts.partial_grace = Duration::from_secs(10);
-        #[cfg(feature = "test-hooks")]
-        {
-            cfg.hold_purge = true;
-        }
-    })
-    .await;
-    let mut org = Org::new(seed, &ElectionSpec::new(3, 2, 2, 2, 3));
-    let vks = c.ready(&mut org).await;
-    let third = if off_polynomial {
-        // Indices 1 and 2 interpolate to (0, 0), index 3 is off that line.
-        org.ballot_of_shares(&vks, 2, &[vec![1, 1], vec![2, 2], vec![5, 5]])
-    } else {
-        org.ballot(&vks, 2, &[2, 2])
-    };
-    let batch = batch_of(
-        org.eid(),
-        vec![
-            org.ballot(&vks, 0, &[1, 2]),
-            org.ballot(&vks, 1, &[3, 0]),
-            third,
-        ],
-    );
-    let _ = c.http.submit_logged(&org.params, &batch).await;
-    for (w, t) in c.wardens.iter().zip(tallies) {
-        w.set_behavior(|b| b.tally = t);
-    }
-    let _: CloseResponse = c
-        .http
-        .post_ok(&routes::close(&org.eid()), &org.close())
-        .await;
-    let n = tallies.iter().filter(|t| **t == Tally::Partial).count();
-    wait_tally_inputs(&c, &org, n, 0).await;
-    // The theta-th valid partial is in: the result waits for the grace while a connected
-    // member has not answered (SPEC.md "Election states").
-    if tallies.contains(&Tally::Silent) {
-        assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
-    }
-    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
-    if let ElectionState::Failed(reason) = info.state {
-        for w in &mut c.wardens {
-            let m = w
-                .wait_push(Duration::from_secs(5), |m| {
-                    matches!(m, HubToWarden::ElectionFailed { .. })
-                })
-                .await;
-            assert_eq!(
-                m,
-                Some(HubToWarden::ElectionFailed {
-                    election_id: org.eid(),
-                    reason
-                })
-            );
-        }
-    }
-    let result = result(&c, &org).await;
-    #[cfg(feature = "test-hooks")]
-    let sums_built = c.hub.as_ref().unwrap().sums_built();
-    #[cfg(feature = "test-hooks")]
-    let rejected = rejected(&c.dir);
-    c.kill().await;
-    Outcome {
-        result,
-        state: info.state,
-        #[cfg(feature = "test-hooks")]
-        rejected,
-        #[cfg(feature = "test-hooks")]
-        sums_built,
-    }
-}
-
 fn indices(r: &ResultResponse) -> Vec<u8> {
     r.partials.iter().map(|p| p.index).collect()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn tally_consistent_and_unchecked() {
-    let (consistent, unchecked) = tokio::join!(
-        tally_scenario("life_tally_ok", 160, [Tally::Partial; 3], false),
-        tally_scenario(
-            "life_tally_unchecked",
-            161,
-            [Tally::Partial, Tally::Partial, Tally::Silent],
-            false
-        ),
-    );
-    assert_eq!(consistent.state, ElectionState::Finished);
-    let res = consistent.result.result.unwrap();
-    assert_eq!(
-        (res.tally, res.consistency),
-        (vec![6, 4], Consistency::Consistent)
-    );
-    assert_eq!(consistent.result.partials.len(), 3);
-
-    assert_eq!(unchecked.state, ElectionState::Finished);
-    let res = unchecked.result.result.unwrap();
-    assert_eq!(
-        (res.tally, res.consistency),
-        (vec![6, 4], Consistency::NoCrossCheck)
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn unverified_invalid_aggregate_is_rejected() {
-    let o = tally_scenario(
-        "life_tally_tampered",
-        162,
-        [Tally::Partial, Tally::Partial, Tally::Tampered],
-        false,
-    )
-    .await;
-    // The tampered sum opens nothing: refused, recorded, and the other two give the result.
-    assert_eq!(o.state, ElectionState::Finished);
-    let res = o.result.result.as_ref().unwrap();
-    assert_eq!(
-        (res.tally.clone(), res.consistency),
-        (vec![6, 4], Consistency::NoCrossCheck)
-    );
-    assert_eq!(indices(&o.result), vec![1, 2]);
-    #[cfg(feature = "test-hooks")]
-    assert_eq!(o.rejected.len(), 1);
-    #[cfg(feature = "test-hooks")]
-    assert_eq!(o.rejected[0].0, 3);
-    #[cfg(feature = "test-hooks")]
-    assert!(
-        o.rejected[0].1.contains("aggregate of index 3"),
-        "{:?}",
-        o.rejected
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn unverified_keeps_partial_grace_and_the_cross_check() {
-    // Every aggregate opens, but one voter's shares lie on no polynomial: the third partial,
-    // waited for during the grace, shows it.
-    let o = tally_scenario("life_tally_crosscheck", 163, [Tally::Partial; 3], true).await;
-    assert_eq!(o.state, ElectionState::Failed(FailReason::Inconsistent));
-    assert!(o.result.result.is_none());
-    assert_eq!(indices(&o.result), vec![1, 2, 3]);
-    #[cfg(feature = "test-hooks")]
-    assert!(o.rejected.is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn partial_over_another_counted_set_is_refused() {
-    let o = tally_scenario(
-        "life_tally_other_set",
-        164,
-        [Tally::Partial, Tally::Partial, Tally::OtherSet],
-        false,
-    )
-    .await;
-    assert_eq!(o.state, ElectionState::Finished);
-    assert_eq!(indices(&o.result), vec![1, 2]);
-    #[cfg(feature = "test-hooks")]
-    assert_eq!(o.rejected.len(), 1);
-    #[cfg(feature = "test-hooks")]
-    assert_eq!(o.rejected[0].0, 3);
-    #[cfg(feature = "test-hooks")]
-    assert!(o.rejected[0].1.contains("counted set"), "{:?}", o.rejected);
-}
-
-#[cfg(feature = "test-hooks")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn commitment_sums_are_computed_once_per_election() {
-    let o = tally_scenario("life_tally_sums_once", 165, [Tally::Partial; 3], false).await;
-    assert_eq!(o.state, ElectionState::Finished);
-    assert_eq!(indices(&o.result), vec![1, 2, 3]);
-    assert_eq!(o.sums_built, 1, "three partials checked against one build");
 }
 
 /// Any validity proof passes; the fake wardens check none.
 struct AnyProof;
 
-impl BallotValidator for AnyProof {
+impl ProofCheck for AnyProof {
     fn check(
         &self,
         _: &ElectionParams,
@@ -758,8 +468,7 @@ impl ComplaintVerifier for NoComplaint {
 }
 
 /// A verified election (nu 4, theta 2, q 3, two fields) whose fake wardens send empty Ready
-/// messages, ack the freeze and publish per `tallies`; partial grace 60 s, which a verified
-/// election never waits for. Returns it in `Ready` with the key set.
+/// messages, ack the freeze and publish per `tallies`. Returns it in `Ready` with the key set.
 async fn verified(
     name: &str,
     seed: u64,
@@ -782,7 +491,6 @@ async fn verified_with(
     .await;
     for (w, t) in c.wardens.iter().zip(tallies) {
         w.set_behavior(|b| {
-            b.verified_tally = true;
             b.tally = t;
         });
     }
@@ -792,11 +500,10 @@ async fn verified_with(
     (c, org, vks)
 }
 
-/// The validator, complaint verifier and partial grace of [`verified`], also after a restart.
+/// The validator and complaint verifier of [`verified`], also after a restart.
 fn verified_config(cfg: &mut wardens_hub::HubConfig) {
-    cfg.validator = Some(Arc::new(AnyProof));
-    cfg.complaint_verifier = Some(Arc::new(NoComplaint));
-    cfg.timeouts.partial_grace = Duration::from_secs(60);
+    cfg.validator = with_policies(AnyProof);
+    cfg.complaint_verifier = Arc::new(NoComplaint);
 }
 
 /// Logs three ballots (tally `[6, 4]`) with a dummy validity proof and closes.
@@ -940,9 +647,44 @@ async fn verified_invalid_aggregate_is_rejected_and_recorded() {
     c.kill().await;
 }
 
+/// A validly signed partial over another counted set is refused and recorded; the election
+/// finishes on two valid ones.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_over_another_counted_set_is_refused() {
+    let (mut c, mut org, vks) = verified(
+        "life_tally_other_set",
+        164,
+        [
+            Tally::OtherSet,
+            Tally::Partial,
+            Tally::Silent,
+            Tally::Silent,
+        ],
+    )
+    .await;
+    vote_and_close(&c, &mut org, &vks).await;
+    let dir = c.dir.clone();
+    let recorded = wait_for(T, || {
+        let dir = dir.clone();
+        async move { Some(rejected(&dir)).filter(|r| !r.is_empty()) }
+    })
+    .await
+    .expect("partial over another set not recorded");
+    assert_eq!(recorded[0].0, 1);
+    assert!(recorded[0].1.contains("counted set"), "{recorded:?}");
+    let addr = c.addr();
+    c.wardens[2].set_behavior(|b| b.tally = Tally::Partial);
+    c.wardens[2].reconnect(addr).await;
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    assert_eq!(indices(&result(&c, &org).await), vec![2, 3]);
+    c.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn empty_counted_set_finishes_empty() {
-    // Verified: the certified counted set is empty, so no partial is needed.
+    // The certified counted set is empty, so no partial is needed.
     let verified_empty = async {
         let (c, mut org, _) = verified("life_verified_empty", 202, [Tally::Silent; 4]).await;
         let _: CloseResponse = c
@@ -954,26 +696,7 @@ async fn empty_counted_set_finishes_empty() {
         c.kill().await;
         (info.state, r)
     };
-    // Unverified: every warden opens the empty sum with a zero aggregate.
-    let unverified_empty = async {
-        let c = Cluster::start("life_unverified_empty", 3, |cfg| {
-            cfg.timeouts.partial_grace = Duration::from_secs(2);
-        })
-        .await;
-        let mut org = Org::new(203, &ElectionSpec::new(3, 2, 2, 2, 3));
-        c.ready(&mut org).await;
-        let _: CloseResponse = c
-            .http
-            .post_ok(&routes::close(&org.eid()), &org.close())
-            .await;
-        let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
-        let r = result(&c, &org).await;
-        let rejected = rejected(&c.dir);
-        c.kill().await;
-        assert!(rejected.is_empty(), "{rejected:?}");
-        (info.state, r)
-    };
-    let ((vs, vr), (us, ur)) = tokio::join!(verified_empty, unverified_empty);
+    let (vs, vr) = verified_empty.await;
     assert_eq!(vs, ElectionState::Finished);
     assert!(vr.partials.is_empty());
     let res = vr.result.unwrap();
@@ -981,9 +704,6 @@ async fn empty_counted_set_finishes_empty() {
         (res.tally, res.consistency),
         (vec![0, 0], Consistency::Consistent)
     );
-    assert_eq!(us, ElectionState::Finished);
-    assert_eq!(ur.partials.len(), 3);
-    assert_eq!(ur.result.unwrap().tally, vec![0, 0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -997,7 +717,7 @@ async fn tally_deadline_fails_election() {
     let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[1])]);
     let _ = c.http.submit_logged(&org.params, &batch).await;
     for w in &c.wardens {
-        w.set_behavior(|b| b.report = false);
+        w.set_behavior(|b| b.ready = false);
     }
     let _: CloseResponse = c
         .http
@@ -1023,20 +743,17 @@ async fn tally_deadline_fails_election() {
     assert!(r.result.is_none() && r.partials.is_empty());
     let ex: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
     assert!(ex.set.is_none());
-    // Reports after the terminal state are refused and not stored.
+    // A Ready after the terminal state is refused and not stored.
     let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
-    let rep = wardens_protocol::tally::ExclusionReport::create(
-        org.eid(),
+    let ready = wardens_protocol::complaint::Ready::create(
+        &m.manifest,
         1,
-        m.manifest.manifest_head,
         vec![],
         c.wardens[0].sk(),
         &mut rng(171),
     )
     .unwrap();
-    let reply = c.wardens[0]
-        .send_initiated(WardenToHub::ExclusionReport(rep))
-        .await;
+    let reply = c.wardens[0].send_initiated(WardenToHub::Ready(ready)).await;
     assert!(matches!(
         reply,
         Some(HubToWarden::Error {
@@ -1044,8 +761,8 @@ async fn tally_deadline_fails_election() {
             ..
         })
     ));
-    let ex: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
-    assert!(ex.late_reports.is_empty() && ex.frozen_reports.is_empty());
+    let (s, _) = c.http.get(&routes::ready(&org.eid(), 1)).await;
+    assert_eq!(s, 404);
     c.kill().await;
 }
 
@@ -1060,9 +777,8 @@ async fn too_few_partials_after_abstains_fail_without_tally() {
     let vks = c.ready(&mut org).await;
     let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[1])]);
     let _ = c.http.submit_logged(&org.params, &batch).await;
-    // theta wardens report an empty list, X freezes at report_timeout, then nu - theta + 1
-    // wardens abstain: one partial is below theta.
-    c.wardens[2].set_behavior(|b| b.report = false);
+    // Every warden sends an empty Ready and X freezes, then nu - theta + 1 wardens abstain:
+    // one partial is below theta.
     c.wardens[1].set_behavior(|b| b.tally = Tally::Abstain);
     c.wardens[2].set_behavior(|b| b.tally = Tally::Abstain);
     let _: CloseResponse = c
@@ -1081,7 +797,6 @@ async fn too_few_partials_after_abstains_fail_without_tally() {
     );
     let ex: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
     assert!(ex.set.is_some());
-    assert_eq!(ex.frozen_reports.len(), 2);
     c.kill().await;
 }
 
@@ -1278,7 +993,7 @@ async fn a_member_fetches_only_its_own_ciphertexts_over_its_session() {
     );
     // Failed at its tally deadline: terminal, nothing served.
     for w in &c.wardens {
-        w.set_behavior(|b| b.report = false);
+        w.set_behavior(|b| b.ready = false);
     }
     let _: CloseResponse = c.http.post_ok(&routes::close(&eid), &org.close()).await;
     c.http
@@ -1291,40 +1006,11 @@ async fn a_member_fetches_only_its_own_ciphertexts_over_its_session() {
     c.kill().await;
 }
 
-/// AC2 (SPEC.md "Election states"): an unverified batch commits once q acks are in plus at most
-/// `straggler_grace` for the other connected members, never `nack_grace`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unverified_batch_waits_the_straggler_grace_not_nack_grace() {
-    let cases = [
-        ("straggler_slow", 194, Duration::from_millis(300), 3),
-        ("straggler_late", 195, Duration::from_secs(5), 2),
-    ];
-    for (name, seed, delay, acks) in cases {
-        let c = Cluster::start(name, 3, |cfg| {
-            cfg.timeouts.nack_grace = Duration::from_secs(20);
-            cfg.straggler_grace = Duration::from_secs(1);
-        })
-        .await;
-        let mut org = Org::new(seed, &ElectionSpec::new(3, 2, 2, 1, 3));
-        let vks = c.ready(&mut org).await;
-        c.wardens[2].set_behavior(|b| b.ack_delay = delay);
-        let started = std::time::Instant::now();
-        let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[1])]);
-        let _ = c.http.submit_logged(&org.params, &batch).await;
-        let took = started.elapsed();
-        assert!(took < Duration::from_secs(4), "{name}: {took:?}");
-        let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
-        assert_eq!(log.entries[0].cert.acks.len(), acks, "{name}");
-        c.kill().await;
-    }
-}
-
-/// AC2: a verified batch still waits `nack_grace` for a slow member.
+/// AC2: a batch waits `nack_grace` for a slow member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_verified_batch_still_waits_nack_grace() {
     let (c, mut org, vks) = verified_with("straggler_verified", 196, [Tally::Partial; 4], |cfg| {
         cfg.timeouts.nack_grace = Duration::from_secs(10);
-        cfg.straggler_grace = Duration::ZERO;
     })
     .await;
     c.wardens[3].set_behavior(|b| b.ack_delay = Duration::from_secs(2));
@@ -1336,131 +1022,5 @@ async fn a_verified_batch_still_waits_nack_grace() {
         .await;
     let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
     assert_eq!(log.entries[0].cert.acks.len(), 4);
-    c.kill().await;
-}
-
-/// AC3 setup (SPEC.md "Election states"): nu 5, theta 3, unverified, two ballots logged; wardens 4 and
-/// 5 hold their partials back.
-async fn late_partials(
-    name: &str,
-    seed: u64,
-    tweak: impl FnOnce(&mut wardens_hub::HubConfig),
-) -> (Cluster, Org) {
-    let c = Cluster::start(name, 5, |cfg| {
-        cfg.timeouts.report_timeout = Duration::from_secs(1);
-        tweak(cfg);
-    })
-    .await;
-    let mut org = Org::new(seed, &ElectionSpec::new(5, 3, 3, 1, 3));
-    let vks = c.ready(&mut org).await;
-    let ballots = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[0])];
-    let _ = c
-        .http
-        .submit_logged(&org.params, &batch_of(org.eid(), ballots))
-        .await;
-    for w in &c.wardens[3..] {
-        w.set_behavior(|b| b.tally = Tally::Silent);
-    }
-    (c, org)
-}
-
-async fn close_now(c: &Cluster, org: &mut Org) {
-    let _: CloseResponse = c
-        .http
-        .post_ok(&routes::close(&org.eid()), &org.close())
-        .await;
-}
-
-async fn frozen_set(c: &Cluster, org: &Org) -> ExclusionSet {
-    let ex: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
-    ex.set.expect("the exclusion set is frozen")
-}
-
-/// Sends the held-back partials of wardens 4 and 5.
-async fn send_late(c: &Cluster, set: &ExclusionSet) {
-    for w in &c.wardens[3..] {
-        let m = w.tally_msg(set, Tally::Partial).unwrap();
-        assert_eq!(w.send_initiated(m).await, Some(HubToWarden::Ok));
-    }
-}
-
-async fn finished(c: &Cluster, org: &Org, partials: usize, consistency: Consistency) {
-    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
-    assert_eq!(info.state, ElectionState::Finished);
-    let r = result(c, org).await;
-    assert_eq!(r.partials.len(), partials);
-    assert_eq!(r.result.unwrap().consistency, consistency);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn partials_arriving_within_the_grace_are_all_counted() {
-    let (c, mut org) = late_partials("grace_late", 190, |cfg| {
-        cfg.timeouts.partial_grace = Duration::from_secs(10);
-    })
-    .await;
-    close_now(&c, &mut org).await;
-    wait_tally_inputs(&c, &org, 3, 0).await;
-    let set = frozen_set(&c, &org).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
-    send_late(&c, &set).await;
-    finished(&c, &org, 5, Consistency::Consistent).await;
-    c.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_member_away_before_the_tally_is_not_waited_for() {
-    let (mut c, mut org) = late_partials("grace_away", 191, |cfg| {
-        cfg.timeouts.partial_grace = Duration::from_secs(60);
-    })
-    .await;
-    c.wardens[3].set_behavior(|b| b.tally = Tally::Partial);
-    c.wardens[4].disconnect();
-    // Past reconnect_grace (2 s in the test timeouts).
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let started = std::time::Instant::now();
-    close_now(&c, &mut org).await;
-    finished(&c, &org, 4, Consistency::Consistent).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "{:?}",
-        started.elapsed()
-    );
-    c.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn silent_connected_members_are_waited_for_until_the_bound() {
-    let (c, mut org) = late_partials("grace_silent", 192, |cfg| {
-        cfg.timeouts.partial_grace = Duration::from_secs(3);
-    })
-    .await;
-    close_now(&c, &mut org).await;
-    wait_tally_inputs(&c, &org, 3, 0).await;
-    let started = std::time::Instant::now();
-    finished(&c, &org, 3, Consistency::NoCrossCheck).await;
-    assert!(
-        started.elapsed() >= Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
-    c.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_restart_after_the_theta_th_partial_still_waits() {
-    let tweak = |cfg: &mut wardens_hub::HubConfig| {
-        cfg.timeouts.report_timeout = Duration::from_secs(1);
-        cfg.timeouts.partial_grace = Duration::from_secs(10);
-    };
-    let (mut c, mut org) = late_partials("grace_restart", 193, tweak).await;
-    close_now(&c, &mut org).await;
-    wait_tally_inputs(&c, &org, 3, 0).await;
-    let set = frozen_set(&c, &org).await;
-    c.restart(tweak).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
-    send_late(&c, &set).await;
-    finished(&c, &org, 5, Consistency::Consistent).await;
     c.kill().await;
 }

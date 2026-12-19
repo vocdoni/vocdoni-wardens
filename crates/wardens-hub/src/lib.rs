@@ -39,9 +39,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use wardens_ballot::validator::PolicyValidator;
 use wardens_protocol::ElectionId;
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE};
-use wardens_protocol::validator::{BallotValidator, NoProofValidator};
 
 pub use config::{HubConfig, HubTimeouts, RegisteredWarden};
 pub use error::HubError;
@@ -130,8 +130,8 @@ pub struct AppInner {
     /// The writer's WAL as its hook saw it, for the checkpoint task and the metrics route.
     pub wal: Arc<store::WalWatch>,
     pub sessions: Sessions,
-    /// From `HubConfig::validator`, `NoProofValidator` by default.
-    pub validator: Arc<dyn BallotValidator>,
+    /// From `HubConfig::validator`: every live election's policy is registered with it.
+    pub validator: Arc<dyn PolicyValidator>,
     pub dead: Dead,
     /// The hub-wide budget of open chunked transfers, in KiB (`HubConfig::transfer_budget`).
     pub transfers: Arc<tokio::sync::Semaphore>,
@@ -425,6 +425,32 @@ pub async fn start(config: HubConfig) -> Result<Starting, HubError> {
 /// Longest wait for open requests to finish after a failed start-up.
 pub const FAILED_START_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Registers the stored policy of each live election before any route or session is served.
+/// One that fails to register (another proof suite after an upgrade) is logged and its election
+/// refuses every ballot (`InvalidProof`); the hub still starts.
+async fn register_policies(app: &AppState, eids: &[ElectionId]) -> Result<(), HubError> {
+    for &eid in eids {
+        let (params, bytes) = app
+            .db
+            .read(move |c| {
+                let params = store::load_election(c, &eid)?.map(|e| e.params);
+                Ok((params, store::stored_policy(c, &eid)?))
+            })
+            .await?;
+        let checked = match (params, bytes) {
+            (Some(params), Some(bytes)) => wardens_ballot::validator::policy_of(&params, &bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|p| app.validator.register(&p).map_err(|e| e.to_string())),
+            _ => Err("no stored policy".into()),
+        };
+        if let Err(e) = checked {
+            tracing::error!(election = %wardens_protocol::wire::hex32(&eid), error = %e,
+                "ballot policy does not register: every ballot of this election is refused");
+        }
+    }
+    Ok(())
+}
+
 /// What [`start`] hands to the start-up task.
 struct Opened {
     config: HubConfig,
@@ -483,10 +509,7 @@ async fn finish_start(
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
     let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
-    let validator = config
-        .validator
-        .clone()
-        .unwrap_or_else(|| Arc::new(NoProofValidator));
+    let validator = config.validator.clone();
     let transfers = Arc::new(tokio::sync::Semaphore::new(config.transfer_budget / 1024));
     let complaint_checks = Arc::new(tokio::sync::Semaphore::new(
         wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS),
@@ -545,6 +568,12 @@ async fn finish_start(
     app.track(tokio::spawn(metrics_minutes(app.clone())));
     app.track(tokio::spawn(checkpoints(app.clone(), checkpointer)));
     let eids = app.db.read(store::non_terminal_elections).await?;
+    progress.step(
+        startup::Phase::Starting,
+        "registering ballot policies",
+        None,
+    );
+    register_policies(&app, &eids).await?;
     let total = u64::try_from(eids.len()).unwrap_or(u64::MAX);
     progress.step(startup::Phase::Starting, "resuming elections", Some(total));
     for (n, eid) in (1u64..).zip(eids) {

@@ -8,10 +8,15 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::testing::{DigestBoundProof, test_policy, with_fake_proof};
+use wardens_ballot::validator::PolicyValidator;
 use wardens_crypto::Fp;
 use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{UserSigningKey, WardenPublicKey, WardenSigningKey};
@@ -94,7 +99,6 @@ pub fn fast_timeouts() -> HubTimeouts {
         ceremony_timeout: Duration::from_secs(60),
         report_timeout: Duration::from_secs(60),
         tally_deadline: Duration::from_secs(120),
-        partial_grace: Duration::from_millis(500),
         tick: Duration::from_millis(100),
         auth_timeout: Duration::from_secs(30),
         ready_deadline: Duration::from_secs(60),
@@ -109,17 +113,168 @@ pub fn fast_timeouts() -> HubTimeouts {
     }
 }
 
+/// Refuses every complaint: the fake wardens prove none; the complaint tests inject their own.
+pub struct RefuseAll;
+
+impl wardens_protocol::complaint::ComplaintVerifier for RefuseAll {
+    fn verify(
+        &self,
+        _: &ElectionParams,
+        _: u8,
+        _: &[u8],
+        _: &wardens_crypto::Ciphertext,
+        _: &wardens_protocol::Digest,
+        _: &wardens_protocol::complaint::ComplaintClaim,
+        _: &[u8],
+    ) -> Result<(), wardens_protocol::complaint::ComplaintError> {
+        Err(wardens_protocol::complaint::ComplaintError::Invalid(
+            "test hub: no complaint is valid".into(),
+        ))
+    }
+}
+
+/// A test's own proof check: [`with_policies`] gives it the fake's policy registry.
+pub trait ProofCheck: Send + Sync {
+    fn check(
+        &self,
+        params: &ElectionParams,
+        package: &wardens_protocol::package::Package,
+        weight: u64,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError>;
+}
+
+impl<T: ProofCheck + ?Sized> ProofCheck for Arc<T> {
+    fn check(
+        &self,
+        params: &ElectionParams,
+        package: &wardens_protocol::package::Package,
+        weight: u64,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        (**self).check(params, package, weight, proof)
+    }
+}
+
+/// `check` is the test's, after the registered policy matched the params; registration,
+/// `serves`, `max_weight` and `check_census` are `DigestBoundProof`'s.
+struct Policies<V>(V, DigestBoundProof);
+
+impl<V: ProofCheck> wardens_protocol::validator::BallotValidator for Policies<V> {
+    fn check(
+        &self,
+        params: &ElectionParams,
+        package: &wardens_protocol::package::Package,
+        weight: u64,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.1.serves(params)?;
+        self.0.check(params, package, weight, proof)
+    }
+
+    fn serves(
+        &self,
+        params: &ElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.1.serves(params)
+    }
+
+    fn max_weight(&self, params: &ElectionParams) -> Option<u64> {
+        self.1.max_weight(params)
+    }
+
+    fn check_census(
+        &self,
+        params: &ElectionParams,
+        census: &[CensusEntry],
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.1.check_census(params, census)
+    }
+}
+
+impl<V: ProofCheck> PolicyValidator for Policies<V> {
+    fn register(
+        &self,
+        policy: &StarkElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.1.register(policy)
+    }
+
+    fn unregister(&self, election_id: &ElectionId) {
+        self.1.unregister(election_id)
+    }
+}
+
+/// A validator whose proof check is `v`'s.
+pub fn with_policies<V: ProofCheck + 'static>(v: V) -> Arc<dyn PolicyValidator> {
+    Arc::new(Policies(v, DigestBoundProof::new()))
+}
+
+/// A hub of `n_wardens` registered wardens with the fake ballot validator (`DigestBoundProof`)
+/// and [`RefuseAll`].
 pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
     let mut c = HubConfig::with_defaults(
         "127.0.0.1:0".parse().unwrap(),
         dir.to_path_buf(),
         registered(n_wardens),
+        Arc::new(DigestBoundProof::new()),
+        Arc::new(RefuseAll),
     );
     c.timeouts = fast_timeouts();
     c.allow_any_organizer = true;
     // A lone test ballot forms its batch soon; tests of the linger set their own.
     c.batch_linger = Duration::from_millis(20);
     c
+}
+
+/// Byte of `flags` in `canonical(params)`: version, id, nonce, four u8, three u64.
+const FLAGS_AT: usize = 1 + 32 + 32 + 4 + 3 * 8;
+
+/// Ends every live election of the file (`failed_tally_timeout`) and sets `FLAG_VERIFIED` in
+/// every election's params: what schema 22 asks of a file before it migrates it.
+pub fn finish_and_verify(path: &std::path::Path) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = c
+        .prepare("SELECT election_id, params FROM elections")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (id, mut p) in rows {
+        p[FLAGS_AT] |= wardens_protocol::params::FLAG_VERIFIED;
+        c.execute(
+            "UPDATE elections SET params = ?2 WHERE election_id = ?1",
+            rusqlite::params![id, p],
+        )
+        .unwrap();
+    }
+    c.execute(
+        "UPDATE elections SET state = 'failed_tally_timeout'
+         WHERE state IN ('key_ceremony', 'ready', 'closing', 'tallying')",
+        [],
+    )
+    .unwrap();
+}
+
+/// Turns a schema 22 file back into 21, as a hub of the previous release left it (no command
+/// does: schema 22 does not go back), so a test can reach the older downgrade steps.
+pub fn back_to_21(path: &std::path::Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE election_policies;
+             CREATE TABLE exclusion_reports (
+                 election_id BLOB NOT NULL REFERENCES elections(election_id),
+                 idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+                 report      BLOB NOT NULL,
+                 frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)),
+                 received_at INTEGER NOT NULL,
+                 PRIMARY KEY (election_id, idx)
+             ) STRICT;
+             PRAGMA user_version = 21;",
+        )
+        .unwrap();
 }
 
 pub async fn start_hub(config: HubConfig) -> HubHandle {
@@ -433,6 +588,9 @@ pub struct Org {
     pub voters: Vec<UserSigningKey>,
     pub census: Vec<VoterId>,
     pub params: ElectionParams,
+    /// The test policy the params' `ballot_rules` bind (`wardens_ballot::testing::test_policy`),
+    /// sent with [`Org::create`].
+    pub policy: StarkElectionParams,
     pub rng: ChaCha20Rng,
     /// CSP mode: the CSP key that signs every voter's credential (weight 1).
     pub csp: Option<UserSigningKey>,
@@ -502,11 +660,14 @@ impl Org {
             ballot_rules: [0x52; 32],
             committee: spec.committee.iter().map(|&i| wid(i)).collect(),
         };
+        let mut params = params;
+        let policy = test_policy(&mut params);
         Org {
             sk,
             voters,
             census,
             params,
+            policy,
             rng: r,
             csp: None,
             matrix: None,
@@ -523,7 +684,26 @@ impl Org {
             max_voters,
         };
         org.csp = Some(csp);
+        org.repolicy();
         org
+    }
+
+    /// The election under `mode` and `max_weight` instead of the test mode: its lanes, lane
+    /// maximum and rules follow them.
+    pub fn with_mode(&mut self, mode: wardens_ballot::mode::BallotMode, max_weight: u64) {
+        let cap = self.params.voter_cap();
+        let (lanes, max_value) =
+            wardens_ballot::packing::wardens_shape(&mode, max_weight, cap).unwrap();
+        (self.params.num_fields, self.params.max_value) = (lanes, max_value);
+        self.params.ballot_rules =
+            wardens_ballot::params::ballot_rules(&mode, max_weight, cap).unwrap();
+        self.policy = StarkElectionParams::new(self.params.clone(), mode, max_weight).unwrap();
+    }
+
+    /// Derives the test policy of the params again, after a test changed them (window,
+    /// eligibility, committee): `max_value` and `ballot_rules` follow it.
+    pub fn repolicy(&mut self) {
+        self.policy = test_policy(&mut self.params);
     }
 
     /// The CSP signature over `(eid, voter v, weight)`.
@@ -548,7 +728,21 @@ impl Org {
         self.params.election_id
     }
 
+    /// The signed create request with the policy. Params a test changed since the policy was
+    /// derived get it again ([`Org::repolicy`]), unless the edit is to the three fields the
+    /// policy sets (`max_value`, `ballot_rules`, `flags`) or makes them invalid: those are sent
+    /// as they are, for the hub to refuse.
     pub fn create(&mut self) -> CreateElection {
+        let mut derived = self.params.clone();
+        let w = &self.policy.wardens;
+        (derived.max_value, derived.ballot_rules, derived.flags) =
+            (w.max_value, w.ballot_rules, w.flags);
+        if derived != *w
+            && let Some(p) = wardens_ballot::testing::try_test_policy(&self.params)
+        {
+            self.params = p.wardens.clone();
+            self.policy = p;
+        }
         CreateElection {
             organizer_sig: sign_create(&self.params, &self.sk, &mut self.rng).unwrap(),
             params: self.params.clone(),
@@ -557,6 +751,7 @@ impl Org {
             } else {
                 unit_census(&self.census)
             },
+            policy: self.policy.encode(),
         }
     }
 
@@ -589,8 +784,8 @@ impl Org {
         let vid = voter_id(sk.public_key().as_bytes());
         let matrix = self.matrix();
         let pkg = build_package(vks, &matrix, &vid, 1, cast_at, votes, &mut self.rng).unwrap();
-        let mut env =
-            BallotEnvelope::sign(&self.params, pkg, &self.voters[v], &mut self.rng).unwrap();
+        let env = BallotEnvelope::sign(&self.params, pkg, &self.voters[v], &mut self.rng).unwrap();
+        let mut env = with_fake_proof(&self.params, env);
         if self.csp.is_some() {
             env.csp_sig = Some(self.credential(v, 1));
         }
@@ -598,7 +793,7 @@ impl Org {
     }
 
     /// A ballot of voter `v` whose shares are `shares[warden][field]`, on no common polynomial
-    /// if the caller so chooses (what a ballot proof rules out).
+    /// if the caller so chooses (what a ballot proof rules out; the fake proof does not).
     pub fn ballot_of_shares(
         &mut self,
         vks: &VerifiedKeySet,
@@ -627,7 +822,8 @@ impl Org {
             &mut self.rng,
         )
         .unwrap();
-        BallotEnvelope::sign(&self.params, pkg, &self.voters[v], &mut self.rng).unwrap()
+        let env = BallotEnvelope::sign(&self.params, pkg, &self.voters[v], &mut self.rng).unwrap();
+        with_fake_proof(&self.params, env)
     }
 
     /// The receipt of a submitted envelope: `pkgDigest` of its package's public form.

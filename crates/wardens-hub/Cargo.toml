@@ -15,6 +15,8 @@ test-hooks = []
 [dependencies]
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
+# Policy decoding and the registry trait; no proof system.
+wardens-ballot.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 axum.workspace = true
 tower-http.workspace = true
@@ -28,13 +30,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 rand.workspace = true
-anyhow.workspace = true
 postcard.workspace = true
-clap.workspace = true
-tracing-subscriber.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+wardens-ballot = { workspace = true, features = ["testing"] }
 tokio-tungstenite.workspace = true
 reqwest.workspace = true
 rand = { version = "0.10", default-features = false, features = ["chacha"] }

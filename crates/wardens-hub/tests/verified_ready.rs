@@ -5,39 +5,17 @@
 //! Ready is stored without changing it, and the organizer can extend the tally deadline.
 mod common;
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use wardens_crypto::{Ciphertext, Digest, os_rng};
-use wardens_protocol::complaint::{
-    ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyEntry, ReadyProgress,
-};
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_crypto::os_rng;
+use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress};
+use wardens_protocol::params::FLAG_VERIFIED;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::FinalManifest;
-use wardens_protocol::validator::NoProofValidator;
 use wardens_protocol::wire::{
     ErrorCode, FreezeResponse, HubToWarden, ManifestResponse, ReadyResponse, WardenToHub, routes,
 };
-
-/// The hub needs a complaint verifier to host a verified election; this test sends no proof.
-struct RefuseAll;
-
-impl ComplaintVerifier for RefuseAll {
-    fn verify(
-        &self,
-        _: &ElectionParams,
-        _: u8,
-        _: &[u8],
-        _: &Ciphertext,
-        _: &Digest,
-        _: &ComplaintClaim,
-        _: &[u8],
-    ) -> Result<(), ComplaintError> {
-        Err(ComplaintError::Invalid("test".into()))
-    }
-}
 
 fn ok(r: Option<HubToWarden>) {
     assert_eq!(r, Some(HubToWarden::Ok));
@@ -56,12 +34,13 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
     let c = Cluster::start("verified-ready", 4, |cfg| {
         cfg.timeouts.report_timeout = Duration::from_secs(2);
         cfg.timeouts.ready_deadline = Duration::from_secs(6);
-        cfg.validator = Some(Arc::new(NoProofValidator));
-        cfg.complaint_verifier = Some(Arc::new(RefuseAll));
     })
     .await;
     for w in &c.wardens {
-        w.set_behavior(|b| b.report = false);
+        w.set_behavior(|b| {
+            b.ready = false;
+            b.freeze_ack = false;
+        });
     }
     let mut org = Org::new(5, &ElectionSpec::new(4, 2, 2, 1, 2));
     org.params.flags |= FLAG_VERIFIED;
@@ -138,13 +117,14 @@ async fn closed(
     tweak: impl FnOnce(&mut wardens_hub::HubConfig),
 ) -> (Cluster, Org, FinalManifest) {
     let c = Cluster::start(name, 4, |cfg| {
-        cfg.validator = Some(Arc::new(NoProofValidator));
-        cfg.complaint_verifier = Some(Arc::new(RefuseAll));
         tweak(cfg);
     })
     .await;
     for w in &c.wardens {
-        w.set_behavior(|b| b.report = false);
+        w.set_behavior(|b| {
+            b.ready = false;
+            b.freeze_ack = false;
+        });
     }
     let mut org = Org::new(6, &ElectionSpec::new(4, 2, 2, 1, 2));
     org.params.flags |= FLAG_VERIFIED;

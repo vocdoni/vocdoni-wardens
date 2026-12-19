@@ -5,10 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use wardens_ballot::validator::PolicyValidator;
 use wardens_crypto::WardenPublicKey;
-use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::ComplaintVerifier;
-use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::DEFAULT_MAX_BATCH;
 
 /// Default of [`HubConfig::admission_wait`]: well inside the SDK's 60 s retry budget.
@@ -58,9 +57,6 @@ pub fn parse_organizer_list(text: &str) -> Result<Vec<Vec<u8>>, String> {
 /// Default of [`HubConfig::heavy_reads`].
 pub const DEFAULT_HEAVY_READS: usize = 4;
 
-/// The registered ballot policy of an election, encoded, or `None` (`GET /v1/elections/{id}/policy`).
-pub type PolicySource = Arc<dyn Fn(&ElectionId) -> Option<Vec<u8>> + Send + Sync>;
-
 /// Default of [`HubConfig::body_read_timeout`].
 pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -81,12 +77,12 @@ pub struct HubTimeouts {
     pub ack_timeout: Duration,
     /// `KeyCeremony` -> `Failed{CeremonyTimeout}`.
     pub ceremony_timeout: Duration,
-    /// `Closing` -> freeze with >= theta reports (verified: a freeze quorum of Ready messages).
-    /// Every close with a committee member down waits this long, so it is kept short (default
-    /// 30 s); it must still exceed the report time of the slowest healthy warden, which in a
-    /// verified election includes proving its complaints (SPEC.md "Limits", Sizing).
+    /// `Closing` -> freeze with a freeze quorum of Ready messages. Every close with a committee
+    /// member down waits this long, so it is kept short (default 30 s); it must still exceed the
+    /// Ready time of the slowest healthy warden, proving its complaints included (SPEC.md
+    /// "Limits", Sizing).
     pub report_timeout: Duration,
-    /// Verified elections: from the close, the latest freeze with a quorum of Ready messages
+    /// From the close, the latest freeze with a quorum of Ready messages
     /// while connected wardens still report proving progress (SPEC.md "Limits", Sizing). Keep
     /// it well below `tally_deadline`, which must also cover the acks and the partials.
     pub ready_deadline: Duration,
@@ -94,10 +90,6 @@ pub struct HubTimeouts {
     /// covers the acks and the wardens' re-decapsulation of the counted set. It never runs past
     /// `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first.
     pub tally_deadline: Duration,
-    /// Unverified elections: least wait after the theta-th valid partial for the other connected
-    /// members, so later partials cross-check the result (SPEC.md "Election states"). A verified election
-    /// finishes on the theta-th.
-    pub partial_grace: Duration,
     /// Scheduler period.
     pub tick: Duration,
     /// Deadline for the warden's `SessionAuth`.
@@ -135,7 +127,6 @@ impl Default for HubTimeouts {
             report_timeout: Duration::from_secs(30),
             ready_deadline: Duration::from_secs(1800),
             tally_deadline: Duration::from_secs(3600),
-            partial_grace: Duration::from_secs(60),
             tick: Duration::from_secs(1),
             auth_timeout: Duration::from_secs(10),
             transfer_idle: Duration::from_secs(60),
@@ -203,8 +194,6 @@ pub struct HubConfig {
     /// Origins allowed to call the POST routes cross-origin (`*`: any); empty, no CORS headers.
     /// Never applies to the warden WebSocket.
     pub cors_write_origins: Vec<String>,
-    /// The registered policy of an election, served by the policy route; `None`: always 404.
-    pub policy_source: Option<PolicySource>,
     /// SQLite VM instructions one explorer request may run before it is answered busy
     /// (default 20 million).
     pub explorer_work_budget: u64,
@@ -231,9 +220,6 @@ pub struct HubConfig {
     /// First offers in a row a connected warden may leave unanswered before it is no longer
     /// waited for, until it answers an offer within `nack_grace` (default 3).
     pub silent_batches: u32,
-    /// Unverified elections: after a custody quorum, the longest wait for the other connected
-    /// members (default 1 s; 0 allowed); it keeps slower wardens in step (SPEC.md "Election states").
-    pub straggler_grace: Duration,
     /// Close-time admission (SPEC.md "Ingest queue"): this long before `end` (default 300 s) a
     /// request is refused `Busy` once the queue could not drain by `end + close_drain`.
     pub close_guard: Duration,
@@ -252,11 +238,11 @@ pub struct HubConfig {
     pub max_live_elections_per_organizer: usize,
     /// Non-terminal elections on the hub (default 1,000).
     pub max_live_elections: usize,
-    /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
-    pub validator: Option<Arc<dyn BallotValidator>>,
-    /// Checks the complaint proofs of every Ready of a verified election; without one, verified
-    /// elections are refused.
-    pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+    /// Checks every ballot proof against the election's policy, registered at its creation and
+    /// again at each start.
+    pub validator: Arc<dyn PolicyValidator>,
+    /// Checks the complaint proofs of every Ready.
+    pub complaint_verifier: Arc<dyn ComplaintVerifier>,
     /// Shortest time from a rerun amendment's post to its election's `start` (default 24 h,
     /// SPEC.md "Election groups"); tests shorten it.
     pub group_amend_lead: Duration,
@@ -309,10 +295,6 @@ pub struct HubConfig {
     /// the explorer's admission. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub explorer_query_delay: Option<Duration>,
-    /// Test hook: an unverified tally waits out the whole partial grace even when every member
-    /// answered, so a test acts while the election is `Tallying`. Kept out of `HubHooks` as above.
-    #[cfg(feature = "test-hooks")]
-    pub hold_partial_grace: bool,
     /// Test hook: runs inside each `incremental_vacuum` step, holding the writer, with its page
     /// limit. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
@@ -342,10 +324,6 @@ impl fmt::Debug for HubConfig {
             .field("heavy_reads", &self.heavy_reads)
             .field("cors_origins", &self.cors_origins)
             .field("cors_write_origins", &self.cors_write_origins)
-            .field(
-                "policy_source",
-                &self.policy_source.as_ref().map(|_| "<policy source>"),
-            )
             .field("explorer_work_budget", &self.explorer_work_budget)
             .field("transfer_budget", &self.transfer_budget)
             .field("max_quarantine", &self.max_quarantine)
@@ -354,7 +332,6 @@ impl fmt::Debug for HubConfig {
             .field("max_held_per_warden", &self.max_held_per_warden)
             .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("silent_batches", &self.silent_batches)
-            .field("straggler_grace", &self.straggler_grace)
             .field("close_guard", &self.close_guard)
             .field("close_guard_floor", &self.close_guard_floor)
             .field("max_rejected_per_voter", &self.max_rejected_per_voter)
@@ -365,14 +342,8 @@ impl fmt::Debug for HubConfig {
                 &self.max_live_elections_per_organizer,
             )
             .field("max_live_elections", &self.max_live_elections)
-            .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
-            .field(
-                "complaint_verifier",
-                &self
-                    .complaint_verifier
-                    .as_ref()
-                    .map(|_| "<complaint verifier>"),
-            );
+            .field("validator", &"<validator>")
+            .field("complaint_verifier", &"<complaint verifier>");
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
             .field("recovery_delay", &self.recovery_delay)
@@ -386,7 +357,6 @@ impl fmt::Debug for HubConfig {
             .field("skip_admission", &self.skip_admission)
             .field("freeze_store_failures", &self.freeze_store_failures)
             .field("explorer_query_delay", &self.explorer_query_delay)
-            .field("hold_partial_grace", &self.hold_partial_grace)
             .field("slow_vacuum_step", &self.slow_vacuum_step.is_some());
         d.finish()
     }
@@ -397,6 +367,8 @@ impl HubConfig {
         listen: SocketAddr,
         data_dir: PathBuf,
         wardens: Vec<RegisteredWarden>,
+        validator: Arc<dyn PolicyValidator>,
+        complaint_verifier: Arc<dyn ComplaintVerifier>,
     ) -> Self {
         HubConfig {
             listen,
@@ -419,7 +391,6 @@ impl HubConfig {
             heavy_reads: DEFAULT_HEAVY_READS,
             cors_origins: Vec::new(),
             cors_write_origins: Vec::new(),
-            policy_source: None,
             explorer_work_budget: crate::explorer::DEFAULT_WORK_BUDGET,
             transfer_budget: DEFAULT_TRANSFER_BUDGET,
             max_quarantine: 10_000,
@@ -428,7 +399,6 @@ impl HubConfig {
             max_held_per_warden: 1_000,
             max_unproven_nacks: 8,
             silent_batches: 3,
-            straggler_grace: Duration::from_secs(1),
             close_guard: Duration::from_secs(300),
             close_guard_floor: 20,
             max_rejected_per_voter: 3,
@@ -436,8 +406,8 @@ impl HubConfig {
             allow_any_organizer: false,
             max_live_elections_per_organizer: DEFAULT_MAX_LIVE_ELECTIONS_PER_ORGANIZER,
             max_live_elections: DEFAULT_MAX_LIVE_ELECTIONS,
-            validator: None,
-            complaint_verifier: None,
+            validator,
+            complaint_verifier,
             group_amend_lead: Duration::from_secs(wardens_protocol::group::AMEND_LEAD),
             group_loopback_http: false,
             #[cfg(feature = "test-hooks")]
@@ -465,8 +435,6 @@ impl HubConfig {
             #[cfg(feature = "test-hooks")]
             explorer_query_delay: None,
             #[cfg(feature = "test-hooks")]
-            hold_partial_grace: false,
-            #[cfg(feature = "test-hooks")]
             slow_vacuum_step: None,
         }
     }
@@ -488,6 +456,26 @@ impl HubConfig {
 mod tests {
     use super::*;
 
+    /// A complaint verifier for a config no test runs.
+    struct NoComplaints;
+
+    impl ComplaintVerifier for NoComplaints {
+        fn verify(
+            &self,
+            _: &wardens_protocol::params::ElectionParams,
+            _: u8,
+            _: &[u8],
+            _: &wardens_crypto::Ciphertext,
+            _: &wardens_crypto::Digest,
+            _: &wardens_protocol::complaint::ComplaintClaim,
+            _: &[u8],
+        ) -> Result<(), wardens_protocol::complaint::ComplaintError> {
+            Err(wardens_protocol::complaint::ComplaintError::Invalid(
+                "unused".into(),
+            ))
+        }
+    }
+
     #[test]
     fn defaults() {
         let t = HubTimeouts::default();
@@ -497,6 +485,8 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             PathBuf::from("unused"),
             Vec::new(),
+            Arc::new(wardens_ballot::testing::DigestBoundProof::new()),
+            Arc::new(NoComplaints),
         );
         assert_eq!(c.admission_wait, Duration::from_secs(5));
         assert_eq!(
@@ -514,8 +504,8 @@ mod tests {
         );
         assert_eq!(c.max_batch, 1024);
         assert_eq!(
-            (c.close_guard, c.close_guard_floor, c.straggler_grace),
-            (Duration::from_secs(300), 20, Duration::from_secs(1))
+            (c.close_guard, c.close_guard_floor),
+            (Duration::from_secs(300), 20)
         );
         assert_eq!(c.timeouts, t);
         assert_eq!(
@@ -527,7 +517,6 @@ mod tests {
             (16, 1_000)
         );
         assert_eq!((c.heavy_reads, c.cors_origins.len()), (4, 0));
-        assert!(c.policy_source.is_none());
     }
 
     #[test]

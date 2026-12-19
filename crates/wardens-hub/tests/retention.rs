@@ -33,6 +33,8 @@ fn seeded(name: &str) -> (std::path::PathBuf, Connection) {
         [e],
     )
     .unwrap();
+    conn.execute("INSERT INTO election_policies VALUES (?1, x'01')", [e])
+        .unwrap();
     for (idx, d) in [(1, KEPT), (2, GONE)] {
         conn.execute(
             "INSERT INTO complaints VALUES (?1, ?2, ?3, zeroblob(32), zeroblob(1024))",
@@ -47,11 +49,6 @@ fn seeded(name: &str) -> (std::path::PathBuf, Connection) {
         conn.execute(
             "INSERT INTO ready_entries VALUES (?1, ?2, ?3, zeroblob(32))",
             params![e, idx, d.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO exclusion_reports VALUES (?1, ?2, x'00', ?3, 0)",
-            params![e, idx, i64::from(idx == 1)],
         )
         .unwrap();
         conn.execute(
@@ -87,7 +84,7 @@ fn left(c: &Connection) -> Vec<(&'static str, i64)> {
         "complaints",
         "ready_entries",
         "readys",
-        "exclusion_reports",
+        "election_policies",
         "rejected_partials",
         "warden_flags",
         "running_sums",
@@ -125,7 +122,7 @@ fn a_finished_election_keeps_exactly_the_audit_core() {
     assert!(conn.execute(kept, [KEPT.as_slice()]).is_err());
     assert_eq!(hub_store::unpurged(&c).unwrap(), vec![EID]);
     // One transaction per non-empty table, then the flag.
-    assert_eq!(purge(&path), 10);
+    assert_eq!(purge(&path), 9);
     assert_eq!(
         left(&conn),
         [
@@ -134,7 +131,7 @@ fn a_finished_election_keeps_exactly_the_audit_core() {
             ("complaints", 1),
             ("ready_entries", 1),
             ("readys", 1),
-            ("exclusion_reports", 1),
+            ("election_policies", 1),
             ("rejected_partials", 0),
             ("warden_flags", 0),
             ("running_sums", 0),
@@ -171,7 +168,7 @@ fn a_failed_election_keeps_why_it_failed() {
             ("complaints", 1),
             ("ready_entries", 1),
             ("readys", 2),
-            ("exclusion_reports", 2),
+            ("election_policies", 1),
             ("rejected_partials", 1),
             ("warden_flags", 1),
             ("running_sums", 0),
@@ -196,12 +193,19 @@ fn vacuum_switches_an_old_file_and_a_later_purge_gives_space_back() {
     let path = dir.join("hub.db");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub-v16.db");
     std::fs::copy(fixture, &path).unwrap();
+    finish_and_verify(&path);
     let c = hub_store::open(&path).unwrap();
     assert_eq!(
         count(&c, "PRAGMA auto_vacuum"),
         0,
         "an older file stays as it was"
     );
+    // One election running again, as after the upgrade it can be.
+    c.execute(
+        "UPDATE elections SET state = 'ready' WHERE rowid = (SELECT min(rowid) FROM elections)",
+        [],
+    )
+    .unwrap();
     drop(c);
     match hub_store::vacuum(&path) {
         Err(HubStoreError::Schema(m)) => assert!(m.contains("not finished"), "{m}"),

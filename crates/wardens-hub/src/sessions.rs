@@ -6,7 +6,7 @@
 //! warden-initiated. The hub never classifies by message type. (4) The hub sends a frame back
 //! only for warden-initiated frames (`Ok` or `Error`, same id); it sends nothing in reply to a
 //! response. (6) `Challenge`, `SessionAuth` and `SessionAccepted` all use id 0. (8) The hub
-//! routes `ElectionKey`/`CustodyAck`/`ExclusionReport`/`PartialResult`/`Abstain` by the
+//! routes `ElectionKey`/`CustodyAck`/`PartialResult`/`Abstain` by the
 //! `election_id` in the payload and `Ok`/`Error` by the election recorded for the push id.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -235,7 +235,6 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::ElectionFailed { election_id, .. }
         | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest, .. } => Some(manifest.election_id),
-        HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
         HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),
         HubToWarden::Challenge { .. }
@@ -713,17 +712,6 @@ fn on_frame(
     }
     // Warden-initiated: only tally messages; answered with Ok/Error under the same id.
     let (eid, make): (ElectionId, MakeCmd) = match msg {
-        WardenToHub::ExclusionReport(report) => {
-            let from = *from;
-            (
-                report.election_id,
-                Box::new(move |reply| ElectionCmd::Report {
-                    from,
-                    report,
-                    reply,
-                }),
-            )
-        }
         WardenToHub::PartialResult(partial) => {
             let from = *from;
             (
@@ -932,15 +920,8 @@ async fn check_complaint(
     if params.member(index) != Some(&from) {
         return hub_err(ErrorCode::Unauthorized, "signer is not committee[index-1]");
     }
-    if !params.verified() {
-        return hub_err(ErrorCode::BadRequest, "not a verified election");
-    }
     if proof.len() > wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES {
         return hub_err(ErrorCode::BadRequest, "complaint proof over the cap");
-    }
-    // Without a verifier no proof can be checked; the warden is not to blame for that.
-    if app.config.complaint_verifier.is_none() {
-        return hub_err(ErrorCode::Unavailable, "this hub has no complaint verifier");
     }
     // ADV-05: an upload the warden did not sign is refused and bans nobody.
     let (p2, a2) = (params.clone(), app.clone());
@@ -1028,7 +1009,7 @@ async fn check_complaint(
     let checked = tokio::task::spawn_blocking(move || -> Result<(), Option<String>> {
         let matrix = Matrix::for_election(&params.election_id).map_err(|_| None)?;
         let pkg = crate::store::parse_logged(&params, &bytes).map_err(|_| None)?;
-        match verify_complaint(verifier.as_deref(), &params, &matrix, index, &ek, &pkg, &p2) {
+        match verify_complaint(Some(&*verifier), &params, &matrix, index, &ek, &pkg, &p2) {
             Ok(()) => Ok(()),
             Err(ComplaintError::Internal(_) | ComplaintError::NoVerifier) => Err(None),
             Err(e) => Err(Some(e.to_string())),
@@ -1185,17 +1166,6 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
         }
         WardenToHub::CustodyAck(ack) => {
             route(&ack.election_id.clone(), ElectionCmd::Ack { from, ack });
-        }
-        WardenToHub::ExclusionReport(report) => {
-            let (reply, _) = oneshot::channel();
-            route(
-                &report.election_id.clone(),
-                ElectionCmd::Report {
-                    from,
-                    report,
-                    reply,
-                },
-            );
         }
         WardenToHub::PartialResult(partial) => {
             let (reply, _) = oneshot::channel();

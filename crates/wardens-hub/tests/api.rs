@@ -164,7 +164,7 @@ fn resign(
     sk: &UserSigningKey,
 ) -> BallotEnvelope {
     if let Ok(env) = BallotEnvelope::sign(params, pkg.clone(), sk, &mut rng(99)) {
-        return env;
+        return wardens_ballot::testing::with_fake_proof(params, env);
     }
     let digest = wardens_protocol::package::pkg_digest(&pkg);
     BallotEnvelope {
@@ -314,7 +314,7 @@ async fn raw_post(
         format!("Content-Length: {len}")
     };
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 11\r\n{framing}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\n{framing}\r\nConnection: close\r\n\r\n"
     );
     let mut first_chunk = vec![0u8; 1 << 20];
     first_chunk[..first.len()].copy_from_slice(first);
@@ -458,7 +458,7 @@ async fn post_head_only(
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 11\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     stream
@@ -522,7 +522,7 @@ async fn a_batch_outside_the_ready_state_is_refused_unread() {
     let calls = Arc::new(AtomicUsize::new(0));
     let v = calls.clone();
     let c = Cluster::start("api_unread_state", 3, move |cfg| {
-        cfg.validator = Some(Arc::new(Counting(v)));
+        cfg.validator = with_policies(Counting(v));
     })
     .await;
     // Key ceremony: the wardens never answer it.
@@ -540,7 +540,7 @@ async fn a_batch_outside_the_ready_state_is_refused_unread() {
     for w in &c.wardens {
         w.set_behavior(|b| {
             b.ceremony = true;
-            b.report = false;
+            b.ready = false;
         });
     }
     let mut closing = Org::new(19, &ElectionSpec::new(3, 2, 2, 1, 3));
@@ -558,7 +558,7 @@ async fn a_batch_outside_the_ready_state_is_refused_unread() {
     // Tallying: reports come, partials do not.
     for w in &c.wardens {
         w.set_behavior(|b| {
-            b.report = true;
+            b.ready = true;
             b.tally = fake_warden::Tally::Silent;
         });
     }
@@ -811,7 +811,7 @@ async fn browsers_cannot_take_the_reserved_heavy_seats() {
 
 struct Counting(Arc<AtomicUsize>);
 
-impl wardens_protocol::validator::BallotValidator for Counting {
+impl ProofCheck for Counting {
     fn check(
         &self,
         _params: &wardens_protocol::params::ElectionParams,
@@ -831,7 +831,7 @@ async fn a_replayed_logged_batch_is_refused_before_its_proofs_are_checked() {
     let calls = Arc::new(AtomicUsize::new(0));
     let v = calls.clone();
     let c = Cluster::start("api_replay", 3, move |cfg| {
-        cfg.validator = Some(Arc::new(Counting(v)));
+        cfg.validator = with_policies(Counting(v));
     })
     .await;
     let mut org = Org::new(41, &ElectionSpec::new(3, 2, 2, 2, 3));
@@ -863,7 +863,7 @@ async fn a_replayed_logged_batch_is_refused_before_its_proofs_are_checked() {
 #[derive(Default)]
 struct CountingValidator(AtomicUsize);
 
-impl wardens_protocol::validator::BallotValidator for CountingValidator {
+impl ProofCheck for CountingValidator {
     fn check(
         &self,
         _params: &wardens_protocol::params::ElectionParams,
@@ -886,7 +886,7 @@ async fn queue_full_returns_busy_before_admission() {
     let c = Cluster::start("api_busy", 3, |cfg| {
         cfg.max_queued_ballots = 2;
         cfg.timeouts.ack_timeout = Duration::from_secs(4);
-        cfg.validator = Some(v);
+        cfg.validator = with_policies(v);
     })
     .await;
     let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 1, 3));
@@ -977,7 +977,7 @@ async fn a_request_over_the_room_left_is_busy_before_admission() {
     let c = Cluster::start("api_busy_room", 3, |cfg| {
         cfg.max_queued_ballots = 3;
         cfg.timeouts.ack_timeout = Duration::from_secs(4);
-        cfg.validator = Some(v);
+        cfg.validator = with_policies(v);
     })
     .await;
     let mut org = Org::new(45, &ElectionSpec::new(3, 2, 2, 1, 4));
@@ -1007,7 +1007,7 @@ struct GatedValidator {
     waiting: AtomicBool,
 }
 
-impl wardens_protocol::validator::BallotValidator for GatedValidator {
+impl ProofCheck for GatedValidator {
     fn check(
         &self,
         _params: &wardens_protocol::params::ElectionParams,
@@ -1029,7 +1029,7 @@ impl wardens_protocol::validator::BallotValidator for GatedValidator {
 async fn a_ballot_logged_before_the_close_is_answered_by_a_request_that_races_it() {
     let gate = Arc::new(GatedValidator::default());
     let g = gate.clone();
-    let c = Cluster::start("api_close_race", 3, |cfg| cfg.validator = Some(g)).await;
+    let c = Cluster::start("api_close_race", 3, |cfg| cfg.validator = with_policies(g)).await;
     let mut org = Org::new(46, &ElectionSpec::new(3, 2, 2, 1, 4));
     let vks = c.ready(&mut org).await;
     let (a, b) = (org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1]));
@@ -1136,7 +1136,7 @@ async fn waiter_cap_answers_busy_at_once_with_random_retry_after() {
     let c = Cluster::start("api_wait_cap", 3, |cfg| {
         cfg.max_queued_ballots = 1;
         cfg.timeouts.ack_timeout = Duration::from_secs(30);
-        cfg.validator = Some(v);
+        cfg.validator = with_policies(v);
     })
     .await;
     let mut org = Org::new(44, &ElectionSpec::new(3, 2, 2, 1, 4));
@@ -1236,13 +1236,13 @@ async fn shutdown_wakes_queue_waiters_with_unavailable() {
 async fn rejected_batch_frees_its_queue_slot() {
     let c = Cluster::start("api_busy_release", 3, |cfg| {
         cfg.max_queued_ballots = 1;
-        cfg.validator = Some(Arc::new(RejectProofless));
     })
     .await;
     let mut org = Org::new(41, &ElectionSpec::new(3, 2, 2, 1, 3));
     let vks = c.ready(&mut org).await;
     for v in 0..2 {
-        let b = org.ballot(&vks, v, &[1]);
+        let mut b = org.ballot(&vks, v, &[1]);
+        b.validity_proof = None;
         assert_eq!(
             c.http.submit(&org.batch(vec![b])).await,
             [SubmitOutcome::Refused {
@@ -1325,7 +1325,7 @@ impl SlowValidator {
     }
 }
 
-impl wardens_protocol::validator::BallotValidator for SlowValidator {
+impl ProofCheck for SlowValidator {
     fn check(
         &self,
         _params: &wardens_protocol::params::ElectionParams,
@@ -1347,7 +1347,7 @@ async fn batch_in_admission_when_the_election_turns_terminal_is_not_open() {
     let hook = v.clone();
     let c = Cluster::start("api_admit_terminal", 3, |cfg| {
         cfg.timeouts.tally_deadline = Duration::from_secs(1);
-        cfg.validator = Some(hook);
+        cfg.validator = with_policies(hook);
     })
     .await;
     let mut org = Org::new(47, &ElectionSpec::new(3, 2, 2, 1, 3));
@@ -1356,7 +1356,7 @@ async fn batch_in_admission_when_the_election_turns_terminal_is_not_open() {
     let b = org.ballot(&vks, 0, &[1]);
     c.http.submit_logged(&org.params, &org.batch(vec![b])).await;
     for w in &c.wardens {
-        w.set_behavior(|b| b.report = false);
+        w.set_behavior(|b| b.ready = false);
     }
     v.slow.store(true, Ordering::SeqCst);
     let body = batches(&mut org, &vks, 1..2).remove(0);
@@ -1388,7 +1388,7 @@ async fn client_disconnect_frees_queue_slot_and_waiter_seat() {
     let c = Cluster::start("api_disconnect", 3, |cfg| {
         cfg.max_queued_ballots = 1;
         cfg.admission_wait = Duration::from_secs(10);
-        cfg.validator = Some(hook);
+        cfg.validator = with_policies(hook);
     })
     .await;
     let mut org = Org::new(48, &ElectionSpec::new(3, 2, 2, 1, 4));
@@ -1555,97 +1555,33 @@ async fn a_tally_deadline_past_the_seed_retention_is_refused_at_startup() {
         .await;
 }
 
-/// A validator whose own census check refuses every census.
-struct RefusesCensus;
-
-impl wardens_protocol::validator::BallotValidator for RefusesCensus {
-    fn check(
-        &self,
-        _params: &wardens_protocol::params::ElectionParams,
-        _package: &wardens_protocol::package::Package,
-        _weight: u64,
-        _proof: Option<&[u8]>,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        Ok(())
-    }
-
-    fn check_census(
-        &self,
-        _params: &wardens_protocol::params::ElectionParams,
-        _census: &[wardens_protocol::params::CensusEntry],
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        Err(wardens_protocol::validator::ValidityError::Invalid(
-            "a weight below the cheapest ballot".into(),
-        ))
-    }
-}
-
-/// The validator's census check runs at creation: a census it refuses is `CensusMismatch` and
-/// no election is stored.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_census_the_validator_refuses_creates_no_election() {
-    let c = Cluster::start("api_census_policy", 3, |cfg| {
-        cfg.validator = Some(Arc::new(RefusesCensus));
-    })
-    .await;
-    let mut org = Org::new(21, &ElectionSpec::new(3, 2, 2, 1, 3));
-    let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
-    assert_eq!((s, e.code), (400, ErrorCode::CensusMismatch), "{e:?}");
-    assert!(e.detail.contains("cheapest ballot"), "{}", e.detail);
-    assert_eq!(c.http.get(&routes::election(&org.eid())).await.0, 404);
-    c.kill().await;
-}
-
-struct RejectProofless;
-
-impl wardens_protocol::validator::BallotValidator for RejectProofless {
-    fn check(
-        &self,
-        _params: &wardens_protocol::params::ElectionParams,
-        _package: &wardens_protocol::package::Package,
-        _weight: u64,
-        proof: Option<&[u8]>,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        match proof {
-            Some(_) => Ok(()),
-            None => Err(wardens_protocol::validator::ValidityError::Invalid(
-                "proof required".into(),
-            )),
-        }
-    }
-}
-
+/// The validator decides admission: a ballot without its proof, or with another, is refused
+/// `InvalidProof`; with its proof it is logged.
 #[tokio::test]
-async fn injected_validator_decides_admission() {
-    let c = Cluster::start("api_validator", 3, |cfg| {
-        cfg.validator = Some(std::sync::Arc::new(RejectProofless));
-    })
-    .await;
+async fn the_validator_decides_admission() {
+    let c = Cluster::start("api_validator", 3, |_| {}).await;
     let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 2, 3));
     let vks = c.ready(&mut org).await;
     let b = org.ballot(&vks, 0, &[1, 2]);
-    assert_eq!(
-        c.http.submit(&org.batch(vec![b])).await,
-        [SubmitOutcome::Refused {
-            error: AdmissionError::InvalidProof
-        }]
-    );
-    c.kill().await;
-
-    // The default config accepts the same proof-less ballot.
-    let c = Cluster::start("api_validator_default", 3, |_| {}).await;
-    let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 2, 3));
-    let vks = c.ready(&mut org).await;
-    let b = org.ballot(&vks, 0, &[1, 2]);
+    for proof in [None, Some(vec![1u8])] {
+        let mut unproven = b.clone();
+        unproven.validity_proof = proof;
+        assert_eq!(
+            c.http.submit(&org.batch(vec![unproven])).await,
+            [SubmitOutcome::Refused {
+                error: AdmissionError::InvalidProof
+            }]
+        );
+    }
     let r = c.http.submit_logged(&org.params, &org.batch(vec![b])).await;
     assert_eq!(r.cert().batch_no, 0);
     c.kill().await;
 }
 
-/// Every batch is capped by bytes, in an unverified election too: its response carries each
-/// voter key and signature and must stay under the clients' body limit.
+/// Every batch is capped by bytes: its response carries each voter key and signature and must
+/// stay under the clients' body limit.
 #[tokio::test]
-async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
+async fn a_batch_over_the_byte_cap_is_refused_before_admission() {
     use wardens_protocol::package::BallotEnvelope;
     use wardens_protocol::wire::MAX_BATCH_BYTES;
     let c = Cluster::start("api_unverified_cap", 3, |_| {}).await;
@@ -1670,43 +1606,6 @@ async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
     let r = c.http.submit_logged(&org.params, &org.batch(vec![b])).await;
     assert_eq!(r.cert().batch_no, 0);
     c.kill().await;
-}
-
-/// A validator that serves no election.
-struct ServesNothing;
-
-impl wardens_protocol::validator::BallotValidator for ServesNothing {
-    fn check(
-        &self,
-        _: &wardens_protocol::params::ElectionParams,
-        _: &wardens_protocol::package::Package,
-        _: u64,
-        _: Option<&[u8]>,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        Ok(())
-    }
-
-    fn serves(
-        &self,
-        _: &wardens_protocol::params::ElectionParams,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        Err(wardens_protocol::validator::ValidityError::Invalid(
-            "not an election this hub serves".into(),
-        ))
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_election_the_validator_does_not_serve_is_not_created() {
-    let c = Cluster::start("api_not_served", 3, |cfg| {
-        cfg.validator = Some(Arc::new(ServesNothing));
-    })
-    .await;
-    let mut org = Org::new(30, &ElectionSpec::new(3, 2, 2, 2, 3));
-    let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
-    assert_eq!((s, e.code), (400, ErrorCode::InvalidParams));
-    let (s, _) = c.http.get(&routes::election(&org.eid())).await;
-    assert_eq!(s, 404, "nothing stored");
 }
 
 fn hex(b: &[u8]) -> String {

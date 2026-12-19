@@ -20,7 +20,7 @@ use wardens_protocol::complaint::{
 use wardens_protocol::package::{BallotEnvelope, Package};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::validator::{BallotValidator, ValidityError};
+use wardens_protocol::validator::ValidityError;
 use wardens_protocol::wire::{
     AdmissionError, BatchPackagesResponse, CloseResponse, ErrorCode, FreezeResponse, HubToWarden,
     ManifestResponse, PackageStatus, QueueBlock, SubmitOutcome, WardenToHub, routes,
@@ -29,7 +29,7 @@ use wardens_protocol::wire::{
 /// Any validity proof passes; the fake wardens check none.
 struct AnyProof;
 
-impl BallotValidator for AnyProof {
+impl ProofCheck for AnyProof {
     fn check(
         &self,
         _: &ElectionParams,
@@ -84,8 +84,8 @@ struct Logged {
 
 /// The verifiers and timeouts of every test hub (also after a restart).
 fn base(cfg: &mut wardens_hub::HubConfig) {
-    cfg.validator = Some(Arc::new(AnyProof));
-    cfg.complaint_verifier = Some(Arc::new(Verifiers));
+    cfg.validator = with_policies(AnyProof);
+    cfg.complaint_verifier = Arc::new(Verifiers);
     cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
     // Every warden answers, so the adaptive wait ends early; a slow NACK still counts.
     cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
@@ -430,7 +430,7 @@ async fn the_close_waits_until_no_package_is_held() {
         let (addr, path) = (s.c.addr(), routes::batches(&eid));
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 11\r\nContent-Length: 1048576\r\n\r\n"
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\nContent-Length: 1048576\r\n\r\n"
         );
         stream.write_all(head.as_bytes()).await.unwrap();
         let mut status = [0u8; 12];
@@ -475,8 +475,8 @@ async fn a_warden_whose_nacks_go_unproven_is_ignored_for_good() {
         .expect("logged with the others' acks");
     assert!(r.quarantined.is_empty());
     s.c.restart(|cfg| {
-        cfg.validator = Some(Arc::new(AnyProof));
-        cfg.complaint_verifier = Some(Arc::new(Verifiers));
+        cfg.validator = with_policies(AnyProof);
+        cfg.complaint_verifier = Arc::new(Verifiers);
         cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
         cfg.max_unproven_nacks = 1;
     })
@@ -557,7 +557,7 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
     })
     .await;
     for w in &s.c.wardens {
-        w.set_behavior(|b| b.report = false);
+        w.set_behavior(|b| b.ready = false);
     }
     // Warden 1 is honest but behind on proving (a1, a2, x, y do not open for it); warden 2
     // lies about l1, l2 and z.

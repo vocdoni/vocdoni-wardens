@@ -279,7 +279,7 @@ async fn a_close_during_the_backoff_leaves_the_worker_idle() {
     for w in &c.wardens {
         w.set_behavior(|b| {
             b.ack = false;
-            b.report = false;
+            b.ready = false;
         });
     }
     let eid = org.eid();
@@ -736,70 +736,6 @@ async fn a_crash_after_the_drain_closes_with_an_empty_queue() {
         }
     ));
     c.kill().await;
-}
-
-/// AC18: the replaced queue flags still start the hub, with one warning each.
-#[tokio::test]
-async fn the_replaced_queue_flags_start_the_hub_with_a_warning_each() {
-    use std::io::{BufRead, BufReader};
-    let dir = tmpdir("ingest_flags");
-    let registry = dir.join("registry.txt");
-    let pk: String = (warden_pk(0).as_bytes().iter())
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    std::fs::write(&registry, format!("{pk} warden-1\n")).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_wardens-hub"))
-        .args(["--listen", "127.0.0.1:0", "--allow-any-organizer"])
-        .arg("--data-dir")
-        .arg(dir.join("data"))
-        .arg("--registry")
-        .arg(&registry)
-        .args([
-            "--max-queued-batches",
-            "4",
-            "--batch-queue-wait-ms",
-            "10",
-            "--max-batch-waiters",
-            "2",
-        ])
-        .env("RUST_LOG", "warn,wardens_hub=info")
-        .env("NO_COLOR", "1")
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let out = child.stdout.take().unwrap();
-    let lines = std::thread::spawn(move || {
-        let mut seen = Vec::new();
-        for line in BufReader::new(out).lines() {
-            let line = line.unwrap();
-            let up = line.contains("wardens-hub running");
-            seen.push(line);
-            if up {
-                break;
-            }
-        }
-        seen
-    });
-    let seen = tokio::task::spawn_blocking(move || lines.join().unwrap())
-        .await
-        .unwrap();
-    child.kill().unwrap();
-    let _ = child.wait();
-    assert!(
-        seen.iter().any(|l| l.contains("wardens-hub running")),
-        "{seen:?}"
-    );
-    for flag in [
-        "--max-queued-batches",
-        "--batch-queue-wait-ms",
-        "--max-batch-waiters",
-    ] {
-        let n = seen
-            .iter()
-            .filter(|l| l.contains(flag) && l.contains("ignored"))
-            .count();
-        assert_eq!(n, 1, "{flag}: {seen:?}");
-    }
 }
 
 /// AC16, F7: `GET /queue` matches the store through an enqueue, an offer that cannot finish, the

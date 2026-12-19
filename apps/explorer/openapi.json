@@ -2105,7 +2105,6 @@
           "numFields",
           "maxValue",
           "eligibility",
-          "verified",
           "organizerPk",
           "batchCount",
           "ballotCount",
@@ -2177,10 +2176,6 @@
             ],
             "description": "The stored description's title as this hub reads it, unchecked; `null` without a\ndescription or a plain title of at most 120 characters. Readers check the document\n(`GET /elections/{electionId}/metadata`) before trusting it.",
             "maxLength": 120
-          },
-          "verified": {
-            "type": "boolean",
-            "description": "The params' verified flag (ballot and complaint proofs)."
           },
           "voterCount": {
             "type": "integer",
@@ -2606,7 +2601,6 @@
           "protocolVersion",
           "envelopeVersion",
           "hubSchemaVersion",
-          "verified",
           "wardens",
           "wardensConnected",
           "elections"
@@ -2632,12 +2626,8 @@
             "type": "integer",
             "format": "int32",
             "description": "The hub-warden session protocol version.",
-            "example": 11,
+            "example": 12,
             "minimum": 0
-          },
-          "verified": {
-            "type": "boolean",
-            "description": "This hub has a ballot validator, so it serves verified elections only."
           },
           "wardens": {
             "type": "integer",

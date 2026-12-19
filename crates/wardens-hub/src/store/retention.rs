@@ -110,7 +110,7 @@ pub fn unpurged(conn: &Connection) -> Result<Vec<ElectionId>, HubStoreError> {
 /// The purge, in order: `(statement, rows per transaction, Finished only)`, about 64 MiB a
 /// transaction at most. A Failed election keeps its Readys, reports, refused partials and warden
 /// flags: they show why it failed.
-const PURGE: [(&str, u32, bool); 9] = [
+const PURGE: [(&str, u32, bool); 8] = [
     (
         "DELETE FROM ingest_refused WHERE election_id = ?1 AND pkg_digest IN
          (SELECT pkg_digest FROM ingest_refused WHERE election_id = ?1 LIMIT ?2)",
@@ -146,12 +146,6 @@ const PURGE: [(&str, u32, bool); 9] = [
         "DELETE FROM readys WHERE rowid IN
          (SELECT rowid FROM readys WHERE election_id = ?1 AND frozen = 0 LIMIT ?2)",
         1,
-        true,
-    ),
-    (
-        "DELETE FROM exclusion_reports WHERE rowid IN
-         (SELECT rowid FROM exclusion_reports WHERE election_id = ?1 AND frozen = 0 LIMIT ?2)",
-        64,
         true,
     ),
     (

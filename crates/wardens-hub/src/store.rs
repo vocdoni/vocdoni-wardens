@@ -12,11 +12,11 @@ use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_w
 use wardens_protocol::error::PackageError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::{BallotEnvelope, Package, header_cast_at, parse_package};
-use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, FLAG_VERIFIED, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Abstain, CommitmentSums, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest,
-    LoggedPackage, PartialResult, counted_set, sums_digest,
+    Abstain, CommitmentSums, ElectionResult, ExclusionSet, FinalManifest, LoggedPackage,
+    PartialResult, counted_set, sums_digest,
 };
 use wardens_protocol::wire::{AdmissionError, BATCH_FRAMING_BYTES, decode, encode, envelope_bytes};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
@@ -564,9 +564,75 @@ fn indexed_cts(
     Ok(out)
 }
 
-/// Schema version kept in `PRAGMA user_version`. Versions 16 to 20 are migrated on open; any
-/// other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 21;
+/// What schema 22 changes from 21 (SPEC.md "Ballot policy"): each election's ballot policy,
+/// written once with its election and never deleted (audit core); the unverified tally's
+/// reports are gone.
+pub const HUB_SCHEMA_22: &str = r#"
+DROP TABLE IF EXISTS exclusion_reports;
+CREATE TABLE IF NOT EXISTS election_policies (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    policy      BLOB NOT NULL                     -- StarkElectionParams::encode
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS election_policies_written_once BEFORE UPDATE ON election_policies
+BEGIN SELECT RAISE(ABORT, 'a ballot policy is written once'); END;
+CREATE TRIGGER IF NOT EXISTS election_policies_kept BEFORE DELETE ON election_policies
+BEGIN SELECT RAISE(ABORT, 'a ballot policy is audit core and never deleted'); END;
+"#;
+
+/// Schema version kept in `PRAGMA user_version`. Versions 16 to 21 are migrated on open unless
+/// [`upgrade_refusal`] names an election; any other is refused.
+pub const HUB_SCHEMA_VERSION: i64 = 22;
+
+/// Why a schema 16 to 21 file cannot move to 22: an election not yet terminal, or one without
+/// `FLAG_VERIFIED` (terminal included), which this build can neither serve nor read. The first
+/// such election and the count; `None` when there is none.
+pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreError> {
+    let mut live = Vec::new();
+    let mut stock = Vec::new();
+    let mut stmt =
+        conn.prepare("SELECT election_id, params, state FROM elections ORDER BY election_id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, params, state) = row?;
+        let id: ElectionId = id
+            .try_into()
+            .map_err(|_| HubStoreError::Corrupt("election_id"))?;
+        if !LIVE_STATES.contains(&format!("'{state}'")) {
+            if ElectionParams::decode_canonical(&params)?.flags & FLAG_VERIFIED == 0 {
+                stock.push(id);
+            }
+        } else {
+            live.push(id);
+        }
+    }
+    let named = |ids: &[ElectionId], what: &str, then: &str| {
+        ids.first().map(|first| {
+            format!(
+                "election {} is {what} ({} such): {then}",
+                wardens_protocol::wire::hex32(first),
+                ids.len()
+            )
+        })
+    };
+    Ok(named(
+        &live,
+        "not finished",
+        "finish it with the previous build or wipe the data directory",
+    )
+    .or_else(|| {
+        named(
+            &stock,
+            "not verified",
+            "no build after schema 21 reads it; wipe the data directory",
+        )
+    }))
+}
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`: a new file gets every schema
 /// text, a version 16 to 20 file is migrated in the transaction that reads its version and a
@@ -601,6 +667,18 @@ fn open_with(
     progress: &crate::startup::Progress,
 ) -> Result<Connection, HubStoreError> {
     use crate::startup::Phase;
+    // A refused file stays byte for byte as it was: checked read-only, before any pragma.
+    if path.exists() {
+        let ro = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: i64 = ro.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if (16..HUB_SCHEMA_VERSION).contains(&version)
+            && let Some(why) = upgrade_refusal(&ro)?
+        {
+            return Err(HubStoreError::Schema(format!(
+                "schema {version} to {HUB_SCHEMA_VERSION} refused: {why}"
+            )));
+        }
+    }
     let mut conn = Connection::open(path)?;
     // Both take effect only on a new file, before WAL: 16 KiB pages suit the large package
     // rows, and `--vacuum` switches an older file to incremental auto-vacuum.
@@ -619,7 +697,13 @@ fn open_with(
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
     if (16..HUB_SCHEMA_VERSION).contains(&version) {
-        // Only 16 to 19 move envelopes into bodies: 20 to 21 adds two empty tables.
+        // Before any change: the refused file stays byte for byte as it was.
+        if let Some(why) = upgrade_refusal(&tx)? {
+            return Err(HubStoreError::Schema(format!(
+                "schema {version} to {HUB_SCHEMA_VERSION} refused: {why}"
+            )));
+        }
+        // Only 16 to 19 move envelopes into bodies: 20 to 22 change only tables of no rows.
         if version < 20 {
             upgrade_room(&tx, path)?;
         }
@@ -639,6 +723,7 @@ fn open_with(
             tx.execute_batch(HUB_SCHEMA_19)?;
             migrate_19_to_20(&tx)?;
             tx.execute_batch(HUB_SCHEMA_21)?;
+            tx.execute_batch(HUB_SCHEMA_22)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         16 => {
@@ -647,6 +732,7 @@ fn open_with(
             migrate_18_to_19(&tx)?;
             migrate_19_to_20(&tx)?;
             migrate_20_to_21(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_22)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         17 => {
@@ -654,21 +740,29 @@ fn open_with(
             migrate_18_to_19(&tx)?;
             migrate_19_to_20(&tx)?;
             migrate_20_to_21(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_22)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         18 => {
             migrate_18_to_19(&tx)?;
             migrate_19_to_20(&tx)?;
             migrate_20_to_21(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_22)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         19 => {
             migrate_19_to_20(&tx)?;
             migrate_20_to_21(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_22)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         20 => {
             migrate_20_to_21(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_22)?;
+            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+        }
+        21 => {
+            tx.execute_batch(HUB_SCHEMA_22)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -915,69 +1009,6 @@ pub fn close_and_store_manifest(
     )?;
     tx.commit()?;
     Ok(m)
-}
-
-/// Stores a verified report. Before the freeze it counts (`frozen` is set at the freeze);
-/// after the freeze it is kept for diagnosis only. The first report per warden is kept.
-pub fn insert_report(
-    conn: &Connection,
-    r: &ExclusionReport,
-    now: i64,
-) -> Result<(), HubStoreError> {
-    conn.execute(
-        "INSERT OR IGNORE INTO exclusion_reports (election_id, idx, report, frozen, received_at) VALUES (?1, ?2, ?3, 0, ?4)",
-        params![r.election_id.as_slice(), r.index, encode(r)?, now],
-    )?;
-    Ok(())
-}
-
-/// `Closing -> Tallying` (D7.0, D7.3): in one transaction, freeze `X` = the union of the reports
-/// received so far, mark them frozen, store the immutable `ExclusionSet` and move to
-/// `Tallying`. If a set already exists it is returned unchanged; late reports never change it.
-pub fn freeze_exclusion_set(
-    conn: &mut Connection,
-    eid: &ElectionId,
-    now: i64,
-) -> Result<ExclusionSet, HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(s) = stored_exclusion_set(&tx, eid)? {
-        return Ok(s);
-    }
-    let state = state_of(&tx, eid)?;
-    if state != ElectionState::Closing {
-        return Err(HubStoreError::InvalidState(state));
-    }
-    let manifest = stored_manifest(&tx, eid)?.ok_or(HubStoreError::NotFound)?;
-    let reports: Vec<ExclusionReport> = {
-        let mut stmt =
-            tx.prepare("SELECT report FROM exclusion_reports WHERE election_id = ?1 ORDER BY idx")?;
-        let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for b in rows {
-            let r: ExclusionReport = decode(&b?)?;
-            if r.manifest_head == manifest.manifest_head {
-                out.push(r);
-            }
-        }
-        out
-    };
-    let set = ExclusionSet::from_reports(*eid, manifest.manifest_head, &reports);
-    for r in &reports {
-        tx.execute(
-            "UPDATE exclusion_reports SET frozen = 1 WHERE election_id = ?1 AND idx = ?2",
-            params![eid.as_slice(), r.index],
-        )?;
-    }
-    tx.execute(
-        "INSERT INTO exclusion_sets (election_id, bytes) VALUES (?1, ?2)",
-        params![eid.as_slice(), encode(&set)?],
-    )?;
-    tx.execute(
-        "UPDATE elections SET state = ?2, tallying_at = ?3 WHERE election_id = ?1",
-        params![eid.as_slice(), ElectionState::Tallying.as_db_str(), now],
-    )?;
-    tx.commit()?;
-    Ok(set)
 }
 
 /// What [`put_complaint`] did with a checked proof.
@@ -1981,14 +2012,15 @@ pub struct LiveCaps {
     pub total: usize,
 }
 
-/// Stores a new election in `KeyCeremony` with its census, in one transaction that also counts
-/// the live elections against `caps` (`LiveCap`). An existing `election_id` is
-/// [`HubStoreError::Exists`].
+/// Stores a new election in `KeyCeremony` with its census and its checked ballot policy, in one
+/// transaction that also counts the live elections against `caps` (`LiveCap`). An existing
+/// `election_id` is [`HubStoreError::Exists`].
 pub fn insert_election(
     conn: &mut Connection,
     params: &ElectionParams,
     organizer_sig: &[u8],
     census: &[CensusEntry],
+    policy: &[u8],
     now: i64,
     caps: LiveCaps,
 ) -> Result<(), HubStoreError> {
@@ -2053,8 +2085,26 @@ pub fn insert_election(
             ])?;
         }
     }
+    tx.execute(
+        "INSERT INTO election_policies (election_id, policy) VALUES (?1, ?2)",
+        params![params.election_id.as_slice(), policy],
+    )?;
     tx.commit()?;
     Ok(())
+}
+
+/// The ballot policy the election was created with; `None` for one migrated from schema 21.
+pub fn stored_policy(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT policy FROM election_policies WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub fn load_election(
@@ -3018,33 +3068,6 @@ pub fn batch_packages_wire(
         }
     }
     Ok(Some(out))
-}
-
-/// Every stored report with its `frozen` flag, `ORDER BY idx`.
-pub fn reports(
-    conn: &Connection,
-    eid: &ElectionId,
-) -> Result<Vec<(ExclusionReport, bool)>, HubStoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT report, frozen FROM exclusion_reports WHERE election_id = ?1 ORDER BY idx",
-    )?;
-    let rows = stmt.query_map(params![eid.as_slice()], |r| {
-        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        let (b, frozen) = r?;
-        out.push((decode(&b)?, frozen == 1));
-    }
-    Ok(out)
-}
-
-pub fn report_count(conn: &Connection, eid: &ElectionId) -> Result<u32, HubStoreError> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM exclusion_reports WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?)
 }
 
 /// Inserts a tally message (first one per index kept) only while the election is `Tallying`.

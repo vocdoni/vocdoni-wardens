@@ -1,7 +1,7 @@
 //! A scripted warden: a tokio-tungstenite client speaking the wire protocol with a real
-//! `WardenSigningKey`. It answers the ceremony, stores offered packages, acks (or not),
-//! reports, and publishes a real aggregate (or a tampered one, an abstain, or nothing). In a
-//! verified election with `verified_tally` it also sends an empty Ready and acks the freeze.
+//! `WardenSigningKey`. It answers the ceremony, stores offered packages, acks (or not), sends
+//! an empty Ready at the close, acks the freeze and publishes under its certificate a real
+//! aggregate (or a tampered one, an abstain, or nothing).
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,7 @@ use wardens_protocol::package::{check_share, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::tally::{
-    Abstain, ExclusionReport, ExclusionSet, LoggedPackage, PartialResult, counted_set, partial_body,
+    Abstain, ExclusionSet, LoggedPackage, PartialResult, counted_set, partial_body,
 };
 use wardens_protocol::wire::{Frame, HubToWarden, WardenToHub, decode, encode};
 use wardens_protocol::{Digest, ElectionId, WardenId};
@@ -59,8 +59,13 @@ pub struct Behavior {
     pub ceremony: bool,
     pub ack: bool,
     pub ack_delay: Duration,
-    pub report: bool,
-    pub report_bad: Vec<Digest>,
+    /// Answers `TallyStart` with its Ready.
+    pub ready: bool,
+    /// Acks the freeze request (and then publishes per `tally` under its certificate).
+    pub freeze_ack: bool,
+    /// The packages its Ready lists, each with its complaint's digest (the test uploads the
+    /// complaint).
+    pub ready_entries: Vec<wardens_protocol::complaint::ReadyEntry>,
     pub tally: Tally,
     /// NACKs an offer holding any of these packages (listing those present) instead of acking.
     pub nack: Vec<Digest>,
@@ -78,9 +83,6 @@ pub struct Behavior {
     /// Answers every offer with an `Error` of this code, as a warden that fails.
     pub offer_error: Option<wardens_protocol::wire::ErrorCode>,
     pub ack_tamper: AckTamper,
-    /// Verified elections: answers `TallyStart` with an empty Ready, acks the freeze request
-    /// and publishes per `tally` on the certificate.
-    pub verified_tally: bool,
 }
 
 impl Default for Behavior {
@@ -89,8 +91,9 @@ impl Default for Behavior {
             ceremony: true,
             ack: true,
             ack_delay: Duration::ZERO,
-            report: true,
-            report_bad: Vec::new(),
+            ready: true,
+            freeze_ack: true,
+            ready_entries: Vec::new(),
             tally: Tally::Partial,
             nack: Vec::new(),
             nack_one_at_a_time: false,
@@ -100,7 +103,6 @@ impl Default for Behavior {
             refuse_for: Vec::new(),
             offer_error: None,
             ack_tamper: AckTamper::None,
-            verified_tally: false,
         }
     }
 }
@@ -564,41 +566,27 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
         }
         HubToWarden::BatchCommitted { .. } => Some(WardenToHub::Ok),
         HubToWarden::TallyStart { manifest, .. } => {
-            let (index, verified) = {
-                let els = s.elections.lock().unwrap();
-                let e = els.get(&manifest.election_id)?;
-                (e.index, e.params.verified())
-            };
-            if verified && b.verified_tally {
-                let r = Ready::create(&manifest, index, vec![], &s.sk, &mut rng).unwrap();
-                return Some(WardenToHub::Ready(r));
-            }
-            if !b.report {
+            let index = s
+                .elections
+                .lock()
+                .unwrap()
+                .get(&manifest.election_id)?
+                .index;
+            if !b.ready {
                 return None;
             }
-            let r = ExclusionReport::create(
-                manifest.election_id,
-                index,
-                manifest.manifest_head,
-                b.report_bad.clone(),
-                &s.sk,
-                &mut rng,
-            )
-            .unwrap();
-            Some(WardenToHub::ExclusionReport(r))
+            let r =
+                Ready::create(&manifest, index, b.ready_entries.clone(), &s.sk, &mut rng).unwrap();
+            Some(WardenToHub::Ready(r))
         }
-        HubToWarden::ExclusionSet { set } => {
-            let els = s.elections.lock().unwrap();
-            tally(s, els.get(&set.election_id)?, &set, b.tally)
-        }
-        HubToWarden::FreezeRequest { request } if b.verified_tally => {
+        HubToWarden::FreezeRequest { request } if b.freeze_ack => {
             let mut els = s.elections.lock().unwrap();
             let e = els.get_mut(&request.set.election_id)?;
             e.frozen = Some(request.set.clone());
             let ack = FreezeAck::create(request.freeze(), e.index, &s.sk, &mut rng).unwrap();
             Some(WardenToHub::FreezeAck(ack))
         }
-        HubToWarden::FreezeCertificate { certificate } if b.verified_tally => {
+        HubToWarden::FreezeCertificate { certificate } => {
             let els = s.elections.lock().unwrap();
             let e = els.get(&certificate.freeze.election_id)?;
             tally(s, e, e.frozen.as_ref()?, b.tally)

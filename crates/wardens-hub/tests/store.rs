@@ -17,7 +17,7 @@ use wardens_protocol::package::{
 };
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally::{CommitmentSums, ExclusionReport, counted_set};
+use wardens_protocol::tally::{CommitmentSums, ExclusionSet, counted_set};
 use wardens_protocol::wire::AdmissionError;
 
 fn tmpdir(name: &str) -> PathBuf {
@@ -30,7 +30,7 @@ fn tmpdir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn hub_manifest_and_exclusion_set_are_stored_once() {
+fn hub_manifest_is_stored_once() {
     let dir = tmpdir("hub");
     let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
     let eid = [3u8; 32];
@@ -48,40 +48,12 @@ fn hub_manifest_and_exclusion_set_are_stored_once() {
         conn.execute("UPDATE manifests SET bytes = x'00'", [])
             .is_err()
     );
-    let report = ExclusionReport {
-        election_id: eid,
-        index: 1,
-        manifest_head: [4; 32],
-        bad: vec![[5; 32]],
-        sig: vec![],
-    };
-    hub_store::insert_report(&conn, &report, 12).unwrap();
-    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 13).unwrap();
-    assert_eq!(set.excluded, vec![[5u8; 32]]);
-    let late = ExclusionReport {
-        index: 2,
-        bad: vec![[6; 32]],
-        ..report.clone()
-    };
-    hub_store::insert_report(&conn, &late, 14).unwrap();
     drop(conn);
     let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
     assert_eq!(
-        hub_store::freeze_exclusion_set(&mut conn, &eid, 15).unwrap(),
-        set
+        hub_store::close_and_store_manifest(&mut conn, &eid, 12).unwrap(),
+        m
     );
-    let frozen: Vec<(u8, i64)> = conn
-        .prepare("SELECT idx, frozen FROM exclusion_reports ORDER BY idx")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(frozen, vec![(1, 1), (2, 0)]);
-    let state: String = conn
-        .query_row("SELECT state FROM elections", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(state, ElectionState::Tallying.as_db_str());
 }
 
 fn ready_election(conn: &rusqlite::Connection, eid: [u8; 32], genesis: [u8; 32]) {
@@ -113,7 +85,15 @@ fn manifest_insert_is_rejected_by_trigger_on_update() {
     );
     assert!(conn.execute("DELETE FROM manifests", []).is_err());
     assert_eq!(hub_store::stored_manifest(&conn, &eid).unwrap(), Some(m));
-    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 2).unwrap();
+    let set = ExclusionSet::from_digests(eid, [4; 32], [[5; 32]]);
+    conn.execute(
+        "INSERT INTO exclusion_sets (election_id, bytes) VALUES (?1, ?2)",
+        params![
+            eid.as_slice(),
+            wardens_protocol::wire::encode(&set).unwrap()
+        ],
+    )
+    .unwrap();
     assert!(
         conn.execute("UPDATE exclusion_sets SET bytes = x'00'", [])
             .is_err()
@@ -539,8 +519,8 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 #[test]
 fn schema_8_to_15_are_refused() {
     // Versions of earlier hub schemas: none opens, and the file is left as it was. 16 logs the
-    // public form of each package and keeps its ciphertexts apart (`cts`); 17 to 21 migrate it.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 21);
+    // public form of each package and keeps its ciphertexts apart (`cts`); 17 to 22 migrate it.
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 22);
     let dir = tmpdir("schema_8_to_15");
     for v in [8i64, 9, 10, 11, 12, 13, 14, 15] {
         let p = dir.join(format!("v{v}.db"));
@@ -962,7 +942,15 @@ fn live_election_caps_count_only_non_terminal_elections() {
         total: 3,
     };
     let mut insert = |id: u8, organizer: u8| {
-        hub_store::insert_election(&mut conn, &params(id, organizer), b"sig", &[], 0, caps)
+        hub_store::insert_election(
+            &mut conn,
+            &params(id, organizer),
+            b"sig",
+            &[],
+            b"p",
+            0,
+            caps,
+        )
     };
     insert(1, 0xA).unwrap();
     insert(2, 0xA).unwrap();
@@ -977,11 +965,24 @@ fn live_election_caps_count_only_non_terminal_elections() {
         params![[1u8; 32].as_slice(), ElectionState::Finished.as_db_str()],
     )
     .unwrap();
-    hub_store::insert_election(&mut conn, &params(4, 0xA), b"sig", &[], 0, caps).unwrap();
+    hub_store::insert_election(&mut conn, &params(4, 0xA), b"sig", &[], b"p", 0, caps).unwrap();
     assert!(matches!(
-        hub_store::insert_election(&mut conn, &params(4, 0xC), b"sig", &[], 0, caps),
+        hub_store::insert_election(&mut conn, &params(4, 0xC), b"sig", &[], b"p", 0, caps),
         Err(HubStoreError::LiveCap(_))
     ));
+    // SPEC.md "Ballot policy": stored with its election, written once and never deleted (audit
+    // core), terminal elections included.
+    let one = [1u8; 32];
+    assert_eq!(
+        hub_store::stored_policy(&conn, &one).unwrap(),
+        Some(b"p".to_vec())
+    );
+    assert!(
+        conn.execute("UPDATE election_policies SET policy = x'00'", [])
+            .is_err()
+    );
+    assert!(conn.execute("DELETE FROM election_policies", []).is_err());
+    assert_eq!(hub_store::stored_policy(&conn, &[9; 32]).unwrap(), None);
 }
 
 #[test]

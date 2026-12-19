@@ -3150,9 +3150,7 @@ dependencies = [
 name = "wardens-hub"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "axum",
- "clap",
  "futures-util",
  "postcard",
  "rand 0.10.4",
@@ -3167,8 +3165,8 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
- "tracing-subscriber",
  "utoipa",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-protocol",
 ]

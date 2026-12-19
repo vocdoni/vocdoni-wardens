@@ -75,6 +75,7 @@ fn shard_org(seed: u64, census: &[VoterId], real: usize, start: u64, end: u64) -
         root: census_root(&unit_census(&org.census)).unwrap(),
         size: org.census.len() as u32,
     };
+    org.repolicy();
     org
 }
 
@@ -83,6 +84,7 @@ fn describe(org: &mut Org, doc: &[u8]) {
     org.params.organizer_nonce = metadata_nonce(doc);
     org.params.election_id =
         compute_election_id(&org.params.organizer_pk, &org.params.organizer_nonce);
+    org.repolicy();
 }
 
 struct Group {
@@ -96,6 +98,13 @@ impl Group {
     fn digest(&self) -> [u8; 32] {
         manifest_digest(&self.signed.bytes)
     }
+}
+
+/// The common ballot rules of a group: `postcard(mode) || u64(max_weight)` of the test policy.
+fn rules(o: &Org) -> Vec<u8> {
+    let mut r = wardens_protocol::wire::encode(&o.policy.mode).unwrap();
+    r.extend(o.policy.max_weight.to_le_bytes());
+    r
 }
 
 /// A group of `censuses.len()` shards on the hub at `url`: each shard's census plus `real`
@@ -120,7 +129,7 @@ fn group(
         start,
         end,
         rule,
-        common: GroupCommon::of_params(&shards[0].params, Vec::new()),
+        common: GroupCommon::of_params(&shards[0].params, rules(&shards[0])),
         shards: shards
             .iter()
             .map(|o| {
@@ -699,10 +708,14 @@ fn group_objects_are_written_once_and_claims_are_backfilled_by_the_migration() {
     let path = tmpdir("groups_migration").join("hub.db");
     let mut conn = hub_store::open(&path).unwrap();
     let eid = [0x31u8; 32];
+    // Verified params, as schema 22 asks of every election it migrates.
+    let verified = Org::new(31, &ElectionSpec::new(3, 2, 2, 1, 3))
+        .params
+        .canonical();
     conn.execute(
         "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
-         VALUES (?1, x'00', x'00', 'ready', 0)",
-        params![eid.as_slice()],
+         VALUES (?1, ?2, x'00', 'ready', 0)",
+        params![eid.as_slice(), verified],
     )
     .unwrap();
     let gid = [0xab; 32];
@@ -719,11 +732,24 @@ fn group_objects_are_written_once_and_claims_are_backfilled_by_the_migration() {
     drop(conn);
 
     // Back to 20 (no group object yet) and up again: the claim comes back from the document.
+    back_to_21(&path);
     hub_store::downgrade_to_20(&path).unwrap();
     let c = Connection::open(&path).unwrap();
     assert!(c.prepare("SELECT 1 FROM group_claims").is_err());
+    // Schema 22 migrates only ended elections; the state comes back after the upgrade.
+    let state: String = c
+        .query_row(
+            "SELECT state FROM elections WHERE election_id = ?1",
+            [eid.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.execute("UPDATE elections SET state = 'finished'", [])
+        .unwrap();
     drop(c);
     let mut conn = hub_store::open(&path).unwrap();
+    conn.execute("UPDATE elections SET state = ?1", [&state])
+        .unwrap();
     let back = hub_store::group_claim(&conn, &eid).unwrap().unwrap();
     assert_eq!(back, claim);
 

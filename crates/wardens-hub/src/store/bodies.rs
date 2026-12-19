@@ -1101,12 +1101,15 @@ pub struct UpgradeCheck {
     /// Free bytes on the file's filesystem, and what the move needs.
     pub free: u64,
     pub needed: u64,
+    /// The election that stops the upgrade ([`super::upgrade_refusal`]).
+    pub refusal: Option<String>,
 }
 
 impl UpgradeCheck {
     /// True if `open` would refuse the file as it is.
     pub fn refused(&self) -> bool {
         !(16..=super::HUB_SCHEMA_VERSION).contains(&self.version)
+            || self.refusal.is_some()
             || (self.queued + self.held > 0 && self.free < self.needed)
     }
 }
@@ -1116,7 +1119,16 @@ impl std::fmt::Display for UpgradeCheck {
         let to = super::HUB_SCHEMA_VERSION;
         match self.version {
             v if !(16..=to).contains(&v) => write!(f, "schema {v}: this build reads 16 to {to}"),
-            v if v >= 20 && self.queued + self.held == 0 => write!(f, "schema {v}: nothing to do"),
+            v if self.refusal.is_some() => write!(
+                f,
+                "schema {v} to {to}: REFUSED: {}",
+                self.refusal.as_deref().unwrap_or_default()
+            ),
+            v if v == to && self.queued + self.held == 0 => write!(f, "schema {v}: nothing to do"),
+            v if v >= 20 && self.queued + self.held == 0 => write!(
+                f,
+                "schema {v} to {to}: adds election_policies, drops exclusion_reports"
+            ),
             v => write!(
                 f,
                 "schema {v} to {to}: moves {} queued and {} held envelopes ({} bytes) into \
@@ -1167,6 +1179,11 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreErr
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
+    let refusal = if (16..super::HUB_SCHEMA_VERSION).contains(&version) {
+        super::upgrade_refusal(&conn)?
+    } else {
+        None
+    };
     Ok(UpgradeCheck {
         version,
         queued,
@@ -1174,6 +1191,7 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreErr
         bytes,
         free: crate::ingest::free_bytes(dir).unwrap_or(0),
         needed: crate::ingest::MIN_FREE_BYTES.saturating_add(MOVE_CHUNK_BYTES),
+        refusal,
     })
 }
 

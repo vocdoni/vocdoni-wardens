@@ -18,7 +18,7 @@ use wardens_protocol::complaint::{
 use wardens_protocol::package::{BallotEnvelope, Package};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::validator::{BallotValidator, ValidityError};
+use wardens_protocol::validator::ValidityError;
 use wardens_protocol::wire::{
     CloseResponse, ErrorCode, HubToWarden, ManifestResponse, PackageStatus, ReadyStatus,
     WardenToHub, routes,
@@ -26,7 +26,7 @@ use wardens_protocol::wire::{
 
 struct AnyProof;
 
-impl BallotValidator for AnyProof {
+impl ProofCheck for AnyProof {
     fn check(
         &self,
         _: &ElectionParams,
@@ -90,8 +90,8 @@ impl Setup {
         let calls = Arc::new(AtomicUsize::new(0));
         let v = calls.clone();
         let c = Cluster::start(name, n, move |cfg| {
-            cfg.validator = Some(Arc::new(AnyProof));
-            cfg.complaint_verifier = Some(Arc::new(Scripted(v)));
+            cfg.validator = with_policies(AnyProof);
+            cfg.complaint_verifier = Arc::new(Scripted(v));
             cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
             cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
             cfg.timeouts.ceremony_timeout = sc(cfg.timeouts.ceremony_timeout);
@@ -99,7 +99,7 @@ impl Setup {
         })
         .await;
         for w in &c.wardens {
-            w.set_behavior(|b| b.report = false);
+            w.set_behavior(|b| b.ready = false);
         }
         let mut org = Org::new(21, &ElectionSpec::new(4, 2, 3, 1, 8));
         org.params.flags |= FLAG_VERIFIED;

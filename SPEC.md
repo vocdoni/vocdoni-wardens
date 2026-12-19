@@ -43,6 +43,7 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [7.1 Admission rules](#71-admission-rules)
   - [7.2 Verified tally](#72-verified-tally)
   - [7.3 What a verified election still trusts](#73-what-a-verified-election-still-trusts)
+  - [7.4 Ballot policy](#74-ballot-policy)
 - [8. Ballot STARK](#8-ballot-stark)
   - [8.1 What the proof shows](#81-what-the-proof-shows)
   - [8.2 Why ML-KEM and the seed are not in the circuit](#82-why-ml-kem-and-the-seed-are-not-in-the-circuit)
@@ -274,8 +275,8 @@ sequenceDiagram
     Note over O,W: 3. Close
     O->>H: close, or end time
     H->>W: final manifest
-    W-->>H: exclusion report
-    H->>W: exclusion set
+    W-->>H: Ready (complaints of unopenable packages)
+    H->>W: freeze request, then its certificate
     Note over H,W: 4. Tally
     W-->>H: partial sum or abstain
     H->>W: Finished
@@ -384,14 +385,12 @@ configured or extended, runs past it. The timers are hub flags:
 |---|---|---|
 | `ceremony_timeout` | 60 s | From creation until all ν keys are in. The ceremony also fails at `end` |
 | `ack_timeout` | 30 s | From offering a batch until q acks are in |
-| `report_timeout` | 30 s | From the close until the hub stops waiting for all ν reports and settles for θ. Verified: after it the hub freezes with r Ready messages once every missing warden is disconnected, refused or silent for this long; it bounds silence, not proving time (a proving warden reports progress), so it SHOULD stay above the wardens' `progress_interval` (10 s) and well above one complaint proof (`t_p`, see "Sizing" under [Limits](#155-limits)) |
+| `report_timeout` | 30 s | From the close: after it the hub freezes with r Ready messages once every missing warden is disconnected, refused or silent for this long; it bounds silence, not proving time (a proving warden reports progress), so it SHOULD stay above the wardens' `progress_interval` (10 s) and well above one complaint proof (`t_p`, see "Sizing" under [Limits](#155-limits)) |
 | `ready_deadline` | 30 min | Verified: from entering `Closing`, the latest freeze with r Ready messages while wardens still report progress. A warden clears about `proving_slots` × this / `t_p` complaints in it, counting only packages that arrived too late to be proved during voting (see "Sizing" under [Limits](#155-limits)) |
 | `quarantine_timeout` | 2 min | Verified: a package held after a custody NACK without a valid complaint for this long is offered again; one not logged backs off, doubling up to 16 times this. The close waits for held packages up to `tally_deadline` after the close request or the scheduled end |
 | `nack_grace` | 10 s | Verified: after a custody quorum, the longest wait for connected wardens that have not answered, so a slow warden's NACK counts; a batch commits as soon as all have answered, and a warden silent for `silent_batches` (3) batches in a row is not waited for until it answers in time |
-| `straggler_grace` | 1 s | Unverified: after a custody quorum, the longest wait for the other connected wardens (`--straggler-grace-ms`, 0 allowed). No NACK can come, so the batch does not wait `nack_grace`; the short wait keeps a slightly slower warden in the certificates and in step, where a commit at q would let it fall a batch further behind each round. A connected warden missing from `silent_batches` (3) certificates in a row is logged at `warn` once and no longer waited for until it answers in time |
 | `reconnect_grace` | 30 s | Verified close: a disconnected warden counts as down this long after its last message. Verified admission: a warden disconnected for less than this may still ack the offer in flight |
 | `progress_stall` | 60 s | Verified close: progress keeps a warden waited for only if its count went down within this |
-| `partial_grace` | 60 s | Unverified: after the θ-th valid partial sum the hub finishes as soon as every committee member has a stored partial, abstain or refused partial, or has been disconnected for longer than `reconnect_grace` (after a hub restart every member counts as connected for that long); otherwise at the θ-th's time plus the larger of `partial_grace` and twice the time from the freeze to the θ-th partial, never past the tally deadline. The later partials cross-check the result (`Consistent` instead of `NoCrossCheck`). The hub logs the grace used, the members waited for and the partial count. A verified election finishes on the θ-th valid aggregate |
 | `tally_deadline` | 1 h | From entering `Closing` until a result exists, never past `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first. A close request that waits for held packages enters `Closing` later, so the result can come up to twice this after the request. It bounds the wardens' re-opening of the counted set ([Lattice code](#142-lattice-code)), the acks and the aggregate checks; it SHOULD stay above `ready_deadline` plus that time. The organizer can extend it, up to `MAX_TALLY_DEADLINE` (24 h) |
 
 The hub does not check the SHOULDs above; the operator sets the timers consistently.
@@ -560,7 +559,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `GROUP_VERSION` | 1 | `wardens_protocol::group` | The group manifest and the rerun amendment ([Election groups](#54-election-groups)) |
-| `HUB_SCHEMA_VERSION` | 21 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of v2 descriptions and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)) |
+| `HUB_SCHEMA_VERSION` | 22 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of v2 descriptions and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`, [Ballot policy](#74-ballot-policy)), drops `exclusion_reports` and refuses a file holding an unfinished or unverified election |
 | `NODE_SCHEMA_VERSION` | 17 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`); 17 stores each election's ballot policy (`election_policies`) and refuses a file holding an unfinished or unverified election |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
@@ -1394,8 +1393,10 @@ The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the l
 ballot take more on disk, and the 2 GiB floor is the disk guard: below it every submission is
 `Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
 
-**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 20` takes a version 21 file back to
-20 while it holds no group object ([Election groups](#54-election-groups)); `--downgrade-schema
+**Rollback.** Schema 22 does not go back: `--downgrade-schema 21` refuses, since every
+election of 22 is verified and has a stored policy that no earlier build serves; to run an
+earlier build, wipe the data directory. `wardens-hub --data-dir <dir> --downgrade-schema 20` takes
+a version 21 file back to 20 while it holds no group object ([Election groups](#54-election-groups)); `--downgrade-schema
 19` then takes a version 20 file back to 19 once no election that is not terminal holds a queued, held or logged ballot: every body goes
 back inline, 64 MiB a transaction (resumable), and the last transaction drops what schema 20
 added and recreates the old queue. While a live election holds a ballot it is refused: roll
@@ -1653,7 +1654,7 @@ after a hub restart (which forgets the last one) counts at most once, within tha
 is a sign of life only when the hub stores it as that member's first, after its signature checks:
 a refused Ready, or a repeat of the stored one, does not reset the member's silence. At `ready_deadline` (30 min after the close) it freezes with at least r whatever the
 progress. The freeze holds every Ready
-that counts. It sends every warden a `FreezeRequest` instead of the `ExclusionSet`: the final
+that counts. It sends every warden a `FreezeRequest`: the final
 manifest, those Ready messages, the exclusion set X = the union of their lists, the counted-set
 digest and the sums digest. The counted-set digest is `H("counted-root", election_id || count ||
 root)` (count as u64), where `root` is the Merkle root over the counted package digests sorted
@@ -1867,6 +1868,37 @@ proving was behind. Only a residual larger than the targeted wardens can prove b
 aimed at the same ν − r + 1 wardens, fails the election (see "Sizing" under [Limits](#155-limits) for
 the number). A Byzantine warden can still keep the hub waiting until `ready_deadline` by lowering
 its progress count slowly; it cannot keep any honest Ready out.
+
+### 7.4 Ballot policy
+
+The ballot policy (`StarkElectionParams`: the wardens params, the ballot mode and `max_weight`)
+travels with the election. `CreateElection` is `{params, census, organizer_sig, policy}`, `policy`
+last (the hub reads the params off the front of the body) and at most `MAX_POLICY_LEN` = 8,192
+bytes of `StarkElectionParams::encode`. It needs no signature of its own: `ballot_rules` in the
+signed params binds every rule, `max_weight`, the packing and the lattice profile, so for given
+signed params exactly one policy passes (`wardens_ballot::validator::policy_of`: strict decode,
+then wardens params equal to the signed ones). `POST /v1/elections` requires the
+`wardens-protocol` header, so an older client is refused `ProtocolVersion` before its body is
+read.
+
+The hub handles `CreateElection` in this order, each step refusing before the next: the organizer
+allowlist on the leading params; the body, a policy over 8,192 bytes refused `BadRequest`;
+`params.validate`; an existing election id; the committee connected; the organizer signature;
+only then the policy against the signed params (`InvalidParams`), the census
+(`check_creation_census` with the policy's `max_weight`, then `StarkElectionParams::check_census`
+in census mode, `CensusMismatch`) and `PolicyValidator::register`. It stores the election and the
+policy bytes in one transaction (`election_policies`, written once, never deleted); if that
+fails and no row of the election exists, it unregisters the policy. A worker that reaches a
+terminal state unregisters its election. On start the hub registers the stored policy of every
+election that is not terminal before it serves any route or session; a policy that fails to
+register is logged at error level and that election refuses every ballot (`InvalidProof`), and
+the hub still starts.
+
+A warden obtains the policy from the hub's policy route at the key ceremony and checks, registers
+and stores it before it keys ([Eligibility and election setup order](#87-eligibility-and-election-setup-order)).
+The hub's organizer allowlist is the only admission control: a warden keys every well-formed,
+organizer-signed election its hub forwards, and no operator installs or inspects a policy by
+hand; `warden policy --data-dir D --election ID` prints a stored one.
 
 ## 8. Ballot STARK
 
@@ -2700,8 +2732,8 @@ it has once ready: the read or the write origins, none for the session. A ready 
 `{"status":"ok"}`. Meanwhile the hub logs the step at `info` every 10 s with its rows done, rate
 and time left. A start-up that fails stops listening, waits at most 5 s for open requests and
 exits non-zero with its own error, its data directory unlocked. The hub's timeouts are flags:
-`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`,
-`--partial-grace-secs` and `--straggler-grace-ms`. The ingest queue has `--max-batch`, `--batch-fill`,
+`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs` and
+`--tally-deadline-secs`. The ingest queue has `--max-batch`, `--batch-fill`,
 `--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
 `--admission-wait-ms`, `--max-queued-ballots`,
 `--max-queued-bytes`, `--max-queue-bytes-total` and `--max-queued-per-voter` ([Ingest
@@ -2715,7 +2747,7 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 20 for the hub, 17 for a warden),
+Both databases carry a schema version (`PRAGMA user_version`: 22 for the hub, 17 for a warden),
 and a binary refuses any other version and leaves the file as it is. The warden migrates a
 version 14 to 16 file on open, in the transaction that reads the version, by adding the
 `elections` column `purged` (version 15), the table `package_bodies`, the `packages` column
@@ -2758,14 +2790,22 @@ do (the version, the queued and held envelopes and bytes to move, the free space
 needed) without changing the file, and exits non-zero if the start would refuse it. Run it
 before a rollout; a long migration keeps the health route up (`migrating`), so a deploy whose
 health check accepts any 200 does not stop the hub half way. Logged packages stay inline. No other table changes, and a failure leaves
-the file as it was. An older binary refuses a newer file; `wardens-hub --data-dir <dir>
+the file as it was. From 21 the migration drops `exclusion_reports` and creates
+`election_policies` (version 22). Before any change, in the transaction that reads the version
+(and once read-only before any pragma, so the file stays byte for byte as it was), the hub
+refuses to start, naming the first such election and their count, while the file holds an
+election that is not terminal or one without `FLAG_VERIFIED`, terminal ones included: finish them
+with the previous build or wipe the data directory. Terminal verified elections migrate with no
+stored policy (their policy route answers 404). `--check-upgrade` reports the same refusal. An
+older binary refuses a newer file; 22 does not go back (`--downgrade-schema 21` refuses);
+`wardens-hub --data-dir <dir>
 --downgrade-schema 20` takes a version 21 file back to 20 while it holds no group object,
 `--downgrade-schema 19` a version 20 file back to 19 ([Ingest queue](#65-ingest-queue)),
 `--downgrade-schema 18` a version 19 file to 18 (what a purge deleted stays deleted), and
 `--downgrade-schema 17` an 18 file to 17, each refusing any other version, the last refused while
 any envelope is queued. No backup is
 restored for it ([Secrets and backups](#154-secrets-and-backups)). A new hub database uses 16 KiB
-pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (11), the params version (5), the package version
+pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (12), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
@@ -2853,7 +2893,7 @@ residual bound under [Proven complaints](#10-proven-complaints).
 - The hub and the wardens SHOULD run with `MALLOC_ARENA_MAX=2`: under constant load glibc's per-thread
   arenas grow the hub's memory.
 - One warden down at close adds up to `report_timeout` (30 s) before the hub freezes the
-  exclusion set with θ reports.
+  exclusion set with r Ready messages.
 - `report_timeout` MUST exceed the time the slowest healthy warden needs to report, or every close
   freezes with only the θ fastest reports and spends the ν − θ margin of the tally. A warden that
   must open its packages at the close (one that was down) needs about 0.73 ms per package and core
@@ -2985,13 +3025,12 @@ organizer signed the nonce. The hub does not apply the document rules; readers d
 #### Policy route
 
 `GET /v1/elections/{id}/policy` is a protocol route, served with the other reads. It returns the
-policy a verified hub registered for the election, `StarkElectionParams::encode()`, as
-`application/octet-stream` of at most `MAX_POLICY_LEN` (8,192) bytes. It answers 404 for an
-election with no registered policy, and always on the stock hub. The hub fills it from its
-validator's registry, so it never reads the policy directory and answers 200 exactly when the hub
-would accept the election. The bytes are untrusted: a client binds them to the authenticated
-params through `ballot_rules` before it uses them ([Verified binaries and policy
-files](#133-verified-binaries-and-policy-files)).
+policy the election was created with, `StarkElectionParams::encode()`, as
+`application/octet-stream` of at most `MAX_POLICY_LEN` (8,192) bytes, in every state, terminal
+included (table `election_policies`, audit core). It answers 404 for an unknown election and for
+one migrated from schema 21, which has none. The bytes are untrusted: a client binds them to the
+authenticated params through `ballot_rules` before it uses them ([Ballot
+policy](#74-ballot-policy)).
 
 #### CORS
 
@@ -3116,11 +3155,11 @@ also purges the elections that ended before schema 19) and every 60 s. In transa
 about 64 MiB with `secure_delete` off, each one job of the single writer so other elections'
 writes go in between, it deletes the election's `ingest_refused` rows, every `quarantine` row, the
 `complaints` no frozen Ready lists, the `ready_entries` of Readys not frozen, and `running_sums`;
-for a `Finished` election also the Readys and exclusion reports not frozen, the `rejected_partials`
+for a `Finished` election also the Readys not frozen, the `rejected_partials`
 and the `warden_flags`. A `Failed` election keeps those, which show which warden was missing.
 Deleting a `quarantine` row deletes its body; the queue's bodies went with the terminal
 transaction. Kept: `elections`, `election_keys`, `census`, `log_entries`, `log_packages` with
-the `ballot_bodies` they reference, `log_voters`, `log_proofs` (ballot proofs), `manifests`, `exclusion_sets`, frozen exclusion reports and Readys
+the `ballot_bodies` they reference, `log_voters`, `log_proofs` (ballot proofs), `manifests`, `exclusion_sets`, `election_policies`, frozen Readys
 with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze_acks`,
 `partials`, `abstains`, `results`, `election_metadata`, `election_events` and `election_wardens`;
 `wardens` and `warden_seen` are not per election. The last transaction sets

@@ -9,10 +9,6 @@ pub enum HubCrashPoint {
     AfterCustodyOffer,
     /// AC-E19: right after `TallyStart` was pushed (`Closing`).
     AfterTallyStart,
-    /// AC-E13(c): right after the first `ExclusionSet` push.
-    AfterFirstExclusionPush,
-    /// AC-E19: after `ExclusionSet` was pushed to every connected member (`Tallying`).
-    AfterExclusionSetPush,
     /// The theta-th valid partial is stored, the result not yet.
     AfterThetaValidPartial,
     /// Verified: the Ready messages are frozen (`Tallying`), the freeze is not stored yet.

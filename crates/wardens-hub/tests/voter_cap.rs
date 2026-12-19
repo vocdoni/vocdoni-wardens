@@ -7,12 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use wardens_crypto::{Ciphertext, Digest};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier};
-use wardens_protocol::package::{BallotEnvelope, Package};
+use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{CensusEntry, ElectionParams};
-use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
     AdmissionError, BatchPackagesResponse, ErrorCode, LogResponse, PackageStatus, routes,
 };
@@ -72,7 +69,13 @@ async fn credentials_are_checked_stored_and_served() {
     let b = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1])];
     assert_eq!(submit(&c, &org.params, b.clone()).await, [Ok(()), Ok(())]);
     let served: BatchPackagesResponse = c.http.get_ok(&routes::batch_packages(&org.eid(), 0)).await;
-    let public: Vec<_> = b.iter().map(|e| org.public(e)).collect();
+    // Served without their ballot proofs (`/batches/{n}/packages`).
+    let public: Vec<_> = (b.iter().map(|e| org.public(e)))
+        .map(|e| BallotEnvelope {
+            validity_proof: None,
+            ..e
+        })
+        .collect();
     assert_eq!(served.envelopes, public);
     c.kill().await;
 }
@@ -111,7 +114,12 @@ async fn the_voter_over_the_cap_is_refused_alone() {
     let revote = org.ballot(&vks, 1, &[0]);
     assert_eq!(submit(&c, &org.params, vec![revote]).await, [Ok(())]);
     let served: BatchPackagesResponse = c.http.get_ok(&routes::batch_packages(&org.eid(), 1)).await;
-    let public: Vec<_> = b[..3].iter().map(|e| org.public(e)).collect();
+    let public: Vec<_> = (b[..3].iter().map(|e| org.public(e)))
+        .map(|e| BallotEnvelope {
+            validity_proof: None,
+            ..e
+        })
+        .collect();
     assert_eq!(served.envelopes, public);
     c.kill().await;
 }
@@ -142,55 +150,14 @@ async fn concurrent_submissions_log_exactly_the_cap() {
     Arc::try_unwrap(c).ok().unwrap().kill().await;
 }
 
-/// Accepts every complaint (this file tests no complaint).
-struct AnyComplaint;
-
-impl ComplaintVerifier for AnyComplaint {
-    fn verify(
-        &self,
-        _: &ElectionParams,
-        _: u8,
-        _: &[u8],
-        _: &Ciphertext,
-        _: &Digest,
-        _: &ComplaintClaim,
-        _: &[u8],
-    ) -> Result<(), ComplaintError> {
-        Ok(())
-    }
-}
-
-/// Bounds every weight at 2.
-struct MaxWeightTwo;
-
-impl BallotValidator for MaxWeightTwo {
-    fn check(
-        &self,
-        _: &ElectionParams,
-        _: &Package,
-        _: u64,
-        _: Option<&[u8]>,
-    ) -> Result<(), ValidityError> {
-        Ok(())
-    }
-
-    fn max_weight(&self, _: &ElectionParams) -> Option<u64> {
-        Some(2)
-    }
-}
-
-/// A census weight above the validator's `max_weight` is refused at creation.
+/// A census weight above the policy's `max_weight` is refused at creation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_census_weight_above_max_weight_is_refused_at_creation() {
-    let c = Cluster::start("census-max-weight", 3, |cfg| {
-        cfg.validator = Some(Arc::new(MaxWeightTwo));
-        cfg.complaint_verifier = Some(Arc::new(AnyComplaint));
-    })
-    .await;
+    use wardens_ballot::testing::TEST_MAX_WEIGHT;
+    let c = Cluster::start("census-max-weight", 3, |_| {}).await;
     let mut org = Org::new(74, &ElectionSpec::new(3, 2, 2, 1, 2));
     let mut census = unit_census(&org.census);
-    census[1].weight = 3;
-    org.params.flags |= wardens_protocol::params::FLAG_VERIFIED;
+    census[1].weight = TEST_MAX_WEIGHT + 1;
     org.params.eligibility = wardens_protocol::params::Eligibility::Census {
         root: wardens_protocol::params::census_root(&census).unwrap(),
         size: 2,
@@ -200,7 +167,7 @@ async fn a_census_weight_above_max_weight_is_refused_at_creation() {
     let (status, e) = c.http.post_err(routes::ELECTIONS, &body).await;
     assert_eq!((status, e.code), (400, ErrorCode::CensusMismatch), "{e:?}");
     assert!(e.detail.contains("max_weight"), "{e:?}");
-    census[1].weight = 2;
+    census[1].weight = TEST_MAX_WEIGHT;
     org.params.eligibility = wardens_protocol::params::Eligibility::Census {
         root: wardens_protocol::params::census_root(&census).unwrap(),
         size: 2,

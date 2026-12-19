@@ -244,14 +244,20 @@ pub fn test_mode(num_fields: u8) -> BallotMode {
 /// `ballot_rules`) and returns that policy. Call it after the eligibility is final: the rules
 /// depend on the voter cap.
 pub fn test_policy(params: &mut ElectionParams) -> StarkElectionParams {
+    let policy = try_test_policy(params).expect("test policy");
+    *params = policy.wardens.clone();
+    policy
+}
+
+/// [`test_policy`] of a copy of `params`, `None` for params no policy takes (a test's invalid
+/// edit, left for the hub to refuse).
+pub fn try_test_policy(params: &ElectionParams) -> Option<StarkElectionParams> {
     let mode = test_mode(params.num_fields);
-    params.flags |= FLAG_VERIFIED;
-    let (_, max_value) =
-        wardens_shape(&mode, TEST_MAX_WEIGHT, params.voter_cap()).expect("test policy");
-    params.max_value = max_value;
-    params.ballot_rules =
-        ballot_rules(&mode, TEST_MAX_WEIGHT, params.voter_cap()).expect("test policy");
-    StarkElectionParams::new(params.clone(), mode, TEST_MAX_WEIGHT).expect("test policy")
+    let mut p = params.clone();
+    p.flags |= FLAG_VERIFIED;
+    p.max_value = wardens_shape(&mode, TEST_MAX_WEIGHT, p.voter_cap()).ok()?.1;
+    p.ballot_rules = ballot_rules(&mode, TEST_MAX_WEIGHT, p.voter_cap()).ok()?;
+    StarkElectionParams::new(p, mode, TEST_MAX_WEIGHT).ok()
 }
 
 /// The fake proof of a package: `H(TEST_PROOF_DOMAIN, election_id || pkg_digest || weight)`.

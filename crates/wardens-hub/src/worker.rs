@@ -17,8 +17,8 @@ use wardens_protocol::package::{CLOCK_SKEW, header_cast_at};
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Abstain, CommitmentSums, Consistency, ElectionResult, ExclusionReport, FinalManifest,
-    LoggedPackage, PartialResult, final_digests,
+    Abstain, CommitmentSums, Consistency, ElectionResult, FinalManifest, LoggedPackage,
+    PartialResult, final_digests,
 };
 use wardens_protocol::wire::{
     AdmissionError, ApiError, ErrorCode, HubToWarden, MAX_BATCH_BYTES, QueueBlock, hex32,
@@ -56,11 +56,6 @@ pub enum ElectionCmd {
     Close {
         sig: SignedClose,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
-    },
-    Report {
-        from: WardenId,
-        report: ExclusionReport,
-        reply: oneshot::Sender<HubToWarden>,
     },
     Partial {
         from: WardenId,
@@ -446,12 +441,6 @@ impl Worker {
         if e.state.is_terminal() {
             return Ok(None);
         }
-        if e.params.verified() && app.config.validator.is_none() {
-            tracing::error!(election = %hex32(&eid), "verified election, but this hub has no ballot validator: every ballot will be refused");
-        }
-        if e.params.verified() && app.config.complaint_verifier.is_none() {
-            tracing::error!(election = %hex32(&eid), "verified election, but this hub has no complaint verifier: no Ready with a complaint will be accepted");
-        }
         Ok(Some(Worker {
             params_digest: e.params.digest(),
             params: Arc::new(e.params),
@@ -536,6 +525,8 @@ impl Worker {
                 return;
             }
         }
+        // Terminal: no ballot of it is checked again. The stored policy stays (audit core).
+        self.app.validator.unregister(&self.eid);
     }
 
     fn eid_hex(&self) -> String {
@@ -590,14 +581,6 @@ impl Worker {
                 let _ = reply.send(r);
             }
             ElectionCmd::Close { sig, reply } => self.on_close(sig, reply).await?,
-            ElectionCmd::Report {
-                from,
-                report,
-                reply,
-            } => {
-                let r = self.on_report(from, report).await?;
-                let _ = reply.send(r);
-            }
             ElectionCmd::Partial {
                 from,
                 partial,
@@ -1043,16 +1026,14 @@ impl Worker {
         if self.state != ElectionState::Ready || self.inflight.is_some() {
             return Ok(());
         }
-        if self.params.verified() {
-            if self.readmit_due {
-                self.readmit_due = false;
-                self.queue_due().await?;
-            }
-            // One re-admission offer, then one queue batch: the two take turns, and a queue that
-            // can offer nothing (blocked by these held packages, say) holds no turn.
-            if !self.readmit_queue.is_empty() || !self.solo_queue.is_empty() {
-                self.readmit_step().await?;
-            }
+        if self.readmit_due {
+            self.readmit_due = false;
+            self.queue_due().await?;
+        }
+        // One re-admission offer, then one queue batch: the two take turns, and a queue that
+        // can offer nothing (blocked by these held packages, say) holds no turn.
+        if !self.readmit_queue.is_empty() || !self.solo_queue.is_empty() {
+            self.readmit_step().await?;
         }
         self.queue_step().await?;
         if !self.close_pending || self.state != ElectionState::Ready || self.inflight.is_some() {
@@ -1091,22 +1072,20 @@ impl Worker {
             }
             crash_point!(self, AfterQueueSweep);
         }
-        if self.params.verified() {
-            let held = match self.app.db.read(move |c| store::any_held(c, &eid)).await {
-                Ok(h) => h,
-                Err(e) => return self.db_failed("count held packages", &e),
-            };
-            let bound = drain_bound(self.closed_from(), self.app.config.timeouts.tally_deadline);
-            if held && now_ms() < bound {
-                // Answered now; the close runs from a later tick.
-                for w in self.close_waiters.drain(..) {
-                    let _ = w.send(Ok(self.state));
-                }
-                return Ok(());
+        let held = match self.app.db.read(move |c| store::any_held(c, &eid)).await {
+            Ok(h) => h,
+            Err(e) => return self.db_failed("count held packages", &e),
+        };
+        let bound = drain_bound(self.closed_from(), self.app.config.timeouts.tally_deadline);
+        if held && now_ms() < bound {
+            // Answered now; the close runs from a later tick.
+            for w in self.close_waiters.drain(..) {
+                let _ = w.send(Ok(self.state));
             }
-            if held {
-                tracing::error!(election = %self.eid_hex(), "closing with packages still held in quarantine (tally_deadline after the close request passed)");
-            }
+            return Ok(());
+        }
+        if held {
+            tracing::error!(election = %self.eid_hex(), "closing with packages still held in quarantine (tally_deadline after the close request passed)");
         }
         self.close_pending = false;
         self.do_close().await?;
@@ -1148,12 +1127,10 @@ impl Worker {
         let c = &self.app.config;
         let (eid, max, nu) = (self.eid, c.max_batch as usize, self.params.nu);
         let rest = self.split_rest.clone();
-        let held_bound = self.params.verified().then(|| {
-            (
-                c.max_quarantine.saturating_add(c.max_parked) as u64,
-                c.max_held_bytes,
-            )
-        });
+        let held_bound = Some((
+            c.max_quarantine.saturating_add(c.max_parked) as u64,
+            c.max_held_bytes,
+        ));
         let picked = self
             .app
             .db
@@ -1331,7 +1308,6 @@ impl Worker {
         rows: &[store::Queued],
     ) -> Result<(Vec<u64>, Vec<(u64, AdmissionError)>, Vec<u64>), HubError> {
         let eid = self.eid;
-        let verified = self.params.verified();
         let (max_rejected, cap) = (
             self.app.config.max_rejected_per_voter,
             self.params.voter_cap(),
@@ -1365,12 +1341,10 @@ impl Worker {
                         None if store::nonce_in_quarantine(c, &eid, &k.2, &k.3, &k.1)? => {
                             Some(AdmissionError::ReusedNonce)
                         }
-                        None if verified && store::in_quarantine(c, &eid, &k.1)? => {
+                        None if store::in_quarantine(c, &eid, &k.1)? => {
                             Some(AdmissionError::DuplicatePackage)
                         }
-                        None if verified
-                            && store::rejected_count(c, &eid, &k.2)? >= max_rejected =>
-                        {
+                        None if store::rejected_count(c, &eid, &k.2)? >= max_rejected => {
                             Some(AdmissionError::TooManyRejected)
                         }
                         None => None,
@@ -1764,16 +1738,15 @@ impl Worker {
 
     /// Ack loop of the batch in flight; acks and NACKs are verified off the executor, `Close`
     /// and a closing tick set `close_pending`. It ends once q acks cannot come, and after the
-    /// quorum of a first offer waits for members that still answer: `nack_grace` in a verified
-    /// election (SPEC.md "Admission-time complaints"), `straggler_grace` in an unverified one.
+    /// quorum of a first offer waits `nack_grace` for members that still answer (SPEC.md
+    /// "Admission-time complaints").
     async fn await_quorum(&mut self) -> Result<BatchEnd, Stop> {
         let mut quorum_at: Option<Instant> = None;
         self.just_rejected = None;
         let silent_max = self.app.config.silent_batches;
         let grace = match self.inflight.as_ref() {
             Some(inf) if inf.readmission => std::time::Duration::ZERO,
-            _ if self.params.verified() => self.app.config.timeouts.nack_grace,
-            _ => self.app.config.straggler_grace,
+            _ => self.app.config.timeouts.nack_grace,
         };
         loop {
             let Some(deadline) = self.inflight.as_ref().map(|i| i.deadline) else {
@@ -1900,8 +1873,7 @@ impl Worker {
             return Ok(None);
         };
         // A NACK of an earlier offer of this batch still acts on its packages that remain.
-        if !self.params.verified()
-            || self.params.member(nack.index) != Some(&from)
+        if self.params.member(nack.index) != Some(&from)
             || (nack.batch_no, nack.prev_head) != (inf.batch_no, inf.prev_head)
         {
             return Ok(None);
@@ -2259,71 +2231,14 @@ impl Worker {
         Ok(())
     }
 
-    async fn on_report(&mut self, from: WardenId, r: ExclusionReport) -> Result<HubToWarden, Stop> {
-        if !matches!(self.state, ElectionState::Closing | ElectionState::Tallying) {
-            return Ok(werr(
-                ErrorCode::InvalidState,
-                format!("election is {:?}", self.state),
-            ));
-        }
-        if self.params.member(r.index) != Some(&from) {
-            return Ok(werr(
-                ErrorCode::Unauthorized,
-                "signer is not committee[index-1]",
-            ));
-        }
-        if self.params.verified() {
-            return Ok(werr(
-                ErrorCode::BadRequest,
-                "a verified election excludes only with Ready messages and complaints",
-            ));
-        }
-        let (params, app) = (self.params.clone(), self.app.clone());
-        let checked = tokio::task::spawn_blocking(move || {
-            r.verify(&params, &app.registry.trusted).map(|_| r)
-        })
-        .await;
-        let r = match checked {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
-            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
-        };
-        let (eid, now) = (self.eid, now_ms());
-        let res = self
-            .app
-            .db
-            .write(move |c| {
-                let m = store::stored_manifest(c, &eid)?.ok_or(HubStoreError::NotFound)?;
-                if m.manifest_head != r.manifest_head {
-                    return Ok(None);
-                }
-                // Stored before and after the freeze; only the freeze marks reports `frozen`.
-                store::insert_report(c, &r, now)?;
-                Ok(Some(store::report_count(c, &eid)?))
-            })
-            .await;
-        let count = match res {
-            Ok(Some(n)) => n,
-            Ok(None) => return Ok(werr(ErrorCode::BadRequest, "manifest_head does not match")),
-            Err(e) => {
-                self.db_failed("store report", &e)?;
-                return Ok(werr(ErrorCode::Internal, e.to_string()));
-            }
-        };
-        if self.state == ElectionState::Closing && count >= u32::from(self.params.nu) {
-            self.do_freeze().await?;
-        }
-        Ok(HubToWarden::Ok)
-    }
-
     /// [`Self::precheck`] of a Ready. It marks nobody heard from: only a Ready stored as new does,
     /// so an unsigned or repeated one keeps no member waited for (SPEC.md "Freeze certificate").
     fn ready_precheck(&mut self, from: &WardenId, index: u8) -> Option<HubToWarden> {
         self.precheck(from, index, false, None)
     }
 
-    /// Checks shared by Ready, complaint and progress: state, signer position, verified mode, not
-    /// refused earlier. `voting`: also while voting (complaints); `heard`: a sign of life
+    /// Checks shared by Ready, complaint and progress: state, signer position, not refused
+    /// earlier. `voting`: also while voting (complaints); `heard`: a sign of life
     /// (`Some(true)` also for the silence rule), `None` when the caller marks it after its checks.
     fn precheck(
         &mut self,
@@ -2345,9 +2260,6 @@ impl Worker {
                 ErrorCode::Unauthorized,
                 "signer is not committee[index-1]",
             ));
-        }
-        if !self.params.verified() {
-            return Some(werr(ErrorCode::BadRequest, "not a verified election"));
         }
         if self.banned.contains(&index) {
             return Some(werr(
@@ -2457,7 +2369,7 @@ impl Worker {
                     self.last_heard.insert(index, now);
                 }
                 if complete {
-                    self.maybe_freeze_verified().await?;
+                    self.maybe_freeze().await?;
                 }
             }
             Err(e) => {
@@ -2532,7 +2444,7 @@ impl Worker {
                     self.just_rejected = Some(digest);
                 }
                 if complete.is_some_and(|(c, _)| c) {
-                    self.maybe_freeze_verified().await?;
+                    self.maybe_freeze().await?;
                 }
                 Ok(HubToWarden::Ok)
             }
@@ -2659,7 +2571,7 @@ impl Worker {
     /// Verified freeze rule (SPEC.md "Freeze certificate"): every member complete; or a quorum
     /// after `report_timeout` once the others are down, refused or silent for that long; or a
     /// quorum at `ready_deadline`. The freeze holds every complete Ready.
-    async fn maybe_freeze_verified(&mut self) -> Step {
+    async fn maybe_freeze(&mut self) -> Step {
         if self.state != ElectionState::Closing {
             return Ok(());
         }
@@ -2713,20 +2625,15 @@ impl Worker {
         Ok(())
     }
 
-    /// `Closing -> Tallying`: freeze `X`, push the stored `ExclusionSet`, or in a verified
-    /// election store the freeze ([`Self::ensure_freeze`]) and push the freeze request instead.
+    /// `Closing -> Tallying`: freeze `X` from the Ready quorum, store the freeze
+    /// ([`Self::ensure_freeze`]) and push the freeze request.
     async fn do_freeze(&mut self) -> Step {
         let (eid, now) = (self.eid, now_ms());
-        let verified = self.params.verified();
         let r = self
             .app
             .db
             .write(move |c| {
-                if verified {
-                    store::freeze_readys(c, &eid, now)?;
-                } else {
-                    store::freeze_exclusion_set(c, &eid, now)?;
-                }
+                store::freeze_readys(c, &eid, now)?;
                 store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)
             })
             .await;
@@ -2737,24 +2644,8 @@ impl Worker {
         self.state = ElectionState::Tallying;
         self.tallying_at = Some(now);
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
-        if verified {
-            crash_point!(self, AfterFreezeReadys);
-            return self.push_freeze_requests().await;
-        }
-        let mut pushed = 0usize;
-        let push = EncodedPush::new(&HubToWarden::ExclusionSet { set });
-        for m in &self.params.committee {
-            if let Some(push) = &push
-                && self.app.sessions.push_encoded(m, push).is_some()
-            {
-                pushed += 1;
-                if pushed == 1 {
-                    crash_point!(self, AfterFirstExclusionPush);
-                }
-            }
-        }
-        crash_point!(self, AfterExclusionSetPush);
-        Ok(())
+        crash_point!(self, AfterFreezeReadys);
+        self.push_freeze_requests().await
     }
 
     // ------------------------------------------------------------ partials
@@ -2793,7 +2684,7 @@ impl Worker {
             Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        let (eid, index, verified) = (self.eid, p.index, self.params.verified());
+        let (eid, index) = (self.eid, p.index);
         let bytes = match wardens_protocol::wire::encode(&p) {
             Ok(b) => b,
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
@@ -2802,11 +2693,7 @@ impl Worker {
             .app
             .db
             .read(move |c| {
-                let cert = if verified {
-                    store::freeze_certificate(c, &eid)?
-                } else {
-                    None
-                };
+                let cert = store::freeze_certificate(c, &eid)?;
                 Ok((
                     store::stored_exclusion_set(c, &eid)?,
                     cert,
@@ -2848,10 +2735,8 @@ impl Worker {
                 "(manifest_head, exclusion_digest) differ from the stored set",
             ));
         }
-        let certified = match (verified, cert) {
-            (true, Some(c)) => Some(c.freeze),
-            (true, None) => return Ok(werr(ErrorCode::InvalidState, "no freeze certificate yet")),
-            (false, _) => None,
+        let Some(certified) = cert.map(|c| c.freeze) else {
+            return Ok(werr(ErrorCode::InvalidState, "no freeze certificate yet"));
         };
         let (digest, sums) = match self.commitment_sums().await {
             Ok(s) => s,
@@ -2862,9 +2747,7 @@ impl Worker {
         };
         // Rebuilt after a restart: the sums must be the certified ones too, or the hub would
         // finish an election the light check refuses (SPEC.md "Light receipt check").
-        if let Some(f) = &certified
-            && (f.counted_set_digest != digest || f.check_sums(&sums).is_err())
-        {
+        if certified.counted_set_digest != digest || certified.check_sums(&sums).is_err() {
             tracing::error!(election = %self.eid_hex(), "counted set or sums differ from the certificate");
             return Ok(werr(
                 ErrorCode::Internal,
@@ -2909,7 +2792,7 @@ impl Worker {
                     crash_point!(self, AfterThetaValidPartial);
                 }
                 // Finished now, not at the next tick, which may come after the deadline.
-                self.maybe_finish(now).await?;
+                self.maybe_finish().await?;
                 Ok(HubToWarden::Ok)
             }
             Err(HubError::Store(HubStoreError::InvalidState(s))) => {
@@ -3048,7 +2931,7 @@ impl Worker {
             Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        let (eid, verified) = (self.eid, self.params.verified());
+        let eid = self.eid;
         let res = self
             .app
             .db
@@ -3057,7 +2940,7 @@ impl Worker {
                 let set = store::stored_exclusion_set(&tx, &eid)?.ok_or(HubStoreError::NotFound)?;
                 if set.manifest_head != a.manifest_head
                     || set.exclusion_digest != a.exclusion_digest
-                    || (verified && store::freeze_certificate(&tx, &eid)?.is_none())
+                    || store::freeze_certificate(&tx, &eid)?.is_none()
                 {
                     return Ok(false);
                 }
@@ -3204,9 +3087,6 @@ impl Worker {
         if let Some(e) = self.tally_msg_precheck(&from, ack.index) {
             return Ok(e);
         }
-        if !self.params.verified() {
-            return Ok(werr(ErrorCode::BadRequest, "not a verified election"));
-        }
         let (params, app) = (self.params.clone(), self.app.clone());
         let checked = tokio::task::spawn_blocking(move || {
             ack.verify(&params, &app.registry.trusted).map(|_| ack)
@@ -3295,22 +3175,8 @@ impl Worker {
             _ => {}
         }
         let closing_at = self.closing_at.unwrap_or(now);
-        if self.state == ElectionState::Closing && self.params.verified() {
-            self.maybe_freeze_verified().await?;
-        } else if self.state == ElectionState::Closing
-            && now >= closing_at.saturating_add(ms(t.report_timeout))
-        {
-            let eid = self.eid;
-            match self
-                .app
-                .db
-                .read(move |c| store::report_count(c, &eid))
-                .await
-            {
-                Ok(n) if n >= u32::from(self.params.theta) => self.do_freeze().await?,
-                Ok(_) => {}
-                Err(e) => self.db_failed("report count", &e)?,
-            }
+        if self.state == ElectionState::Closing {
+            self.maybe_freeze().await?;
         }
         if self.state == ElectionState::Ready {
             self.readmit_due = true;
@@ -3327,33 +3193,30 @@ impl Worker {
         }
         // A freeze whose store failed after the Ready messages were frozen is stored and pushed
         // from the tick, so connected wardens that never reconnect still get it.
-        if self.state == ElectionState::Tallying && self.params.verified() && !self.freeze_stored {
+        if self.state == ElectionState::Tallying && !self.freeze_stored {
             self.push_freeze_requests().await?;
         }
         if self.state == ElectionState::Tallying {
-            self.maybe_finish(now).await?;
+            self.maybe_finish().await?;
         }
         Ok(())
     }
 
-    async fn maybe_finish(&mut self, now: i64) -> Step {
+    async fn maybe_finish(&mut self) -> Step {
         let eid = self.eid;
-        if self.params.verified() {
-            match self
-                .app
-                .db
-                .read(move |c| {
-                    let cert = store::freeze_certificate(c, &eid)?;
-                    Ok(cert.is_some_and(|c| {
-                        c.freeze.counted_set_digest == counted_set_digest(&eid, &[])
-                    }))
-                })
-                .await
-            {
-                Ok(true) => return self.finish_empty().await,
-                Ok(false) => {}
-                Err(e) => return self.db_failed("load freeze certificate", &e),
-            }
+        match self
+            .app
+            .db
+            .read(move |c| {
+                let cert = store::freeze_certificate(c, &eid)?;
+                Ok(cert
+                    .is_some_and(|c| c.freeze.counted_set_digest == counted_set_digest(&eid, &[])))
+            })
+            .await
+        {
+            Ok(true) => return self.finish_empty().await,
+            Ok(false) => {}
+            Err(e) => return self.db_failed("load freeze certificate", &e),
         }
         let partials = match self.app.db.read(move |c| store::partials(c, &eid)).await {
             Ok(p) => p,
@@ -3362,34 +3225,8 @@ impl Worker {
         if partials.len() < usize::from(self.params.theta) {
             return Ok(());
         }
-        // In a verified election the ballot proofs put every share on one polynomial and each
-        // partial opens its commitment sum, so an extra one to cross-check adds nothing.
-        if !self.params.verified() {
-            let reached = match self.theta_reached_at {
-                Some(t) => t,
-                None => {
-                    // Recovered after a restart: the theta-th partial is in, the stamp is not.
-                    match self
-                        .app
-                        .db
-                        .write(move |c| store::set_theta_reached(c, &eid, now))
-                        .await
-                    {
-                        Ok(t) => {
-                            self.theta_reached_at = t;
-                            t.unwrap_or(now)
-                        }
-                        Err(e) => return self.db_failed("theta stamp", &e),
-                    }
-                }
-            };
-            if !self
-                .partial_grace_over(now, reached, partials.len())
-                .await?
-            {
-                return Ok(());
-            }
-        }
+        // The ballot proofs put every share on one polynomial and each partial opens its
+        // commitment sum: the election finishes on the theta-th, the later ones cross-check it.
         match crate::tally::compute_result(&self.params, &partials) {
             Ok(result) => {
                 let started = Instant::now();
@@ -3414,53 +3251,6 @@ impl Worker {
             }
             Err(reason) => self.fail(reason).await,
         }
-    }
-
-    /// Unverified, theta partials in since `reached`: whether to finish now (SPEC.md "Election
-    /// states"): once every member answered or is away past `reconnect_grace`, else at
-    /// `reached + max(partial_grace, 2 x (reached - tallying))`, never past the tally deadline.
-    async fn partial_grace_over(
-        &self,
-        now: i64,
-        reached: i64,
-        partials: usize,
-    ) -> Result<bool, Stop> {
-        let eid = self.eid;
-        let answered = match self
-            .app
-            .db
-            .read(move |c| store::tally_answers(c, &eid))
-            .await
-        {
-            Ok(a) => a,
-            Err(e) => {
-                self.db_failed("load tally answers", &e)?;
-                return Ok(false);
-            }
-        };
-        let t = self.app.config.timeouts;
-        let waited: Vec<u8> = (1..=self.params.nu)
-            .filter(|i| !answered.contains(i))
-            .filter(|i| {
-                (self.params.member(*i))
-                    .is_some_and(|m| self.app.sessions.connected_within(m, t.reconnect_grace))
-            })
-            .collect();
-        let closing_at = self.closing_at.unwrap_or(reached);
-        let since = self.tallying_at.unwrap_or(closing_at);
-        let grace = ms(t.partial_grace).max(reached.saturating_sub(since).saturating_mul(2));
-        let until = reached
-            .saturating_add(grace)
-            .min(self.tally_deadline(closing_at));
-        #[cfg(feature = "test-hooks")]
-        let waited_out = !waited.is_empty() || self.app.config.hold_partial_grace;
-        #[cfg(not(feature = "test-hooks"))]
-        let waited_out = !waited.is_empty();
-        if waited_out && now < until {
-            return Ok(false);
-        }
-        tracing::info!(election = %self.eid_hex(), grace_ms = grace, waited_for = ?waited, partials, "partial grace over");
-        Ok(true)
     }
 
     /// A verified election whose certified counted set is empty: a zero tally, no partial
@@ -3559,15 +3349,10 @@ impl Worker {
                 let r = self
                     .app
                     .db
-                    .read(move |c| {
-                        Ok((
-                            store::stored_manifest(c, &eid)?,
-                            store::stored_exclusion_set(c, &eid)?,
-                        ))
-                    })
+                    .read(move |c| store::stored_manifest(c, &eid))
                     .await;
                 match r {
-                    Ok((m, s)) => {
+                    Ok(m) => {
                         if let Some(manifest) = m {
                             let close_sig = self.close_sig();
                             self.app.sessions.push(
@@ -3578,14 +3363,8 @@ impl Worker {
                                 },
                             );
                         }
-                        if self.state == ElectionState::Tallying && self.params.verified() {
+                        if self.state == ElectionState::Tallying {
                             self.resend_freeze(&id, index).await?;
-                        } else if self.state == ElectionState::Tallying
-                            && let Some(set) = s
-                        {
-                            self.app
-                                .sessions
-                                .push(&id, HubToWarden::ExclusionSet { set });
                         }
                     }
                     Err(e) => self.db_failed("load tally inputs", &e)?,

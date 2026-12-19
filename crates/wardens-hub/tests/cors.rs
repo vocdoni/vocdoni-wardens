@@ -3,7 +3,6 @@
 //! `cors_origins` carry none. The policy route answers 404 without a policy source.
 mod common;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
@@ -138,50 +137,38 @@ async fn a_bad_origin_list_refuses_to_start() {
     assert!(wardens_hub::run(cfg).await.is_err());
 }
 
-/// The policy route serves the source's bytes, 404 without a source or a policy, 400 on a bad
-/// id, 500 over the size cap; it is a read route, under CORS.
+/// The policy route serves the policy an election was created with, 404 for an unknown
+/// election, 400 on a bad id; it is a read route, under CORS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_policy_route_serves_its_source_only() {
-    let stock = hub("policy_stock", |_| {}).await;
-    let http = Http::new(stock.addr);
-    let (s, b) = http.get(&routes::policy(&[1; 32])).await;
-    assert_eq!(
-        (s, decode::<ApiError>(&b).unwrap().code),
-        (404, ErrorCode::NotFound)
-    );
-    let (s, _) = http.get("/v1/elections/xyz/policy").await;
-    assert_eq!(s, 400);
-    stock.kill().await;
-
-    let h = hub("policy_source", |c| {
-        c.cors_origins = vec![ORIGIN.into()];
-        c.policy_source = Some(Arc::new(|id: &[u8; 32]| match id[0] {
-            1 => Some(vec![0xAB; 100]),
-            2 => Some(vec![0; wardens_hub::api::MAX_POLICY_BYTES + 1]),
-            _ => None,
-        }));
+async fn the_policy_route_serves_the_stored_policy() {
+    let c = Cluster::start("policy_route", 3, |cfg| {
+        cfg.cors_origins = vec![ORIGIN.into()];
     })
     .await;
-    let http = Http::new(h.addr);
-    let (s, acao, headers) =
-        cors_of(h.addr, Method::GET, &routes::policy(&[1; 32]), ORIGIN, &[]).await;
+    let mut org = Org::new(81, &ElectionSpec::new(3, 2, 2, 2, 3));
+    c.ready(&mut org).await;
+    let (s, acao, headers) = cors_of(
+        c.addr(),
+        Method::GET,
+        &routes::policy(&org.eid()),
+        ORIGIN,
+        &[],
+    )
+    .await;
     assert_eq!((s, acao.as_deref()), (200, Some(ORIGIN)));
     assert_eq!(headers["content-type"], "application/octet-stream");
     assert_eq!(
-        http.get(&routes::policy(&[1; 32])).await,
-        (200, vec![0xAB; 100])
+        c.http.get(&routes::policy(&org.eid())).await,
+        (200, org.policy.encode())
     );
-    let (s, b) = http.get(&routes::policy(&[3; 32])).await;
+    let (s, b) = c.http.get(&routes::policy(&[3; 32])).await;
     assert_eq!(
         (s, decode::<ApiError>(&b).unwrap().code),
         (404, ErrorCode::NotFound)
     );
-    let (s, b) = http.get(&routes::policy(&[2; 32])).await;
-    assert_eq!(
-        (s, decode::<ApiError>(&b).unwrap().code),
-        (500, ErrorCode::Internal)
-    );
-    h.kill().await;
+    let (s, _) = c.http.get("/v1/elections/xyz/policy").await;
+    assert_eq!(s, 400);
+    c.kill().await;
 }
 
 /// `(status, headers)` of a POST of `body` to `path` sent with `Origin: ORIGIN`.
@@ -218,7 +205,7 @@ async fn oversized_post(addr: std::net::SocketAddr, path: &str) -> (u16, String)
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let len = MAX_BODY_BYTES + 1;
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {ORIGIN}\r\nwardens-protocol: 11\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {ORIGIN}\r\nwardens-protocol: 12\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut out = Vec::new();
@@ -278,7 +265,7 @@ async fn write_routes_carry_cors_headers_for_the_write_origin_only() {
     // is Busy.
     let mut head = tokio::net::TcpStream::connect(a).await.unwrap();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {a}\r\nwardens-protocol: 11\r\nContent-Length: {MAX_BODY_BYTES}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {a}\r\nwardens-protocol: 12\r\nContent-Length: {MAX_BODY_BYTES}\r\nConnection: close\r\n\r\n"
     );
     head.write_all(req.as_bytes()).await.unwrap();
     head.write_all(&[org.eid().as_slice(), &[1]].concat())
@@ -458,6 +445,7 @@ async fn a_starting_hub_keeps_each_routes_cors_policy() {
     ] {
         let dir = tmpdir(name);
         drop(wardens_hub::store::open(&dir.join("hub.db")).unwrap());
+        back_to_21(&dir.join("hub.db"));
         wardens_hub::store::downgrade_to_20(&dir.join("hub.db")).unwrap();
         wardens_hub::store::downgrade_to_19(
             &dir.join("hub.db"),

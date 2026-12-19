@@ -134,7 +134,6 @@ async fn info(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
         protocol_version: PROTOCOL_VERSION,
         envelope_version: ENVELOPE_VERSION,
         hub_schema_version: u32::try_from(HUB_SCHEMA_VERSION).unwrap_or(u32::MAX),
-        verified: app.config.validator.is_some(),
         wardens: u32::try_from(ids.len()).unwrap_or(u32::MAX),
         wardens_connected: u32::try_from(connected).unwrap_or(u32::MAX),
         elections,
