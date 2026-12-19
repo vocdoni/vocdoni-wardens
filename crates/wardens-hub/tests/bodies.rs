@@ -584,6 +584,71 @@ fn a_damaged_body_fails_its_read_and_is_refused_when_queued() {
     sound(&conn);
 }
 
+/// F8: `--check-bodies` recomputes each referenced body's `pkg-digest` offline and lists a body
+/// that does not hold its row's package, for all elections or one.
+#[test]
+fn the_body_check_finds_a_body_that_is_not_its_package() {
+    let (path, mut conn) = store("check");
+    enqueue(
+        &mut conn,
+        vec![row_of(1, 1, 10, 300, true), row_of(2, 2, 10, 300, true)],
+    );
+    hub_store::commit_batch(
+        &mut conn,
+        &EID,
+        &inflight(0, &[row_of(1, 1, 10, 300, true)]),
+        &CustodyCertificate {
+            election_id: EID,
+            batch_no: 0,
+            prev_head: [1; 32],
+            d_b: [7; 32],
+            k: 1,
+            acks: vec![],
+        },
+        &[2; 32],
+        NOW,
+        10,
+        &[],
+    )
+    .unwrap();
+    // Real digests: the rows name `pkg_digest` of their package.
+    conn.execute_batch("DROP TRIGGER ingest_queue_written_once")
+        .unwrap();
+    for (table, d) in [("log_packages", 1u8), ("ingest_queue", 2)] {
+        let real =
+            wardens_protocol::package::pkg_digest(&row_of(d, d, 10, 300, true).envelope.package);
+        conn.execute(
+            &format!("UPDATE {table} SET pkg_digest = ?1"),
+            [real.as_slice()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    assert_eq!(
+        hub_store::check_bodies(&path, None).unwrap(),
+        Vec::<String>::new()
+    );
+    let conn = Connection::open(&path).unwrap();
+    let other = encode(&public(&row_of(3, 3, 10, 300, false).envelope)).unwrap();
+    conn.execute_batch("DROP TRIGGER ballot_bodies_written_once")
+        .unwrap();
+    conn.execute(
+        "UPDATE ballot_bodies SET envelope = ?1 WHERE id = (SELECT body_id FROM log_packages)",
+        [other],
+    )
+    .unwrap();
+    drop(conn);
+    let found = hub_store::check_bodies(&path, None).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("log_packages 0/0: body "), "{found:?}");
+    assert_eq!(hub_store::check_bodies(&path, Some(&EID)).unwrap(), found);
+    assert!(
+        hub_store::check_bodies(&path, Some(&[1; 32]))
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A body is written once: the trigger refuses any update.
 #[test]
 fn a_body_is_written_once() {

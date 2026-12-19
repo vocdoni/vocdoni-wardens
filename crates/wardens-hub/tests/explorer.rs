@@ -1352,5 +1352,14 @@ async fn metrics_report_batch_phases_and_member_pushes() {
     }
     let acks: u64 = members.iter().map(|t| t["acks"].as_u64().unwrap()).sum();
     assert_eq!(acks, at("acks"));
+    // SPEC.md "Ingest queue", Storage: the writer's holds and the one body stored.
+    let w = &m["writer"];
+    assert_eq!(w["commitHold"]["count"], 1, "{w}");
+    assert!(w["enqueueHold"]["count"].as_u64().unwrap() >= 1, "{w}");
+    assert_eq!(
+        (w["bodyRows"].as_u64(), w["bodyCorruptTotal"].as_u64()),
+        (Some(1), Some(0))
+    );
+    assert!(w["bodyBytes"].as_u64().unwrap() > 0, "{w}");
     c.kill().await;
 }

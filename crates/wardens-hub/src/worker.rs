@@ -2093,9 +2093,11 @@ impl Worker {
                 self.app
                     .db
                     .write(move |c| {
+                        let held = std::time::Instant::now();
                         let dropped =
                             store::commit_batch(c, &eid, &inf, &c2, &log_head, now, cap, &sums)?;
-                        Ok((dropped, store::warden_flags(c, &eid)?))
+                        let held = held.elapsed();
+                        Ok((dropped, store::warden_flags(c, &eid)?, held))
                     })
                     .await
                     .map(|r| (r, running))
@@ -2106,7 +2108,8 @@ impl Worker {
             self.running = None;
         }
         match r {
-            Ok(((dropped, flags), running)) => {
+            Ok(((dropped, flags, held), running)) => {
+                self.app.metrics.commit_hold(held);
                 self.running = Some(running);
                 self.strikes = flags.into_iter().map(|(i, f)| (i, f.0)).collect();
                 tracing::info!(election = %self.eid_hex(), batch_no, k = cert.k, "batch committed");

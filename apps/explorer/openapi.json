@@ -1021,7 +1021,7 @@
         "operationId": "metrics",
         "responses": {
           "200": {
-            "description": "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, and the last minute's totals",
+            "description": "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, and the writer's hold times with the ballot bodies stored",
             "content": {
               "application/json": {
                 "schema": {
@@ -2246,6 +2246,38 @@
           "ballot"
         ]
       },
+      "Holds": {
+        "type": "object",
+        "description": "The last [`HOLDS`] transactions of one kind: how many, and the median, p99 and maximum of\ntheir writer hold in milliseconds.",
+        "required": [
+          "count",
+          "p50Ms",
+          "p99Ms",
+          "maxMs"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "maxMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "p50Ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "p99Ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "Info": {
         "type": "object",
         "description": "`GET /info`.",
@@ -2430,7 +2462,8 @@
         "required": [
           "batches",
           "members",
-          "pushes"
+          "pushes",
+          "writer"
         ],
         "properties": {
           "batches": {
@@ -2465,6 +2498,9 @@
               }
             },
             "description": "Each member's last [`KEPT`] pushes, oldest first, in `members` order."
+          },
+          "writer": {
+            "$ref": "#/components/schemas/WriterView"
           }
         }
       },
@@ -3072,6 +3108,44 @@
             "items": {
               "$ref": "#/components/schemas/Warden"
             }
+          }
+        }
+      },
+      "WriterView": {
+        "type": "object",
+        "description": "The single writer and the ballot bodies (SPEC.md \"Ingest queue\", Storage).",
+        "required": [
+          "enqueueHold",
+          "commitHold",
+          "bodyRows",
+          "bodyBytes",
+          "bodyCorruptTotal"
+        ],
+        "properties": {
+          "bodyBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bodyCorruptTotal": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bodies found damaged by a read that decodes them, since start-up.",
+            "minimum": 0
+          },
+          "bodyRows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bodies stored, and their bytes, in every election.",
+            "minimum": 0
+          },
+          "commitHold": {
+            "$ref": "#/components/schemas/Holds",
+            "description": "Batch commits (`commit_hold_ms`)."
+          },
+          "enqueueHold": {
+            "$ref": "#/components/schemas/Holds",
+            "description": "Enqueue group commits (`enqueue_hold_ms`)."
           }
         }
       }

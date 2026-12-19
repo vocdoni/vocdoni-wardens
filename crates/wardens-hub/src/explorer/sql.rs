@@ -356,6 +356,16 @@ pub fn manifest_head(c: &Connection, eid: &ElectionId) -> Result<Option<Digest>,
     Ok(crate::store::stored_manifest(c, eid)?.map(|m| m.manifest_head))
 }
 
+/// Ballot bodies stored and their bytes, in every election (one row per election).
+pub fn body_totals(c: &Connection) -> Result<(u64, u64), ExplorerError> {
+    let (rows, bytes): (i64, i64) = c
+        .prepare_cached(
+            "SELECT coalesce(sum(body_rows), 0), coalesce(sum(body_bytes), 0) FROM elections",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok((u64_of(rows)?, u64_of(bytes)?))
+}
+
 /// Packages held in quarantine now (`quarantine_held` index).
 pub fn quarantined_count(c: &Connection, eid: &ElectionId) -> Result<u64, ExplorerError> {
     let n: i64 = c

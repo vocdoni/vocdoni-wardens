@@ -628,6 +628,20 @@ export interface components {
     HexBytes: string;
     /** @enum {string} */
     HitKind: 'election' | 'ballot';
+    /**
+     * @description The last [`HOLDS`] transactions of one kind: how many, and the median, p99 and maximum of
+     *     their writer hold in milliseconds.
+     */
+    Holds: {
+      /** Format: int64 */
+      count: number;
+      /** Format: int64 */
+      maxMs: number;
+      /** Format: int64 */
+      p50Ms: number;
+      /** Format: int64 */
+      p99Ms: number;
+    };
     /** @description `GET /info`. */
     Info: {
       elections: components['schemas']['StateCounts'];
@@ -707,6 +721,7 @@ export interface components {
       members: components['schemas']['MemberTotals'][];
       /** @description Each member's last [`KEPT`] pushes, oldest first, in `members` order. */
       pushes: components['schemas']['Push'][][];
+      writer: components['schemas']['WriterView'];
     };
     /** @description The batches logged in one minute and each member's pushes in it. */
     Minute: {
@@ -925,6 +940,25 @@ export interface components {
     WardensPage: {
       pagination: components['schemas']['Pagination'];
       wardens: components['schemas']['Warden'][];
+    };
+    /** @description The single writer and the ballot bodies (SPEC.md "Ingest queue", Storage). */
+    WriterView: {
+      /** Format: int64 */
+      bodyBytes: number;
+      /**
+       * Format: int64
+       * @description Bodies found damaged by a read that decodes them, since start-up.
+       */
+      bodyCorruptTotal: number;
+      /**
+       * Format: int64
+       * @description Bodies stored, and their bytes, in every election.
+       */
+      bodyRows: number;
+      /** @description Batch commits (`commit_hold_ms`). */
+      commitHold: components['schemas']['Holds'];
+      /** @description Enqueue group commits (`enqueue_hold_ms`). */
+      enqueueHold: components['schemas']['Holds'];
     };
   };
   responses: never;
@@ -1581,7 +1615,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, and the last minute's totals */
+      /** @description Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, and the writer's hold times with the ballot bodies stored */
       200: {
         headers: {
           [name: string]: unknown;

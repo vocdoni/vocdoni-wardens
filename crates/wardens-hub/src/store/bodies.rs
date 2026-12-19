@@ -773,3 +773,124 @@ fn inline_chunk(conn: &mut Connection, chunk: u64) -> Result<u64, HubStoreError>
     tx.commit()?;
     Ok(moved)
 }
+
+/// What opening the file with this build would do (`wardens-hub --check-upgrade`), read without
+/// changing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeCheck {
+    pub version: i64,
+    /// Queue rows and inline held packages to move into bodies, and their bytes.
+    pub queued: u64,
+    pub held: u64,
+    pub bytes: u64,
+    /// Free bytes on the file's filesystem, and what the move needs.
+    pub free: u64,
+    pub needed: u64,
+}
+
+impl UpgradeCheck {
+    /// True if `open` would refuse the file as it is.
+    pub fn refused(&self) -> bool {
+        !(16..=super::HUB_SCHEMA_VERSION).contains(&self.version)
+            || (self.queued + self.held > 0 && self.free < self.needed)
+    }
+}
+
+impl std::fmt::Display for UpgradeCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let to = super::HUB_SCHEMA_VERSION;
+        match self.version {
+            v if !(16..=to).contains(&v) => write!(f, "schema {v}: this build reads 16 to {to}"),
+            v if v == to && self.queued + self.held == 0 => write!(f, "schema {v}: nothing to do"),
+            v => write!(
+                f,
+                "schema {v} to {to}: moves {} queued and {} held envelopes ({} bytes) into \
+                 bodies, 64 MiB a transaction; {} bytes free, {} needed{}",
+                self.queued,
+                self.held,
+                self.bytes,
+                self.free,
+                self.needed,
+                if self.refused() { ": REFUSED" } else { "" }
+            ),
+        }
+    }
+}
+
+/// Reads what [`super::open`] would do to the file at `path`, opening it read-only.
+pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreError> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let u = |v: i64| u64::try_from(v).unwrap_or(0);
+    let (queued, held, bytes) = if version == super::HUB_SCHEMA_VERSION {
+        pending_moves(&conn)?
+    } else if (16..super::HUB_SCHEMA_VERSION).contains(&version) {
+        let (q, qb): (i64, i64) = if has_table(&conn, "ingest_queue")? {
+            conn.query_row(
+                "SELECT count(*), coalesce(sum(length(package) + length(voter_pk)
+                     + length(voter_sig) + coalesce(length(csp_sig), 0)
+                     + coalesce(length(proof), 0)), 0) FROM ingest_queue",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            (0, 0)
+        };
+        let (h, hb): (i64, i64) = conn.query_row(
+            "SELECT count(*), coalesce(sum(length(package) + length(voter_pk) + length(voter_sig)
+                 + coalesce(length(csp_sig), 0) + length(proof)), 0)
+             FROM quarantine WHERE state = 'held'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        (u(q), u(h), u(qb).saturating_add(u(hb)))
+    } else {
+        (0, 0, 0)
+    };
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    Ok(UpgradeCheck {
+        version,
+        queued,
+        held,
+        bytes,
+        free: crate::ingest::free_bytes(dir).unwrap_or(0),
+        needed: crate::ingest::MIN_FREE_BYTES.saturating_add(MOVE_CHUNK_BYTES),
+    })
+}
+
+/// `wardens-hub --check-bodies [election]`, offline and read-only: every body a queue, log or
+/// held row references, of `election` or of all, decoded and its package's `pkg-digest`
+/// compared with the row's, plus the invariant of [`body_violations`]. Returns the problems.
+pub fn check_bodies(
+    path: &std::path::Path,
+    election: Option<&ElectionId>,
+) -> Result<Vec<String>, HubStoreError> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut out = body_violations(&conn)?;
+    let all = election.is_none();
+    let e = election.map_or_else(Vec::new, |e| e.to_vec());
+    for (table, row) in [
+        ("ingest_queue", "'seq ' || seq"),
+        ("log_packages", "batch_no || '/' || position"),
+        ("quarantine", "'held'"),
+    ] {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT t.pkg_digest, {row}, b.id, b.envelope FROM {table} t
+             JOIN ballot_bodies b ON b.id = t.body_id WHERE ?1 OR t.election_id = ?2"
+        ))?;
+        let mut rows = stmt.query(params![all, e])?;
+        while let Some(r) = rows.next()? {
+            let (digest, at, id, env): (Vec<u8>, String, i64, Vec<u8>) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            let ok = decode::<BallotEnvelope>(&env)
+                .is_ok_and(|v| wardens_protocol::package::pkg_digest(&v.package) == digest[..]);
+            if !ok {
+                out.push(format!("{table} {at}: body {id} does not hold its package"));
+            }
+        }
+    }
+    Ok(out)
+}

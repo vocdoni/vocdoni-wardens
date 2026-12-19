@@ -1,6 +1,7 @@
 //! Ingest metrics (SPEC.md "Sizing under load"): per batch the phase times, per committee
 //! member each custody offer's time in its session queue, time on the socket and bytes, and its
-//! acks. Kept in memory, served by `GET /explorer/v1/metrics`, summarized in the log each minute.
+//! acks, and how long the enqueue and commit transactions hold the single writer. Kept in memory,
+//! served by `GET /explorer/v1/metrics`, summarized in the log each minute.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -67,6 +68,55 @@ pub struct Minute {
     pub members: Vec<MemberTotals>,
 }
 
+/// Writer holds kept per kind for [`Holds`].
+pub const HOLDS: usize = 1024;
+
+/// The last [`HOLDS`] transactions of one kind: how many, and the median, p99 and maximum of
+/// their writer hold in milliseconds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Holds {
+    pub count: u64,
+    pub p50_ms: u64,
+    pub p99_ms: u64,
+    pub max_ms: u64,
+}
+
+impl Holds {
+    fn of(v: &VecDeque<u64>) -> Holds {
+        let mut s: Vec<u64> = v.iter().copied().collect();
+        s.sort_unstable();
+        let at = |p: usize| match s.len() {
+            0 => 0,
+            n => s
+                .get((n * p).div_ceil(100).clamp(1, n) - 1)
+                .copied()
+                .unwrap_or(0),
+        };
+        Holds {
+            count: s.len() as u64,
+            p50_ms: at(50),
+            p99_ms: at(99),
+            max_ms: s.last().copied().unwrap_or(0),
+        }
+    }
+}
+
+/// The single writer and the ballot bodies (SPEC.md "Ingest queue", Storage).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WriterView {
+    /// Enqueue group commits (`enqueue_hold_ms`).
+    pub enqueue_hold: Holds,
+    /// Batch commits (`commit_hold_ms`).
+    pub commit_hold: Holds,
+    /// Bodies stored, and their bytes, in every election.
+    pub body_rows: u64,
+    pub body_bytes: u64,
+    /// Bodies found damaged by a read that decodes them, since start-up.
+    pub body_corrupt_total: u64,
+}
+
 /// `GET /explorer/v1/metrics`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +127,7 @@ pub struct MetricsView {
     /// Each member's last [`KEPT`] pushes, oldest first, in `members` order.
     pub pushes: Vec<Vec<Push>>,
     pub last_minute: Option<Minute>,
+    pub writer: WriterView,
 }
 
 #[derive(Default)]
@@ -86,6 +137,15 @@ struct Inner {
     minute: Minute,
     minute_members: BTreeMap<WardenId, MemberTotals>,
     last_minute: Option<Minute>,
+    enqueue_holds: VecDeque<u64>,
+    commit_holds: VecDeque<u64>,
+}
+
+fn keep(v: &mut VecDeque<u64>, d: Duration) {
+    v.push_back(ms(d));
+    while v.len() > HOLDS {
+        v.pop_front();
+    }
 }
 
 #[derive(Default)]
@@ -124,6 +184,16 @@ impl Metrics {
         while m.batches.len() > KEPT {
             m.batches.pop_front();
         }
+    }
+
+    /// An enqueue group commit held the writer for `d`.
+    pub fn enqueue_hold(&self, d: Duration) {
+        keep(&mut self.lock().enqueue_holds, d);
+    }
+
+    /// A batch commit held the writer for `d`.
+    pub fn commit_hold(&self, d: Duration) {
+        keep(&mut self.lock().commit_holds, d);
     }
 
     /// A custody offer written to `warden`'s socket.
@@ -170,6 +240,13 @@ impl Metrics {
                 .map(|(_, p)| p.iter().cloned().collect())
                 .collect(),
             last_minute: m.last_minute.clone(),
+            writer: WriterView {
+                enqueue_hold: Holds::of(&m.enqueue_holds),
+                commit_hold: Holds::of(&m.commit_holds),
+                body_corrupt_total: crate::store::BODY_CORRUPT
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                ..WriterView::default()
+            },
         }
     }
 
@@ -192,6 +269,14 @@ impl Metrics {
                 mean_committed_ms = mean,
                 max_committed_ms = minute.max_committed_ms,
                 "ingest minute"
+            );
+            let (enq, com) = (Holds::of(&m.enqueue_holds), Holds::of(&m.commit_holds));
+            tracing::info!(
+                enqueue_hold_ms_p99 = enq.p99_ms,
+                enqueue_hold_ms_max = enq.max_ms,
+                commit_hold_ms_p99 = com.p99_ms,
+                commit_hold_ms_max = com.max_ms,
+                "writer holds over the last {HOLDS} transactions of each kind"
             );
             for t in &minute.members {
                 let n = t.pushes.max(1);
@@ -254,5 +339,30 @@ mod tests {
         m.roll_minute();
         assert_eq!(m.view().last_minute.unwrap(), Minute::default());
         assert_eq!(m.view().members[0].pushes, 1, "totals since start-up stay");
+    }
+
+    /// The writer holds: the last [`HOLDS`] of each kind, with their median, p99 and maximum.
+    #[test]
+    fn writer_holds_keep_the_last_ones_of_each_kind() {
+        let m = Metrics::default();
+        assert_eq!(m.view().writer.commit_hold, Holds::default());
+        for i in 1..=(HOLDS as u64 + 100) {
+            m.commit_hold(Duration::from_millis(i));
+        }
+        m.enqueue_hold(Duration::from_millis(7));
+        let w = m.view().writer;
+        assert_eq!(
+            (
+                w.commit_hold.count,
+                w.commit_hold.p50_ms,
+                w.commit_hold.max_ms
+            ),
+            (HOLDS as u64, 101 + HOLDS as u64 / 2 - 1, HOLDS as u64 + 100)
+        );
+        assert_eq!(
+            w.commit_hold.p99_ms,
+            100 + (HOLDS as u64 * 99).div_ceil(100)
+        );
+        assert_eq!((w.enqueue_hold.count, w.enqueue_hold.max_ms), (1, 7));
     }
 }

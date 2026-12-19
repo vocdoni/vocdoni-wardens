@@ -628,3 +628,37 @@ fn bodies_go_back_inline_only_once_the_elections_ended() {
         assert_eq!(&hub_store::batch(&c, &eid, n as u32).unwrap().unwrap(), b);
     }
 }
+
+/// `--check-upgrade` reads what the next start would do and changes nothing: a 19 file's
+/// envelopes to move, a 20 file with nothing to do, a version this build refuses.
+#[test]
+fn the_upgrade_check_reports_and_changes_nothing() {
+    let path = v16_copy("check_upgrade").join("hub.db");
+    v19_with_queue(&path, 3);
+    let bytes = |p: &Path| std::fs::read(p).unwrap();
+    let before = bytes(&path);
+    let c = hub_store::check_upgrade(&path).unwrap();
+    assert_eq!((c.version, c.queued, c.held), (19, 3, 1));
+    let one = v19_envelope(1);
+    assert!(c.bytes >= 4 * one.package.len() as u64, "{c}");
+    assert_eq!(c.refused(), c.free < c.needed);
+    assert!(
+        c.to_string()
+            .starts_with("schema 19 to 20: moves 3 queued and 1 held"),
+        "{c}"
+    );
+    assert_eq!(bytes(&path), before, "the file is unchanged");
+    assert_eq!(version(&path), 19);
+    drop(hub_store::open(&path).unwrap());
+    let c = hub_store::check_upgrade(&path).unwrap();
+    assert_eq!(
+        (c.version, c.queued, c.held, c.refused()),
+        (20, 0, 0, false)
+    );
+    assert_eq!(c.to_string(), "schema 20: nothing to do");
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 21)
+        .unwrap();
+    assert!(hub_store::check_upgrade(&path).unwrap().refused());
+}

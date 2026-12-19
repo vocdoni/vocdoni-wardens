@@ -320,13 +320,16 @@ async fn commit_group(app: &AppState, group: Vec<Pending>, stats: &mut WriterSta
         .db
         .write(move |c| {
             let waited = asked.elapsed();
+            let held = std::time::Instant::now();
             let outs = store::enqueue_each(c, &jobs, now_ms(), limits);
-            Ok((outs, store::queue_totals(c), waited))
+            let held = held.elapsed();
+            Ok((outs, store::queue_totals(c), waited, held))
         })
         .await;
     let outs = match r {
-        Ok((outs, totals, waited)) => {
+        Ok((outs, totals, waited, held)) => {
             stats.note(rows, waited);
+            app.metrics.enqueue_hold(held);
             match totals {
                 Ok(t) => app.gauge.set(t),
                 Err(e) => tracing::warn!(error = %e, "queue totals not read"),

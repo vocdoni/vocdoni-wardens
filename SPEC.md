@@ -998,8 +998,13 @@ delete. Packages logged or held before schema 20 keep their bytes inline (`log_p
 /batches/{n}/packages` copies each stored envelope into `postcard(entry) || varint(k) ||
 envelopes` without decoding it, and `GET /batches/{n}` decodes each and adds its proof, so both
 answer the bytes they answered before. Reads do not hash a body; one that does not decode fails
-the read that decodes it, and a queued or held one is refused like a package with damaged
-ciphertexts.
+the read that decodes it and counts in `body_corrupt_total`, and a queued or held one is refused
+like a package with damaged ciphertexts. `wardens-hub --data-dir <dir> --check-bodies [election]`,
+offline and read-only, decodes every referenced body (of one election or all), compares its
+package's `pkg-digest` with its row's, checks that each body has exactly one referencing row,
+lists what fails and exits non-zero if anything does. A body is never repaired in place: a
+damaged one is repaired by restoring the database, within the rules of [Secrets and
+backups](#154-secrets-and-backups).
 
 **Submission.** `POST /v1/elections/{id}/batches` carries a `SubmitBatch` of 1 to `max_batch`
 envelopes and the header `wardens-protocol: 11`; without it, or with another value, it is refused
@@ -2468,7 +2473,9 @@ an index on each `body_id`, recreate `quarantine_final`, and rename the queue
 the old queue's rows and the inline held packages move into bodies, at most 64 MiB a
 transaction with a WAL checkpoint and a progress line after each; a cut upgrade goes on at the
 next start, and an upgrade with envelopes to move is refused, the file unchanged, with less than
-2 GiB plus 64 MiB free. Logged packages stay inline. No other table changes, and a failure leaves
+2 GiB plus 64 MiB free. `wardens-hub --data-dir <dir> --check-upgrade` prints what a start would
+do (the version, the queued and held envelopes and bytes to move, the free space and what is
+needed) without changing the file, and exits non-zero if the start would refuse it. Logged packages stay inline. No other table changes, and a failure leaves
 the file as it was. An older binary refuses a newer file; `wardens-hub --data-dir <dir>
 --downgrade-schema 19` takes a version 20 file back to 19 ([Ingest queue](#65-ingest-queue)),
 `--downgrade-schema 18` a version 19 file to 18 (what a purge deleted stays deleted), and
@@ -2542,8 +2549,12 @@ residual bound under [Proven complaints](#10-proven-complaints).
   ack, to the q-th ack and to the commit, and its ack count. Per committee member and offer: the
   bytes, the time the offer waited in the member's session queue before its first byte was written
   and the time writing it, and the member's acks. A slow hub link shows as writing time for every
-  member; one slow session as queue time for one member only. Each batch is logged at `debug`,
-  and the totals of each minute at `info`.
+  member; one slow session as queue time for one member only. The hub's single writer: over the
+  last 1,024 enqueue group commits and the last 1,024 batch commits, how many and the median, p99
+  and maximum of the milliseconds each transaction held the writer (`enqueue_hold_ms`,
+  `commit_hold_ms`), the ballot bodies stored and their bytes, and the bodies found damaged since
+  start-up (`body_corrupt_total`, [Ingest queue](#65-ingest-queue)). Each batch is logged at
+  `debug`, and the totals of each minute at `info`, the writer holds with them.
 - A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
   the batch size, and one more signature for each complaint upload and progress report. One warden acks at most about `cores / 0.12` batches per second across all its
   elections, so use large batches (256 or more) and give each warden its own machine.
@@ -2602,7 +2613,7 @@ a hub test fails when the two differ and when a route is missing from it.
 | `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`, `electionCount` (committees it is on), `connectedSince` (the open session's start) and `lastSeen` (when the hub last recorded this warden: now while connected, else the end of its last session, or its start if the hub stopped uncleanly; `null` if never seen). Informational; never a trust anchor |
 | `/wardens/{wardenId}` | One registered warden as in the list; 4045 for an id not in the registry |
 | `/search?q=` | `q` is an election id or `<electionId>/<pkgDigest>`; the hits are `{type, electionId, pkgDigest?}` |
-| `/metrics` | Ingest metrics of this hub since it started, from memory ([Sizing under load](#134-sizing-under-load)): the last 64 batches' phase times, each committee member's totals and last 64 custody offers, and the last minute's totals |
+| `/metrics` | Ingest metrics of this hub since it started, from memory ([Sizing under load](#134-sizing-under-load)): the last 64 batches' phase times, each committee member's totals and last 64 custody offers, the last minute's totals, and the writer's hold times with the ballot bodies stored (counted in the database) |
 
 The API never serves a package, a proof, a complaint or a delivery ciphertext whole. A ballot's
 header and each `cd_i` are read out of the stored package by byte range, and the `cts` table is

@@ -95,13 +95,15 @@ fn election_id(v: &str) -> Result<[u8; 32], ExplorerError> {
     path = "/explorer/v1/metrics",
     tag = "hub",
     responses(
-        (status = 200, description = "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, and the last minute's totals", body = crate::metrics::MetricsView),
+        (status = 200, description = "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, and the writer's hold times with the ballot bodies stored", body = crate::metrics::MetricsView),
         (status = 400, description = "A query parameter was given", body = ErrorBody),
     )
 )]
 async fn metrics(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
     Query::parse(q.as_deref(), &[])?;
-    json(&app.metrics.view())
+    let mut view = app.metrics.view();
+    (view.writer.body_rows, view.writer.body_bytes) = app.explorer.read(sql::body_totals).await?;
+    json(&view)
 }
 
 #[utoipa::path(
