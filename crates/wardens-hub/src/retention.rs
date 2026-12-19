@@ -13,29 +13,42 @@ use crate::{AppState, now_ms, store};
 
 /// Longest wait between passes.
 pub const PURGE_POLL: Duration = Duration::from_secs(60);
+/// Longest vacuum pass, and the wait before the next while a vacuum is unfinished, so purges
+/// are never held up behind it.
+pub const VACUUM_PASS: Duration = Duration::from_secs(5);
+pub const VACUUM_RETRY: Duration = Duration::from_secs(1);
 
 pub(crate) async fn run(app: AppState) {
     #[cfg(feature = "test-hooks")]
     if app.config.hold_purge {
         return;
     }
+    let mut pace = VacuumPace::default();
     loop {
-        match purge_all(&app).await {
-            Ok(_) | Err(HubError::Stopped) => {}
-            Err(e) => tracing::warn!(error = %e, "purge failed; retrying"),
-        }
+        let wait = match purge_all(&app, &mut pace).await {
+            Ok((_, false)) => VACUUM_RETRY,
+            Ok(_) | Err(HubError::Stopped) => PURGE_POLL,
+            Err(e) => {
+                tracing::warn!(error = %e, "purge failed; retrying");
+                PURGE_POLL
+            }
+        };
         tokio::select! {
             biased;
             _ = app.dead.wait() => return,
             _ = app.purge_wake.notified() => {}
-            _ = tokio::time::sleep(PURGE_POLL) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }
 
-/// Purges every terminal election whose purge has not ended, then gives the space back and
-/// truncates the WAL. Returns the elections purged.
-pub async fn purge_all(app: &AppState) -> Result<Vec<ElectionId>, HubError> {
+/// Purges every terminal election whose purge has not ended, then goes on with the vacuum run
+/// `pace` and, once it ends, truncates the WAL. Returns the elections purged and whether the
+/// vacuum ended.
+pub async fn purge_all(
+    app: &AppState,
+    pace: &mut VacuumPace,
+) -> Result<(Vec<ElectionId>, bool), HubError> {
     let todo = app.db.read(store::unpurged).await?;
     for eid in &todo {
         let (eid, started, mut steps) = (*eid, Instant::now(), 1u32);
@@ -50,28 +63,23 @@ pub async fn purge_all(app: &AppState) -> Result<Vec<ElectionId>, HubError> {
         tracing::info!(election = %hex32(&eid), steps, ms, "election data purged");
     }
     // Also after a stop between a purge and its vacuum: the free list says what is left.
-    let freed = give_back(app).await?;
+    let Some(freed) = give_back(app, pace).await? else {
+        return Ok((todo, false));
+    };
     if (freed > 0 || !todo.is_empty()) && !app.db.write(store::truncate_wal).await? {
         tracing::debug!("WAL not truncated after a purge: a reader holds it");
     }
-    Ok(todo)
+    Ok((todo, true))
 }
 
-/// How often a paused vacuum looks again for batches in flight.
-const PAUSE_POLL: Duration = Duration::from_millis(20);
-
 /// `incremental_vacuum` steps paced to a hold budget ([`VacuumPace`]), each followed by a pause
-/// as long as itself and none while a batch is offered or committed; returns the pages freed and
-/// logs a run that freed any.
-async fn give_back(app: &AppState) -> Result<i64, HubError> {
-    let mut pace = VacuumPace::default();
+/// as long as itself, for at most [`VACUUM_PASS`] and none while a batch is offered or committed.
+/// Returns the run's pages freed once it ends (and logs it), `None` while it goes on.
+async fn give_back(app: &AppState, pace: &mut VacuumPace) -> Result<Option<i64>, HubError> {
+    let started = Instant::now();
     loop {
-        if app.offers_in_flight.load(Ordering::Acquire) > 0 {
-            tokio::select! {
-                biased;
-                _ = app.dead.wait() => return Err(HubError::Stopped),
-                _ = tokio::time::sleep(PAUSE_POLL) => continue,
-            }
+        if app.offers_in_flight.load(Ordering::Acquire) > 0 || started.elapsed() > VACUUM_PASS {
+            return Ok(None);
         }
         let n = pace.pages();
         #[cfg(feature = "test-hooks")]
@@ -89,7 +97,17 @@ async fn give_back(app: &AppState) -> Result<i64, HubError> {
             })
             .await?;
         if pages == 0 {
-            break;
+            let run = std::mem::take(pace);
+            if run.freed > 0 {
+                tracing::info!(
+                    pages = run.freed,
+                    steps = run.steps,
+                    held_ms = u64::try_from(run.held.as_millis()).unwrap_or(u64::MAX),
+                    max_hold_ms = u64::try_from(run.max_hold.as_millis()).unwrap_or(u64::MAX),
+                    "incremental vacuum gave space back"
+                );
+            }
+            return Ok(Some(run.freed));
         }
         let pause = pace.record(pages, held);
         tokio::select! {
@@ -98,14 +116,4 @@ async fn give_back(app: &AppState) -> Result<i64, HubError> {
             _ = tokio::time::sleep(pause) => {}
         }
     }
-    if pace.freed > 0 {
-        tracing::info!(
-            pages = pace.freed,
-            steps = pace.steps,
-            held_ms = u64::try_from(pace.held.as_millis()).unwrap_or(u64::MAX),
-            max_hold_ms = u64::try_from(pace.max_hold.as_millis()).unwrap_or(u64::MAX),
-            "incremental vacuum gave space back"
-        );
-    }
-    Ok(pace.freed)
 }

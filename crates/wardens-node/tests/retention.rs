@@ -423,6 +423,7 @@ mod paced_vacuum {
     use std::time::Duration;
 
     use super::*;
+    use wardens_node::InFlightOffer;
     use wardens_node::hooks::NodeHooks;
     use wardens_protocol::vacuum::{FIRST_PAGES, HOLD_BUDGET};
 
@@ -454,21 +455,42 @@ mod paced_vacuum {
         assert_eq!(pragma(&h.db(), "freelist_count"), 0);
     }
 
-    #[tokio::test]
-    async fn the_vacuum_waits_while_a_custody_offer_is_handled() {
-        let (h, sizes) = slow_steps("vacuum_paused", 100);
-        let held = h.node.custody_in_flight();
+    /// One purge pass on its own thread; one still running after 5 s is a failure (the offer
+    /// is dropped first, so the pass can end).
+    fn purge_within_5_s(h: &Harness, held: &mut Option<InFlightOffer>) -> Vec<ElectionId> {
         std::thread::scope(|s| {
-            let purge = s.spawn(|| h.node.purge_destroyed().unwrap());
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(
-                sizes.lock().unwrap().is_empty(),
-                "a step ran during the offer"
-            );
-            drop(held);
-            assert_eq!(purge.join().unwrap(), vec![[0x53; 32]]);
-        });
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.spawn(move || tx.send(h.node.purge_destroyed().unwrap()));
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(done) => done,
+                Err(_) => {
+                    held.take();
+                    panic!("the purge pass waited for the custody offer");
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn the_vacuum_defers_to_a_custody_offer_and_purges_still_run() {
+        let (h, sizes) = slow_steps("vacuum_paused", 100);
+        let mut held = Some(h.node.custody_in_flight());
+        assert_eq!(purge_within_5_s(&h, &mut held), vec![[0x53; 32]]);
+        assert!(
+            sizes.lock().unwrap().is_empty(),
+            "a step ran during the offer"
+        );
+        // An election destroyed while the vacuum waits is purged at the next pass.
+        synthetic(&h.db(), [0x54; 32], 10);
+        assert_eq!(purge_within_5_s(&h, &mut held), vec![[0x54; 32]]);
+        assert!(
+            sizes.lock().unwrap().is_empty(),
+            "a step ran during the offer"
+        );
+        held.take();
+        assert!(purge_within_5_s(&h, &mut held).is_empty());
         assert!(!sizes.lock().unwrap().is_empty());
+        assert_eq!(pragma(&h.db(), "freelist_count"), 0);
     }
 }
 

@@ -163,6 +163,8 @@ pub(crate) struct Core {
     pub(crate) hub_reach: reconcile::HubReach,
     /// Custody offers and commits being handled; the vacuum pauses meanwhile.
     offers_in_flight: AtomicUsize,
+    /// The vacuum run in progress, kept across the passes that pause it.
+    vacuum: Mutex<VacuumPace>,
     #[cfg(feature = "test-hooks")]
     pub(crate) hooks: hooks::NodeHooks,
     #[cfg(feature = "test-hooks")]
@@ -172,8 +174,8 @@ pub(crate) struct Core {
     pub(crate) lied: std::sync::atomic::AtomicBool,
 }
 
-/// How often a paused vacuum looks again for custody work in flight.
-const VACUUM_PAUSE_POLL: Duration = Duration::from_millis(20);
+/// Longest vacuum pass; the purge task starts the next after [`session::VACUUM_RETRY`].
+pub const VACUUM_PASS: Duration = Duration::from_secs(5);
 
 /// One custody offer or commit being handled (`Core::offer_in_flight`).
 pub struct InFlightOffer(Arc<Core>);
@@ -557,19 +559,20 @@ impl Core {
 
     /// Purges every destroyed election not purged yet (SPEC.md "Retention"), one bounded
     /// transaction at a time with the connection released in between, while `go()` holds; then
-    /// gives the space back. A no-op while another purge runs. Returns the elections purged.
+    /// gives the space back. A no-op while another purge runs. Returns the elections purged and
+    /// whether the vacuum was cut short ([`VACUUM_PASS`], or custody work in flight).
     pub(crate) fn purge_destroyed(
         &self,
         go: &dyn Fn() -> bool,
-    ) -> Result<Vec<ElectionId>, NodeError> {
+    ) -> Result<(Vec<ElectionId>, bool), NodeError> {
         #[cfg(feature = "test-hooks")]
         if self.hooks.hold_purge {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let _one = match self.purge_lock.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(Vec::new()),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok((Vec::new(), false)),
         };
         // Only once the seed file is gone too (SPEC.md "Retention").
         let kept: HashSet<ElectionId> = self.secrets.list()?.into_iter().collect();
@@ -581,7 +584,7 @@ impl Core {
             let (started, mut steps) = (Instant::now(), 1u32);
             while !self.with_db(|c| store::purge_step(c, &eid))? {
                 if !go() {
-                    return Ok(done);
+                    return Ok((done, false));
                 }
                 steps += 1;
             }
@@ -594,22 +597,26 @@ impl Core {
             done.push(eid);
         }
         // Also after a stop between a purge and its vacuum: the free list says what is left.
-        let freed = self.give_back(go)?;
-        if (freed > 0 || !done.is_empty()) && !self.with_db(|c| store::truncate_wal(c))? {
+        let (freed, finished) = self.give_back(go)?;
+        if finished
+            && (freed > 0 || !done.is_empty())
+            && !self.with_db(|c| store::truncate_wal(c))?
+        {
             tracing::debug!("WAL not truncated after a purge: a reader holds it");
         }
-        Ok(done)
+        Ok((done, !finished))
     }
 
     /// `incremental_vacuum` steps paced to a hold budget ([`VacuumPace`]), each followed by a
-    /// pause as long as itself and none while a custody offer or commit is handled here; returns
-    /// the pages freed and logs a run that freed any.
-    fn give_back(&self, go: &dyn Fn() -> bool) -> Result<i64, NodeError> {
-        let mut pace = VacuumPace::default();
+    /// pause as long as itself, for at most [`VACUUM_PASS`] and none while custody work is in
+    /// flight, so purges are not held up. Returns the run's pages freed and whether it ended.
+    fn give_back(&self, go: &dyn Fn() -> bool) -> Result<(i64, bool), NodeError> {
+        let started = Instant::now();
+        let mut pace = locked(&self.vacuum);
         while go() {
-            if self.offers_in_flight.load(Ordering::Acquire) > 0 {
-                std::thread::sleep(VACUUM_PAUSE_POLL);
-                continue;
+            if self.offers_in_flight.load(Ordering::Acquire) > 0 || started.elapsed() > VACUUM_PASS
+            {
+                return Ok((pace.freed, false));
             }
             let n = pace.pages();
             // The hold is the step's run, not its wait for the connection.
@@ -622,20 +629,21 @@ impl Core {
                 Ok((store::vacuum_step(c, n)?, started.elapsed()))
             })?;
             if pages == 0 {
-                break;
+                let run = std::mem::take(&mut *pace);
+                if run.freed > 0 {
+                    tracing::info!(
+                        pages = run.freed,
+                        steps = run.steps,
+                        held_ms = run.held.as_millis() as u64,
+                        max_hold_ms = run.max_hold.as_millis() as u64,
+                        "incremental vacuum gave space back"
+                    );
+                }
+                return Ok((run.freed, true));
             }
             std::thread::sleep(pace.record(pages, held));
         }
-        if pace.freed > 0 {
-            tracing::info!(
-                pages = pace.freed,
-                steps = pace.steps,
-                held_ms = pace.held.as_millis() as u64,
-                max_hold_ms = pace.max_hold.as_millis() as u64,
-                "incremental vacuum gave space back"
-            );
-        }
-        Ok(pace.freed)
+        Ok((pace.freed, false))
     }
 
     /// Counts a custody offer or commit being handled until the guard drops; the vacuum waits.
@@ -981,6 +989,7 @@ impl<A: HubApi> Node<A> {
                 purge_lock: Mutex::default(),
                 hub_reach: Default::default(),
                 offers_in_flight: AtomicUsize::new(0),
+                vacuum: Mutex::default(),
                 #[cfg(feature = "test-hooks")]
                 hooks: hooks::NodeHooks::default(),
                 #[cfg(feature = "test-hooks")]
@@ -1055,7 +1064,7 @@ impl<A: HubApi> Node<A> {
     /// Purges the public data of every destroyed election (SPEC.md "Retention"); the session's
     /// purge task runs it at start-up and after each destruction. Returns the elections purged.
     pub fn purge_destroyed(&self) -> Result<Vec<ElectionId>, NodeError> {
-        self.core.purge_destroyed(&|| true)
+        Ok(self.core.purge_destroyed(&|| true)?.0)
     }
 
     pub fn warden_id(&self) -> WardenId {

@@ -455,8 +455,8 @@ async fn slow_vacuum_steps_shrink_to_the_hold_budget() {
     assert!(sizes[2..].iter().all(|&n| n <= budget), "{sizes:?}");
 }
 
-/// SPEC.md "Retention": no vacuum step runs while a custody round is open (offered, not yet
-/// committed or failed); steps run again after a timed-out round and after a committed one.
+/// SPEC.md "Retention": no vacuum step runs while a custody round is open, yet an election that
+/// ends meanwhile is purged; steps run again after a timed-out round and after a committed one.
 #[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_vacuum_step_runs_during_a_custody_round() {
@@ -466,7 +466,7 @@ async fn no_vacuum_step_runs_during_a_custody_round() {
     let steps = Arc::new(AtomicUsize::new(0));
     let seen = steps.clone();
     let c = Cluster::start("retention_vacuum_custody", 3, |cfg| {
-        cfg.timeouts.ack_timeout = Duration::from_secs(2);
+        cfg.timeouts.ack_timeout = Duration::from_secs(6);
         cfg.timeouts.offer_backoff = Duration::from_secs(3);
         cfg.timeouts.offer_backoff_max = Duration::from_secs(3);
         cfg.slow_vacuum_step = Some(Arc::new(move |_| {
@@ -501,6 +501,38 @@ async fn no_vacuum_step_runs_during_a_custody_round() {
     filler(&c);
     hub.wake_purge();
     tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        steps.load(Ordering::SeqCst),
+        base,
+        "a step ran during the round"
+    );
+    // An election that ends meanwhile is still purged while the vacuum waits.
+    let ended = [0x78u8; 32];
+    let db = Connection::open(c.dir.join("hub.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
+         VALUES (?1, x'00', x'00', 'finished', 0)",
+        [ended.as_slice()],
+    )
+    .unwrap();
+    hub.wake_purge();
+    let purged = || {
+        db.query_row(
+            "SELECT purged_at IS NOT NULL FROM elections WHERE election_id = ?1",
+            [ended.as_slice()],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    wait_for(Duration::from_secs(3), || async { purged().then_some(()) })
+        .await
+        .expect("an ended election waited for the round to be purged");
+    assert_eq!(
+        hub.offers_in_flight(),
+        1,
+        "the round ended before the check"
+    );
     assert_eq!(
         steps.load(Ordering::SeqCst),
         base,

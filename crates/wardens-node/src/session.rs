@@ -928,20 +928,29 @@ async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 /// Longest sleep of the purge task between passes.
 pub const PURGE_POLL: Duration = Duration::from_secs(60);
 
+/// Wait before the next pass of a vacuum cut short.
+pub const VACUUM_RETRY: Duration = Duration::from_secs(1);
+
 /// Purges destroyed elections on its own task (SPEC.md "Retention"): at start-up, after each
-/// destruction and every [`PURGE_POLL`]; then drops their session entries, whether or not
-/// they still have a worker.
+/// destruction and every [`PURGE_POLL`], or [`VACUUM_RETRY`] while a vacuum is unfinished; then
+/// drops their session entries, whether or not they still have a worker.
 async fn purge_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     loop {
         let s = sh.clone();
+        let mut wait = PURGE_POLL;
         match blocking(move || s.node.core.purge_destroyed(&|| !s.is_halted())).await {
-            Ok(done) => done.iter().for_each(|eid| sh.forget(eid)),
+            Ok((done, vacuum_left)) => {
+                done.iter().for_each(|eid| sh.forget(eid));
+                if vacuum_left {
+                    wait = VACUUM_RETRY;
+                }
+            }
             Err(NodeError::Stopped) => return,
             Err(e) => tracing::warn!(error = %e, "purge failed; retrying"),
         }
         tokio::select! {
             _ = sh.node.core.purge_wake.notified() => {}
-            _ = tokio::time::sleep(PURGE_POLL) => {}
+            _ = tokio::time::sleep(wait) => {}
             _ = sh.halted() => return,
         }
     }
