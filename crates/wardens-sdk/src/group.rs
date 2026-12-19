@@ -11,6 +11,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::validator::{PolicyValidator, policy_of};
 use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::group::{
     AmendCause, EARLY_CLOSE_SLACK, GroupAmend, GroupError, GroupManifest, RULE_HASH, ShardCode,
@@ -46,6 +49,8 @@ pub enum GroupCheckError {
     ManifestMismatch,
     #[error("the hub serves no manifest with the pinned digest")]
     NotServed,
+    #[error("no complaint verifier: a shard cannot be checked without one")]
+    NoComplaintVerifier,
     #[error(transparent)]
     Fetch(#[from] SdkError),
 }
@@ -200,10 +205,12 @@ fn chain_of(amendments: &[GroupAmend], index: u16) -> BTreeMap<u16, Vec<GroupAme
     out
 }
 
-/// Turns a shard's ballot policy into the rule bytes of [`wardens_protocol::group::GroupCommon`]
-/// (mode and weight bound) after checking it binds `params`; the STARK crates implement it.
-pub trait PolicyReader: Sync {
-    fn rules(&self, policy: &[u8], params: &ElectionParams) -> Result<Vec<u8>, String>;
+/// The rule bytes of [`wardens_protocol::group::GroupCommon::policy`]: the postcard encoding of
+/// the ballot mode, then the weight bound (u64 LE).
+pub fn group_rules(mode: &BallotMode, max_weight: u64) -> Result<Vec<u8>, SdkError> {
+    let mut out = wardens_protocol::wire::encode(mode)?;
+    out.extend_from_slice(&max_weight.to_le_bytes());
+    Ok(out)
 }
 
 /// What a watcher saw a shard do before `end − 60 s` (`wardens-cli watch group`): it was
@@ -240,10 +247,11 @@ pub struct GroupOptions<'a> {
     /// Longest check of one shard over all its URLs (default 30 min); past it, `Unavailable`.
     pub shard_deadline: Duration,
     pub urls: UrlPolicy,
-    /// Verified shards: their complaints, their ballot proofs and their policy.
+    /// Every shard's complaints; [`verify_group`] refuses to run without it.
     pub complaints: Option<&'a dyn ComplaintVerifier>,
-    pub validator: Option<&'a dyn BallotValidator>,
-    pub policy: Option<&'a dyn PolicyReader>,
+    /// Every shard's ballot proofs, each shard's policy registered in it once bound to the
+    /// shard's params; `None` leaves them unchecked.
+    pub validator: Option<&'a dyn PolicyValidator>,
     /// A watcher's report: a shard seen closing early is `ClosedEarly`.
     pub observations: &'a [Observation],
 }
@@ -256,7 +264,6 @@ impl Default for GroupOptions<'_> {
             urls: UrlPolicy::default(),
             complaints: None,
             validator: None,
-            policy: None,
             observations: &[],
         }
     }
@@ -268,7 +275,7 @@ impl Default for GroupOptions<'_> {
 pub enum ShardFault {
     /// Its params do not fit its manifest entry or the common params.
     Params(String),
-    /// A verified shard's policy is missing, unreadable or not the group's.
+    /// Its policy is missing, does not bind its params or is not the group's.
     Policy(String),
     /// Its description is missing, invalid or names another group, index or attempt.
     Description(String),
@@ -335,13 +342,8 @@ pub struct Rerun {
     tag = "kind"
 )]
 pub enum GroupStatus {
-    /// Every shard covered, every unverified one `Consistent`.
+    /// Every shard covered.
     Complete { reruns: Vec<Rerun> },
-    /// Every shard covered; these unverified ones are `NoCrossCheck`.
-    CompleteUnchecked {
-        no_cross_check: Vec<u16>,
-        reruns: Vec<Rerun>,
-    },
     /// `totals` is a partial sum over the covered shards.
     Incomplete {
         not_covered: Vec<NotCovered>,
@@ -422,6 +424,9 @@ pub async fn verify_group(
     trusted: &TrustedWardens,
     opts: GroupOptions<'_>,
 ) -> Result<GroupOutcome, GroupCheckError> {
+    let complaints = opts
+        .complaints
+        .ok_or(GroupCheckError::NoComplaintVerifier)?;
     let (m, digest) = rt::cpu(|| open_manifest(body, opts.urls))?;
     if digest != *pinned {
         return Err(GroupCheckError::ManifestMismatch);
@@ -434,6 +439,7 @@ pub async fn verify_group(
         digest,
         trusted,
         opts,
+        complaints,
         amendments: &read.found,
         answered: &read.answered,
     };
@@ -524,6 +530,7 @@ struct Ctx<'a> {
     digest: Digest,
     trusted: &'a TrustedWardens,
     opts: GroupOptions<'a>,
+    complaints: &'a dyn ComplaintVerifier,
     amendments: &'a [GroupAmend],
     /// URLs that answered the amendment read.
     answered: &'a BTreeSet<String>,
@@ -698,11 +705,10 @@ impl Ctx<'_> {
 
     fn check_options<'b>(&'b self, params: &'b ElectionParams) -> CheckOptions<'b> {
         CheckOptions {
-            complaints: params.verified().then_some(self.opts.complaints).flatten(),
-            validator: params.verified().then_some(self.opts.validator).flatten(),
+            validator: self.opts.validator.map(|v| v as &dyn BallotValidator),
             pinned: Some(params),
             keep_census: true,
-            ..CheckOptions::default()
+            ..CheckOptions::new(self.complaints)
         }
     }
 
@@ -777,13 +783,12 @@ impl Ctx<'_> {
             .filter(|o| o.kind == GroupKind::Result)
             .filter_map(|o| open_result(&o.object, self.m, &self.digest).ok())
             .collect();
-        if let Err(f) = self.description(client, index, t, &params).await {
-            return match f {
-                Fault::Fetch(e) => gap(Gap::Unavailable).because(e),
-                Fault::Shard(f) => invalid(f),
-            };
-        }
-        if let Err(f) = self.policy(client, &params, original).await {
+        // The description is read against the policy, so the policy comes first.
+        let checked = match self.policy(client, &params, original).await {
+            Ok(policy) => self.description(client, index, t, &policy).await,
+            Err(f) => Err(f),
+        };
+        if let Err(f) = checked {
             return match f {
                 Fault::Fetch(e) => gap(Gap::Unavailable).because(e),
                 Fault::Shard(f) => invalid(f),
@@ -862,25 +867,25 @@ impl Ctx<'_> {
             counted_digest: c.counted_digest,
             tally: c.outcome.tally,
             consistency: c.outcome.consistency,
-            verified: c.params.verified(),
         });
         r
     }
 
-    /// The stored description is a valid v2 one naming this group, index, `S` and attempt.
+    /// The stored description is a valid shard one (`v: 4`) of `policy`, naming this group,
+    /// index, `S` and attempt.
     async fn description(
         &self,
         client: &HubClient,
         index: u16,
         t: &Target,
-        params: &ElectionParams,
+        policy: &StarkElectionParams,
     ) -> Result<(), Fault> {
         let bytes = client
             .metadata(&t.election_id)
             .await
             .map_err(|e| Fault::Fetch(e.to_string()))?
             .ok_or_else(|| Fault::Shard(ShardFault::Description("none stored".into())))?;
-        let (doc, _) = validate_metadata(&bytes, params)
+        let (doc, _) = validate_metadata(&bytes, policy)
             .map_err(|e| Fault::Shard(ShardFault::Description(e.to_string())))?;
         let want = (self.m.group_id, index, self.m.shard_count(), t.attempt);
         if group_of(&doc) != Some(want) {
@@ -891,28 +896,30 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// A verified shard's policy is the group's (original attempts); a stock shard has none.
+    /// The shard's served policy, bound to its signed `params`; an original attempt's is the
+    /// group's.
     async fn policy(
         &self,
         client: &HubClient,
         params: &ElectionParams,
         original: bool,
-    ) -> Result<(), Fault> {
-        if !params.verified() {
-            return Ok(());
-        }
+    ) -> Result<StarkElectionParams, Fault> {
         let shard = |s: &str| Fault::Shard(ShardFault::Policy(s.into()));
         let bytes = client
             .policy(&params.election_id)
             .await
             .map_err(|e| Fault::Fetch(e.to_string()))?
             .ok_or_else(|| shard("no policy served"))?;
-        let reader = self.opts.policy.ok_or_else(|| shard("no policy reader"))?;
-        let rules = rt::cpu(|| reader.rules(&bytes, params)).map_err(|e| shard(&e))?;
+        let policy = rt::cpu(|| policy_of(params, &bytes)).map_err(|e| shard(&e.to_string()))?;
+        let rules =
+            group_rules(&policy.mode, policy.max_weight).map_err(|e| shard(&e.to_string()))?;
         if original && rules != self.m.common.policy {
             return Err(shard("the ballot mode or weight bound is not the group's"));
         }
-        Ok(())
+        if let Some(v) = self.opts.validator {
+            v.register(&policy).map_err(|e| shard(&e.to_string()))?;
+        }
+        Ok(policy)
     }
 }
 
@@ -1103,9 +1110,9 @@ mod tests {
                 quorum_q: 2,
                 num_fields: 2,
                 max_value: 1,
-                flags: 0,
+                flags: wardens_protocol::params::FLAG_VERIFIED,
                 committee: vec![[1; 32], [2; 32], [3; 32]],
-                policy: Vec::new(),
+                policy: vec![1],
             },
             shards: (0..2u8)
                 .map(|i| ShardEntry {

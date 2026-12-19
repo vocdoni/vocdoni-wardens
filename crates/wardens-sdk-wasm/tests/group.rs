@@ -85,9 +85,9 @@ fn the_amendment_and_transcript_vectors_hold() {
 }
 
 #[test]
-fn the_v2_descriptions_are_accepted_or_refused_as_the_vectors_say() {
+fn the_v4_descriptions_are_accepted_or_refused_as_the_vectors_say() {
     let v = vectors();
-    for d in v["metadataV2"].as_array().unwrap() {
+    for d in v["metadataV4"].as_array().unwrap() {
         let ok = metadata_layout(d["doc"].as_str().unwrap().as_bytes()).is_ok();
         assert_eq!(ok, d["ok"].as_bool().unwrap(), "{}", d["name"]);
     }

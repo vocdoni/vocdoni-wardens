@@ -13,7 +13,7 @@ use wardens_protocol::tally::{CommitmentSums, Consistency};
 use wardens_protocol::wire::ResultResponse;
 use wardens_protocol::{Digest, ElectionId};
 
-use super::check::{check_finished, check_key_set, check_mode, check_records_of, election_matrix};
+use super::check::{check_finished, check_key_set, check_records_of, election_matrix};
 use super::cpu;
 use crate::client::HubClient;
 use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
@@ -69,9 +69,6 @@ fn pin_receipt(served: &ElectionParams, expected: &ElectionParams) -> Result<(),
     if served != expected {
         return Err(ReceiptError::ReceiptParams);
     }
-    if !expected.verified() {
-        return Err(VerifyError::NotVerifiedElection.into());
-    }
     Ok(())
 }
 
@@ -83,7 +80,6 @@ fn check_evidence(
     ev: &LightEvidence,
 ) -> Result<LightReceipt, ReceiptError> {
     let id = params.election_id;
-    check_mode(params, true)?;
     let freeze = &ev.certificate.freeze;
     ev.certificate
         .verify(params, trusted)
@@ -115,7 +111,7 @@ fn check_evidence(
     }
     let count = sums.count();
     let counted = usize::try_from(count).unwrap_or(usize::MAX);
-    let outcome = check_finished(params, res, counted, true)?;
+    let outcome = check_finished(params, res, counted)?;
     let member = ev
         .proof
         .verify(&id, count, &freeze.counted_set_digest, receipt)

@@ -7,9 +7,13 @@ use std::time::Duration;
 use common::*;
 use wardens_protocol::params::sign_create;
 use wardens_sdk::{
-    ElectionData, HubClient, Organizer, SdkError, VerifyError, fetch_verified_key_set,
-    verify_election, verify_election_data,
+    ElectionData, HubClient, Organizer, SdkError, VerifiedOutcome, VerifyError,
+    fetch_verified_key_set, verify_verified_election,
 };
+
+async fn verify(c: &HubClient, e: &Election) -> Result<VerifiedOutcome, SdkError> {
+    verify_verified_election(c, &e.params.election_id, &e.trusted, &e.complaints, None).await
+}
 
 /// `forged`'s data with a valid organizer signature over its own params: what the forgery would
 /// need, and cannot get, to pass.
@@ -31,35 +35,32 @@ async fn a_forged_committee_under_the_real_id_is_refused() {
     forged.key_set.verify(&forged.trusted, None).unwrap();
 
     assert!(matches!(
-        verify_election_data(&forged.data, &id, &forged.trusted),
+        forged.check(&forged.data),
         Err(VerifyError::OrganizerSignature(_))
     ));
-    let (url, _) = serve_election(&forged.data, None).await;
+    let (url, _) = serve_election(&forged.data, Some(&forged.evidence)).await;
     let c = HubClient::new(&url, Duration::from_secs(30)).unwrap();
     assert!(matches!(
         fetch_verified_key_set(&c, &id, &forged.trusted).await,
         Err(SdkError::Verify(VerifyError::OrganizerSignature(_)))
     ));
     assert!(matches!(
-        verify_election(&c, &id, &forged.trusted).await,
+        verify(&c, &forged).await,
         Err(SdkError::Verify(VerifyError::OrganizerSignature(_)))
     ));
 
     // The signature is the only thing missing: signed over the forged params, all of it passes.
     let signed = signed_by_the_organizer(&forged);
-    let out = verify_election_data(&signed, &id, &forged.trusted).unwrap();
+    let out = forged.check(&signed).unwrap();
     assert_eq!(out.tally, forged.expected_tally);
-    let (url, _) = serve_election(&signed, None).await;
+    let (url, _) = serve_election(&signed, Some(&forged.evidence)).await;
     let c = HubClient::new(&url, Duration::from_secs(30)).unwrap();
     let vks = fetch_verified_key_set(&c, &id, &forged.trusted)
         .await
         .unwrap();
     assert_eq!(vks.params.committee, forged.params.committee);
     assert_eq!(
-        verify_election(&c, &id, &forged.trusted)
-            .await
-            .unwrap()
-            .tally,
+        verify(&c, &forged).await.unwrap().tally,
         forged.expected_tally
     );
 }
@@ -68,13 +69,10 @@ async fn a_forged_committee_under_the_real_id_is_refused() {
 async fn the_real_election_is_served_with_its_signature() {
     let e = election();
     let id = e.params.election_id;
-    let (url, _) = serve_election(&e.data, None).await;
+    let (url, _) = serve_election(&e.data, Some(&e.evidence)).await;
     let c = HubClient::new(&url, Duration::from_secs(30)).unwrap();
     fetch_verified_key_set(&c, &id, &e.trusted).await.unwrap();
-    assert_eq!(
-        verify_election(&c, &id, &e.trusted).await.unwrap().tally,
-        e.expected_tally
-    );
+    assert_eq!(verify(&c, e).await.unwrap().tally, e.expected_tally);
     // A missing or foreign signature is refused like a forged committee.
     let mut other = e.params.clone();
     other.max_value += 1;

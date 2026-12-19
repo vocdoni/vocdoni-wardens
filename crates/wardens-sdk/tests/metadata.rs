@@ -1,45 +1,75 @@
-//! Election descriptions: building, the binding to the params, every refusal of the document
-//! rules, the ballot layout and encoding per question type, and the tally sum checks.
+//! Election descriptions: building, the binding to the election's id and ballot policy, the
+//! mode of every layout (AC12), every refusal of the document rules, ballot encoding per layout,
+//! and the tally reading with its sum checks.
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
 use serde_json::{Value, json};
-use wardens_crypto::{P, UserSigningKey};
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::packing::{MAX_LANES, Packing, wardens_shape};
+use wardens_ballot::params::{StarkElectionParams, ballot_rules};
+use wardens_crypto::UserSigningKey;
 use wardens_protocol::credential::CspPublicKey;
-use wardens_protocol::params::{ElectionParams, Eligibility, PARAMS_VERSION, compute_election_id};
+use wardens_protocol::params::{
+    ElectionParams, Eligibility, FLAG_VERIFIED, MAX_CENSUS, PARAMS_VERSION, compute_election_id,
+};
 use wardens_sdk::metadata::{
-    Access, MetadataDraft, MetadataError, QuestionType, build_metadata, decode_tally,
-    encode_answers, gate_url_ok, group_of, metadata_nonce, parse_metadata, validate_metadata,
+    Access, Layout, LayoutKind, MetadataDraft, MetadataError, build_metadata, decode_tally,
+    encode_answers, gate_url_ok, group_of, metadata_nonce, mode_of, parse_layout_spec,
+    parse_metadata, validate_metadata,
 };
 
 fn draft(v: Value) -> MetadataDraft {
     serde_json::from_value(v).unwrap()
 }
 
-fn base() -> Value {
+fn options(n: usize) -> Value {
+    json!(
+        (0..n)
+            .map(|i| json!({"title": format!("Option {i}"), "description": ""}))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn with_layout(layout: Value) -> Value {
     json!({
         "title": "Board 2027",
-        "description": "Pick the board.\nTwo questions.",
-        "questions": [
-            {"title": "Chair", "description": "", "type": "single",
-             "options": [{"title": "Ana", "description": "Ops"}, {"title": "Ben", "description": ""}],
-             "blank": true},
-            {"title": "Projects", "description": "", "type": "multiple",
-             "options": [{"title": "A", "description": ""}, {"title": "B", "description": ""},
-                         {"title": "C", "description": ""}], "min": 1, "max": 2},
-            {"title": "Order", "description": "", "type": "ranked",
-             "options": [{"title": "X", "description": ""}, {"title": "Y", "description": ""},
-                         {"title": "Z", "description": ""}]}
-        ],
+        "description": "Pick the chair.\nOne question.",
+        "layout": layout,
         "access": "links"
     })
 }
 
-fn params_for(nonce: [u8; 32], num_fields: u8, max_value: u64, csp: bool) -> ElectionParams {
+/// A single choice of Ana or Ben, with the blank option.
+fn base() -> Value {
+    with_layout(json!({"type": "single", "blank": true, "options": [
+        {"title": "Ana", "description": "Ops"}, {"title": "Ben", "description": ""}
+    ]}))
+}
+
+fn single(n: usize, blank: bool) -> Value {
+    with_layout(json!({"type": "single", "options": options(n), "blank": blank}))
+}
+
+fn multiple(n: usize, min: u32, max: u32) -> Value {
+    with_layout(json!({"type": "multiple", "options": options(n), "min": min, "max": max}))
+}
+
+fn ranked(n: usize) -> Value {
+    with_layout(json!({"type": "ranked", "options": options(n)}))
+}
+
+fn yesno(k: usize) -> Value {
+    with_layout(json!({"type": "yesno", "statements": options(k)}))
+}
+
+/// The policy of an election whose nonce is `nonce`, under `mode`, at voter cap 10.
+fn policy_for(nonce: [u8; 32], mode: BallotMode, csp: bool) -> StarkElectionParams {
     let pk = UserSigningKey::from_seed(&[7; 32])
         .public_key()
         .as_bytes()
         .to_vec();
-    ElectionParams {
+    let (num_fields, max_value) = wardens_shape(&mode, 1, 10).unwrap();
+    let params = ElectionParams {
         version: PARAMS_VERSION,
         election_id: compute_election_id(&pk, &nonce),
         organizer_nonce: nonce,
@@ -50,7 +80,7 @@ fn params_for(nonce: [u8; 32], num_fields: u8, max_value: u64, csp: bool) -> Ele
         max_value,
         start: 1,
         end: 2,
-        flags: 0,
+        flags: FLAG_VERIFIED,
         organizer_pk: pk,
         eligibility: if csp {
             Eligibility::Csp {
@@ -66,34 +96,41 @@ fn params_for(nonce: [u8; 32], num_fields: u8, max_value: u64, csp: bool) -> Ele
                 size: 10,
             }
         },
-        ballot_rules: [0; 32],
+        ballot_rules: ballot_rules(&mode, 1, 10).unwrap(),
         committee: vec![[2; 32], [3; 32], [4; 32]],
-    }
+    };
+    StarkElectionParams::new(params, mode, 1).unwrap()
 }
 
 fn rng() -> ChaCha20Rng {
     ChaCha20Rng::seed_from_u64(1)
 }
 
-/// Raw document bytes with a fixed salt, for the refusal cases.
-fn doc_bytes(mut v: Value) -> Vec<u8> {
-    let m = v.as_object_mut().unwrap();
-    m.insert("v".into(), json!(1));
+/// Raw document bytes of version `v` with a fixed salt, for the refusal cases.
+fn doc_bytes_v(mut d: Value, v: u64) -> Vec<u8> {
+    let m = d.as_object_mut().unwrap();
+    m.insert("v".into(), json!(v));
     m.insert("salt".into(), json!("00112233445566778899aabbccddeeff"));
-    serde_json::to_vec(&v).unwrap()
+    serde_json::to_vec(&d).unwrap()
+}
+
+fn doc_bytes(d: Value) -> Vec<u8> {
+    doc_bytes_v(d, 3)
 }
 
 #[test]
-fn a_built_document_validates_against_its_params() {
+fn a_built_document_validates_against_its_policy() {
     let built = build_metadata(draft(base()), &mut rng()).unwrap();
     assert_eq!(built.nonce, metadata_nonce(&built.bytes));
-    // 2 + blank, 3, 3 options; ranked of 3 gives the largest value 2.
-    assert_eq!(built.layout.num_fields, 9);
-    assert_eq!(built.layout.max_value, 2);
-    let params = params_for(built.nonce, 9, 2, false);
-    let (doc, layout) = validate_metadata(&built.bytes, &params).unwrap();
+    // Ana, Ben and the blank option, the last field.
+    assert_eq!(built.layout.kind, LayoutKind::Single);
+    assert_eq!((built.layout.choices, built.layout.num_fields), (2, 3));
+    assert!(built.layout.blank);
+    assert_eq!(built.mode, mode_of(&built.layout));
+    let policy = policy_for(built.nonce, built.mode, false);
+    let (doc, layout) = validate_metadata(&built.bytes, &policy).unwrap();
     assert_eq!(layout, built.layout);
-    assert_eq!(doc.v, 1);
+    assert_eq!(doc.v, 3);
     assert_eq!(doc.salt.len(), 32);
     assert_eq!(doc.access, Access::Links);
     // Two builds of one draft never share bytes, so never an election id.
@@ -110,40 +147,96 @@ fn the_draft_takes_no_salt_or_version() {
     }
 }
 
+/// AC12: each layout's mode is a valid ballot mode whose packing fits 24 lanes at a voter cap of
+/// 1 and of 10^6, for every size the layout allows.
 #[test]
-fn validation_ties_the_document_to_the_params() {
-    let built = build_metadata(draft(base()), &mut rng()).unwrap();
-    let ok = params_for(built.nonce, 9, 2, false);
-    assert!(validate_metadata(&built.bytes, &ok).is_ok());
-    let cases = [
-        (
-            params_for([0; 32], 9, 2, false),
-            MetadataError::NonceMismatch,
-        ),
-        (
-            params_for(built.nonce, 8, 2, false),
-            MetadataError::NumFields { got: 9, params: 8 },
-        ),
-        (
-            params_for(built.nonce, 9, 1, false),
-            MetadataError::MaxValue { got: 2, params: 1 },
-        ),
-        (
-            params_for(built.nonce, 9, 2, true),
-            MetadataError::Access(Access::Links),
-        ),
-    ];
-    for (params, want) in cases {
-        assert_eq!(validate_metadata(&built.bytes, &params).unwrap_err(), want);
+fn every_layout_mode_is_valid_and_fits_at_any_voter_cap() {
+    let mut docs = Vec::new();
+    for n in 2..=12 {
+        docs.push(single(n, false));
+        docs.push(single(n, true));
+        docs.push(ranked(n));
+        for (min, max) in [(0, 1), (0, n as u32), (1, 1), (n as u32, n as u32)] {
+            docs.push(multiple(n, min, max));
+        }
+    }
+    for k in 2..=64 {
+        docs.push(yesno(k));
+    }
+    for d in docs {
+        let (_, layout) = parse_metadata(&doc_bytes(d.clone())).unwrap();
+        let mode = mode_of(&layout);
+        assert_eq!(usize::from(mode.num_fields), layout.num_fields, "{d}");
+        assert!(!mode.weighted && !mode.cost_from_weight && mode.cost_exponent == 1);
+        mode.validate(1).unwrap_or_else(|e| panic!("{d}: {e}"));
+        for cap in [1, MAX_CENSUS] {
+            let packing = Packing::derive(&mode, 1, cap).unwrap();
+            assert!(packing.lanes <= MAX_LANES, "{d} at {cap}");
+        }
+    }
+    // The table of SPEC.md "Election metadata", row by row.
+    let lay = |d| parse_metadata(&doc_bytes(d)).unwrap().1;
+    let m = mode_of(&lay(single(4, true)));
+    assert_eq!((m.num_fields, m.max_value, m.unique_values), (5, 1, false));
+    assert_eq!((m.min_value_sum, m.max_value_sum), (1, 1));
+    let m = mode_of(&lay(multiple(5, 0, 3)));
+    assert_eq!((m.num_fields, m.max_value), (5, 1));
+    assert_eq!((m.min_value_sum, m.max_value_sum), (0, 3));
+    let m = mode_of(&lay(ranked(4)));
+    assert_eq!((m.num_fields, m.max_value, m.unique_values), (4, 3, true));
+    assert_eq!((m.min_value_sum, m.max_value_sum), (6, 6));
+    let m = mode_of(&lay(yesno(7)));
+    assert_eq!((m.num_fields, m.max_value), (7, 1));
+    assert_eq!((m.min_value_sum, m.max_value_sum), (0, 7));
+}
+
+/// AC12: a policy whose mode differs from the layout's in any one field is refused, as are
+/// another nonce and an access that does not fit the eligibility.
+#[test]
+fn validation_ties_the_document_to_the_policy() {
+    for d in [base(), multiple(4, 1, 2), ranked(3), yesno(5)] {
+        let built = build_metadata(draft(d), &mut rng()).unwrap();
+        let ok = policy_for(built.nonce, built.mode, false);
+        validate_metadata(&built.bytes, &ok).unwrap();
+        let edits: [&dyn Fn(&mut BallotMode); 9] = [
+            &|m| m.num_fields += 1,
+            &|m| m.min_value += 1,
+            &|m| m.max_value += 1,
+            &|m| m.unique_values = !m.unique_values,
+            &|m| m.cost_exponent += 1,
+            &|m| m.max_value_sum += 1,
+            &|m| m.min_value_sum ^= 1,
+            &|m| m.cost_from_weight = !m.cost_from_weight,
+            &|m| m.weighted = !m.weighted,
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut other = ok.clone();
+            edit(&mut other.mode);
+            assert_eq!(
+                validate_metadata(&built.bytes, &other).unwrap_err(),
+                MetadataError::Mode,
+                "field {i}"
+            );
+        }
+        let elsewhere = policy_for([0; 32], built.mode, false);
+        assert_eq!(
+            validate_metadata(&built.bytes, &elsewhere).unwrap_err(),
+            MetadataError::NonceMismatch
+        );
+        let csp = policy_for(built.nonce, built.mode, true);
+        assert_eq!(
+            validate_metadata(&built.bytes, &csp).unwrap_err(),
+            MetadataError::Access(Access::Links)
+        );
     }
     // Open access needs CSP eligibility, and the reverse.
     let mut open = base();
     open["access"] = json!("open");
     open["gate"] = json!("https://gate.example");
     let built = build_metadata(draft(open), &mut rng()).unwrap();
-    assert!(validate_metadata(&built.bytes, &params_for(built.nonce, 9, 2, true)).is_ok());
+    assert!(validate_metadata(&built.bytes, &policy_for(built.nonce, built.mode, true)).is_ok());
     assert_eq!(
-        validate_metadata(&built.bytes, &params_for(built.nonce, 9, 2, false)).unwrap_err(),
+        validate_metadata(&built.bytes, &policy_for(built.nonce, built.mode, false)).unwrap_err(),
         MetadataError::Access(Access::Open)
     );
 }
@@ -151,94 +244,135 @@ fn validation_ties_the_document_to_the_params() {
 #[test]
 fn each_document_rule_refuses() {
     let mut cases: Vec<(&str, Value)> = Vec::new();
-    let mut push = |name, f: &dyn Fn(&mut Value)| {
-        let mut v = base();
+    let mut push = |name, d: Value, f: &dyn Fn(&mut Value)| {
+        let mut v = d;
         f(&mut v);
         cases.push((name, v));
     };
-    push("unknown key", &|v| v["extra"] = json!(1));
-    push("unknown question key", &|v| {
-        v["questions"][0]["note"] = json!("")
+    push("unknown key", base(), &|v| v["extra"] = json!(1));
+    push("unknown layout key", base(), &|v| {
+        v["layout"]["note"] = json!("")
     });
-    push("empty title", &|v| v["title"] = json!(""));
-    push("long title", &|v| v["title"] = json!("x".repeat(121)));
-    push("newline in title", &|v| v["title"] = json!("a\nb"));
-    push("C1 control", &|v| v["description"] = json!("a\u{85}b"));
-    push("bidi override", &|v| {
-        v["questions"][0]["options"][0]["title"] = json!("\u{202E}x")
+    push("unknown option key", base(), &|v| {
+        v["layout"]["options"][0]["note"] = json!("")
     });
-    push("bidi isolate", &|v| v["description"] = json!("\u{2066}x"));
-    push("long description", &|v| {
+    push("old questions key", base(), &|v| {
+        v["questions"] = json!([]);
+    });
+    push("no layout", base(), &|v| {
+        v.as_object_mut().unwrap().remove("layout");
+    });
+    push("empty title", base(), &|v| v["title"] = json!(""));
+    push("long title", base(), &|v| {
+        v["title"] = json!("x".repeat(121))
+    });
+    push("newline in title", base(), &|v| v["title"] = json!("a\nb"));
+    push("C1 control", base(), &|v| {
+        v["description"] = json!("a\u{85}b")
+    });
+    push("bidi override", base(), &|v| {
+        v["layout"]["options"][0]["title"] = json!("\u{202E}x")
+    });
+    push("bidi isolate", base(), &|v| {
+        v["description"] = json!("\u{2066}x")
+    });
+    push("long description", base(), &|v| {
         v["description"] = json!("x".repeat(4001))
     });
-    push("no questions", &|v| v["questions"] = json!([]));
-    push("nine questions", &|v| {
-        let q = v["questions"][0].clone();
-        v["questions"] = json!(vec![q; 9]);
+    push("long option title", base(), &|v| {
+        v["layout"]["options"][0]["title"] = json!("x".repeat(121))
     });
-    push("one option", &|v| {
-        v["questions"][0]["options"] = json!([{"title": "A", "description": ""}])
+    push("one option", single(1, false), &|_| {});
+    push("thirteen options", single(13, false), &|_| {});
+    push("one ranked option", ranked(1), &|_| {});
+    push("thirteen ranked options", ranked(13), &|_| {});
+    push("one statement", yesno(1), &|_| {});
+    push("65 statements", yesno(65), &|_| {});
+    push("long statement", yesno(2), &|v| {
+        v["layout"]["statements"][0]["title"] = json!("x".repeat(201))
     });
-    push("thirteen options", &|v| {
-        v["questions"][1]["options"] = json!(vec![json!({"title": "A", "description": ""}); 13])
+    push("min above max", multiple(3, 3, 2), &|_| {});
+    push("max above options", multiple(3, 1, 4), &|_| {});
+    push("max zero", multiple(3, 0, 0), &|_| {});
+    push("multiple without min", multiple(3, 1, 2), &|v| {
+        v["layout"].as_object_mut().unwrap().remove("min");
     });
-    push("min above max", &|v| {
-        v["questions"][1]["min"] = json!(3);
-        v["questions"][1]["max"] = json!(2);
+    push("blank on multiple", multiple(3, 1, 2), &|v| {
+        v["layout"]["blank"] = json!(true)
     });
-    push("max above options", &|v| {
-        v["questions"][1]["max"] = json!(4)
+    push("min on single", base(), &|v| v["layout"]["min"] = json!(1));
+    push("blank on ranked", ranked(3), &|v| {
+        v["layout"]["blank"] = json!(false)
     });
-    push("min zero", &|v| v["questions"][1]["min"] = json!(0));
-    push("min on single", &|v| v["questions"][0]["min"] = json!(1));
-    push("max on ranked", &|v| v["questions"][2]["max"] = json!(1));
-    push("blank on ranked", &|v| {
-        v["questions"][2]["blank"] = json!(false)
+    push("blank on yesno", yesno(3), &|v| {
+        v["layout"]["blank"] = json!(true)
     });
-    push("unknown type", &|v| {
-        v["questions"][0]["type"] = json!("budget")
+    push("options on yesno", yesno(3), &|v| {
+        v["layout"]["options"] = options(2)
     });
-    push("open without gate", &|v| v["access"] = json!("open"));
-    push("gate on links", &|v| {
+    push("unknown type", base(), &|v| {
+        v["layout"]["type"] = json!("budget")
+    });
+    push("groupSize 0", base(), &|v| v["groupSize"] = json!(0));
+    push("groupSize 65", base(), &|v| v["groupSize"] = json!(65));
+    push("open without gate", base(), &|v| {
+        v["access"] = json!("open")
+    });
+    push("gate on links", base(), &|v| {
         v["gate"] = json!("https://gate.example")
     });
-    push("http gate", &|v| {
+    push("http gate", base(), &|v| {
         v["access"] = json!("open");
         v["gate"] = json!("ftp://gate.example");
     });
-    push("over 64 fields", &|v| {
-        let q = json!({"title": "Q", "description": "", "type": "multiple",
-            "options": vec![json!({"title": "A", "description": ""}); 12], "blank": true});
-        v["questions"] = json!(vec![q; 5]);
+    push("negative min", multiple(3, 1, 2), &|v| {
+        v["layout"]["min"] = json!(-1)
     });
-    push("negative min", &|v| v["questions"][1]["min"] = json!(-1));
-    push("fractional max", &|v| v["questions"][1]["max"] = json!(1.5));
+    push("fractional max", multiple(3, 1, 2), &|v| {
+        v["layout"]["max"] = json!(1.5)
+    });
     for (name, v) in cases {
         assert!(
             parse_metadata(&doc_bytes(v)).is_err(),
             "{name} was accepted"
         );
     }
-    // The same base passes, so each refusal above is its own rule's.
-    assert!(parse_metadata(&doc_bytes(base())).is_ok());
+    // The bases pass, so each refusal above is its own rule's.
+    for d in [base(), multiple(3, 0, 2), ranked(3), yesno(3)] {
+        assert!(parse_metadata(&doc_bytes(d)).is_ok());
+    }
+    let mut hinted = yesno(8);
+    hinted["groupSize"] = json!(4);
+    let (doc, layout) = parse_metadata(&doc_bytes(hinted)).unwrap();
+    assert_eq!((doc.group_size, layout.group_size), (Some(4), Some(4)));
 }
 
+/// AC12: versions 1 and 2 (the stock elections' documents) are refused, as is any version but
+/// 3 and 4.
 #[test]
 fn version_salt_bytes_and_keys_are_strict() {
-    let mut v3: Value = serde_json::from_slice(&doc_bytes(base())).unwrap();
-    v3["v"] = json!(3);
+    for v in [0, 1, 2, 5] {
+        assert_eq!(
+            parse_metadata(&doc_bytes_v(base(), v)).unwrap_err(),
+            MetadataError::Version(v)
+        );
+    }
+    // An old document of the questions shape is refused whatever its version.
+    let old = json!({"title": "Board", "description": "", "access": "links", "questions": [
+        {"title": "Chair", "description": "", "type": "single", "options": options(2)}
+    ]});
+    for v in [1, 3] {
+        assert!(matches!(
+            parse_metadata(&doc_bytes_v(old.clone(), v)),
+            Err(MetadataError::Json(_))
+        ));
+    }
+    // Version 4 is a shard's description: without its group it is refused.
     assert_eq!(
-        parse_metadata(&serde_json::to_vec(&v3).unwrap()).unwrap_err(),
-        MetadataError::Version(3)
-    );
-    // Version 2 is a shard's description: without its group it is refused.
-    let mut v2: Value = serde_json::from_slice(&doc_bytes(base())).unwrap();
-    v2["v"] = json!(2);
-    assert_eq!(
-        parse_metadata(&serde_json::to_vec(&v2).unwrap()).unwrap_err(),
+        parse_metadata(&doc_bytes_v(base(), 4)).unwrap_err(),
         MetadataError::Field {
             path: "group".into(),
-            reason: "is required in version 2"
+            reason: "is required in version 4"
         }
     );
     for salt in [
@@ -257,6 +391,11 @@ fn version_salt_bytes_and_keys_are_strict() {
     // A repeated key, a non-object, bytes that are not UTF-8 and an oversized document.
     let text = String::from_utf8(good.clone()).unwrap();
     let repeated = text.replacen("\"title\":", "\"title\":\"a\",\"title\":", 1);
+    assert!(matches!(
+        parse_metadata(repeated.as_bytes()),
+        Err(MetadataError::Json(_))
+    ));
+    let repeated = text.replacen("\"type\":", "\"type\":\"ranked\",\"type\":", 1);
     assert!(matches!(
         parse_metadata(repeated.as_bytes()),
         Err(MetadataError::Json(_))
@@ -299,146 +438,224 @@ fn gate_urls() {
     }
 }
 
+fn layout_of(d: Value) -> Layout {
+    build_metadata(draft(d), &mut rng()).unwrap().layout
+}
+
 #[test]
-fn answers_encode_per_question_type() {
-    let built = build_metadata(draft(base()), &mut rng()).unwrap();
-    let l = &built.layout;
-    // Chair: Ben; Projects: A and C; Order: Z, X, Y.
-    let votes = encode_answers(l, &[vec![1], vec![0, 2], vec![2, 0, 1]]).unwrap();
-    assert_eq!(votes, [0, 1, 0, 1, 0, 1, 1, 0, 2]);
-    // Blank on the single question.
-    let votes = encode_answers(l, &[vec![2], vec![1], vec![0, 1, 2]]).unwrap();
-    assert_eq!(votes, [0, 0, 1, 0, 1, 0, 2, 1, 0]);
-    let refused: [&[Vec<u32>]; 8] = [
-        &[vec![1], vec![0]],
-        &[vec![0, 1], vec![0], vec![0, 1, 2]],
-        &[vec![], vec![0], vec![0, 1, 2]],
-        &[vec![3], vec![0], vec![0, 1, 2]],
-        &[vec![0], vec![0, 1, 2], vec![0, 1, 2]],
-        &[vec![0], vec![0, 0], vec![0, 1, 2]],
-        &[vec![0], vec![0], vec![0, 1]],
-        &[vec![0], vec![0], vec![0, 1, 1]],
-    ];
-    for a in refused {
-        assert!(encode_answers(l, a).is_err(), "{a:?}");
+fn answers_encode_per_layout() {
+    let single = layout_of(base());
+    assert_eq!(encode_answers(&single, &[1]).unwrap(), [0, 1, 0]);
+    // The blank option is the last field.
+    assert_eq!(encode_answers(&single, &[2]).unwrap(), [0, 0, 1]);
+    for a in [&[][..], &[0, 1], &[3]] {
+        assert!(encode_answers(&single, a).is_err(), "{a:?}");
+    }
+    let multiple = layout_of(multiple(4, 0, 2));
+    assert_eq!(encode_answers(&multiple, &[0, 2]).unwrap(), [1, 0, 1, 0]);
+    // `min = 0`: choosing none is a ballot.
+    assert_eq!(encode_answers(&multiple, &[]).unwrap(), [0; 4]);
+    for a in [&[0, 1, 2][..], &[0, 0], &[4]] {
+        assert!(encode_answers(&multiple, a).is_err(), "{a:?}");
+    }
+    let at_least = layout_of(self::multiple(4, 1, 4));
+    assert!(encode_answers(&at_least, &[]).is_err());
+    // Ranked: Z, X, Y gives Z 2 points, X 1, Y 0.
+    let ranked = layout_of(ranked(3));
+    assert_eq!(encode_answers(&ranked, &[2, 0, 1]).unwrap(), [1, 0, 2]);
+    for a in [&[0, 1][..], &[0, 1, 1], &[0, 1, 3]] {
+        assert!(encode_answers(&ranked, a).is_err(), "{a:?}");
+    }
+    // Yes/no: the approved statements, any number of them.
+    let yesno = layout_of(yesno(4));
+    assert_eq!(encode_answers(&yesno, &[3, 0]).unwrap(), [1, 0, 0, 1]);
+    assert_eq!(encode_answers(&yesno, &[]).unwrap(), [0; 4]);
+    assert_eq!(encode_answers(&yesno, &[0, 1, 2, 3]).unwrap(), [1; 4]);
+    for a in [&[4][..], &[1, 1]] {
+        assert!(encode_answers(&yesno, a).is_err(), "{a:?}");
+    }
+    // Every encoded ballot meets its layout's mode.
+    for (l, a) in [
+        (&single, &[2][..]),
+        (&multiple, &[1, 3]),
+        (&ranked, &[1, 2, 0]),
+        (&yesno, &[2]),
+    ] {
+        let votes = encode_answers(l, a).unwrap();
+        wardens_ballot::mode::check_ballot(&mode_of(l), &votes, 1, 1).unwrap();
     }
 }
 
-#[test]
-fn the_blank_option_of_a_multiple_question_goes_alone() {
-    let mut v = base();
-    v["questions"][1]["blank"] = json!(true);
-    let built = build_metadata(draft(v), &mut rng()).unwrap();
-    let l = &built.layout;
-    let votes = encode_answers(l, &[vec![0], vec![3], vec![0, 1, 2]]).unwrap();
-    assert_eq!(&votes[3..7], &[0, 0, 0, 1]);
-    assert!(encode_answers(l, &[vec![0], vec![0, 3], vec![0, 1, 2]]).is_err());
-}
-
-fn layout_and_params() -> (wardens_sdk::metadata::Layout, ElectionParams) {
-    let built = build_metadata(draft(base()), &mut rng()).unwrap();
-    let params = params_for(built.nonce, 9, 2, false);
-    (built.layout, params)
-}
-
-#[test]
-fn an_honest_tally_reads_with_shares_and_points() {
-    let (l, params) = layout_and_params();
-    // Four ballots: [Ben | A,C | Z,X,Y] x2, [Ana | B | X,Y,Z], [blank | A,B | Y,Z,X].
-    let mut tally = vec![0u64; 9];
-    for a in [
-        [vec![1], vec![0, 2], vec![2, 0, 1]],
-        [vec![1], vec![0, 2], vec![2, 0, 1]],
-        [vec![0], vec![1], vec![0, 1, 2]],
-        [vec![2], vec![0, 1], vec![1, 2, 0]],
-    ] {
-        for (t, v) in tally.iter_mut().zip(encode_answers(&l, &a).unwrap()) {
+/// `l`'s ballots of `answers` summed and packed as the wardens publish the tally.
+fn lane_tally(l: &Layout, policy: &StarkElectionParams, answers: &[&[u32]]) -> Vec<u64> {
+    let p = policy.packing();
+    let mut lanes = vec![0u64; usize::from(p.lanes)];
+    for a in answers {
+        let votes = encode_answers(l, a).unwrap();
+        for (t, v) in lanes
+            .iter_mut()
+            .zip(p.pack(&policy.mode, &votes, 1).unwrap())
+        {
             *t += v;
         }
     }
-    let r = decode_tally(&l, &params, &tally, 4).unwrap();
-    assert!(r.iter().all(|q| q.consistent));
-    assert_eq!(r[0].kind, QuestionType::Single);
-    assert_eq!(
-        r[0].options.iter().map(|o| o.value).collect::<Vec<_>>(),
-        [1, 2, 1]
-    );
-    assert_eq!(r[0].options[1].share, Some(0.5));
+    lanes
+}
+
+fn policy_of(l: &Layout) -> StarkElectionParams {
+    policy_for([1; 32], mode_of(l), false)
+}
+
+#[test]
+fn an_honest_tally_reads_with_shares_points_and_approvals() {
+    // Single: Ben, Ben, Ana, blank.
+    let l = layout_of(base());
+    let p = policy_of(&l);
+    let r = decode_tally(&l, &p, &lane_tally(&l, &p, &[&[1], &[1], &[0], &[2]]), 4).unwrap();
+    assert!(r.consistent && r.blank);
+    assert_eq!(r.kind, LayoutKind::Single);
+    let values: Vec<u64> = r.options.iter().map(|o| o.value).collect();
+    assert_eq!(values, [1, 2, 1]);
+    assert_eq!(r.options[1].share, Some(0.5));
+    assert!(r.options.iter().all(|o| o.not_approved.is_none()));
     // Multiple: value / ballots.
-    assert_eq!(r[1].options[0].share, Some(0.75));
+    let l = layout_of(multiple(3, 0, 2));
+    let p = policy_of(&l);
+    let r = decode_tally(&l, &p, &lane_tally(&l, &p, &[&[0, 2], &[0], &[], &[1]]), 4).unwrap();
+    assert!(r.consistent);
+    assert_eq!(r.options[0].share, Some(0.5));
     // Ranked: points, never a share.
-    assert!(r[2].options.iter().all(|o| o.share.is_none()));
-    assert_eq!(r[2].options.iter().map(|o| o.value).sum::<u64>(), 4 * 3);
+    let l = layout_of(ranked(3));
+    let p = policy_of(&l);
+    let r = decode_tally(&l, &p, &lane_tally(&l, &p, &[&[2, 0, 1], &[0, 1, 2]]), 2).unwrap();
+    assert!(r.consistent);
+    assert!(r.options.iter().all(|o| o.share.is_none()));
+    assert_eq!(r.options.iter().map(|o| o.value).sum::<u64>(), 2 * 3);
+    // Yes/no: approvals and "did not approve", which is counted ballots minus approvals.
+    let l = layout_of(yesno(3));
+    let p = policy_of(&l);
+    let r = decode_tally(&l, &p, &lane_tally(&l, &p, &[&[0, 2], &[2], &[]]), 3).unwrap();
+    assert!(r.consistent);
+    let read: Vec<(u64, Option<u64>)> = r
+        .options
+        .iter()
+        .map(|o| (o.value, o.not_approved))
+        .collect();
+    assert_eq!(read, [(1, Some(2)), (0, Some(3)), (2, Some(1))]);
+    assert_eq!(r.options[2].share, Some(2.0 / 3.0));
 }
 
 #[test]
 fn a_tally_that_breaks_the_rules_is_inconsistent() {
-    let (l, params) = layout_and_params();
-    // Two ballots: [Ana | A | X,Y,Z] and [Ben | B | Y,X,Z].
-    let honest = [1u64, 1, 0, 1, 1, 0, 3, 3, 0];
-    assert!(
-        decode_tally(&l, &params, &honest, 2)
-            .unwrap()
-            .iter()
-            .all(|q| q.consistent)
-    );
-    let cases: [(&str, [u64; 9], usize); 7] = [
-        ("multiple field above C", [1, 1, 0, 3, 0, 0, 3, 3, 0], 1),
-        ("single sum", [1, 0, 0, 1, 1, 0, 3, 3, 0], 0),
-        ("field near p", [P - 1, 3, 0, 1, 1, 0, 3, 3, 0], 0),
-        ("multiple above max", [1, 1, 0, 2, 2, 1, 3, 3, 0], 1),
-        ("multiple below min", [1, 1, 0, 1, 0, 0, 3, 3, 0], 1),
-        ("ranked sum", [1, 1, 0, 1, 1, 0, 3, 3, 1], 2),
-        ("ranked field above C(n-1)", [1, 1, 0, 1, 1, 0, 5, 1, 0], 2),
+    // Fields as values, packed: the reading checks the sums the proofs make hold.
+    let packed =
+        |p: &StarkElectionParams, fields: &[u64]| p.packing().pack(&p.mode, fields, 1).unwrap();
+    let cases: Vec<(&str, Value, Vec<u64>)> = vec![
+        ("single sum", base(), vec![1, 0, 0]),
+        ("single field above C", base(), vec![3, 0, 0]),
+        ("multiple above max", multiple(3, 0, 1), vec![1, 1, 1]),
+        ("multiple below min", multiple(3, 2, 2), vec![1, 0, 0]),
+        ("ranked sum", ranked(3), vec![2, 2, 1]),
+        ("ranked field above C(n-1)", ranked(3), vec![5, 0, 1]),
+        ("yesno field above C", yesno(3), vec![3, 0, 0]),
     ];
-    for (name, tally, q) in cases {
-        let r = decode_tally(&l, &params, &tally, 2).unwrap();
-        assert!(!r[q].consistent, "{name}");
-        assert!(r[q].options.iter().all(|o| o.share.is_none()), "{name}");
+    for (name, d, fields) in cases {
+        let l = layout_of(d);
+        let p = policy_of(&l);
+        let r = decode_tally(&l, &p, &packed(&p, &fields), 2).unwrap();
+        assert!(!r.consistent, "{name}");
+        assert!(r.options.iter().all(|o| o.share.is_none()), "{name}");
+        assert!(r.options.iter().all(|o| o.not_approved.is_none()), "{name}");
     }
-    // A question whose total is 0 shows no shares and is consistent with no ballot.
-    let r = decode_tally(&l, &params, &[0; 9], 0).unwrap();
-    assert!(
-        r.iter()
-            .all(|q| q.consistent && q.options.iter().all(|o| o.share.is_none()))
+    // A total of 0 shows no shares and is consistent with no ballot.
+    let l = layout_of(base());
+    let p = policy_of(&l);
+    let zero = vec![0; usize::from(p.packing().lanes)];
+    let r = decode_tally(&l, &p, &zero, 0).unwrap();
+    assert!(r.consistent && r.options.iter().all(|o| o.share.is_none()));
+    // Another lane count, bits above the slots, or another policy's layout are refused.
+    assert!(matches!(
+        decode_tally(&l, &p, &[0; 25], 0),
+        Err(MetadataError::TallyLength { .. })
+    ));
+    let mut high = zero.clone();
+    high[0] = 1 << 62;
+    assert!(matches!(
+        decode_tally(&l, &p, &high, 0),
+        Err(MetadataError::Tally(_))
+    ));
+    let other = policy_of(&layout_of(yesno(5)));
+    assert!(decode_tally(&l, &other, &zero, 0).is_err());
+}
+
+/// The `<kind>:<n>` names tools pick a layout by give the document layouts' modes.
+#[test]
+fn layout_specs_name_a_layout_and_its_mode() {
+    let (_, l) = parse_metadata(&doc_bytes(yesno(8))).unwrap();
+    assert_eq!(mode_of(&parse_layout_spec("yesno:8").unwrap()), mode_of(&l));
+    let (_, l) = parse_metadata(&doc_bytes(ranked(5))).unwrap();
+    assert_eq!(
+        mode_of(&parse_layout_spec("ranked:5").unwrap()),
+        mode_of(&l)
     );
-    assert!(decode_tally(&l, &params, &[0; 8], 0).is_err());
+    let (_, l) = parse_metadata(&doc_bytes(multiple(6, 0, 6))).unwrap();
+    assert_eq!(
+        mode_of(&parse_layout_spec("multiple:6").unwrap()),
+        mode_of(&l)
+    );
+    let (_, l) = parse_metadata(&doc_bytes(single(4, false))).unwrap();
+    assert_eq!(
+        mode_of(&parse_layout_spec("single:4").unwrap()),
+        mode_of(&l)
+    );
+    for bad in [
+        "yesno",
+        "yesno:1",
+        "yesno:65",
+        "single:13",
+        "budget:3",
+        "ranked:x",
+        "",
+    ] {
+        assert!(parse_layout_spec(bad).is_err(), "{bad}");
+    }
 }
 
 fn group_ref() -> Value {
     json!({"id": "ab".repeat(32), "shard": 2, "shards": 4, "attempt": 0})
 }
 
-/// A shard's description (`v: 2`, SPEC.md "Election groups"): built with its group, read back,
-/// bound to the params like any other, and its group named by `group_of`.
+/// A shard's description (`v: 4`, SPEC.md "Election groups"): built with its group, read back,
+/// bound to the policy like any other, and its group named by `group_of`.
 #[test]
-fn v2_document_carries_its_group_and_binds_like_v1() {
+fn v4_document_carries_its_group_and_binds_like_v3() {
     let mut d = base();
     d["group"] = group_ref();
     let built = build_metadata(draft(d), &mut ChaCha20Rng::seed_from_u64(3)).unwrap();
     let (doc, _) = parse_metadata(&built.bytes).unwrap();
-    assert_eq!(doc.v, 2);
+    assert_eq!(doc.v, 4);
     assert_eq!(group_of(&doc), Some(([0xab; 32], 2, 4, 0)));
-    let params = params_for(built.nonce, 9, 2, false);
-    assert!(validate_metadata(&built.bytes, &params).is_ok());
-    // Without a group the same draft is version 1 and names no group.
+    let policy = policy_for(built.nonce, built.mode, false);
+    assert!(validate_metadata(&built.bytes, &policy).is_ok());
+    // Without a group the same draft is version 3 and names no group.
     let built = build_metadata(draft(base()), &mut ChaCha20Rng::seed_from_u64(3)).unwrap();
     let (doc, _) = parse_metadata(&built.bytes).unwrap();
-    assert_eq!((doc.v, group_of(&doc)), (1, None));
+    assert_eq!((doc.v, group_of(&doc)), (3, None));
 }
 
 #[test]
-fn v2_refusals() {
-    let v2 = || {
+fn v4_refusals() {
+    let v4 = || {
         let mut v: Value = serde_json::from_slice(&doc_bytes(base())).unwrap();
-        v["v"] = json!(2);
+        v["v"] = json!(4);
         v["group"] = group_ref();
         v
     };
-    assert!(parse_metadata(&serde_json::to_vec(&v2()).unwrap()).is_ok());
+    assert!(parse_metadata(&serde_json::to_vec(&v4()).unwrap()).is_ok());
     type Edit = Box<dyn Fn(&mut Value)>;
     let cases: Vec<(&str, Edit)> = vec![
-        ("group in v1", Box::new(|v| v["v"] = json!(1))),
+        ("group in v3", Box::new(|v| v["v"] = json!(3))),
+        ("group in v2", Box::new(|v| v["v"] = json!(2))),
         (
             "upper-case id",
             Box::new(|v| v["group"]["id"] = json!("AB".repeat(32))),
@@ -484,7 +701,7 @@ fn v2_refusals() {
         ),
     ];
     for (name, edit) in cases {
-        let mut v = v2();
+        let mut v = v4();
         edit(&mut v);
         assert!(
             parse_metadata(&serde_json::to_vec(&v).unwrap()).is_err(),
@@ -492,7 +709,7 @@ fn v2_refusals() {
         );
     }
     // Repeated keys, at the top and inside the group.
-    let text = serde_json::to_string(&v2()).unwrap();
+    let text = serde_json::to_string(&v4()).unwrap();
     let twice = text.replacen("\"group\":", "\"group\":{},\"group\":", 1);
     assert!(matches!(
         parse_metadata(twice.as_bytes()),

@@ -4,12 +4,12 @@
 //! only a data source.
 //!
 //! A check runs in two passes. The first takes everything but the batches: the key set and the
-//! organizer's signature, the log chain and every custody certificate, the exclusion set, a
-//! verified election's freeze certificate, and every partial and abstain signature. The second
-//! takes the batches in log order, each checked against its verified log entry as it arrives and
-//! then dropped, keeping about 100 bytes per ballot. The commitment sums add every package outside
-//! the exclusion set; the superseded ones are subtracted at the end from their batches read again,
-//! and a verified election's excluded packages are read again for their complaints.
+//! organizer's signature, the log chain and every custody certificate, the exclusion set, the
+//! freeze certificate, and every partial and abstain signature. The second takes the batches in
+//! log order, each checked against its verified log entry as it arrives and then dropped, keeping
+//! about 100 bytes per ballot. The commitment sums add every package outside the exclusion set;
+//! the superseded ones are subtracted at the end from their batches read again, and the excluded
+//! packages are read again for their complaints.
 mod check;
 mod light;
 
@@ -31,8 +31,7 @@ use wardens_protocol::{Digest, ElectionId, VoterId};
 
 pub(crate) use check::check_key_set;
 use check::{
-    Served, Stream, TallyCheck, check_batch, check_chain, check_log, check_mode, election_matrix,
-    unproven,
+    Served, Stream, TallyCheck, check_batch, check_chain, check_log, election_matrix, unproven,
 };
 pub use light::{
     LightEvidence, LightReceipt, fetch_light_evidence, verify_ballot_counted_light,
@@ -60,7 +59,7 @@ pub struct ElectionData {
     pub result: ResultResponse,
 }
 
-/// What a verified election adds to [`ElectionData`].
+/// The freeze evidence that completes [`ElectionData`].
 #[derive(Clone, Debug)]
 pub struct TallyEvidence {
     /// The freeze request: the Ready messages whose lists make the exclusion set.
@@ -107,21 +106,9 @@ struct CountedView {
     counted: u64,
 }
 
-/// Election `id`'s data, offline: key set, census, log chain with every batch's packages (each
-/// eligible and logged once), exclusion set, partials with their aggregate openings and the
-/// recomputed tally with its bound. Data of another election is refused, so a mirror cannot
-/// substitute one. A verified election is refused here: see [`verify_verified_election_data`].
-pub fn verify_election_data(
-    data: &ElectionData,
-    id: &ElectionId,
-    trusted: &TrustedWardens,
-) -> Result<VerifiedOutcome, VerifyError> {
-    verify_data(data, id, trusted, None).map(|(o, _)| o)
-}
-
-/// [`verify_election_data`] of a verified election, which also checks the freeze and every
-/// complaint. With a `validator`, every ballot proof is checked too, so ballot validity does not
-/// rest on the wardens.
+/// Election `id`'s data checked offline as the module says; data of another election is refused,
+/// so a mirror cannot substitute one. With a `validator` every ballot proof is checked too, so
+/// ballot validity does not rest on the wardens; `None` leaves the proofs unchecked.
 pub fn verify_verified_election_data(
     d: &VerifiedElectionData,
     id: &ElectionId,
@@ -129,8 +116,8 @@ pub fn verify_verified_election_data(
     complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<VerifiedOutcome, VerifyError> {
-    let held = Some((evidence(&d.evidence, complaints, validator), &d.evidence));
-    verify_data(&d.data, id, trusted, held).map(|(o, _)| o)
+    let check = evidence(&d.evidence, complaints, validator);
+    verify_data(&d.data, id, trusted, check, &d.evidence).map(|(o, _)| o)
 }
 
 /// "My ballot was counted": [`verify_verified_election_data`] with the params pinned to
@@ -147,13 +134,13 @@ pub fn verify_ballot_counted(
     validator: Option<&dyn BallotValidator>,
 ) -> Result<CountedReceipt, ReceiptError> {
     pin(&d.data.key_set.params, expected)?;
-    let held = Some((evidence(&d.evidence, complaints, validator), &d.evidence));
-    let (outcome, view) = verify_data(&d.data, &expected.election_id, trusted, held)?;
+    let check = evidence(&d.evidence, complaints, validator);
+    let (outcome, view) = verify_data(&d.data, &expected.election_id, trusted, check, &d.evidence)?;
     receipt_answer(outcome, view, receipt)
 }
 
-/// [`verify_ballot_counted`] against the hub or a mirror, streaming as [`verify_election`]
-/// does; the params are compared with `expected` before anything else is fetched. The outer
+/// [`verify_ballot_counted`] against the hub or a mirror, streaming as
+/// [`verify_verified_election`] does; the params are compared with `expected` before anything else is fetched. The outer
 /// error is a failed fetch, the inner result the answer.
 pub async fn verify_ballot_counted_online(
     client: &HubClient,
@@ -164,10 +151,10 @@ pub async fn verify_ballot_counted_online(
     complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<Result<CountedReceipt, ReceiptError>, SdkError> {
-    let tally = Some(Online {
+    let tally = Online {
         complaints,
         validator,
-    });
+    };
     let pins = Pins {
         expected: Some(expected),
         ..Pins::default()
@@ -179,19 +166,15 @@ pub async fn verify_ballot_counted_online(
     }
 }
 
-/// The served params must be `expected`, of a verified election.
+/// The served params must be `expected`.
 fn pin(served: &ElectionParams, expected: &ElectionParams) -> Result<(), VerifyError> {
     if served != expected {
         return Err(VerifyError::ParamsMismatch);
     }
-    if !expected.verified() {
-        return Err(VerifyError::NotVerifiedElection);
-    }
     Ok(())
 }
 
-/// The receipt check once the election verified; its callers [`pin`] the params first, so the
-/// election is a verified one.
+/// The receipt check once the election verified; its callers [`pin`] the params first.
 fn receipt_answer(
     outcome: VerifiedOutcome,
     view: CountedView,
@@ -238,17 +221,16 @@ fn evidence<'a>(
     }
 }
 
-/// The two passes over data held in memory; a verified election's complaints come from
-/// `evidence`, each excluded package's listings tried in Ready order.
+/// The two passes over data held in memory; the complaints come from `held`, each excluded
+/// package's listings tried in Ready order.
 fn verify_data(
     data: &ElectionData,
     id: &ElectionId,
     trusted: &TrustedWardens,
-    tally: Option<(TallyCheck<'_>, &TallyEvidence)>,
+    check: TallyCheck<'_>,
+    held: &TallyEvidence,
 ) -> Result<(VerifiedOutcome, CountedView), VerifyError> {
-    let (check, held) = tally.unzip();
     let vks = check_key_set(&data.key_set, &data.organizer_sig, trusted, id)?;
-    check_mode(&vks.params, check.is_some())?;
     check_log(&vks, trusted, &data.manifest, &data.log)?;
     if data.batches.len() != data.log.len() {
         return Err(VerifyError::BatchCountMismatch {
@@ -266,9 +248,7 @@ fn verify_data(
             .and_then(|i| data.batches.get(i))
             .ok_or(VerifyError::BatchDataMismatch(n))?;
         let prove = s.revisit(n, &needs, envelopes)?;
-        if let Some(held) = held {
-            prove_held(&mut s, prove, &held.complaints)?;
-        }
+        prove_held(&mut s, prove, &held.complaints)?;
     }
     s.finish()
 }
@@ -295,7 +275,7 @@ fn prove_held(
         return Ok(());
     }
     {
-        let cs = s.complaints().ok_or(VerifyError::NotVerifiedElection)?;
+        let cs = s.complaints();
         let items: Vec<_> = prove
             .iter()
             .map(|(d, pkg)| (d, pkg, s.listings(d)))
@@ -320,26 +300,9 @@ fn prove_held(
     Ok(())
 }
 
-/// Fetches everything from the hub and checks it as [`verify_election_data`] does, verifying
-/// before fetching: no batch is requested before the key set, the log and every signature that
-/// does not need a batch have passed, and each batch is checked against its log entry as it
-/// arrives. The CPU-heavy steps run under `block_in_place` on a multi-thread runtime; on a
-/// current-thread runtime they block it, so run the check on a multi-thread one.
-pub async fn verify_election(
-    client: &HubClient,
-    id: &ElectionId,
-    trusted: &TrustedWardens,
-) -> Result<VerifiedOutcome, SdkError> {
-    Ok(
-        verify_online(client, id, trusted, None, Pins::default(), None)
-            .await?
-            .outcome,
-    )
-}
-
-/// [`verify_election`] for a verified election, as [`verify_verified_election_data`] does: ballot
-/// proofs too with a `validator`. Each excluded package's complaint proof is fetched once its
-/// Ready lists are checked, checked with `complaints` and dropped, so no proof set is held.
+/// [`verify_verified_election_data`] against the hub, checking before fetching (no batch before
+/// the first pass, each complaint proof fetched, checked and dropped). The CPU-heavy steps use
+/// `block_in_place`, so run it on a multi-thread runtime.
 pub async fn verify_verified_election(
     client: &HubClient,
     id: &ElectionId,
@@ -347,10 +310,10 @@ pub async fn verify_verified_election(
     complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<VerifiedOutcome, SdkError> {
-    let tally = Some(Online {
+    let tally = Online {
         complaints,
         validator,
-    });
+    };
     Ok(
         verify_online(client, id, trusted, tally, Pins::default(), None)
             .await?
@@ -358,7 +321,7 @@ pub async fn verify_verified_election(
     )
 }
 
-/// What an online check of a verified election is checked with.
+/// What an online check is checked with.
 struct Online<'a> {
     complaints: &'a dyn ComplaintVerifier,
     validator: Option<&'a dyn BallotValidator>,
@@ -416,24 +379,39 @@ pub enum Phase {
     Revisit,
 }
 
-/// What [`verify_election_with`] checks with. The default checks a stock election.
-#[derive(Clone, Copy, Default)]
+/// What [`verify_election_with`] checks with: [`CheckOptions::new`] and the fields to set.
+#[derive(Clone, Copy)]
 pub struct CheckOptions<'a> {
-    /// Checks a verified election, its freeze and every complaint, with this verifier.
-    pub complaints: Option<&'a dyn ComplaintVerifier>,
-    /// With `complaints`: every ballot proof too.
+    /// Checks every complaint behind the exclusion set.
+    pub complaints: &'a dyn ComplaintVerifier,
+    /// Every ballot proof too; `None` leaves them unchecked, which a report must say.
     pub validator: Option<&'a dyn BallotValidator>,
-    /// The served params must equal these, of a verified election, before anything else is
-    /// fetched.
+    /// The served params must equal these before anything else is fetched.
     pub expected: Option<&'a ElectionParams>,
-    /// The served params must equal these, in any mode, before anything else is fetched: a
-    /// receipt's params. A difference is `ParamsMismatch`.
+    /// The served params must equal these before anything else is fetched: a receipt's params.
+    /// A difference is `ParamsMismatch`.
     pub pinned: Option<&'a ElectionParams>,
     /// Answers what became of this package in the verified log.
     pub receipt: Option<Digest>,
     pub progress: Option<OnProgress<'a>>,
     /// Keeps the checked census's voter ids in [`CheckedElection::census`] (group partitions).
     pub keep_census: bool,
+}
+
+impl<'a> CheckOptions<'a> {
+    /// A check of the election and its complaints, ballot proofs unchecked until `validator`
+    /// is set.
+    pub fn new(complaints: &'a dyn ComplaintVerifier) -> Self {
+        CheckOptions {
+            complaints,
+            validator: None,
+            expected: None,
+            pinned: None,
+            receipt: None,
+            progress: None,
+            keep_census: false,
+        }
+    }
 }
 
 /// A receipt's fate in a check's verified log.
@@ -484,8 +462,7 @@ fn longest_gap(log: &[LoggedPackage], start: u64, end: u64) -> u64 {
     gap
 }
 
-/// [`verify_election`] or [`verify_verified_election`] as `opts` say, with progress and an
-/// optional receipt. The outer error is a failed fetch (`SdkError::NotClosed` before the close),
+/// [`verify_verified_election`] as `opts` say, with progress and an optional receipt. The outer error is a failed fetch (`SdkError::NotClosed` before the close),
 /// the inner result the verdict on the served data.
 pub async fn verify_election_with(
     client: &HubClient,
@@ -493,10 +470,10 @@ pub async fn verify_election_with(
     trusted: &TrustedWardens,
     opts: CheckOptions<'_>,
 ) -> Result<Result<CheckedElection, VerifyError>, SdkError> {
-    let tally = opts.complaints.map(|complaints| Online {
-        complaints,
+    let tally = Online {
+        complaints: opts.complaints,
         validator: opts.validator,
-    });
+    };
     let pins = Pins {
         expected: opts.expected,
         pinned: opts.pinned,
@@ -589,7 +566,7 @@ async fn verify_online(
     client: &HubClient,
     id: &ElectionId,
     trusted: &TrustedWardens,
-    tally: Option<Online<'_>>,
+    tally: Online<'_>,
     pins: Pins<'_>,
     progress: Option<OnProgress<'_>>,
 ) -> Result<Proven, Stop> {
@@ -603,7 +580,6 @@ async fn verify_online(
     }
     let vks = cpu(|| check_key_set(&key_set, &info.organizer_sig, trusted, id))?;
     let params = &vks.params;
-    check_mode(params, tally.is_some())?;
     let manifest = client.manifest(id).await?.ok_or(SdkError::NotClosed)?;
     let log = client.log(id).await?.entries;
     cpu(|| check_log(&vks, trusted, &manifest, &log))?;
@@ -614,17 +590,14 @@ async fn verify_online(
     };
     let exclusions = client.exclusions(id).await?;
     let result = client.result(id).await?;
-    let (request, certificate) = match tally {
-        Some(_) => fetch_freeze(client, id, params.nu).await?,
-        None => (None, None),
-    };
-    let check = tally.map(|t| TallyCheck {
+    let (request, certificate) = fetch_freeze(client, id, params.nu).await?;
+    let check = TallyCheck {
         request: request.as_ref(),
         certificate: certificate.as_ref(),
-        complaints: t.complaints,
-        validator: t.validator,
-    });
-    let ballot_proofs = check.as_ref().is_some_and(|t| t.validator.is_some());
+        complaints: tally.complaints,
+        validator: tally.validator,
+    };
+    let ballot_proofs = check.validator.is_some();
     let served = Served {
         key_set: &key_set,
         census: &census,
@@ -721,7 +694,7 @@ async fn prove_online(
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
         let results = {
-            let cs = s.complaints().ok_or(VerifyError::NotVerifiedElection)?;
+            let cs = s.complaints();
             let items: Vec<_> = window.iter().zip(&fetched).collect();
             cpu(|| {
                 parallel::map(&items, s.threads, |((d, pkg, l), proof)| {
@@ -918,7 +891,7 @@ pub fn verify_rejection(
     })
 }
 
-/// The [`ElectionData`] of a closed election, as served.
+/// The [`ElectionData`] of a closed election, as served, without its freeze evidence.
 pub async fn fetch_election_data(
     client: &HubClient,
     id: &ElectionId,

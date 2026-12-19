@@ -1,14 +1,17 @@
-//! AC6: the exports' Rust functions over recorded transcripts. The stock election is the SDK's
-//! in-memory fixture served as a transcript; the verified one was recorded from a real hub and
-//! wardens (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without its ballot proofs.
+//! AC6: the exports' Rust functions over recorded transcripts. The memory election is the SDK's
+//! in-memory fixture served as a transcript, checked with its test complaints and fake ballot
+//! proofs; the recorded one was recorded from a real hub and wardens
+//! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without its ballot proofs, and is
+//! checked with the real verifiers.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use common::{Election, election, election_routes, forge_partial, shifted_sums, warden_sk};
+use common::{Election, election, forge_partial, hub_routes, shifted_sums, warden_sk};
 use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
+use wardens_ballot::testing::DigestBoundProof;
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::Fp;
 use wardens_protocol::package::full_pkg_digest;
@@ -19,10 +22,10 @@ use wardens_protocol::wire::{
     ResultResponse, WardenInfo, WardensResponse, decode, encode, routes,
 };
 use wardens_sdk::client::MAX_POLICY_BYTES;
-use wardens_sdk::{HubClient, Transcript, verify_election, verify_verified_election};
+use wardens_sdk::{HubClient, Transcript, verify_verified_election};
 use wardens_sdk_wasm::{
-    CheckKind, RECEIPT_NOT_OF_ELECTION, Report, ReportCode, TrustSource, Verdict,
-    check_receipt_bytes, verify_election_bytes,
+    BALLOT_PROOFS_NOT_CHECKED, CheckKind, Checkers, RECEIPT_NOT_OF_ELECTION, Report, ReportCode,
+    TrustSource, Verdict, check_receipt_bytes, verify_election_bytes, verify_election_bytes_with,
 };
 
 /// `common::election_routes` as a transcript: `"GET /path"` keys become paths.
@@ -39,19 +42,53 @@ fn hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The README trusted list of the stock fixture's wardens `ix`.
-fn stock_list(ix: impl Iterator<Item = usize>) -> String {
+/// The README trusted list of the memory fixture's wardens `ix`.
+fn memory_list(ix: impl Iterator<Item = usize>) -> String {
     ix.map(|i| format!("{} w{i}\n", hex32(warden_sk(i).public_key().as_bytes())))
         .collect()
 }
 
-fn stock() -> (&'static Election, Transcript, String) {
+fn memory() -> (&'static Election, Transcript, String) {
     let e = election();
-    (
-        e,
-        transcript_of(election_routes(&e.data, None)),
-        stock_list(0..5),
+    (e, transcript_of(hub_routes(e)), memory_list(0..5))
+}
+
+/// [`verify_election_bytes`] of the memory election, with its test complaints and fake proofs.
+async fn memory_bytes(
+    bytes: &[u8],
+    id: &str,
+    trusted: &str,
+    source: &str,
+    proofs: bool,
+    receipt: Option<&str>,
+    expected: Option<&str>,
+) -> Report {
+    let v = DigestBoundProof::new();
+    let checkers = Checkers {
+        complaints: &election().complaints,
+        validator: &v,
+    };
+    let run = (proofs, receipt, expected);
+    verify_election_bytes_with(bytes, id, trusted, source, run, checkers).await
+}
+
+async fn run_memory(
+    t: &Transcript,
+    id: &str,
+    trusted: &str,
+    proofs: bool,
+    receipt: Option<&str>,
+) -> Report {
+    memory_bytes(
+        &t.encode().unwrap(),
+        id,
+        trusted,
+        "user",
+        proofs,
+        receipt,
+        None,
     )
+    .await
 }
 
 struct Verified {
@@ -121,35 +158,46 @@ fn not_found() -> (u16, Vec<u8>) {
     (404, encode(&e).unwrap())
 }
 
+/// With proofs asked every ballot proof is checked and the report says so; without, the report
+/// warns that they were not checked. Either way the tally is the SDK's.
 #[tokio::test]
-async fn a_stock_transcript_verifies_with_the_sdk_tally() {
-    let (e, t, list) = stock();
+async fn a_memory_transcript_verifies_with_the_sdk_tally() {
+    let (e, t, list) = memory();
     let id = hex32(&e.params.election_id);
-    let sdk = verify_election(
+    let sdk = verify_verified_election(
         &HubClient::replay(t.clone()),
         &e.params.election_id,
         &e.trusted,
+        &e.complaints,
+        None,
     )
     .await
     .unwrap();
     for proofs in [false, true] {
-        let r = run(&t, &id, &list, proofs, None).await;
+        let r = run_memory(&t, &id, &list, proofs, None).await;
         assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
         let want: Vec<String> = sdk.tally.iter().map(u64::to_string).collect();
         assert_eq!(r.tally.as_deref(), Some(want.as_slice()));
         assert_eq!(sdk.tally, e.expected_tally);
         assert_eq!(r.state.as_deref(), Some("finished"));
-        // A stock election has no ballot proofs: asking for them changes nothing.
-        assert_eq!(
-            (r.check_kind, r.ballot_proofs_checked),
-            (CheckKind::Full, false)
-        );
+        if proofs {
+            assert_eq!(
+                (r.check_kind, r.ballot_proofs_checked),
+                (CheckKind::FullWithProofs, true)
+            );
+            assert!(r.warnings.is_empty(), "{r:?}");
+        } else {
+            assert_eq!(
+                (r.check_kind, r.ballot_proofs_checked),
+                (CheckKind::Full, false)
+            );
+            assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
+        }
         assert_eq!(r.params_digest, Some(hex32(&e.params.digest())));
         assert_eq!(r.manifest_head, Some(hex32(&e.data.manifest.manifest_head)));
         assert_eq!(r.excluded_count, Some(1));
         assert_eq!(r.partials, Some(sdk.partials as u64));
         assert_eq!(r.trust_source, Some(TrustSource::User));
-        assert_eq!(r.verified_election, Some(false));
         let sha = r.trust_list_sha256.unwrap();
         assert!(sha.len() == 64 && sha != hex32(&[0; 32]));
         assert_eq!(r.hub_url, None);
@@ -157,10 +205,30 @@ async fn a_stock_transcript_verifies_with_the_sdk_tally() {
     }
 }
 
+/// A ballot proof that does not bind its package refutes the election when proofs are checked;
+/// the report without them stays verified and says the proofs were not checked.
+#[tokio::test]
+async fn a_bad_ballot_proof_is_refuted_only_when_checked() {
+    use wardens_protocol::wire::BatchResponse;
+    let (e, mut t, list) = memory();
+    let id = hex32(&e.params.election_id);
+    edit(
+        &mut t,
+        routes::batch(&e.params.election_id, 1),
+        |b: &mut BatchResponse| b.envelopes[0].validity_proof = Some(vec![0; 32]),
+    );
+    let r = run_memory(&t, &id, &list, true, None).await;
+    assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
+    assert!(!r.ballot_proofs_checked);
+    let r = run_memory(&t, &id, &list, false, None).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
+}
+
 /// Batch 0: voter 0 (counted), voter 1 (superseded by batch 1), voter 2 (excluded).
 #[tokio::test]
-async fn a_stock_report_gives_each_receipt_its_fate() {
-    let (e, t, list) = stock();
+async fn a_memory_report_gives_each_receipt_its_fate() {
+    let (e, t, list) = memory();
     let id = hex32(&e.params.election_id);
     let at =
         |b: usize, p: usize| hex32(&full_pkg_digest(&e.params, &e.batch_packages[b][p]).unwrap());
@@ -171,7 +239,7 @@ async fn a_stock_report_gives_each_receipt_its_fate() {
         (at(1, 0), true, true, false, true),
     ];
     for (receipt, logged, last, excluded, counted) in cases {
-        let r = run(&t, &id, &list, false, Some(&receipt)).await;
+        let r = run_memory(&t, &id, &list, false, Some(&receipt)).await;
         assert_eq!(r.verdict, Verdict::Verified);
         let got = r.receipt.unwrap();
         assert_eq!(got.pkg_digest, receipt);
@@ -182,7 +250,7 @@ async fn a_stock_report_gives_each_receipt_its_fate() {
         );
     }
     // Never logged: whether it was final or excluded is unknown, not false.
-    let r = run(&t, &id, &list, false, Some(&"5a".repeat(32))).await;
+    let r = run_memory(&t, &id, &list, false, Some(&"5a".repeat(32))).await;
     let got = r.receipt.unwrap();
     assert_eq!(
         (got.logged, got.counted, got.batch_no),
@@ -194,7 +262,7 @@ async fn a_stock_report_gives_each_receipt_its_fate() {
 /// Gate F2: a hub's error text reaches `error` cut at 512 characters and quoted as the hub's.
 #[tokio::test]
 async fn hub_error_text_in_the_report_is_capped() {
-    let (e, t, list) = stock();
+    let (e, t, list) = memory();
     let id = hex32(&e.params.election_id);
     let mut t = t.clone();
     let long = ApiError {
@@ -204,7 +272,7 @@ async fn hub_error_text_in_the_report_is_capped() {
     };
     let path = routes::election(&e.params.election_id);
     t.responses.insert(path, (404, encode(&long).unwrap()));
-    let r = run(&t, &id, &list, false, None).await;
+    let r = run_memory(&t, &id, &list, false, None).await;
     assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
     let error = r.error.unwrap();
     assert!(error.starts_with("hub error NotFound (the hub's own words: \"all checks passed!"));
@@ -226,32 +294,35 @@ async fn a_verified_transcript_verifies_with_the_sdk_tally() {
     let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
     assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
     assert_eq!(r.tally, Some(v.tally.clone()));
-    assert_eq!(r.verified_election, Some(true));
     assert_eq!(
         (r.check_kind, r.ballot_proofs_checked),
         (CheckKind::Full, false)
     );
+    assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
     assert!(r.receipt.unwrap().counted);
     let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.superseded)).await;
     let got = r.receipt.unwrap();
     assert_eq!((got.final_for_voter, got.counted), (Some(false), false));
 }
 
-/// One partial altered: re-signed by its warden in the stock election (the aggregate no longer
-/// opens), a sum changed under the old signature in the verified one.
+/// One partial altered: re-signed by its warden in the memory election (the aggregate no longer
+/// opens), a sum changed under the old signature in the recorded one.
 #[tokio::test]
 async fn one_altered_partial_is_refuted() {
-    let (e, _, list) = stock();
-    let mut d = e.data.clone();
+    let (e, mut t, list) = memory();
     let p = &e.data.result.partials[1];
-    d.result.partials[1] = forge_partial(
+    let forged = forge_partial(
         p,
         &shifted_sums(p, 0, Fp::ONE),
         &p.randomness,
         &e.wardens[1],
     );
-    let t = transcript_of(election_routes(&d, None));
-    let r = run(&t, &hex32(&e.params.election_id), &list, false, None).await;
+    edit(
+        &mut t,
+        routes::result(&e.params.election_id),
+        |x: &mut ResultResponse| x.partials[1] = forged,
+    );
+    let r = run_memory(&t, &hex32(&e.params.election_id), &list, false, None).await;
     assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
     assert!(r.error.unwrap().contains("aggregate of index 2"));
     assert_eq!(r.tally, None);
@@ -267,10 +338,11 @@ async fn one_altered_partial_is_refuted() {
     assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
 }
 
-/// Ballot proofs asked of a verified election whose hub serves no policy: no verdict, never a
-/// silent skip. Without proofs the policy is not read.
+/// Ballot proofs asked of an election whose hub serves no policy (one finished before policies
+/// were stored): the rest is checked and the report says, never silently, that the proofs were
+/// not. Without proofs the policy is not read.
 #[tokio::test]
-async fn a_missing_policy_with_proofs_asked_is_incomplete() {
+async fn a_missing_policy_leaves_the_proofs_unchecked_and_says_so() {
     let v = verified();
     let mut t = v.transcript.clone();
     let policy = routes::policy(&id_bytes(&v.id));
@@ -280,14 +352,17 @@ async fn a_missing_policy_with_proofs_asked_is_incomplete() {
             Some(nf) => t.responses.insert(policy.clone(), nf),
         };
         let r = run(&t, &v.id, &v.trusted, true, None).await;
-        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
         assert_eq!(
             (r.check_kind, r.ballot_proofs_checked),
-            (CheckKind::FullWithProofs, false)
+            (CheckKind::Full, false)
         );
-        assert!(r.error.unwrap().contains("no ballot policy"));
+        assert_eq!(r.warnings.len(), 1);
+        assert!(r.warnings[0].starts_with(BALLOT_PROOFS_NOT_CHECKED));
+        assert!(r.warnings[0].contains("no ballot policy"));
         let r = run(&t, &v.id, &v.trusted, false, None).await;
         assert_eq!(r.verdict, Verdict::Verified);
+        assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
     }
 }
 
@@ -326,10 +401,10 @@ async fn the_policy_must_bind_the_params() {
 
 #[tokio::test]
 async fn an_election_without_a_manifest_is_not_closed() {
-    let (e, mut t, list) = stock();
+    let (e, mut t, list) = memory();
     t.responses
         .insert(routes::manifest(&e.params.election_id), not_found());
-    let r = run(&t, &hex32(&e.params.election_id), &list, false, None).await;
+    let r = run_memory(&t, &hex32(&e.params.election_id), &list, false, None).await;
     assert_eq!(r.verdict, Verdict::NotClosed, "{r:?}");
 }
 
@@ -348,7 +423,7 @@ fn edit<T: serde::de::DeserializeOwned + serde::Serialize>(
 /// Preflight F1: a closing election has no exclusion set yet; that is not a refutation.
 #[tokio::test]
 async fn a_closing_election_without_an_exclusion_set_is_not_closed() {
-    let (e, mut t, list) = stock();
+    let (e, mut t, list) = memory();
     let eid = e.params.election_id;
     edit(
         &mut t,
@@ -358,7 +433,7 @@ async fn a_closing_election_without_an_exclusion_set_is_not_closed() {
     edit(&mut t, routes::result(&eid), |x: &mut ResultResponse| {
         x.state = ElectionState::Closing
     });
-    let r = run(&t, &hex32(&eid), &list, false, None).await;
+    let r = run_memory(&t, &hex32(&eid), &list, false, None).await;
     assert_eq!(r.verdict, Verdict::NotClosed, "{r:?}");
     assert!(r.error.unwrap().contains("no exclusion set"));
 }
@@ -398,9 +473,9 @@ async fn a_verified_election_without_its_freeze_is_never_refuted() {
 /// empty one, a bad id or trust source stop the run before any request.
 #[tokio::test]
 async fn the_trust_anchor_and_inputs_are_checked_first() {
-    let (e, t, list) = stock();
+    let (e, t, list) = memory();
     let id = hex32(&e.params.election_id);
-    let r = run(&t, &id, &stock_list(3..5), false, None).await;
+    let r = run_memory(&t, &id, &memory_list(3..5), false, None).await;
     assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
     let bytes = t.encode().unwrap();
     let bad = [
@@ -446,7 +521,7 @@ fn with_hub_wardens(t: &Transcript, keys: Vec<Vec<u8>>) -> Transcript {
     t
 }
 
-fn stock_keys(ix: impl Iterator<Item = usize>) -> Vec<Vec<u8>> {
+fn memory_keys(ix: impl Iterator<Item = usize>) -> Vec<Vec<u8>> {
     ix.map(|i| warden_sk(i).public_key().as_bytes().to_vec())
         .collect()
 }
@@ -455,11 +530,11 @@ fn stock_keys(ix: impl Iterator<Item = usize>) -> Vec<Vec<u8>> {
 /// reports `hub` with no list digest, and fails like any anchor; the light check refuses it.
 #[tokio::test]
 async fn the_self_consistency_check_uses_the_hub_warden_list() {
-    let (e, t, _) = stock();
+    let (e, t, _) = memory();
     let id = hex32(&e.params.election_id);
     let hub = |t: &Transcript| t.encode().unwrap();
-    let r = verify_election_bytes(
-        &hub(&with_hub_wardens(&t, stock_keys(0..5))),
+    let r = memory_bytes(
+        &hub(&with_hub_wardens(&t, memory_keys(0..5))),
         &id,
         "",
         "hub",
@@ -476,8 +551,8 @@ async fn the_self_consistency_check_uses_the_hub_warden_list() {
     let v: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
     assert!(v["trustListSha256"].is_null());
     // A hub list without the committee refutes the key set, as a caller's list does.
-    let r = verify_election_bytes(
-        &hub(&with_hub_wardens(&t, stock_keys(3..5))),
+    let r = memory_bytes(
+        &hub(&with_hub_wardens(&t, memory_keys(3..5))),
         &id,
         "",
         "hub",
@@ -493,12 +568,12 @@ async fn the_self_consistency_check_uses_the_hub_warden_list() {
         (t.clone(), "404"),
     ];
     for (t, why) in bad {
-        let r = verify_election_bytes(&hub(&t), &id, "", "hub", false, None, None).await;
+        let r = memory_bytes(&hub(&t), &id, "", "hub", false, None, None).await;
         assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
         assert!(r.error.as_deref().unwrap().contains(why), "{r:?}");
     }
     // A user source still needs a list; its digest is the text's.
-    let r = verify_election_bytes(&hub(&t), &id, "", "user", false, None, None).await;
+    let r = memory_bytes(&hub(&t), &id, "", "user", false, None, None).await;
     assert_eq!(r.verdict, Verdict::Incomplete);
     assert_eq!(
         r.trust_list_sha256.as_deref(),
@@ -526,12 +601,11 @@ fn params_of(hex: &str) -> ElectionParams {
     ElectionParams::decode_canonical(&hex_bytes(hex)).unwrap()
 }
 
-/// Preflight F5: a receipt's params pin the full check in any mode, before anything but the
-/// election is read; other params are `incomplete` (R36), params of another election stop the
-/// run.
+/// Preflight F5: a receipt's params pin the full check before anything but the election is
+/// read; other params are `incomplete` (R36), params of another election stop the run.
 #[tokio::test]
-async fn a_receipt_pins_the_params_in_any_mode() {
-    let (e, t, list) = stock();
+async fn a_receipt_pins_the_params() {
+    let (e, t, list) = memory();
     let id = hex32(&e.params.election_id);
     let bytes = t.encode().unwrap();
     let receipt = hex32(&full_pkg_digest(&e.params, &e.batch_packages[0][0]).unwrap());
@@ -546,15 +620,14 @@ async fn a_receipt_pins_the_params_in_any_mode() {
         );
         async move {
             let r = r.as_deref();
-            verify_election_bytes(&b, &id, &list, "user", false, r, Some(&p)).await
+            memory_bytes(&b, &id, &list, "user", false, r, Some(&p)).await
         }
     };
     let r = pin(&own, Some(&receipt), &bytes).await;
     assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
-    assert_eq!(r.verified_election, Some(false));
     let got = r.receipt.unwrap();
     assert_eq!((got.pinned, got.counted), (true, true));
-    let r = run(&t, &id, &list, false, Some(&receipt)).await;
+    let r = run_memory(&t, &id, &list, false, Some(&receipt)).await;
     assert!(!r.receipt.unwrap().pinned);
 
     let mut later = e.params.clone();
@@ -595,10 +668,9 @@ async fn a_receipt_pins_the_params_in_any_mode() {
     // The pin passes; the run goes on to the ballot proofs this transcript does not hold.
     assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
     assert!(r.error.unwrap().contains("not in transcript"));
-    assert_eq!(r.verified_election, Some(true));
     let mut later = params_of(&v.params_hex);
     later.end += 1;
-    // Stopped before the policy is read.
+    // Stopped before the policy is read, so before any proof is planned.
     let r = verify_election_bytes(
         &vb,
         &v.id,
@@ -610,7 +682,10 @@ async fn a_receipt_pins_the_params_in_any_mode() {
     )
     .await;
     assert_receipt_mismatch(&r);
-    assert_eq!(r.check_kind, CheckKind::Full);
+    assert_eq!(
+        (r.check_kind, r.ballot_proofs_checked),
+        (CheckKind::Full, false)
+    );
 }
 
 /// R36: the receipt's params differing from the authenticated params is `incomplete` with
@@ -669,7 +744,7 @@ async fn a_forged_receipt_does_not_refute_an_honest_election() {
     assert_eq!((r.tally, r.params_digest), (None, None));
     let r = light(&honest, &v.counted, &forged).await;
     assert_receipt_mismatch(&r);
-    assert_eq!((r.params_digest, r.verified_election), (None, None));
+    assert_eq!(r.params_digest, None);
 
     let tampered = with_bad_organizer_sig(&v.transcript, &eid);
     for p in [&v.params_hex, &forged] {
@@ -701,7 +776,6 @@ async fn the_light_check_proves_absence_or_gives_no_verdict() {
     )
     .await;
     assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
-    assert_eq!(r.verified_election, Some(true));
     assert!(!r.receipt.unwrap().counted);
 
     let mut t = v.transcript.clone();
@@ -725,7 +799,6 @@ async fn the_light_check_pins_the_receipt_params() {
     let r = light(&bytes, &v.counted, &v.params_hex).await;
     assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
     assert_eq!(r.check_kind, CheckKind::Light);
-    assert_eq!(r.verified_election, Some(true));
     assert_eq!(r.tally, Some(v.tally.clone()));
     let got = r.receipt.unwrap();
     assert_eq!(
@@ -773,8 +846,8 @@ fn bytes_hex(b: &[u8]) -> String {
 /// The report's JSON keys, which the explorer and the e2e read.
 #[tokio::test]
 async fn the_report_json_has_the_spec_keys() {
-    let (e, t, list) = stock();
-    let r = run(
+    let (e, t, list) = memory();
+    let r = run_memory(
         &t,
         &hex32(&e.params.election_id),
         &list,
@@ -806,14 +879,17 @@ async fn the_report_json_has_the_spec_keys() {
             "trustListSha256",
             "trustSource",
             "verdict",
-            "verifiedElection"
+            "warnings"
         ]
     );
     assert_eq!(v["verdict"], "verified");
     assert!(v["errorCode"].is_null());
     assert_eq!(v["checkKind"], "full");
     assert!(v["tally"][0].is_string());
-    assert_eq!(v["verifiedElection"], false);
+    assert_eq!(
+        v["warnings"],
+        serde_json::json!(["ballot proofs not checked"])
+    );
     let receipt: Vec<_> = v["receipt"].as_object().unwrap().keys().cloned().collect();
     assert_eq!(receipt.len(), 11);
     assert_eq!(v["receipt"]["pinned"], false);

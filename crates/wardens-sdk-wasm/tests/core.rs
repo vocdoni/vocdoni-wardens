@@ -1,5 +1,5 @@
 //! The core exports natively: versions, self test, trusted list, keys and the signer contract,
-//! the decoders and the receipt parse, over the SDK's stock fixture and the recorded verified
+//! the decoders and the receipt parse, over the SDK's memory fixture and the recorded verified
 //! election.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
@@ -54,7 +54,7 @@ fn assert_err(r: Result<impl std::fmt::Debug, Error>, kind: Kind, reason: &str) 
 #[test]
 fn versions_name_every_protocol_constant_and_error() {
     let v = parse(&versions().unwrap());
-    assert_eq!(v["protocolVersion"], 11);
+    assert_eq!(v["protocolVersion"], 12);
     assert_eq!(v["paramsVersion"], 5);
     assert_eq!(v["packageVersion"], 8);
     assert_eq!(v["envelopeVersion"], 2);
@@ -241,7 +241,7 @@ fn close_request(id: &[u8; 32], at: u64) -> (String, Vec<u8>, Vec<u8>) {
     (request("close-election", id, st::CLOSE_AT), body, msg)
 }
 
-/// The params of the stock fixture re-issued for organizer key `pk`.
+/// The params of the memory fixture re-issued for organizer key `pk`.
 fn params_for(pk: &[u8]) -> ElectionParams {
     let mut p = election().params.clone();
     p.organizer_pk = pk.to_vec();
@@ -256,7 +256,7 @@ struct Ballot {
     digest: [u8; 32],
 }
 
-/// Voter 0's package of the stock fixture (batch 0, position 0).
+/// Voter 0's package of the memory fixture (batch 0, position 0).
 fn ballot() -> Ballot {
     let e = election();
     let full = e.batch_packages[0][0].clone();

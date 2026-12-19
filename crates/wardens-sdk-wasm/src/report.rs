@@ -6,6 +6,10 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally;
 use wardens_sdk::{CheckedElection, Phase, Progress, ReceiptStatus, SdkError, VerifyError};
 
+/// The warning of a full check whose ballot proofs were not checked (asked not to, or no policy
+/// served): every other check passed, but the ballots' validity rests on the wardens.
+pub const BALLOT_PROOFS_NOT_CHECKED: &str = "ballot proofs not checked";
+
 /// The `error` of a [`ReportCode::ReceiptParamsMismatch`] report.
 pub const RECEIPT_NOT_OF_ELECTION: &str = "the receipt's params are not the params the trusted \
     wardens and the organizer signed for this election: this receipt does not belong to the \
@@ -100,13 +104,11 @@ pub struct Report {
     pub hub_url: Option<String>,
     pub election_id: String,
     pub params_digest: Option<String>,
-    /// From the authenticated params: a verified election; `null` until they are authenticated.
-    pub verified_election: Option<bool>,
     pub manifest_head: Option<String>,
     /// The state the check proved: `finished` or `failed_inconsistent`.
     pub state: Option<String>,
-    /// The tally the check recomputed, as decimal strings: the params' fields (a verified
-    /// election's packed lanes). `null` without a proven tally.
+    /// The tally the check recomputed, as decimal strings: the params' fields, the packed lanes
+    /// of the ballot policy. `null` without a proven tally.
     pub tally: Option<Vec<String>>,
     pub consistency: Option<Consistency>,
     pub excluded_count: Option<u64>,
@@ -114,6 +116,8 @@ pub struct Report {
     pub check_kind: CheckKind,
     /// Every ballot proof was checked against the bound policy, and passed.
     pub ballot_proofs_checked: bool,
+    /// What a verdict does not cover, e.g. [`BALLOT_PROOFS_NOT_CHECKED`].
+    pub warnings: Vec<String>,
     pub receipt: Option<ReceiptReport>,
     /// `null` when the caller passed none of `user`, `config`, `hub`.
     pub trust_source: Option<TrustSource>,
@@ -139,7 +143,6 @@ impl Report {
             hub_url: hub_url.map(str::to_string),
             election_id: election_id_hex.to_string(),
             params_digest: None,
-            verified_election: None,
             manifest_head: None,
             state: None,
             tally: None,
@@ -148,6 +151,7 @@ impl Report {
             partials: None,
             check_kind,
             ballot_proofs_checked: false,
+            warnings: Vec::new(),
             receipt: None,
             trust_source: TrustSource::parse(trust_source),
             trust_list_sha256: (TrustSource::parse(trust_source) != Some(TrustSource::Hub))
@@ -184,7 +188,7 @@ impl Report {
         self.stop(verdict, error);
     }
 
-    /// A full check that passed.
+    /// A full check that passed; without its proofs it says so in `warnings`.
     pub(crate) fn proven(&mut self, c: CheckedElection, with_proofs: bool) {
         let o = c.outcome;
         self.verdict = Verdict::Verified;
@@ -194,6 +198,10 @@ impl Report {
         self.excluded_count = Some(o.excluded as u64);
         self.partials = Some(o.partials as u64);
         self.ballot_proofs_checked = with_proofs;
+        let said = (self.warnings.iter()).any(|w| w.starts_with(BALLOT_PROOFS_NOT_CHECKED));
+        if !with_proofs && !said {
+            self.warnings.push(BALLOT_PROOFS_NOT_CHECKED.into());
+        }
         if let Some(r) = self.receipt.as_mut()
             && let Some(s) = c.receipt
         {

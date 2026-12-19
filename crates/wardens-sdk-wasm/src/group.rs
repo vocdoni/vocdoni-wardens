@@ -7,19 +7,18 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::validator::PolicyValidator;
 use wardens_circuit::validator::StarkValidator;
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_protocol::group::{
     AmendCause, CoveredShard, GroupAmend, GroupManifest, RULE_HASH, ShardCode, ShardRecord,
     UrlPolicy, group_transcript, manifest_digest, shard_of,
 };
-use wardens_protocol::params::ElectionParams;
 use wardens_protocol::wire::{GroupObjectsResponse, decode};
 use wardens_sdk::HubClient;
 use wardens_sdk::group::{
-    GroupOptions, GroupOutcome, GroupStatus, GroupView, Hubs, Observation, PolicyReader,
-    current_attempt, open_group_objects, verify_group as sdk_verify_group,
+    GroupOptions, GroupOutcome, GroupStatus, GroupView, Hubs, Observation, current_attempt,
+    open_group_objects, verify_group as sdk_verify_group,
 };
 
 use crate::errors::Error;
@@ -47,9 +46,11 @@ export interface GroupManifestCheckJson {
 }
 /** `JSON.parse(verify_group(...))`; `outcome` as `wardens_sdk::group::GroupOutcome`. */
 export interface GroupReportJson {
-  verdict: "complete" | "complete_unchecked" | "incomplete" | "error";
+  verdict: "complete" | "incomplete" | "error";
   error: string | null;
   trustedListSha256: string | null;
+  /** What the verdict does not cover, e.g. "ballot proofs not checked". */
+  warnings: string[];
   outcome: unknown | null;
 }
 "#;
@@ -325,22 +326,6 @@ pub fn group_transcript_hex(
     Ok(hex::encode(group_transcript(&digest, &records)))
 }
 
-/// A verified shard's policy as the group's rule bytes: `postcard(BallotMode) || u64 LE
-/// max_weight`, once the policy decodes and binds exactly `params`.
-pub struct StarkPolicy;
-
-impl PolicyReader for StarkPolicy {
-    fn rules(&self, policy: &[u8], params: &ElectionParams) -> Result<Vec<u8>, String> {
-        let p = StarkElectionParams::decode(policy).map_err(|e| e.to_string())?;
-        if p.wardens != *params {
-            return Err("the policy binds other params".into());
-        }
-        let mut out = wardens_protocol::wire::encode(&p.mode).map_err(|e| e.to_string())?;
-        out.extend_from_slice(&p.max_weight.to_le_bytes());
-        Ok(out)
-    }
-}
-
 /// What `verify_group` returns, as JSON: the verdict, why it could not run, the trusted list's
 /// SHA-256 and the outcome.
 #[derive(Clone, Debug, Serialize)]
@@ -349,6 +334,7 @@ pub struct GroupReport {
     pub verdict: &'static str,
     pub error: Option<String>,
     pub trusted_list_sha256: Option<String>,
+    pub warnings: Vec<String>,
     pub outcome: Option<GroupOutcome>,
 }
 
@@ -358,6 +344,7 @@ impl GroupReport {
             verdict: "error",
             error: Some(e.to_string()),
             trusted_list_sha256: None,
+            warnings: Vec::new(),
             outcome: None,
         }
     }
@@ -404,15 +391,14 @@ pub async fn verify_group(
         Ok(v) => v,
         Err(e) => return GroupReport::error(e),
     };
+    // Each shard's policy is registered in it once bound to the shard's params.
     let (complaints, validator) = (WardensComplaintVerifier, StarkValidator::new());
-    let validator: Option<&dyn wardens_protocol::validator::BallotValidator> =
-        check_ballot_proofs.then_some(&validator);
+    let validator: Option<&dyn PolicyValidator> = check_ballot_proofs.then_some(&validator);
     let opts = GroupOptions {
         parallel: parallel.max(1),
         urls: policy,
         complaints: Some(&complaints),
         validator,
-        policy: Some(&StarkPolicy),
         observations: &observations,
         ..GroupOptions::default()
     };
@@ -425,11 +411,14 @@ pub async fn verify_group(
         Ok(o) => GroupReport {
             verdict: match o.status {
                 GroupStatus::Complete { .. } => "complete",
-                GroupStatus::CompleteUnchecked { .. } => "complete_unchecked",
                 GroupStatus::Incomplete { .. } => "incomplete",
             },
             error: None,
             trusted_list_sha256: Some(set.sha256().to_string()),
+            warnings: (!check_ballot_proofs)
+                .then(|| crate::report::BALLOT_PROOFS_NOT_CHECKED.to_string())
+                .into_iter()
+                .collect(),
             outcome: Some(o),
         },
         Err(e) => GroupReport::error(e),

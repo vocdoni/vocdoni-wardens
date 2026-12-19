@@ -396,18 +396,18 @@ impl HubClient {
         Ok(decode(&self.get(&routes::batch_packages(id, n)).await?)?)
     }
 
-    /// Verified elections: the freeze summary and certificate, each once it exists.
+    /// The freeze summary and certificate, each once it exists.
     pub async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, SdkError> {
         Ok(decode(&self.get(&routes::freeze(id)).await?)?)
     }
 
-    /// Verified elections, once frozen: the encoded commitment sums of the counted set.
+    /// Once frozen: the encoded commitment sums of the counted set.
     pub async fn sums(&self, id: &ElectionId) -> Result<Vec<u8>, SdkError> {
         let r: SumsResponse = decode(&self.get(&routes::sums(id)).await?)?;
         Ok(r.sums)
     }
 
-    /// Verified elections, once frozen: membership of `digest` in the counted set, or absence.
+    /// Once frozen: membership of `digest` in the counted set, or absence.
     pub async fn counted_proof(
         &self,
         id: &ElectionId,
@@ -417,7 +417,7 @@ impl HubClient {
         Ok(r.proof)
     }
 
-    /// Verified elections: the stored Ready of warden `index`.
+    /// The stored Ready of warden `index`.
     pub async fn ready(&self, id: &ElectionId, index: u8) -> Result<Ready, SdkError> {
         let r: ReadyResponse = decode(&self.get(&routes::ready(id, index)).await?)?;
         if r.ready.index != index || r.ready.election_id != *id {
@@ -426,7 +426,7 @@ impl HubClient {
         Ok(r.ready)
     }
 
-    /// Verified elections: the complaint proof warden `index` listed for package `digest`.
+    /// The complaint proof warden `index` listed for package `digest`.
     pub async fn complaint(
         &self,
         id: &ElectionId,

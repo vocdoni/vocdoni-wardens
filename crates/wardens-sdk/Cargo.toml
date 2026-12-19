@@ -15,6 +15,8 @@ test-hooks = []
 [dependencies]
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
+# The ballot policy and its packing; no proof system.
+wardens-ballot.workspace = true
 reqwest.workspace = true
 rand_core.workspace = true
 serde.workspace = true
@@ -40,5 +42,7 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
 wardens-protocol = { workspace = true, features = ["test-complaints"] }
+# The fake ballot proof and its builders; never in a release build.
+wardens-ballot = { workspace = true, features = ["testing"] }
 rand = { version = "0.10", default-features = false, features = ["chacha"] }
 tokio = { workspace = true, features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }

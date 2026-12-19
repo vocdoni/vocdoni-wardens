@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use common::{Handler, serve};
 use wardens_crypto::UserSigningKey;
+use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, lookup_in};
 use wardens_protocol::group::{
     GroupCommon, GroupManifest, RULE_DISTRICT, ShardEntry, UrlPolicy, manifest_digest,
     sign_manifest,
 };
-use wardens_protocol::params::TrustedWardens;
+use wardens_protocol::params::{FLAG_VERIFIED, TrustedWardens};
 use wardens_protocol::wire::{GroupObjectsResponse, encode};
-use wardens_sdk::group::{Gap, GroupOptions, GroupStatus, Hubs, verify_group};
+use wardens_sdk::group::{Gap, GroupCheckError, GroupOptions, GroupStatus, Hubs, verify_group};
 
 const DEAD: &str = "http://127.0.0.1:9";
 
@@ -46,9 +47,9 @@ async fn a_slow_or_silent_hub_leaves_its_shard_uncovered_with_its_census() {
             quorum_q: 2,
             num_fields: 1,
             max_value: 1,
-            flags: 0,
+            flags: FLAG_VERIFIED,
             committee: vec![[1; 32], [2; 32], [3; 32]],
-            policy: Vec::new(),
+            policy: vec![1],
         },
         shards: [(slow.clone(), 1_000u32), (DEAD.to_string(), 1_200)]
             .into_iter()
@@ -65,7 +66,8 @@ async fn a_slow_or_silent_hub_leaves_its_shard_uncovered_with_its_census() {
     m.group_id = m.compute_group_id();
     let signed = sign_manifest(&m, &sk, &mut common::rng(7)).unwrap();
     let digest = manifest_digest(&signed.bytes);
-    let opts = GroupOptions {
+    let complaints = DecapsComplaintVerifier::new(lookup_in(Vec::new()));
+    let mut opts = GroupOptions {
         shard_deadline: Duration::from_secs(1),
         urls: UrlPolicy {
             loopback_http: true,
@@ -73,6 +75,12 @@ async fn a_slow_or_silent_hub_leaves_its_shard_uncovered_with_its_census() {
         ..GroupOptions::default()
     };
     let hubs = Hubs::any(Duration::from_secs(30));
+    // A shard is never checked without its complaints.
+    assert!(matches!(
+        verify_group(&hubs, &signed, &digest, &TrustedWardens::default(), opts).await,
+        Err(GroupCheckError::NoComplaintVerifier)
+    ));
+    opts.complaints = Some(&complaints);
     let o = verify_group(&hubs, &signed, &digest, &TrustedWardens::default(), opts)
         .await
         .unwrap();

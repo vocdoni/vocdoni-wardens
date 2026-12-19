@@ -8,18 +8,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::*;
-use wardens_crypto::Fp;
 use wardens_protocol::error::CustodyError;
-use wardens_protocol::package::full_pkg_digest;
-use wardens_protocol::tally::{ExclusionReport, ExclusionSet};
 use wardens_protocol::wire::{BatchPackagesResponse, encode, routes};
 use wardens_sdk::{
-    ElectionData, HubClient, SdkError, VerifyError, fetch_election_data, verify_election,
-    verify_election_data,
+    HubClient, SdkError, VerifiedOutcome, VerifyError, fetch_election_data,
+    verify_verified_election,
 };
 
 fn client(url: &str) -> HubClient {
     HubClient::new(url, Duration::from_secs(30)).unwrap()
+}
+
+async fn verify(c: &HubClient, e: &Election) -> Result<VerifiedOutcome, SdkError> {
+    verify_verified_election(c, &e.params.election_id, &e.trusted, &e.complaints, None).await
 }
 
 /// A served log of 400 copies of entry 0, broken at position 1 (it repeats batch number 0),
@@ -31,9 +32,9 @@ async fn a_broken_log_is_refused_before_any_batch_is_fetched() {
     let mut d = e.data.clone();
     d.log = vec![e.data.log[0].clone(); 400];
     d.manifest.batch_count = 400;
-    let (url, fetches) = serve_election(&d, None).await;
+    let (url, fetches) = serve_election(&d, Some(&e.evidence)).await;
     let c = client(&url);
-    let r = verify_election(&c, &id, &e.trusted).await;
+    let r = verify(&c, e).await;
     assert!(
         matches!(
             r,
@@ -57,14 +58,12 @@ async fn a_broken_log_is_refused_before_any_batch_is_fetched() {
 }
 
 /// The honest election fetches each batch once, and batch 0 again for voter 1's superseded
-/// package.
+/// package and voter 2's excluded one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_batch_is_fetched_once_plus_the_superseded_ones() {
     let e = election();
-    let (url, fetches) = serve_election(&e.data, None).await;
-    let out = verify_election(&client(&url), &e.params.election_id, &e.trusted)
-        .await
-        .unwrap();
+    let (url, fetches) = serve_election(&e.data, Some(&e.evidence)).await;
+    let out = verify(&client(&url), e).await.unwrap();
     assert_eq!(out.tally, e.expected_tally);
     assert_eq!(fetches.load(Ordering::Relaxed), e.data.log.len() + 1);
 }
@@ -75,7 +74,7 @@ async fn each_batch_is_fetched_once_plus_the_superseded_ones() {
 async fn a_batch_served_differently_the_second_time_is_refused() {
     let e = election();
     let id = e.params.election_id;
-    let honest = static_routes(election_routes(&e.data, None));
+    let honest = static_routes(election_routes(&e.data, Some(&e.evidence)));
     let mut swapped = e.data.batches[0].clone();
     swapped.swap(0, 2);
     let second = encode(&BatchPackagesResponse {
@@ -93,50 +92,7 @@ async fn a_batch_served_differently_the_second_time_is_refused() {
     });
     let url = serve(handler).await;
     assert_eq!(
-        verify_election(&client(&url), &id, &e.trusted)
-            .await
-            .unwrap_err()
-            .to_string(),
+        verify(&client(&url), e).await.unwrap_err().to_string(),
         SdkError::Verify(VerifyError::BatchDataMismatch(0)).to_string()
     );
-}
-
-/// Warden 1 also reports voter 1's superseded package: excluded and superseded, it is neither
-/// added nor subtracted, and the counted set's sums still open every partial.
-#[test]
-fn a_superseded_package_in_the_exclusion_set_is_not_subtracted() {
-    let e = election();
-    let mut d: ElectionData = e.data.clone();
-    let superseded = full_pkg_digest(&e.params, &e.batch_packages[0][1]).unwrap();
-    assert!(!e.counted.iter().any(|c| c.digest == superseded));
-    let head = d.manifest.manifest_head;
-    let old = &d.exclusions.frozen_reports[0];
-    let mut bad = old.bad.clone();
-    bad.push(superseded);
-    d.exclusions.frozen_reports[0] = ExclusionReport::create(
-        e.params.election_id,
-        old.index,
-        head,
-        bad,
-        &e.wardens[0],
-        &mut rng(5),
-    )
-    .unwrap();
-    let set = ExclusionSet::from_reports(e.params.election_id, head, &d.exclusions.frozen_reports);
-    assert_eq!(set.excluded.len(), 2);
-    for p in d.result.partials.iter_mut() {
-        let mut q = p.clone();
-        q.exclusion_digest = set.exclusion_digest;
-        let k = usize::from(p.index) - 1;
-        *p = forge_partial(
-            &q,
-            &shifted_sums(p, 0, Fp::ZERO),
-            &p.randomness,
-            &e.wardens[k],
-        );
-    }
-    d.exclusions.set = Some(set);
-    let out = verify_election_data(&d, &e.params.election_id, &e.trusted).unwrap();
-    assert_eq!(out.tally, e.expected_tally);
-    assert_eq!(out.excluded, 2);
 }

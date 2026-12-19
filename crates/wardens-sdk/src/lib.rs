@@ -50,8 +50,8 @@ pub use verifier::{
     VerifiedOutcome, fetch_election_data, fetch_key_set, fetch_light_evidence,
     fetch_verified_election_data, verify_ballot_counted, verify_ballot_counted_light,
     verify_ballot_counted_light_data, verify_ballot_counted_online, verify_certificate_offline,
-    verify_election, verify_election_data, verify_election_with, verify_rejection,
-    verify_verified_election, verify_verified_election_data,
+    verify_election_with, verify_rejection, verify_verified_election,
+    verify_verified_election_data,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use voter::{

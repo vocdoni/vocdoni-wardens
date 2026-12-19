@@ -1,72 +1,143 @@
-//! Vectors the TypeScript conformance suite reproduces through the wasm: a description's bytes,
-//! nonce and election id, its layout, a ballot and a tally reading, a verification code and a
-//! gate invitation body. `UPDATE_VECTORS=1` rewrites the committed file.
+//! Vectors the TypeScript conformance suite reproduces through the wasm: per layout a
+//! description's bytes, nonce, election id, layout, mode and policy, two ballots and the lane
+//! tally's reading; a verification code and a gate invitation body. `UPDATE_VECTORS=1` rewrites
+//! the committed file.
 use std::path::PathBuf;
 
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
 use serde_json::{Value, json};
+use wardens_ballot::mode::check_ballot;
+use wardens_ballot::packing::wardens_shape;
+use wardens_ballot::params::{StarkElectionParams, ballot_rules};
 use wardens_crypto::UserSigningKey;
-use wardens_protocol::params::compute_election_id;
+use wardens_protocol::params::{FLAG_VERIFIED, compute_election_id};
 use wardens_sdk::ReceiptCode;
 use wardens_sdk::gate::{Invitation, invitations_body};
-use wardens_sdk::metadata::{MetadataDraft, build_metadata, decode_tally, encode_answers};
+use wardens_sdk::metadata::{
+    BuiltMetadata, MetadataDraft, build_metadata, decode_tally, encode_answers,
+};
 
 fn committed() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/wardens-sdk-js/test/fixtures/metadata-vectors.json")
 }
 
-fn generate() -> String {
-    let draft: MetadataDraft = serde_json::from_value(json!({
-        "title": "Board 2027 — vote",
-        "description": "Pick the board.\nTwo questions.",
-        "questions": [
-            {"title": "Chair", "description": "", "type": "single",
-             "options": [{"title": "Ana", "description": "Ops"}, {"title": "Ben", "description": ""}],
-             "blank": true},
-            {"title": "Projects", "description": "", "type": "multiple",
-             "options": [{"title": "A", "description": ""}, {"title": "B", "description": ""},
-                         {"title": "C", "description": ""}], "min": 1, "max": 2},
-            {"title": "Order", "description": "", "type": "ranked",
-             "options": [{"title": "X", "description": ""}, {"title": "Y", "description": ""},
-                         {"title": "Z", "description": ""}]}
-        ],
-        "access": "links"
-    }))
-    .unwrap();
-    let built = build_metadata(draft, &mut ChaCha20Rng::seed_from_u64(0x5EED)).unwrap();
-    let organizer_seed = [0x0A; 32];
-    let pk = UserSigningKey::from_seed(&organizer_seed).public_key();
-    let election_id = compute_election_id(pk.as_bytes(), &built.nonce);
-    let answers = vec![vec![1], vec![0, 2], vec![2, 0, 1]];
-    let votes = encode_answers(&built.layout, &answers).unwrap();
-    let params_shape = wardens_protocol::params::ElectionParams {
+/// The policy of an election whose description is `built`, at a voter cap of 2.
+fn policy_of(
+    built: &BuiltMetadata,
+    organizer_pk: &[u8],
+    election_id: [u8; 32],
+) -> StarkElectionParams {
+    let (num_fields, max_value) = wardens_shape(&built.mode, 1, 2).unwrap();
+    let params = wardens_protocol::params::ElectionParams {
         version: wardens_protocol::params::PARAMS_VERSION,
         election_id,
         organizer_nonce: built.nonce,
         nu: 3,
         theta: 2,
         quorum_q: 2,
-        num_fields: 9,
-        max_value: 2,
+        num_fields,
+        max_value,
         start: 1,
         end: 2,
-        flags: 0,
-        organizer_pk: pk.as_bytes().to_vec(),
+        flags: FLAG_VERIFIED,
+        organizer_pk: organizer_pk.to_vec(),
         eligibility: wardens_protocol::params::Eligibility::Census {
             root: [1; 32],
             size: 2,
         },
-        ballot_rules: [0; 32],
+        ballot_rules: ballot_rules(&built.mode, 1, 2).unwrap(),
         committee: vec![[2; 32], [3; 32], [4; 32]],
     };
-    let tally = [1u64, 1, 0, 1, 1, 0, 3, 3, 0];
-    let read = decode_tally(&built.layout, &params_shape, &tally, 2).unwrap();
+    StarkElectionParams::new(params, built.mode, 1).unwrap()
+}
+
+fn option(title: &str) -> Value {
+    json!({"title": title, "description": ""})
+}
+
+/// One description per layout, each with two ballots: their answers, field values, the lane
+/// tally the wardens publish and its reading.
+fn generate() -> String {
+    let organizer_seed = [0x0A; 32];
+    let pk = UserSigningKey::from_seed(&organizer_seed).public_key();
+    let cases: Vec<(Value, [Vec<u32>; 2])> = vec![
+        (
+            json!({"type": "single", "options": [option("Ana"), option("Ben")], "blank": true}),
+            [vec![1], vec![2]],
+        ),
+        (
+            json!({"type": "multiple", "options": [option("A"), option("B"), option("C")],
+                   "min": 0, "max": 2}),
+            [vec![0, 2], vec![]],
+        ),
+        (
+            json!({"type": "ranked", "options": [option("X"), option("Y"), option("Z")]}),
+            [vec![2, 0, 1], vec![0, 1, 2]],
+        ),
+        (
+            json!({"type": "yesno", "statements": [option("Rule 1"), option("Rule 2"),
+                   option("Rule 3"), option("Rule 4")]}),
+            [vec![0, 3], vec![3]],
+        ),
+    ];
+    let mut out = Vec::new();
+    let mut first = None;
+    for (i, (layout, answers)) in cases.into_iter().enumerate() {
+        let mut draft = json!({
+            "title": "Board 2027 — vote",
+            "description": "Pick one.\nOr several.",
+            "layout": layout,
+            "access": "links"
+        });
+        if i == 0 {
+            draft["groupSize"] = json!(1);
+        }
+        let draft: MetadataDraft = serde_json::from_value(draft).unwrap();
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5EED + i as u64);
+        let built = build_metadata(draft, &mut rng).unwrap();
+        let election_id = compute_election_id(pk.as_bytes(), &built.nonce);
+        let policy = policy_of(&built, pk.as_bytes(), election_id);
+        let votes: Vec<Vec<u64>> = answers
+            .iter()
+            .map(|a| encode_answers(&built.layout, a).unwrap())
+            .collect();
+        let packing = policy.packing();
+        let mut tally = vec![0u64; usize::from(packing.lanes)];
+        for v in &votes {
+            check_ballot(&built.mode, v, 1, 1).unwrap();
+            for (t, l) in tally
+                .iter_mut()
+                .zip(packing.pack(&built.mode, v, 1).unwrap())
+            {
+                *t += l;
+            }
+        }
+        let read = decode_tally(&built.layout, &policy, &tally, 2).unwrap();
+        first.get_or_insert((election_id, policy.wardens.digest()));
+        out.push(json!({
+            "docUtf8": String::from_utf8(built.bytes.clone()).unwrap(),
+            "docHex": hex::encode(&built.bytes),
+            "nonce": hex::encode(built.nonce),
+            "organizerSeed": hex::encode(organizer_seed),
+            "electionId": hex::encode(election_id),
+            "layout": built.layout,
+            "mode": built.mode,
+            "policyHex": hex::encode(policy.encode()),
+            "paramsHex": hex::encode(policy.wardens.canonical()),
+            "answers": answers,
+            "votes": votes,
+            "tally": tally,
+            "counted": 2,
+            "decoded": read,
+        }));
+    }
+    let (election_id, params_digest) = first.unwrap();
     let code = ReceiptCode {
         election_id,
         pkg_digest: [0xD2; 32],
-        params_digest: params_shape.digest(),
+        params_digest,
     };
     let invitations = vec![
         Invitation {
@@ -79,20 +150,7 @@ fn generate() -> String {
         },
     ];
     let v: Value = json!({
-        "metadata": {
-            "docUtf8": String::from_utf8(built.bytes.clone()).unwrap(),
-            "docHex": hex::encode(&built.bytes),
-            "nonce": hex::encode(built.nonce),
-            "organizerSeed": hex::encode(organizer_seed),
-            "electionId": hex::encode(election_id),
-            "layout": built.layout,
-            "answers": answers,
-            "votes": votes,
-            "tally": tally,
-            "counted": 2,
-            "paramsHex": hex::encode(params_shape.canonical()),
-            "decoded": read,
-        },
+        "metadata": out,
         "receiptCode": {
             "electionId": hex::encode(code.election_id),
             "pkgDigest": hex::encode(code.pkg_digest),

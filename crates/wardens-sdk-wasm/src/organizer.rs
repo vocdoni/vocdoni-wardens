@@ -9,8 +9,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use wardens_ballot::mode::BallotMode;
-use wardens_ballot::packing::wardens_shape;
-use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams, ballot_rules};
+use wardens_ballot::packing::{MAX_LANES, Packing};
+use wardens_ballot::params::{MAX_POLICY_LEN, PolicyError, StarkElectionParams};
+use wardens_ballot::validator::policy_of;
 use wardens_protocol::credential::CspPublicKey;
 use wardens_protocol::crypto::{UserPublicKey, os_rng};
 use wardens_protocol::params::{
@@ -48,9 +49,8 @@ export interface ElectionConfigJson {
   eligibility:
     | { type: "census"; voters: ({ voterId: string; weight?: string } | { publicKey: string; weight?: string })[] }
     | { type: "csp"; cspPublicKey: string; maxVoters: number };
-  ballot:
-    | { type: "stock"; numFields: number; maxValue: string }
-    | { type: "verified"; mode: BallotModeJson; maxWeight: string };
+  /** Every election is verified: the ballot mode every proof enforces and the weight bound. */
+  ballot: { mode: BallotModeJson; maxWeight: string };
   /** 32-byte hex; absent: a random nonce. A described election's is its document's nonce. */
   organizerNonce?: string;
 }
@@ -77,17 +77,15 @@ export interface ParamsJson {
   maxValue: string;
   start: string;
   end: string;
-  /** Bit 0: allow θ = 1; bit 1: verified. */
+  /** Bit 0: allow θ = 1; bit 1: verified, always set. */
   flags: number;
   organizerPk: string;
   eligibility: { type: "census"; root: string; size: number } | { type: "csp"; cspPublicKey: string; maxVoters: number };
   ballotRules: string;
   committee: string[];
 }
-/** A policy file's metadata; its bytes are `PreparedOut.policy()`. */
-export interface PolicyFileJson {
-  electionId: string;
-  fileName: string;
+/** The ballot policy sent with the create request; its bytes are `PreparedOut.policy()`. */
+export interface PolicyJson {
   sha256: string;
   rulesDigest: string;
   policyDigest: string;
@@ -97,7 +95,7 @@ export interface PreparedJson {
   electionId: string;
   paramsHex: string;
   params: ParamsJson;
-  policy: PolicyFileJson | null;
+  policy: PolicyJson;
 }
 /** A request for the signer: `body` and `message` are lowercase hex. */
 export interface SigningJson {
@@ -116,9 +114,6 @@ export interface ClosedJson { state: StateJson; failure: FailureJson | null }
 /** `JSON.parse(extend_response(...))`. */
 export interface ExtendedJson { tallyDeadline: string }
 "#;
-
-/// Extension of a policy file, as `wardens_verified::policy::policy_file_name` writes it.
-const POLICY_EXT: &str = "policy";
 
 /// A u64 as a decimal string: digits only, no sign and no leading zero.
 #[derive(Clone, Copy, Debug)]
@@ -183,15 +178,10 @@ struct VoterConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum BallotConfig {
-    Stock { num_fields: u8, max_value: Dec },
-    Verified { mode: ModeConfig, max_weight: Dec },
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BallotConfig {
+    mode: ModeConfig,
+    max_weight: Dec,
 }
 
 #[derive(Deserialize)]
@@ -296,9 +286,7 @@ impl ParamsJson {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PolicyFileJson {
-    election_id: String,
-    file_name: String,
+struct PolicyJson {
     sha256: String,
     rules_digest: String,
     policy_digest: String,
@@ -311,22 +299,22 @@ struct PreparedJson {
     election_id: String,
     params_hex: String,
     params: ParamsJson,
-    policy: Option<PolicyFileJson>,
+    policy: PolicyJson,
 }
 
-/// A checked election draft: canonical params, the census sorted by voter id, and the policy
-/// exactly when the election is verified.
+/// A checked election draft: canonical params, the census sorted by voter id, and the ballot
+/// policy that binds the params.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 #[derive(Clone, Debug)]
 pub struct PreparedOut {
     params: ElectionParams,
     census: Vec<CensusEntry>,
-    policy: Option<StarkElectionParams>,
+    policy: StarkElectionParams,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl PreparedOut {
-    /// [`PreparedJson`]: the id, params, and the policy file's name and digests.
+    /// [`PreparedJson`]: the id, params, and the policy's digests.
     pub fn describe(&self) -> Result<String, Error> {
         json(&self.json())
     }
@@ -341,9 +329,9 @@ impl PreparedOut {
         encode(&self.census).map_err(|e| Error::new(Kind::Internal, "encode", e.to_string()))
     }
 
-    /// `StarkElectionParams::encode()`, the `<electionId>.policy` file of a verified election.
-    pub fn policy(&self) -> Option<Vec<u8>> {
-        self.policy.as_ref().map(StarkElectionParams::encode)
+    /// `StarkElectionParams::encode()`, sent last in the create request.
+    pub fn policy(&self) -> Vec<u8> {
+        self.policy.encode()
     }
 }
 
@@ -356,23 +344,22 @@ impl PreparedOut {
         &self.census
     }
 
-    pub fn stark_policy(&self) -> Option<&StarkElectionParams> {
-        self.policy.as_ref()
+    pub fn stark_policy(&self) -> &StarkElectionParams {
+        &self.policy
     }
 
     fn json(&self) -> PreparedJson {
         let p = &self.params;
+        let s = &self.policy;
         PreparedJson {
             election_id: hex::encode(p.election_id),
             params_hex: hex::encode(p.canonical()),
             params: ParamsJson::of(p),
-            policy: self.policy.as_ref().map(|s| PolicyFileJson {
-                election_id: hex::encode(s.wardens.election_id),
-                file_name: format!("{}.{POLICY_EXT}", hex::encode(s.wardens.election_id)),
+            policy: PolicyJson {
                 sha256: hex::encode(Sha256::digest(s.encode())),
                 rules_digest: hex::encode(s.rules_digest()),
                 policy_digest: hex::encode(s.digest()),
-            }),
+            },
         }
     }
 }
@@ -385,7 +372,6 @@ pub struct Draft {
     pub eligibility: Eligibility,
     pub wardens: Option<WardensResponse>,
     census: Vec<CensusEntry>,
-    ballot: Option<(BallotMode, u64)>,
 }
 
 fn config_err(detail: impl Into<String>) -> Error {
@@ -470,31 +456,23 @@ pub fn election_draft(
         Eligibility::Census { size, .. } => *size,
         Eligibility::Csp { max_voters, .. } => *max_voters,
     };
-    let (num_fields, max_value, rules, ballot) = match c.ballot {
-        BallotConfig::Stock {
-            num_fields,
-            max_value,
-        } => (num_fields, max_value.0, [0u8; 32], None),
-        BallotConfig::Verified { mode, max_weight } => {
-            let mode = BallotMode::from(mode);
-            let ballot_err =
-                |e: wardens_ballot::params::PolicyError| Error::invalid("ballot", e.to_string());
-            let (n, max) = wardens_shape(&mode, max_weight.0, voter_cap).map_err(ballot_err)?;
-            let rules = ballot_rules(&mode, max_weight.0, voter_cap).map_err(ballot_err)?;
-            (n, max, rules, Some((mode, max_weight.0)))
-        }
-    };
+    let (mode, max_weight) = (BallotMode::from(c.ballot.mode), c.ballot.max_weight.0);
+    // Refused here, before the nonce, so a bad mode or a packing over 24 lanes never signs.
+    Packing::derive(&mode, max_weight, voter_cap)
+        .and_then(|p| match p.lanes > MAX_LANES {
+            true => Err(PolicyError::Lanes),
+            false => Ok(()),
+        })
+        .map_err(|e| Error::invalid("ballot", e.to_string()))?;
     let spec = ElectionSpec {
         nu: c.nu,
         theta: c.theta,
         quorum_q: c.quorum_q,
-        num_fields,
-        max_value,
+        mode,
+        max_weight,
         start: c.start.map_or(now, |s| s.0),
         end: c.end.0,
         allow_theta_one: c.allow_theta_one,
-        verified: ballot.is_some(),
-        ballot_rules: rules,
         committee,
         organizer_nonce: c
             .organizer_nonce
@@ -506,7 +484,6 @@ pub fn election_draft(
         eligibility,
         wardens,
         census,
-        ballot,
     })
 }
 
@@ -530,29 +507,26 @@ fn census_entry(v: VoterConfig) -> Result<CensusEntry, Error> {
 }
 
 impl Draft {
-    /// The draft's [`PreparedOut`] once `params` come from [`flow::prepare`] over this draft:
-    /// the policy built from them, then every check of [`prepared_check`].
+    /// The draft's [`PreparedOut`] once `policy` comes from [`flow::prepare`] over this draft,
+    /// after every check of [`prepared_check`].
     pub fn finish(
         self,
-        params: ElectionParams,
+        policy: StarkElectionParams,
         organizer_pk: &[u8],
         trusted: &TrustedSet,
         now: u64,
     ) -> Result<PreparedOut, Error> {
-        let policy = match self.ballot {
-            None => None,
-            Some((mode, max_weight)) => Some(
-                StarkElectionParams::new(params.clone(), mode, max_weight)
-                    .map_err(|e| Error::invalid("ballot", e.to_string()))?,
-            ),
-        };
-        snapshot(params, self.census, policy, organizer_pk, trusted, now)
+        if (policy.mode, policy.max_weight) != (self.spec.mode, self.spec.max_weight) {
+            return Err(Error::invalid("policy", "the policy is of another ballot"));
+        }
+        snapshot(policy, self.census, organizer_pk, trusted, now)
     }
 }
 
 fn prepare_err(e: SdkError) -> Error {
     match e {
         SdkError::Params(p) => params_err(p),
+        SdkError::Policy(p) => Error::invalid("ballot", p.to_string()),
         SdkError::CommitteeUnavailable { .. } => Error::invalid("committee", e.to_string()),
         SdkError::InvalidInput(d) => Error::invalid("committee", d),
         e => Error::invalid("params", e.to_string()),
@@ -561,7 +535,7 @@ fn prepare_err(e: SdkError) -> Error {
 
 /// A new election (SDK spec §4 `prepareElection`): a fresh nonce from the OS CSPRNG, the default
 /// committee from `wardens_response` unless the config names one, the params validated against
-/// `trusted` at `now`, the census and, for a verified ballot, the policy.
+/// `trusted` at `now`, the census and the ballot policy.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn election_prepare(
     config_json: &str,
@@ -571,7 +545,7 @@ pub fn election_prepare(
     now: u64,
 ) -> Result<PreparedOut, Error> {
     let d = election_draft(config_json, organizer_pk, wardens_response.as_deref(), now)?;
-    let params = flow::prepare(
+    let policy = flow::prepare(
         d.spec.clone(),
         d.wardens.as_ref(),
         d.eligibility.clone(),
@@ -581,59 +555,58 @@ pub fn election_prepare(
         &mut os_rng(),
     )
     .map_err(prepare_err)?;
-    d.finish(params, organizer_pk, trusted, now)
+    d.finish(policy, organizer_pk, trusted, now)
 }
 
 /// The snapshot rules of SDK spec §4 step 0, shared by preparation and [`prepared_check`].
 fn snapshot(
-    params: ElectionParams,
+    policy: StarkElectionParams,
     census: Vec<CensusEntry>,
-    policy: Option<StarkElectionParams>,
     organizer_pk: &[u8],
     trusted: &TrustedSet,
     now: u64,
 ) -> Result<PreparedOut, Error> {
+    let params = policy.wardens.clone();
     if params.organizer_pk != organizer_pk {
         return Err(Error::invalid(
             "not_organizer",
             "the params name another organizer key",
         ));
     }
-    match &policy {
-        Some(_) if !params.verified() => {
-            return Err(Error::invalid("policy", "an unverified election has none"));
-        }
-        None if params.verified() => {
-            return Err(Error::invalid("policy", "a verified election needs one"));
-        }
-        Some(s) if s.wardens != params => {
-            return Err(Error::invalid("policy", "the policy is of other params"));
-        }
-        _ => {}
-    }
     params
         .validate(trusted.trusted(), Some(now))
         .map_err(params_err)?;
-    let sorted =
-        flow::check_prepared(&params, census.clone(), organizer_pk).map_err(|e| match e {
-            SdkError::Params(p) => census_err(p),
-            e => census_err(e),
-        })?;
+    let sorted = checked_census(&policy, census.clone())?;
     if sorted != census {
         return Err(census_err("not sorted by voter id without repeats"));
     }
-    let max_weight = policy.as_ref().map(|s| s.max_weight);
-    (params.check_creation_census(&census, max_weight)).map_err(census_err)?;
-    if let Some(s) = &policy
-        && params.csp_key().is_none()
-    {
-        s.check_census(&census).map_err(census_err)?;
-    }
+    (params.check_creation_census(&census, Some(policy.max_weight))).map_err(census_err)?;
     Ok(PreparedOut {
         params,
         census,
         policy,
     })
+}
+
+/// `census` sorted, matching the params' root and within the policy's weight bound.
+fn checked_census(
+    policy: &StarkElectionParams,
+    census: Vec<CensusEntry>,
+) -> Result<Vec<CensusEntry>, Error> {
+    let pk = &policy.wardens.organizer_pk;
+    flow::check_prepared(policy, census, pk).map_err(|e| match e {
+        SdkError::Params(p) => census_err(p),
+        SdkError::Policy(p) => census_err(p),
+        e => census_err(e),
+    })
+}
+
+/// Policy bytes bound to `params`: capped, strictly decoded, of exactly these params.
+fn policy_bytes(params: &ElectionParams, bytes: &[u8]) -> Result<StarkElectionParams, Error> {
+    if bytes.len() > MAX_POLICY_LEN {
+        return Err(Error::invalid("policy", "over MAX_POLICY_LEN bytes"));
+    }
+    policy_of(params, bytes).map_err(|e| Error::invalid("policy", e.to_string()))
 }
 
 /// Re-derives a saved draft from its authoritative bytes (SDK spec §4 step 0). Every field of
@@ -643,7 +616,7 @@ fn snapshot(
 pub fn prepared_check(
     params: &[u8],
     census: &[u8],
-    policy: Option<Vec<u8>>,
+    policy: &[u8],
     organizer_pk: &[u8],
     trusted: &TrustedSet,
     now: u64,
@@ -651,16 +624,8 @@ pub fn prepared_check(
 ) -> Result<PreparedOut, Error> {
     let p = ElectionParams::decode_canonical(params).map_err(params_err)?;
     let census = decode::<Vec<CensusEntry>>(census).map_err(census_err)?;
-    let policy = match policy {
-        None => None,
-        Some(b) if b.len() > MAX_POLICY_LEN => {
-            return Err(Error::invalid("policy", "over MAX_POLICY_LEN bytes"));
-        }
-        Some(b) => Some(
-            StarkElectionParams::decode(&b).map_err(|e| Error::invalid("policy", e.to_string()))?,
-        ),
-    };
-    let out = snapshot(p, census, policy, organizer_pk, trusted, now)?;
+    let policy = policy_bytes(&p, policy)?;
+    let out = snapshot(policy, census, organizer_pk, trusted, now)?;
     if let Some(expected) = expected_json {
         compare(&expected, &out.json())?;
     }
@@ -797,24 +762,27 @@ pub fn election_create_signing(params: &[u8]) -> Result<String, Error> {
 }
 
 /// The `POST /v1/elections` body once `sig` is the organizer's create signature over `params`,
-/// validated again against `trusted` at `now`; `census` must be the draft's.
+/// validated again against `trusted` at `now`; `census` and `policy` must be the draft's. The
+/// policy goes last; send it with the `wardens-protocol` header.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn election_create_request(
     params: &[u8],
     census: &[u8],
+    policy: &[u8],
     sig: &[u8],
     trusted: &TrustedSet,
     now: u64,
 ) -> Result<Vec<u8>, Error> {
     let p = canonical_params(params)?;
+    let policy = policy_bytes(&p, policy)?;
     let entries = decode::<Vec<CensusEntry>>(census).map_err(census_err)?;
-    let sorted = flow::check_prepared(&p, entries.clone(), &p.organizer_pk).map_err(census_err)?;
+    let sorted = checked_census(&policy, entries.clone())?;
     if sorted != entries {
         return Err(census_err("not sorted by voter id without repeats"));
     }
     p.validate(trusted.trusted(), Some(now))
         .map_err(params_err)?;
-    let req = flow::create_request(&p, sorted, sig.to_vec())
+    let req = flow::create_request(&policy, sorted, sig.to_vec())
         .map_err(|e| Error::signer("bad_signature", e.to_string()))?;
     encode(&req).map_err(|e| Error::new(Kind::Internal, "encode", e.to_string()))
 }

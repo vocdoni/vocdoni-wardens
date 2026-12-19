@@ -39,7 +39,9 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 
 [dev-dependencies]
-# The SDK's in-memory stock election (`crates/wardens-sdk/tests/common`).
+# The SDK's in-memory election with fake ballot proofs (`crates/wardens-sdk/tests/common`).
+wardens-ballot = { workspace = true, features = ["testing"] }
+wardens-protocol = { workspace = true, features = ["test-complaints"] }
 wardens-crypto.workspace = true
 rand = { version = "0.10", default-features = false, features = ["chacha"] }
 tokio = { workspace = true, features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }

@@ -4,9 +4,11 @@
 use std::time::Duration;
 
 use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::validator::PolicyValidator;
 use wardens_circuit::validator::StarkValidator;
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_protocol::ElectionId;
+use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::crypto::WardenPublicKey;
 use wardens_protocol::params::{ElectionParams, TrustedWardens, parse_warden_list};
 use wardens_protocol::state::ElectionState;
@@ -17,15 +19,16 @@ use wardens_sdk::{
 };
 
 use crate::report::{
-    CheckKind, ReceiptReport, Report, TrustSource, Verdict, awaits_tally, fetch_verdict,
+    BALLOT_PROOFS_NOT_CHECKED, CheckKind, ReceiptReport, Report, TrustSource, Verdict,
+    awaits_tally, fetch_verdict,
 };
 
 /// One request, body included: a 64 MiB batch on a slow link.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The SDK's streaming check of an election against `trusted_list_text`, or, for `trust_source`
-/// `hub` and an empty list, the hub's `/v1/wardens`. Ballot proofs are checked once the policy
-/// binds the params; `receipt_hex` gets its fate; `expected_params_hex` pins the params first.
+/// The SDK's streaming check of an election against `trusted_list_text` (`hub` with an empty
+/// list: the hub's `/v1/wardens`), its ballot proofs too with `check_ballot_proofs`; a report
+/// without them warns [`BALLOT_PROOFS_NOT_CHECKED`]. `expected_params_hex` pins the params first.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_election(
     hub_url: &str,
@@ -56,12 +59,26 @@ pub async fn verify_election(
                 receipt_hex,
                 expected_params_hex,
             };
-            election(&client, &mut r, &args, run, progress).await;
+            let validator = StarkValidator::new();
+            let checkers = Checkers {
+                complaints: &WardensComplaintVerifier,
+                validator: &validator,
+            };
+            election(&client, &mut r, &args, run, checkers, progress).await;
             r.bytes_received = client.bytes_received();
         }
         Err(e) => r.fetch_failed(e),
     }
     r
+}
+
+/// What a full check verifies complaints and ballot proofs with: the wardens' complaint proof
+/// and the ballot STARK, or a test's fakes.
+#[derive(Clone, Copy)]
+pub struct Checkers<'a> {
+    pub complaints: &'a dyn ComplaintVerifier,
+    /// Fresh: the election's policy is registered in it once bound to the params.
+    pub validator: &'a dyn PolicyValidator,
 }
 
 /// [`verify_election`] over a recorded [`Transcript`] instead of a hub.
@@ -73,6 +90,32 @@ pub async fn verify_election_bytes(
     check_ballot_proofs: bool,
     receipt_hex: Option<&str>,
     expected_params_hex: Option<&str>,
+) -> Report {
+    let validator = StarkValidator::new();
+    let checkers = Checkers {
+        complaints: &WardensComplaintVerifier,
+        validator: &validator,
+    };
+    verify_election_bytes_with(
+        transcript,
+        election_id_hex,
+        trusted_list_text,
+        trust_source,
+        (check_ballot_proofs, receipt_hex, expected_params_hex),
+        checkers,
+    )
+    .await
+}
+
+/// [`verify_election_bytes`] with the caller's [`Checkers`]; `(check_ballot_proofs,
+/// receipt_hex, expected_params_hex)` as there.
+pub async fn verify_election_bytes_with(
+    transcript: &[u8],
+    election_id_hex: &str,
+    trusted_list_text: &str,
+    trust_source: &str,
+    (check_ballot_proofs, receipt_hex, expected_params_hex): (bool, Option<&str>, Option<&str>),
+    checkers: Checkers<'_>,
 ) -> Report {
     let mut r = Report::new(
         None,
@@ -94,7 +137,7 @@ pub async fn verify_election_bytes(
                 receipt_hex,
                 expected_params_hex,
             };
-            election(&client, &mut r, &args, run, None).await;
+            election(&client, &mut r, &args, run, checkers, None).await;
             r.bytes_received = client.bytes_received();
         }
         Err(e) => r.stop(Verdict::Incomplete, format!("transcript: {e}")),
@@ -102,7 +145,7 @@ pub async fn verify_election_bytes(
     r
 }
 
-/// The light receipt check of a verified election, pinned to the voter's canonical params
+/// The light receipt check of an election, pinned to the voter's canonical params
 /// `expected_params_hex` of `election_id_hex` before anything else is fetched. `hub` is refused.
 pub async fn check_receipt(
     hub_url: &str,
@@ -296,6 +339,7 @@ async fn election(
     r: &mut Report,
     args: &Args<'_>,
     run: Run<'_>,
+    checkers: Checkers<'_>,
     progress: Option<OnProgress<'_>>,
 ) {
     let (id, anchor) = match args.parse() {
@@ -334,27 +378,31 @@ async fn election(
         return r.receipt_mismatch();
     }
     r.params_digest = Some(hex::encode(params.digest()));
-    r.verified_election = Some(params.verified());
-    let complaints = WardensComplaintVerifier;
-    let validator = StarkValidator::new();
+    // Pinned, so the second fetch serves the params the policy was bound to.
     let mut opts = CheckOptions {
         receipt,
         progress,
         pinned: pinned.as_ref(),
-        ..CheckOptions::default()
+        expected: Some(&params),
+        ..CheckOptions::new(checkers.complaints)
     };
-    let with_proofs = params.verified() && run.check_ballot_proofs;
-    if params.verified() {
-        // Pinned, so the second fetch serves the params the policy was bound to.
-        opts.complaints = Some(&complaints);
-        opts.expected = Some(&params);
-    }
-    if with_proofs {
+    let mut with_proofs = false;
+    if run.check_ballot_proofs {
         r.check_kind = CheckKind::FullWithProofs;
-        if let Err((verdict, e)) = bind_policy(client, &id, &params, &validator).await {
-            return r.stop(verdict, e);
+        match bind_policy(client, &id, &params, checkers.validator).await {
+            Ok(true) => {
+                opts.validator = Some(checkers.validator as &dyn BallotValidator);
+                with_proofs = true;
+            }
+            // An election finished before policies were stored has none to check against.
+            Ok(false) => {
+                r.check_kind = CheckKind::Full;
+                r.warnings.push(format!(
+                    "{BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election"
+                ));
+            }
+            Err((verdict, e)) => return r.stop(verdict, e),
         }
-        opts.validator = Some(&validator);
     }
     let e = match verify_election_with(client, &id, &trusted, opts).await {
         Ok(Ok(c)) => return r.proven(c, with_proofs),
@@ -373,28 +421,24 @@ async fn election(
 }
 
 /// The hub's policy for `id`, capped, strictly decoded, registered in the fresh `validator` and
-/// bound to the authenticated `params`. Missing or unusable is `incomplete`; one that does not
-/// bind the params is `refuted`.
+/// bound to the authenticated `params`; `false` when the hub serves none (404). Unusable is
+/// `incomplete`; one that does not bind the params is `refuted`.
 async fn bind_policy(
     client: &HubClient,
     id: &ElectionId,
     params: &ElectionParams,
-    validator: &StarkValidator,
-) -> Result<(), (Verdict, String)> {
+    validator: &dyn PolicyValidator,
+) -> Result<bool, (Verdict, String)> {
     let bytes = match client.policy(id).await {
         Ok(Some(b)) => b,
-        Ok(None) => {
-            return Err((
-                Verdict::Incomplete,
-                "the hub serves no ballot policy for this election".into(),
-            ));
-        }
+        Ok(None) => return Ok(false),
         Err(e) => return Err(fetch_verdict(e)),
     };
     let policy = StarkElectionParams::decode(&bytes)
         .map_err(|e| (Verdict::Incomplete, format!("policy: {e}")))?;
-    (validator.register(policy)).map_err(|e| (Verdict::Incomplete, format!("policy: {e}")))?;
-    (validator.serves(params)).map_err(|e| (Verdict::Refuted, format!("policy: {e}")))
+    (validator.register(&policy)).map_err(|e| (Verdict::Incomplete, format!("policy: {e}")))?;
+    (validator.serves(params)).map_err(|e| (Verdict::Refuted, format!("policy: {e}")))?;
+    Ok(true)
 }
 
 async fn light(
@@ -417,7 +461,7 @@ async fn light(
     let Some(digest) = parse_hex32(pkg_digest_hex) else {
         return r.stop(Verdict::Incomplete, "receipt: 32-byte hex expected".into());
     };
-    let expected = match receipt_params(expected_params_hex, &id) {
+    let expected = match pinned_params(expected_params_hex, &id) {
         Ok(p) => p,
         Err(e) => return r.stop(Verdict::Incomplete, e),
     };
@@ -428,10 +472,6 @@ async fn light(
         ..ReceiptReport::default()
     });
     let answer = verify_ballot_counted_light(client, &id, &trusted, &expected, &digest).await;
-    // These answers come after the pinned params and the key set are authenticated.
-    if let Ok(Ok(_) | Err(ReceiptError::NotCounted(_) | ReceiptError::NoTally(_))) = &answer {
-        r.verified_election = Some(expected.verified());
-    }
     match answer {
         Ok(Ok(l)) => {
             r.verdict = Verdict::Verified;
@@ -468,22 +508,13 @@ async fn light(
     }
 }
 
-/// A receipt's params: canonical, of the requested election, in any mode.
+/// A receipt's params: canonical, of the requested election.
 fn pinned_params(hex_params: &str, id: &ElectionId) -> Result<ElectionParams, String> {
     let s = hex_params.strip_prefix("0x").unwrap_or(hex_params);
     let bytes = hex::decode(s).map_err(|_| "receipt params: hex expected".to_string())?;
     let p = ElectionParams::decode_canonical(&bytes).map_err(|e| format!("receipt params: {e}"))?;
     if p.election_id != *id {
         return Err("receipt params: of another election".into());
-    }
-    Ok(p)
-}
-
-/// The voter's retained params for the light check: [`pinned_params`] of a verified election.
-fn receipt_params(hex_params: &str, id: &ElectionId) -> Result<ElectionParams, String> {
-    let p = pinned_params(hex_params, id)?;
-    if !p.verified() {
-        return Err("the light check exists for verified elections only".into());
     }
     Ok(p)
 }
