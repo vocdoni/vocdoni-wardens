@@ -145,6 +145,7 @@ services:
       - --vote-url=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
       - --cors-origin=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
       - --data-dir=/data/gate
+      - --dev
       - --mail-outbox=/outbox
       # One docker proxy address stands for every browser here.
       - --credentials-per-ip-hour=5000

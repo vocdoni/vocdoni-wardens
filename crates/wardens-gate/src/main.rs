@@ -34,9 +34,13 @@ struct Args {
     /// `hmac.key` and `gate.db`.
     #[arg(long)]
     data_dir: PathBuf,
-    /// Write each mail, voting link included, as a file here instead of sending it. Tests only.
+    /// Write each mail, voting link included, as a file here instead of sending it. Tests only:
+    /// refused without `--dev`.
     #[arg(long)]
     mail_outbox: Option<PathBuf>,
+    /// Development and test networks: allows `--mail-outbox`.
+    #[arg(long)]
+    dev: bool,
     /// Take the client address from the last value of this header. The gate must then be
     /// reachable only through the proxy that sets it.
     #[arg(long)]
@@ -85,6 +89,11 @@ async fn main() -> anyhow::Result<()> {
             url: RESEND_URL.into(),
         },
         (Some(_), None, None) => return Err(anyhow!("RESEND_API_KEY needs MAIL_FROM")),
+        (None, _, Some(_)) if !a.dev => {
+            return Err(anyhow!(
+                "--mail-outbox writes voting links to disk: it needs --dev"
+            ));
+        }
         (None, _, Some(dir)) => MailConfig::Outbox(dir),
         (None, _, None) => MailConfig::None,
     };

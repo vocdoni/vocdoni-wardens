@@ -18,6 +18,7 @@ pub mod challenge;
 pub mod error;
 pub mod limits;
 pub mod mail;
+pub mod retention;
 pub mod store;
 
 use std::net::SocketAddr;
@@ -142,14 +143,22 @@ pub struct GateHandle {
     pub csp_public_key: CspPublicKey,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    sweeper: tokio::task::JoinHandle<()>,
+    state: State,
 }
 
 impl GateHandle {
     pub async fn shutdown(mut self) {
+        self.sweeper.abort();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
         let _ = (&mut self.task).await;
+    }
+
+    /// Runs one retention sweep now (SPEC.md "Retention"); returns the elections forgotten.
+    pub async fn sweep(&self) -> anyhow::Result<Vec<wardens_protocol::ElectionId>> {
+        retention::sweep(&self.state).await
     }
 }
 
@@ -263,7 +272,8 @@ pub async fn run(config: GateConfig) -> anyhow::Result<GateHandle> {
         limits: config.limits,
         clock: config.clock,
     });
-    let app = api::router(state, cors(&config.cors_origins)?);
+    let sweeper = tokio::spawn(retention::run(state.clone()));
+    let app = api::router(state.clone(), cors(&config.cors_origins)?);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let addr = listener.local_addr()?;
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -285,5 +295,7 @@ pub async fn run(config: GateConfig) -> anyhow::Result<GateHandle> {
         csp_public_key: csp_pk,
         shutdown: Some(tx),
         task,
+        sweeper,
+        state,
     })
 }

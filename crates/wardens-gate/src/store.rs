@@ -29,7 +29,17 @@ CREATE TABLE IF NOT EXISTS counters (
 ) STRICT;
 "#;
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// Schema 2: each election the gate served and its `end`, for the retention sweep (SPEC.md
+/// "Retention").
+pub const SCHEMA_2: &str = r#"
+CREATE TABLE IF NOT EXISTS gate_elections (
+    election_id BLOB PRIMARY KEY CHECK (length(election_id) = 32),
+    end         INTEGER NOT NULL
+) STRICT;
+"#;
+
+/// Version 1 is migrated on open; any other is refused.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The store's connection, shared by the handlers.
 #[derive(Clone)]
@@ -97,16 +107,24 @@ fn take_in(
 }
 
 impl Store {
-    /// Opens (or creates) `<dir>/gate.db`; another schema version is refused.
+    /// Opens (or creates) `<dir>/gate.db`; version 1 is migrated in the transaction that reads
+    /// it, another version is refused.
     pub fn open(path: &Path) -> Result<Store, rusqlite::Error> {
         let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
+        // A checkpointed WAL is truncated back to this size (as the hub's and the warden's).
+        conn.pragma_update(None, "journal_size_limit", 256 * 1024 * 1024)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match v {
             0 => {
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(SCHEMA_2)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            1 => {
+                tx.execute_batch(SCHEMA_2)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -151,6 +169,70 @@ impl Store {
             )?;
             tx.commit()?;
             Ok(n == 1)
+        })
+    }
+
+    /// Records an election the gate serves, with its signed `end`, once.
+    pub fn note_election(&self, eid: &ElectionId, end: u64) -> Result<(), rusqlite::Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO gate_elections (election_id, end) VALUES (?1, ?2)",
+                params![eid.as_slice(), i64::try_from(end).unwrap_or(i64::MAX)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The recorded elections whose `end` is before `now`, with it.
+    pub fn past_end(&self, now: u64) -> Result<Vec<(ElectionId, u64)>, rusqlite::Error> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT election_id, end FROM gate_elections WHERE end < ?1 ORDER BY election_id",
+            )?;
+            let now = i64::try_from(now).unwrap_or(i64::MAX);
+            let rows = st.query_map([now], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (e, end) = row?;
+                if let Ok(e) = ElectionId::try_from(e) {
+                    out.push((e, u64::try_from(end).unwrap_or(0)));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Deletes in one transaction an election's bindings, its invitation and per-address mail
+    /// counters and its record (SPEC.md "Retention").
+    pub fn forget_election(&self, eid: &ElectionId) -> Result<(), rusqlite::Error> {
+        let e = hex::encode(eid);
+        self.with(|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM bindings WHERE election_id = ?1",
+                [eid.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM counters WHERE key = ?1 OR substr(key, 1, length(?2)) = ?2",
+                params![format!("mail/election/{e}"), format!("mail/address/{e}/")],
+            )?;
+            tx.execute(
+                "DELETE FROM gate_elections WHERE election_id = ?1",
+                [eid.as_slice()],
+            )?;
+            tx.commit()
+        })
+    }
+
+    /// Deletes the monthly mail counters of months before `current` (`mail/month/YYYY-MM`).
+    pub fn prune_months(&self, current: &str) -> Result<usize, rusqlite::Error> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM counters WHERE key LIKE 'mail/month/%' AND key < ?1",
+                [current],
+            )
         })
     }
 

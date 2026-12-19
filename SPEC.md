@@ -2361,10 +2361,11 @@ body is a fixed template that quotes the title only
 when it holds no `://`, no `www.` and no `.` before a letter (else it says "an election"), also
 says when voting closes (the params' `end`, UTC), and ends with why the mail came and the `MAIL_ABUSE_CONTACT`. Mail goes through Resend
 (`RESEND_API_KEY` and `MAIL_FROM`, a `text` part only, so click tracking rewrites no link) or, for
-tests, `--mail-outbox <dir>` (one file per mail, a warning at start); the two exclude each other,
+tests, `--mail-outbox <dir>` (one file per mail, a warning at start; refused without `--dev`); the
+two exclude each other,
 and with neither `/config.mail` is false and invitations answer `mail_disabled`. Seeds are held
 in memory only; the store keeps a hash (SHA-256 of the lowercased address) of each invited
-address, not the address. The gate never logs a request body, a seed or a link.
+address, not the address, until the election's data is deleted ([Retention](#137-retention)). The gate never logs a request body, a seed or a link.
 
 Every route but `/health` takes a token of the client's bucket (`--burst`, `--per-minute`); bodies are capped
 at 64 KiB. The client is the socket peer, or with `--client-ip-header <name>` that header's last
@@ -2739,6 +2740,14 @@ The session forgets the election's entries when its worker is released and when 
 After the purge a warden holds no ballot data of the election, and no longer re-derives the log
 head from its own copy: the hub's archive is the only copy ([What the hub can and cannot
 do](#63-what-the-hub-can-and-cannot-do)).
+
+The gate. `gate.db` (schema 2; version 1 is migrated on open) records each election it serves
+with its signed `end` the first time it serves it. A sweep every 60 s deletes, in one
+transaction, an election's bindings, its invitation counter, its per-address counters (the address
+hashes) and its record, once `now > end` and the hub reports a terminal state, and in any case once
+`now > end + MAX_TALLY_DEADLINE`, so a hub that is unreachable or no longer knows the election
+delays the deletion by at most 24 h. Before `end` nothing is deleted, whatever the hub says. The
+same sweep deletes the monthly mail counters of past months.
 
 ## 14. Costs and benchmarks
 

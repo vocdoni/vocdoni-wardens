@@ -752,3 +752,121 @@ async fn resend_gets_a_text_part_only_with_the_key() {
     assert_eq!(keys, ["from", "subject", "text", "to"]);
     g.h.shutdown().await;
 }
+
+/// Sets the stored election's signed `end` and its state at the fake hub.
+fn set_info(hub: &Hub, p: &ElectionParams, end: u64, state: ElectionState) {
+    let mut h = hub.lock().unwrap();
+    let e = h.get_mut(&hex::encode(p.election_id)).unwrap();
+    let mut info: ElectionInfo = wardens_protocol::wire::decode(&e.info).unwrap();
+    info.params.end = end;
+    info.state = state;
+    e.info = encode(&info).unwrap();
+}
+
+/// SPEC.md "Retention": after an election's end the sweep deletes its bindings and its
+/// invitation and per-address counters once the hub reports it terminal, or at
+/// `end + MAX_TALLY_DEADLINE` whatever the hub answers; before the end nothing goes, whatever
+/// the hub says; past months' counters go.
+#[tokio::test]
+async fn the_sweep_forgets_ended_elections_and_past_months() {
+    use wardens_protocol::params::MAX_TALLY_DEADLINE;
+    let (url, hub) = fake_hub().await;
+    let g = gate("retention", &url, |_| {}).await;
+    let now = g.clock.load(Ordering::SeqCst);
+    let csp = open(&hub, &g.h.csp_public_key, 10, 1, ElectionState::Ready);
+    let census = mailed(&hub, 2, "T", "email", 1);
+    for p in [&csp, &census] {
+        set_info(&hub, p, now + 1000, ElectionState::Ready);
+    }
+    assert_eq!(g.credential(&csp.election_id, &voter(0)).await.0, 200);
+    let r = g.invite(&census, &[("a@x.org", 0)], ORGANIZER).await;
+    assert_eq!(statuses(&r), ["sent"]);
+    let db = rusqlite::Connection::open(g.dir.join("data").join("gate.db")).unwrap();
+    let rows = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let held = || {
+        (
+            rows("SELECT count(*) FROM bindings"),
+            rows(
+                "SELECT count(*) FROM counters WHERE key LIKE 'mail/election/%' OR key LIKE 'mail/address/%'",
+            ),
+            rows("SELECT count(*) FROM gate_elections"),
+        )
+    };
+    assert_eq!(held(), (1, 2, 2));
+    db.execute(
+        "INSERT INTO counters VALUES ('mail/month/2000-01', 0, 3)",
+        [],
+    )
+    .unwrap();
+    // Terminal at the hub before the end: kept.
+    for p in [&csp, &census] {
+        set_info(&hub, p, now + 1000, ElectionState::Finished);
+    }
+    assert!(g.h.sweep().await.unwrap().is_empty());
+    assert_eq!(held(), (1, 2, 2));
+    assert_eq!(
+        rows("SELECT count(*) FROM counters WHERE key = 'mail/month/2000-01'"),
+        0
+    );
+    assert_eq!(
+        rows("SELECT count(*) FROM counters WHERE key LIKE 'mail/month/%'"),
+        1,
+        "this month's counter stays"
+    );
+    // After the end the terminal one goes; one the hub no longer serves waits for the deadline.
+    g.clock.store(now + 2000, Ordering::SeqCst);
+    hub.lock().unwrap().remove(&hex::encode(census.election_id));
+    assert_eq!(g.h.sweep().await.unwrap(), vec![csp.election_id]);
+    assert_eq!(held(), (0, 2, 1));
+    g.clock
+        .store(now + 1000 + MAX_TALLY_DEADLINE + 1, Ordering::SeqCst);
+    assert_eq!(g.h.sweep().await.unwrap(), vec![census.election_id]);
+    assert_eq!(held(), (0, 0, 0));
+    g.h.shutdown().await;
+}
+
+/// A version 1 `gate.db` opens as version 2 with its rows; an unknown version is refused.
+#[test]
+fn a_schema_1_gate_db_migrates_in_place() {
+    use wardens_gate::store::{SCHEMA, SCHEMA_VERSION, Store};
+    let dir = tmpdir("gate_v1");
+    let path = dir.join("gate.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch("PRAGMA user_version = 1; INSERT INTO counters VALUES ('mail/day', 0, 1);")
+            .unwrap();
+    }
+    drop(Store::open(&path).unwrap());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(one("PRAGMA user_version"), SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(one("SELECT count(*) FROM counters"), 1);
+    assert_eq!(one("SELECT count(*) FROM gate_elections"), 0);
+    c.execute_batch("PRAGMA user_version = 3").unwrap();
+    assert!(Store::open(&path).is_err());
+}
+
+/// `--mail-outbox` writes voting links to disk: the binary refuses it without `--dev`.
+#[test]
+fn the_mail_outbox_needs_dev() {
+    let dir = tmpdir("outbox_dev");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_wardens-gate"))
+        .env_remove("RESEND_API_KEY")
+        .args([
+            "--hub",
+            "http://127.0.0.1:9",
+            "--vote-url",
+            "http://vote.test",
+        ])
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("--mail-outbox")
+        .arg(dir.join("outbox"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--dev"), "{err}");
+}
