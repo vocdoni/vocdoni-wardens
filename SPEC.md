@@ -1021,8 +1021,11 @@ like a package with damaged ciphertexts. The writer never runs SQLite's automati
 100 ms, runs a `PASSIVE` checkpoint once the WAL holds 64 MiB not yet checkpointed; under steady
 writes `PASSIVE` never lets the WAL start over, so once it holds 256 MiB the task follows its
 `PASSIVE` with a `RESTART` as a writer job between two transactions, which copies only what came
-since and makes the next commit start the WAL over (`wal_restarts`); the writer forces a
-`RESTART` after a commit only when the WAL passes 512 MiB (`wal_forced_checkpoints`). `wardens-hub --data-dir <dir> --check-bodies [election]`,
+since and makes the next commit start the WAL over (`wal_restarts`); after a writer job the
+writer forces a `RESTART` only when the WAL passes 512 MiB (`wal_forced_checkpoints`), at most one
+per 5 s. A `RESTART` never waits for a reader: it runs with a busy timeout of 0 (the writer's
+10 s is restored after it), a busy one is tried again 5 s later, and each checkpoint's result
+refreshes the WAL size the task reads, so an idle hub runs no checkpoint. `wardens-hub --data-dir <dir> --check-bodies [election]`,
 offline and read-only, decodes every referenced body (of one election or all), compares its
 package's `pkg-digest` with its row's, checks that each body has exactly one referencing row,
 lists what fails and exits non-zero if anything does. A body is never repaired in place: a

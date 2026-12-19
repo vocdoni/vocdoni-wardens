@@ -37,6 +37,8 @@ pub struct WalWatch {
     pub forced: AtomicU64,
     /// The file's page size, in bytes.
     pub page: AtomicU64,
+    /// When the writer last forced a RESTART.
+    pub last_forced: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl WalWatch {
@@ -67,31 +69,44 @@ impl WalWatch {
 }
 
 /// Turns the automatic checkpoint of the writer's connection off and installs the hook that
-/// records each commit's WAL size in `watch` and forces a RESTART checkpoint past
-/// `policy.forced`. A failed forced checkpoint is logged; the commit stands.
+/// records each commit's WAL size in `watch` (a forced RESTART is [`forced_restart`]'s).
 pub fn install_wal_hook(
     conn: &mut Connection,
     watch: std::sync::Arc<WalWatch>,
-    policy: WalPolicy,
 ) -> Result<(), HubStoreError> {
     let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     watch
         .page
         .store(u64::try_from(page).unwrap_or(0), Ordering::Relaxed);
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-    conn.wal_hook(Some(move |wal: &mut Wal, pages: std::ffi::c_int| {
-        let frames = u64::try_from(pages).unwrap_or(0);
-        watch.frames.store(frames, Ordering::Relaxed);
-        if frames.saturating_mul(watch.page.load(Ordering::Relaxed)) >= policy.forced {
-            watch.forced.fetch_add(1, Ordering::Relaxed);
-            match wal.checkpoint_v2(rusqlite::wal::CheckpointMode::RESTART) {
-                Ok(_) => watch.checkpointed.store(0, Ordering::Relaxed),
-                Err(e) => tracing::warn!(error = %e, frames, "forced WAL checkpoint incomplete"),
-            }
-        }
+    conn.wal_hook(Some(move |_: &mut Wal, pages: std::ffi::c_int| {
+        watch
+            .frames
+            .store(u64::try_from(pages).unwrap_or(0), Ordering::Relaxed);
         Ok(())
     }))?;
     Ok(())
+}
+
+/// After a writer job: a RESTART when the WAL passed `policy.forced`, at most one per
+/// [`RESTART_BACKOFF`]. Returns whether one completed.
+pub fn forced_restart(
+    writer: &Connection,
+    watch: &WalWatch,
+    policy: WalPolicy,
+) -> Result<bool, HubStoreError> {
+    if watch.wal_bytes() < policy.forced {
+        return Ok(false);
+    }
+    {
+        let mut last = watch.last_forced.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| t.elapsed() < RESTART_BACKOFF) {
+            return Ok(false);
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    watch.forced.fetch_add(1, Ordering::Relaxed);
+    restart(writer, watch)
 }
 
 /// One step of the checkpoint task on its own connection: a PASSIVE checkpoint if `watch` has
@@ -108,9 +123,11 @@ pub fn passive_checkpoint(
         Ok((r.get(1)?, r.get(2)?))
     })?;
     watch.passive.fetch_add(1, Ordering::Relaxed);
+    let log = u64::try_from(log).unwrap_or(0);
+    watch.frames.store(log, Ordering::Relaxed);
     watch
         .checkpointed
-        .store(u64::try_from(done.min(log)).unwrap_or(0), Ordering::Relaxed);
+        .store(u64::try_from(done).unwrap_or(0).min(log), Ordering::Relaxed);
     Ok(true)
 }
 
@@ -123,16 +140,43 @@ pub fn restart_due(watch: &WalWatch, policy: WalPolicy) -> bool {
 /// A RESTART checkpoint on the writer's connection, between two of its transactions (right
 /// after a PASSIVE one, it copies what came since): the next commit starts the WAL over.
 pub fn restart_wal(writer: &Connection, watch: &WalWatch) -> Result<bool, HubStoreError> {
-    let (busy, log, done): (i64, i64, i64) =
-        writer.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
-    if busy == 0 {
+    let done = restart(writer, watch)?;
+    if done {
         watch.restarts.fetch_add(1, Ordering::Relaxed);
     }
+    Ok(done)
+}
+
+/// How long the task waits after a RESTART a reader kept busy, and the writer between two
+/// forced ones.
+pub const RESTART_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The writer's lock wait, restored after a RESTART.
+pub const WRITER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `wal_checkpoint(RESTART)` without waiting: a reader holding the WAL makes it busy at once
+/// instead of holding the writer (SPEC.md "Ingest queue", Storage).
+fn restart(writer: &Connection, watch: &WalWatch) -> Result<bool, HubStoreError> {
+    writer.busy_timeout(std::time::Duration::ZERO)?;
+    let r = writer.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    });
+    writer.busy_timeout(WRITER_BUSY_TIMEOUT)?;
+    let (busy, log, done) = r?;
+    let (log, done) = (
+        u64::try_from(log).unwrap_or(0),
+        u64::try_from(done).unwrap_or(0),
+    );
+    // A completed RESTART leaves nothing to copy: the next commit starts the WAL over.
+    let left = if busy == 0 { 0 } else { log };
+    watch.frames.store(left, Ordering::Relaxed);
     watch
         .checkpointed
-        .store(u64::try_from(done.min(log)).unwrap_or(0), Ordering::Relaxed);
+        .store(if busy == 0 { 0 } else { done.min(log) }, Ordering::Relaxed);
     Ok(busy == 0)
 }
 

@@ -3653,6 +3653,8 @@ pub struct Db {
     conn: Arc<Mutex<Connection>>,
     readers: Option<Arc<Readers>>,
     dead: Arc<std::sync::atomic::AtomicBool>,
+    /// The writer's WAL, checked after every writer job ([`forced_restart`]).
+    wal: Option<Arc<WalWatch>>,
 }
 
 impl Db {
@@ -3662,6 +3664,7 @@ impl Db {
             conn: Arc::new(Mutex::new(conn)),
             readers: None,
             dead,
+            wal: None,
         }
     }
 
@@ -3680,6 +3683,14 @@ impl Db {
                 })
             }),
             ..Db::new(conn, dead)
+        }
+    }
+
+    /// [`Db`] whose writer forces a RESTART after a job once `wal` passes [`WAL_POLICY`]'s bound.
+    pub fn with_wal(self, wal: Arc<WalWatch>) -> Db {
+        Db {
+            wal: Some(wal),
+            ..self
         }
     }
 
@@ -3736,14 +3747,20 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
-        let conn = self.conn.clone();
+        let (conn, wal) = (self.conn.clone(), self.wal.clone());
         let dead = self.dead.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
             if dead.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(HubError::Stopped);
             }
-            f(&mut guard).map_err(HubError::from)
+            let out = f(&mut guard).map_err(HubError::from);
+            if let Some(w) = wal
+                && let Err(e) = forced_restart(&guard, &w, WAL_POLICY)
+            {
+                tracing::warn!(error = %e, "forced WAL checkpoint failed");
+            }
+            out
         })
         .await
         .map_err(|e| HubError::Join(e.to_string()))?

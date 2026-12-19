@@ -183,9 +183,9 @@ fn bytes_written_per_ballot_and_writer_hold() {
     let watch = Arc::new(hub_store::WalWatch::default());
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The hub's writer waits for a lock up to 10 s, as the task's RESTART needs.
-    conn.busy_timeout(Duration::from_secs(10)).unwrap();
+    conn.busy_timeout(hub_store::WRITER_BUSY_TIMEOUT).unwrap();
     let checkpointer = task.then(|| {
-        hub_store::install_wal_hook(&mut conn, watch.clone(), hub_store::WAL_POLICY).unwrap();
+        hub_store::install_wal_hook(&mut conn, watch.clone()).unwrap();
         let (c, w, stop) = (
             hub_store::open_checkpointer(&path).unwrap(),
             watch.clone(),
@@ -225,6 +225,9 @@ fn bytes_written_per_ballot_and_writer_hold() {
     let (mut enq_ms, mut commit_ms, mut restart_ms) = (Vec::new(), Vec::new(), Vec::new());
     // The hub runs a due RESTART as a writer job between two transactions.
     let mut restart = |conn: &Connection, measured: bool| {
+        if task {
+            hub_store::forced_restart(conn, &watch, hub_store::WAL_POLICY).unwrap();
+        }
         if task && hub_store::restart_due(&watch, hub_store::WAL_POLICY) {
             let t = Instant::now();
             hub_store::restart_wal(conn, &watch).unwrap();

@@ -348,8 +348,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let watch = wal.clone();
     let (conn, readers, explorer, checkpointer) = tokio::task::spawn_blocking(move || {
         let mut conn = store::open(&path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        store::install_wal_hook(&mut conn, watch, store::WAL_POLICY)?;
+        conn.busy_timeout(store::WRITER_BUSY_TIMEOUT)?;
+        store::install_wal_hook(&mut conn, watch)?;
         let checkpointer = store::open_checkpointer(&path)?;
         store::sync_wardens(&mut conn, &rows)?;
         let readers = (0..store::READ_CONNECTIONS)
@@ -362,7 +362,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     })
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
-    let db = Db::with_readers(conn, readers, dead.flag.clone());
+    let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let addr = listener.local_addr()?;
     let validator = config
@@ -457,6 +457,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
 async fn checkpoints(app: AppState, conn: rusqlite::Connection) {
     let conn = Arc::new(Mutex::new(conn));
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    let mut restart_at = tokio::time::Instant::now();
     loop {
         tokio::select! {
             biased;
@@ -477,10 +478,15 @@ async fn checkpoints(app: AppState, conn: rusqlite::Connection) {
             Ok(Err(e)) => tracing::warn!(error = %e, "WAL checkpoint failed"),
             Err(e) => tracing::warn!(error = %e, "WAL checkpoint task failed"),
         }
-        if store::restart_due(&app.wal, store::WAL_POLICY) {
+        if store::restart_due(&app.wal, store::WAL_POLICY)
+            && tokio::time::Instant::now() >= restart_at
+        {
             let w = app.wal.clone();
-            if let Err(e) = app.db.write(move |c| store::restart_wal(c, &w)).await {
-                tracing::warn!(error = %e, "WAL restart failed");
+            match app.db.write(move |c| store::restart_wal(c, &w)).await {
+                Ok(true) => {}
+                // A reader holds the WAL: try again later, not at every tick.
+                Ok(false) => restart_at = tokio::time::Instant::now() + store::RESTART_BACKOFF,
+                Err(e) => tracing::warn!(error = %e, "WAL restart failed"),
             }
         }
     }

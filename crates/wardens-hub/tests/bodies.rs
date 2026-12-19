@@ -696,7 +696,7 @@ fn the_writer_leaves_checkpoints_to_the_checkpoint_task() {
         restart: 1 << 30,
         forced: 1 << 30,
     };
-    hub_store::install_wal_hook(&mut conn, watch.clone(), policy).unwrap();
+    hub_store::install_wal_hook(&mut conn, watch.clone()).unwrap();
     let main = |p: &std::path::Path| std::fs::metadata(p).unwrap().len();
     let before = main(&path);
     fill(&mut conn, 0, 20 << 20);
@@ -733,13 +733,16 @@ fn past_the_restart_bound_the_wal_starts_over() {
         restart: 4 << 20,
         forced: 1 << 30,
     };
-    hub_store::install_wal_hook(&mut conn, watch.clone(), policy).unwrap();
+    hub_store::install_wal_hook(&mut conn, watch.clone()).unwrap();
     fill(&mut conn, 0, 6 << 20);
     let before = watch.frames.load(Relaxed);
     let task = hub_store::open_checkpointer(&path).unwrap();
     assert!(hub_store::restart_due(&watch, policy));
     assert!(hub_store::passive_checkpoint(&task, &watch, policy).unwrap());
     assert!(hub_store::restart_wal(&conn, &watch).unwrap());
+    // Gate G2: an idle hub has nothing more to do once the RESTART completed.
+    assert!(!watch.due(policy));
+    assert!(!hub_store::passive_checkpoint(&task, &watch, policy).unwrap());
     fill(&mut conn, 10_000, 100_000);
     let after = watch.frames.load(Relaxed);
     assert!(
@@ -753,7 +756,39 @@ fn past_the_restart_bound_the_wal_starts_over() {
     sound(&conn);
 }
 
-/// F7: past the forced bound the writer's commit runs a RESTART checkpoint itself, counted.
+/// Gate G2: a reader holding a snapshot makes a RESTART busy at once, never a 10 s wait of the
+/// writer: the task's and the forced one both return in under 100 ms.
+#[test]
+fn a_reader_holding_the_wal_does_not_hold_the_writer() {
+    let (path, mut conn) = store("wal_reader");
+    conn.busy_timeout(hub_store::WRITER_BUSY_TIMEOUT).unwrap();
+    let watch = Arc::new(hub_store::WalWatch::default());
+    let policy = hub_store::WalPolicy {
+        passive: 1 << 30,
+        restart: 1 << 20,
+        forced: 2 << 20,
+    };
+    hub_store::install_wal_hook(&mut conn, watch.clone()).unwrap();
+    fill(&mut conn, 0, 3 << 20);
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM ballot_bodies", [], |r| r.get(0))
+        .unwrap();
+    let t = std::time::Instant::now();
+    assert!(!hub_store::restart_wal(&conn, &watch).unwrap());
+    assert!(!hub_store::forced_restart(&conn, &watch, policy).unwrap());
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(100),
+        "{:?}",
+        t.elapsed()
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(hub_store::restart_wal(&conn, &watch).unwrap());
+}
+
+/// F7: past the forced bound the writer runs a RESTART after its job, counted, at most one per
+/// `RESTART_BACKOFF`.
 #[test]
 fn past_the_forced_bound_the_writer_checkpoints() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -764,11 +799,18 @@ fn past_the_forced_bound_the_writer_checkpoints() {
         restart: 1 << 30,
         forced: 4 << 20,
     };
-    hub_store::install_wal_hook(&mut conn, watch.clone(), policy).unwrap();
+    hub_store::install_wal_hook(&mut conn, watch.clone()).unwrap();
     let before = std::fs::metadata(&path).unwrap().len();
     fill(&mut conn, 0, 6 << 20);
-    assert!(watch.forced.load(Relaxed) >= 1, "{watch:?}");
+    assert!(hub_store::forced_restart(&conn, &watch, policy).unwrap());
+    assert_eq!(watch.forced.load(Relaxed), 1);
     assert!(std::fs::metadata(&path).unwrap().len() > before);
+    fill(&mut conn, 1_000, 6 << 20);
+    assert!(
+        !hub_store::forced_restart(&conn, &watch, policy).unwrap(),
+        "backoff"
+    );
+    assert_eq!(watch.forced.load(Relaxed), 1);
     sound(&conn);
 }
 

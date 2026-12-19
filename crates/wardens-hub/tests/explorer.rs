@@ -1366,3 +1366,23 @@ async fn metrics_report_batch_phases_and_member_pushes() {
     assert_eq!(w["walRestarts"], 0, "{w}");
     c.kill().await;
 }
+
+/// Gate G2: an idle hub runs no checkpoint job: below its bounds the task finds nothing due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_hub_runs_no_checkpoint_job() {
+    let c = Cluster::start("explorer_idle_wal", 3, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let ex = Explorer::new(c.addr()).await;
+    let m = ex.ok(MORE_ROUTES[3], "/metrics").await;
+    let w = &m["writer"];
+    assert_eq!(
+        (
+            &w["walCheckpoints"],
+            &w["walRestarts"],
+            &w["walForcedCheckpoints"]
+        ),
+        (&0.into(), &0.into(), &0.into()),
+        "{w}"
+    );
+    c.kill().await;
+}
