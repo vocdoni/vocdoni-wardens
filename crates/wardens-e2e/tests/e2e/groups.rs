@@ -742,3 +742,48 @@ async fn lying_proxy(target: String, census_path: String, lie: Vec<u8>) -> Strin
     });
     format!("http://{addr}")
 }
+
+/// Gate G7: an election nobody voted in has an empty log; its transcript head is the checked
+/// final manifest's, never the `log_head` the hub serves in the election info.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_log_has_the_checked_head_not_the_served_one() {
+    let c = Cluster::start("s2-empty-log", ClusterConfig::new(3, timeouts())).await;
+    let e = c
+        .create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1, 2])
+        .await;
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(120)).await;
+    assert_eq!(r.state, ElectionState::Finished);
+    let trusted = c.trusted();
+    let recording = HubClient::new(&c.hub_url(), Duration::from_secs(60))
+        .unwrap()
+        .recording();
+    let honest = wardens_sdk::verify_election_with(&recording, &e.id, &trusted, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(honest.logged, 0);
+    assert_eq!(
+        honest.log_head, honest.manifest_head,
+        "an empty log's head is its genesis"
+    );
+    // A hub that serves another head in the election info changes nothing.
+    let mut t = recording.transcript().unwrap();
+    let path = wardens_protocol::wire::routes::election(&e.id);
+    let (status, body) = t.responses[&path].clone();
+    let mut info: wardens_protocol::wire::ElectionInfo =
+        wardens_protocol::wire::decode(&body).unwrap();
+    info.log_head = Some([7; 32]);
+    t.responses.insert(path, (status, encode(&info).unwrap()));
+    let lied = wardens_sdk::verify_election_with(
+        &HubClient::replay(t),
+        &e.id,
+        &trusted,
+        Default::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(lied.log_head, honest.log_head);
+    c.shutdown().await;
+}

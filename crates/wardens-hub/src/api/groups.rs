@@ -127,6 +127,14 @@ fn check_claim(
     }
 }
 
+/// A census check seat, waited for at most [`CENSUS_WAIT`], else `Busy` (with `Retry-After`).
+async fn census_seat() -> Result<tokio::sync::SemaphorePermit<'static>, ApiErr> {
+    match tokio::time::timeout(CENSUS_WAIT, CENSUS_CHECKS.acquire()).await {
+        Ok(s) => s.map_err(|e| err(ErrorCode::Internal, e.to_string())),
+        Err(_) => Err(err(ErrorCode::Busy, "census checks are busy")),
+    }
+}
+
 /// Hash rule: every census entry of the election must be of shard `index`. Up to 10^6 hashes,
 /// on the blocking pool under [`CENSUS_CHECKS`].
 async fn check_census(
@@ -138,11 +146,7 @@ async fn check_census(
     if m.rule != RULE_HASH {
         return Ok(());
     }
-    let seat = tokio::time::timeout(CENSUS_WAIT, CENSUS_CHECKS.acquire()).await;
-    let _seat = match seat {
-        Ok(s) => s.map_err(|e| err(ErrorCode::Internal, e.to_string()))?,
-        Err(_) => return Err(err(ErrorCode::Busy, "census checks are busy")),
-    };
+    let _seat = census_seat().await?;
     let census = app.db.query(move |c| store::census_list(c, &eid)).await?;
     let rule = ShardRule::new(&m.organizer_pk, &m.group_nonce, m.shard_count());
     let fits = blocking(move || census.iter().all(|e| rule.of(&e.voter_id) == index)).await?;
@@ -481,5 +485,35 @@ pub(super) async fn embargo(app: &AppState, eid: ElectionId) -> Result<(), ApiEr
             "embargoed: a shard's result is served from the group's end",
         )),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::response::IntoResponse;
+
+    use super::*;
+
+    /// Gate G10: with both census seats taken, a census check waits `CENSUS_WAIT` and is then
+    /// `Busy`, answered 503 with a `Retry-After`.
+    #[tokio::test]
+    async fn a_census_check_waits_five_seconds_for_a_seat_then_is_busy() {
+        let held = CENSUS_CHECKS.acquire_many(2).await.unwrap();
+        let t0 = tokio::time::Instant::now();
+        let Err(e) = census_seat().await else {
+            panic!("a seat while both are taken")
+        };
+        let waited = t0.elapsed();
+        assert!(
+            waited >= CENSUS_WAIT && waited < CENSUS_WAIT * 2,
+            "{waited:?}"
+        );
+        assert_eq!(CENSUS_WAIT, std::time::Duration::from_secs(5));
+        assert_eq!(e.0.code, ErrorCode::Busy);
+        let resp = e.into_response();
+        assert_eq!(resp.status().as_u16(), 503);
+        assert!(resp.headers().contains_key(axum::http::header::RETRY_AFTER));
+        drop(held);
+        assert!(census_seat().await.is_ok(), "a seat once one is free");
     }
 }
