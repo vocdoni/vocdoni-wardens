@@ -555,24 +555,26 @@ fn move_cts(
     eid: &[u8],
     digest: &[u8],
     body: Option<i64>,
-) -> Result<(), HubStoreError> {
+) -> Result<u64, HubStoreError> {
     if !has_table(tx, "cts_v19")? {
-        tx.prepare_cached(
-            "UPDATE cts SET body_id = ?3
-             WHERE body_id IS NULL AND election_id = ?1 AND pkg_digest = ?2",
-        )?
-        .execute(params![eid, digest, body])?;
-        return Ok(());
+        let n = tx
+            .prepare_cached(
+                "UPDATE cts SET body_id = ?3
+                 WHERE body_id IS NULL AND election_id = ?1 AND pkg_digest = ?2",
+            )?
+            .execute(params![eid, digest, body])?;
+        return Ok(n as u64);
     }
-    tx.prepare_cached(
-        "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id)
+    let n = tx
+        .prepare_cached(
+            "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id)
          SELECT election_id, pkg_digest, idx, ct, ?3 FROM cts_v19
          WHERE election_id = ?1 AND pkg_digest = ?2 ORDER BY idx",
-    )?
-    .execute(params![eid, digest, body])?;
+        )?
+        .execute(params![eid, digest, body])?;
     tx.prepare_cached("DELETE FROM cts_v19 WHERE election_id = ?1 AND pkg_digest = ?2")?
         .execute(params![eid, digest])?;
-    Ok(())
+    Ok(n as u64)
 }
 
 /// Step 2 of the upgrade to 20, resumable: old queue rows, then inline held packages, move into
@@ -596,10 +598,15 @@ fn move_chunks(
     max_chunks: Option<usize>,
 ) -> Result<bool, HubStoreError> {
     let mut done_chunks = 0usize;
+    // Counted once: each round below only asks whether a source has a row left.
+    let (queue_rows, held_rows, bytes) = pending_moves(conn)?;
+    let to_move = queue_rows + held_rows + legacy_cts(conn)?;
+    let mut moved_so_far = 0u64;
     loop {
-        let (queue, held, bytes) = pending_moves(conn)?;
-        let legacy = legacy_cts(conn)?;
-        if queue == 0 && held == 0 && legacy == 0 {
+        let queue = any_row(conn, "ingest_queue_v19", "1")?;
+        let held = any_row(conn, "quarantine", HELD_INLINE)?;
+        let legacy = any_row(conn, "cts_v19", "1")?;
+        if !queue && !held && !legacy {
             for t in ["ingest_queue_v19", "cts_v19"] {
                 if has_table(conn, t)? {
                     conn.execute_batch(&format!("DROP TABLE {t}"))?;
@@ -611,25 +618,35 @@ fn move_chunks(
             return Ok(false);
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let moved = if queue > 0 {
+        let moved = if queue {
             move_queue_chunk(&tx, chunk)?
-        } else if held > 0 {
+        } else if held {
             move_held_chunk(&tx, chunk)?
         } else {
             move_legacy_cts_chunk(&tx, chunk)?
         };
         tx.commit()?;
         done_chunks += 1;
+        moved_so_far += moved;
         tracing::info!(
             moved,
-            queue_rows = queue,
-            held_rows = held,
-            legacy_cts_rows = legacy,
+            moved_so_far,
+            to_move,
             bytes,
-            "schema 20: envelopes moved into ballot bodies (rows and bytes before this step)"
+            "schema 20: queued and held envelopes and logged ciphertext rows moved (of `to_move`)"
         );
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     }
+}
+
+/// True if `table` exists and has a row matching `cond`.
+fn any_row(conn: &Connection, table: &str, cond: &str) -> Result<bool, HubStoreError> {
+    if !has_table(conn, table)? {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare(&format!("SELECT 1 FROM {table} WHERE {cond} LIMIT 1"))?
+        .exists([])?)
 }
 
 /// Rows of `cts_v19` left: the ciphertexts of packages logged before schema 20.
@@ -653,10 +670,11 @@ fn move_legacy_cts_chunk(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u
         .prepare("SELECT DISTINCT election_id, pkg_digest FROM cts_v19 LIMIT ?1")?
         .query_map([rows / 16 + 1], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    let mut moved = 0u64;
     for (eid, d) in &keys {
-        move_cts(tx, eid, d, None)?;
+        moved += move_cts(tx, eid, d, None)?;
     }
-    Ok(keys.len() as u64)
+    Ok(moved)
 }
 
 /// Moves the oldest rows of `ingest_queue_v19`, up to `chunk` bytes (at least one row), with
