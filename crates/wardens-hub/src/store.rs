@@ -454,6 +454,26 @@ pub enum HubStoreError {
     /// A commit would log a package cast before its voter's latest logged one.
     #[error("package cast before its voter's latest logged one ({min})")]
     CastAtBehind { digest: Digest, min: u64 },
+    /// Another process holds the data directory's lock.
+    #[error("{0}")]
+    InUse(String),
+}
+
+/// Takes the data directory's lock (`<dir>/lock`, an exclusive `flock` held while the file is
+/// open): a running hub and the offline commands exclude each other.
+pub fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, HubStoreError> {
+    let in_use = |e: &dyn std::fmt::Display| {
+        HubStoreError::InUse(format!("data directory {} is in use: {e}", dir.display()))
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .map_err(|e| in_use(&e))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| in_use(&"a hub is running there"))?;
+    Ok(file)
 }
 
 /// A logged or held package, parsed: the hub keeps the public form only (SPEC.md "Ballot

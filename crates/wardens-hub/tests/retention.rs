@@ -309,3 +309,23 @@ async fn space_freed_before_a_stop_is_given_back_at_start_up() {
     assert!(shrunk.is_some(), "the free pages were given back");
     hub.kill().await;
 }
+
+/// SPEC.md "Retention": the offline commands refuse a data directory a running hub holds, and a
+/// second hub cannot start on it; once the hub is gone they run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_offline_commands_refuse_a_running_hub() {
+    let dir = tmpdir("hub_lock");
+    let hub = start_hub(hub_config(&dir, 3)).await;
+    let path = dir.join("hub.db");
+    assert!(matches!(
+        hub_store::vacuum(&path),
+        Err(HubStoreError::InUse(_))
+    ));
+    assert!(matches!(
+        hub_store::downgrade_to_18(&path),
+        Err(HubStoreError::InUse(_))
+    ));
+    assert!(wardens_hub::run(hub_config(&dir, 3)).await.is_err());
+    hub.kill().await;
+    hub_store::vacuum(&path).unwrap();
+}

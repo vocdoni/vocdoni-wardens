@@ -2422,7 +2422,10 @@ a version 14 file on open, in the transaction that reads the version, by adding 
 column `purged` (version 15); a warden's database is never replaced by a new one while it serves a
 live election. To go back, stop the warden and run `warden downgrade-schema --data-dir <dir>`
 (both warden binaries): one transaction drops `purged` and sets version 14, which the previous
-release opens; a purged election is purged again, at once, after the next upgrade. The hub's versions 16 to 18 are migrated by both hub binaries on open, in the
+release opens; a purged election is purged again, at once, after the next upgrade. A running hub or warden
+holds an exclusive lock on `<data-dir>/lock`; `--vacuum`, `--downgrade-schema`, `warden vacuum`
+and `warden downgrade-schema` refuse while it is held, and so does a second process on the same
+directory. The hub's versions 16 to 18 are migrated by both hub binaries on open, in the
 transaction that reads the version. From 16 they add the tables `election_metadata`,
 `election_events`, `election_wardens` and `warden_seen` and the index `log_packages(election_id,
 cast_at)` and fill `election_wardens` from each stored election's params (version 17); from 17

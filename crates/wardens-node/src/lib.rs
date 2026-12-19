@@ -77,11 +77,13 @@ pub const DB_FILE: &str = "warden.db";
 
 /// `warden downgrade-schema`: [`store::downgrade_to_14`] on the data dir's database.
 pub fn downgrade_schema(data_dir: &std::path::Path) -> Result<(), NodeError> {
+    let _lock = store::lock_data_dir(data_dir)?;
     Ok(store::downgrade_to_14(&data_dir.join(DB_FILE))?)
 }
 
 /// `warden vacuum`: [`store::vacuum`] on the data dir's database; the warden must be stopped.
 pub fn vacuum(data_dir: &std::path::Path) -> Result<store::Vacuumed, NodeError> {
+    let _lock = store::lock_data_dir(data_dir)?;
     Ok(store::vacuum(&data_dir.join(DB_FILE))?)
 }
 /// Packages opened per DB round trip.

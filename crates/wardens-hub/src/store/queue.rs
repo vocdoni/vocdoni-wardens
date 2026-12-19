@@ -96,6 +96,7 @@ pub(super) fn migrate_17_to_18(tx: &rusqlite::Transaction<'_>) -> Result<(), Hub
 /// Takes a schema 18 file back to 17 (`wardens-hub --downgrade-schema 17`): refused unless the
 /// queue is empty, then the objects of [`HUB_SCHEMA_18`] are dropped, in one transaction.
 pub fn downgrade_to_17(path: &std::path::Path) -> Result<(), HubStoreError> {
+    let _lock = super::lock_data_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;

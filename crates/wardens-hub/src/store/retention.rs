@@ -78,6 +78,7 @@ pub(super) fn migrate_18_to_19(tx: &rusqlite::Transaction<'_>) -> Result<(), Hub
 /// Takes a schema 19 file back to 18 (`wardens-hub --downgrade-schema 18`) in one transaction.
 /// What a purge deleted stays deleted.
 pub fn downgrade_to_18(path: &std::path::Path) -> Result<(), HubStoreError> {
+    let _lock = super::lock_data_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -246,6 +247,7 @@ pub struct Vacuumed {
 /// twice the file.
 pub fn vacuum(path: &std::path::Path) -> Result<Vacuumed, HubStoreError> {
     let refuse = |why: String| HubStoreError::Schema(format!("vacuum refused: {why}"));
+    let _lock = super::lock_data_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
     let conn = super::open(path)?;
     let live: i64 = conn.query_row(
         &format!("SELECT count(*) FROM elections WHERE state NOT IN {TERMINAL}"),

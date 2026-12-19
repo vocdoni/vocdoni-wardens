@@ -229,6 +229,26 @@ pub enum StoreError {
     Destroyed(ElectionId),
     #[error("vacuum refused: {0}")]
     Vacuum(String),
+    /// Another process holds the data directory's lock.
+    #[error("{0}")]
+    InUse(String),
+}
+
+/// Takes the data directory's lock (`<dir>/lock`, an exclusive `flock` held while the file is
+/// open): a running warden and the offline commands exclude each other.
+pub fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, StoreError> {
+    let in_use = |e: &dyn std::fmt::Display| {
+        StoreError::InUse(format!("data directory {} is in use: {e}", dir.display()))
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .map_err(|e| in_use(&e))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| in_use(&"a warden is running there"))?;
+    Ok(file)
 }
 
 /// Schema 15: `purged` is set once the public data of a destroyed election is deleted

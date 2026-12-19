@@ -324,6 +324,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             config.data_dir.display()
         ))
     })?;
+    let lock = store::lock_data_dir(&config.data_dir)?;
     let registry = Registry::new(&config.wardens)?;
     let dead = Dead::new();
     let path = config.db_path();
@@ -439,6 +440,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         app,
         serve: Some(serve),
         scheduler: Some(scheduler),
+        _lock: lock,
     })
 }
 
@@ -487,6 +489,8 @@ pub struct HubHandle {
     app: AppState,
     serve: Option<JoinHandle<()>>,
     scheduler: Option<JoinHandle<()>>,
+    /// The data directory's lock, released with the handle.
+    _lock: std::fs::File,
 }
 
 impl HubHandle {

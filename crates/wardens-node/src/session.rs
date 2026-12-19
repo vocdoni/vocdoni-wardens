@@ -976,6 +976,7 @@ async fn expiry_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
     let ws_url = config.ws_url()?;
     identity::create_data_dir(&config.data_dir)?;
+    let lock = store::lock_data_dir(&config.data_dir)?;
     let sk = identity::load_or_create(&config.data_dir)?;
     let api = HttpHubApi::new(&config.hub_url, config.timeouts.http_timeout)?;
     let link = api.link();
@@ -1026,6 +1027,7 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         data_dir: config.data_dir,
         shared: sh,
         main,
+        _lock: lock,
     })
 }
 
@@ -1034,6 +1036,8 @@ pub struct WardenHandle {
     pub data_dir: PathBuf,
     shared: Arc<Shared<HttpHubApi>>,
     main: Vec<JoinHandle<()>>,
+    /// The data directory's lock, released with the handle.
+    _lock: std::fs::File,
 }
 
 impl WardenHandle {

@@ -470,6 +470,29 @@ async fn a_destroyed_election_is_purged_and_leaves_no_session_entry() {
     handle.kill().await;
 }
 
+/// SPEC.md "Secrets and backups": `warden vacuum` and `downgrade-schema` refuse a data
+/// directory a running warden holds, and run once it is gone.
+#[tokio::test]
+async fn the_offline_commands_refuse_a_running_warden() {
+    let url = http_server(census_route).await;
+    let handle = run(config("session_lock", url)).await.unwrap();
+    let dir = handle.data_dir.clone();
+    for r in [
+        wardens_node::vacuum(&dir).map(|_| ()),
+        wardens_node::downgrade_schema(&dir),
+    ] {
+        assert!(
+            matches!(
+                r,
+                Err(NodeError::Store(wardens_node::store::StoreError::InUse(_)))
+            ),
+            "{r:?}"
+        );
+    }
+    handle.kill().await;
+    wardens_node::vacuum(&dir).unwrap();
+}
+
 /// Ruling S7: a full election queue drops the incoming push without waiting (the session
 /// reader never blocks) and memory stays bounded; once drained, pushes are handled again.
 #[cfg(feature = "test-hooks")]
