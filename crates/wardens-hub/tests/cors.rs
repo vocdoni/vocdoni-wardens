@@ -274,12 +274,16 @@ async fn write_routes_carry_cors_headers_for_the_write_origin_only() {
         "{head}"
     );
 
-    // A stalled upload holds the whole body budget, so the next batch is Busy.
+    // A stalled upload past its id and count holds the whole body budget, so the next batch
+    // is Busy.
     let mut head = tokio::net::TcpStream::connect(a).await.unwrap();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {a}\r\nwardens-protocol: 11\r\nContent-Length: {MAX_BODY_BYTES}\r\nConnection: close\r\n\r\n"
     );
     head.write_all(req.as_bytes()).await.unwrap();
+    head.write_all(&[org.eid().as_slice(), &[1]].concat())
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let ballot = org.ballot(&vks, 2, &[1]);
     let (s, h) = post_with_origin(a, &path, encode(&org.batch(vec![ballot])).unwrap()).await;

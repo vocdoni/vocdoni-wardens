@@ -161,18 +161,26 @@ fn parse_origin(o: &str) -> Result<HeaderValue, String> {
     HeaderValue::from_str(o).map_err(|_| bad())
 }
 
-/// An `ApiError` as an HTTP response (status from `ErrorCode::http_status`).
-pub struct ApiErr(pub ApiError);
+/// An `ApiError` as an HTTP response (status from `ErrorCode::http_status`); `Busy` carries a
+/// `Retry-After`, never past `until` (unix seconds) when one is set.
+pub struct ApiErr(pub ApiError, pub Option<u64>);
+
+impl ApiErr {
+    fn until(mut self, end: u64) -> ApiErr {
+        self.1 = Some(end);
+        self
+    }
+}
 
 impl From<ApiError> for ApiErr {
     fn from(e: ApiError) -> Self {
-        ApiErr(e)
+        ApiErr(e, None)
     }
 }
 
 impl From<HubError> for ApiErr {
     fn from(e: HubError) -> Self {
-        ApiErr(ApiError::from(&e))
+        ApiErr(ApiError::from(&e), None)
     }
 }
 
@@ -184,7 +192,8 @@ impl IntoResponse for ApiErr {
         let mut resp = (status, [(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response();
         if self.0.code.is_retryable() {
             let secs = if self.0.code == ErrorCode::Busy {
-                wardens_crypto::os_rng().random_range(BUSY_RETRY_AFTER_SECS)
+                let secs = wardens_crypto::os_rng().random_range(BUSY_RETRY_AFTER_SECS);
+                (self.1).map_or(secs, |end| secs.min(end.saturating_sub(now_secs())))
             } else {
                 RETRY_AFTER_SECS
             };
@@ -198,7 +207,7 @@ impl IntoResponse for ApiErr {
 type ApiResult = Result<Response, ApiErr>;
 
 fn err(code: ErrorCode, detail: impl Into<String>) -> ApiErr {
-    ApiErr(api_error(code, detail))
+    ApiErr(api_error(code, detail), None)
 }
 
 fn ok<T: Serialize>(v: &T) -> ApiResult {
@@ -634,24 +643,16 @@ async fn submit_batch(
     if !app.db.query(move |c| store::takes_ballots(c, &eid)).await? {
         return Err(err(ErrorCode::NotOpen, "election is not open"));
     }
-    app.gauge.check(&app, &eid, 1)?;
-    let (bytes, budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
-    if bytes.get(..32) != Some(eid.as_slice()) {
-        return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
-    }
-    let count =
-        peek_envelope_count(&bytes).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-    if count == 0 {
-        return Err(err(ErrorCode::EmptyBatch, "batch has no envelopes"));
-    }
-    if count > u64::from(app.config.max_batch) {
-        return Err(err(
-            ErrorCode::BatchTooLarge,
-            format!("{count} envelopes, max_batch is {}", app.config.max_batch),
-        ));
-    }
+    let end = ctx.params.end;
+    let close_cap = close_cap(&app, &eid, end);
+    app.gauge
+        .check(&app, &eid, 1, close_cap)
+        .map_err(|e| before_end(e, end))?;
+    let (bytes, budget, count) = read_batch_body(&app, &headers, body, &eid).await?;
     // A request the queue has no room for costs no signature check.
-    app.gauge.check(&app, &eid, count)?;
+    app.gauge
+        .check(&app, &eid, count, close_cap)
+        .map_err(|e| before_end(e, end))?;
     let req: SubmitBatch = decode_body(bytes).await?;
     // Every batch is served back with keys, signatures and a certificate: cap a request by
     // bytes so that no batch formed from the queue is refused for its size, in both modes.
@@ -763,6 +764,7 @@ async fn submit_batch(
             max_rejected: params
                 .verified()
                 .then_some(app.config.max_rejected_per_voter),
+            close_cap,
             rows: job_rows,
         };
         match app.ingest.enqueue(job).await {
@@ -784,11 +786,14 @@ async fn submit_batch(
                 }
             }
             Ok(Enqueued::NotOpen) => return Err(err(ErrorCode::NotOpen, "election is not open")),
-            Ok(Enqueued::Full) => return Err(err(ErrorCode::Busy, "the ingest queue is full")),
-            Err(e) if e.code == ErrorCode::Internal => {
-                return Err(unless_stopping(&app, ApiErr(e)));
+            Ok(Enqueued::Full) => {
+                let full = err(ErrorCode::Busy, "the ingest queue is full");
+                return Err(before_end(full.0, end));
             }
-            Err(e) => return Err(ApiErr(e)),
+            Err(e) if e.code == ErrorCode::Internal => {
+                return Err(unless_stopping(&app, ApiErr::from(e)));
+            }
+            Err(e) => return Err(ApiErr::from(e)),
         }
     }
     drop(budget);
@@ -804,6 +809,159 @@ async fn submit_batch(
         body,
     )
         .into_response())
+}
+
+/// Close-time admission (SPEC.md "Ingest queue"): within `close_guard` of `end`, the most rows
+/// the election's queue may hold to drain by `end + close_drain` at its measured rate (at least
+/// `close_guard_floor`), after one more custody round. `None` before then or before a batch
+/// was logged since start-up.
+fn close_cap(app: &AppState, eid: &ElectionId, end: u64) -> Option<u64> {
+    let c = &app.config;
+    let now = u64::try_from(now_ms()).unwrap_or(0);
+    let guard = u64::try_from(c.close_guard.as_millis()).unwrap_or(u64::MAX);
+    if now.saturating_add(guard) < end.saturating_mul(1000) {
+        return None;
+    }
+    let stats = app.worker(eid)?.stats();
+    let rate = (stats.rate_milli?).max(u64::from(c.close_guard_floor).saturating_mul(1000));
+    let drain = u64::try_from(c.close_drain.as_millis()).unwrap_or(u64::MAX);
+    let left = (end.saturating_mul(1000).saturating_add(drain))
+        .saturating_sub(now)
+        .saturating_sub(stats.round_ms);
+    // Rows per 1000 s times milliseconds left.
+    let cap = u128::from(rate) * u128::from(left) / 1_000_000;
+    Some(u64::try_from(cap).unwrap_or(u64::MAX))
+}
+
+/// A refusal whose `Retry-After`, if `Busy`, does not point past `end`.
+fn before_end(e: ApiError, end: u64) -> ApiErr {
+    ApiErr::from(e).until(end)
+}
+
+/// Bytes of a batch body read before the rest of its budget is taken; the election id and the
+/// envelope count are in the first 42 (SPEC.md "Limits").
+const BATCH_PREFIX_BYTES: usize = 64 * 1024;
+
+/// A refused body is drained while frames keep coming at least this often.
+const DRAIN_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Reads a batch body and returns it with its budget and envelope count. The first frames, up
+/// to the id and the count, are read under a [`BATCH_PREFIX_BYTES`] share of the body budget
+/// within `SMALL_BODY_TIMEOUT`; a wrong id, or a count of 0 or over `max_batch`, is answered
+/// without the rest of the budget, once the rest of the body, up to its cap, is drained unread.
+async fn read_batch_body(
+    app: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+    eid: &ElectionId,
+) -> Result<(Bytes, OwnedSemaphorePermit, u64), ApiErr> {
+    use futures_util::StreamExt;
+    let limit = declared_len(headers, MAX_BODY_BYTES)?.unwrap_or(MAX_BODY_BYTES);
+    let too_large = || err(ErrorCode::BodyTooLarge, format!("body over {limit} bytes"));
+    let kib = |n: usize| u32::try_from(n.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
+    let first = kib(limit.min(BATCH_PREFIX_BYTES));
+    let mut permit = take_budget(app, first).await?;
+    let mut stream = body.into_data_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let prefix = async {
+        // Until the count's varint is complete (at most 10 bytes after the id).
+        while buf.len() < 42 && peek_envelope_count(&buf).is_err() {
+            match stream.next().await {
+                Some(Ok(b)) if buf.len().saturating_add(b.len()) <= limit => {
+                    buf.extend_from_slice(&b)
+                }
+                Some(Ok(_)) => return Err(too_large()),
+                Some(Err(_)) => return Err(err(ErrorCode::BadRequest, "body not read")),
+                None => break,
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {
+        biased;
+        _ = app.dead.wait() => return Err(unavailable()),
+        r = tokio::time::timeout(SMALL_BODY_TIMEOUT, prefix) => match r {
+            Ok(r) => r?,
+            Err(_) => return Err(err(ErrorCode::BadRequest, "body prefix not received in time")),
+        },
+    }
+    let max = app.config.max_batch;
+    let count = if buf.get(..32) != Some(eid.as_slice()) {
+        Err(err(ErrorCode::BadRequest, "path id differs from body id"))
+    } else {
+        match peek_envelope_count(&buf) {
+            Err(e) => Err(err(ErrorCode::BadRequest, e.to_string())),
+            Ok(0) => Err(err(ErrorCode::EmptyBatch, "batch has no envelopes")),
+            Ok(n) if n > u64::from(max) => Err(err(
+                ErrorCode::BatchTooLarge,
+                format!("{n} envelopes, max_batch is {max}"),
+            )),
+            Ok(n) => Ok(n),
+        }
+    };
+    let count = match count {
+        Ok(n) => n,
+        Err(refused) => {
+            drop(permit);
+            // An HTTP/1 client still uploading then reads the answer, not a reset.
+            let all = tokio::time::Instant::now() + app.config.body_read_timeout;
+            // At most the declared length (or the body cap): a longer body is answered then.
+            let mut left = limit.saturating_sub(buf.len());
+            while let Ok(Ok(Some(Ok(b)))) =
+                tokio::time::timeout_at(all, tokio::time::timeout(DRAIN_IDLE, stream.next())).await
+            {
+                match left.checked_sub(b.len()) {
+                    Some(l) => left = l,
+                    None => break,
+                }
+            }
+            return Err(refused);
+        }
+    };
+    let rest = kib(limit).saturating_sub(first);
+    if rest > 0 {
+        permit.merge(take_budget(app, rest).await?);
+    }
+    let read = async {
+        while let Some(frame) = stream.next().await {
+            let b = frame.map_err(|_| err(ErrorCode::BadRequest, "body not read"))?;
+            if buf.len().saturating_add(b.len()) > limit {
+                return Err(too_large());
+            }
+            buf.extend_from_slice(&b);
+        }
+        Ok(())
+    };
+    let deadline = app.config.body_read_timeout;
+    tokio::select! {
+        biased;
+        _ = app.dead.wait() => return Err(unavailable()),
+        r = tokio::time::timeout(deadline, read) => match r {
+            Ok(r) => r?,
+            Err(_) => return Err(err(
+                ErrorCode::BadRequest,
+                format!("body not received within {} s", deadline.as_secs()),
+            )),
+        },
+    }
+    Ok((Bytes::from(buf), permit, count))
+}
+
+/// `kib` of the body budget, waited for at most `admission_wait`.
+async fn take_budget(app: &AppState, kib: u32) -> Result<OwnedSemaphorePermit, ApiErr> {
+    let room = tokio::time::timeout(
+        app.config.admission_wait,
+        app.body_budget.clone().acquire_many_owned(kib),
+    );
+    tokio::select! {
+        biased;
+        _ = app.dead.wait() => Err(unavailable()),
+        r = room => match r {
+            Ok(Ok(p)) => Ok(p),
+            Ok(Err(_)) => Err(unavailable()),
+            Err(_) => Err(err(ErrorCode::Busy, "request bodies fill the hub's budget")),
+        },
+    }
 }
 
 /// Header fields of each envelope whose package claims this election and whose voter key
@@ -879,8 +1037,10 @@ async fn close_election(
         {
             return match r {
                 Ok(state) => ok(&CloseResponse { state }),
-                Err(e) if e.code == ErrorCode::Internal => Err(unless_stopping(&app, ApiErr(e))),
-                Err(e) => Err(ApiErr(e)),
+                Err(e) if e.code == ErrorCode::Internal => {
+                    Err(unless_stopping(&app, ApiErr::from(e)))
+                }
+                Err(e) => Err(ApiErr::from(e)),
             };
         }
     }
@@ -1289,7 +1449,7 @@ async fn get_package(
             seq,
             ahead,
             since_ms,
-            retry_after_ms: poll_after_ms(ahead, app.config.max_batch),
+            retry_after_ms: poll_after_ms(ahead, batch_size(&app, &eid)),
             blocked: app.worker(&eid).and_then(|h| h.stats().blocked),
         },
         s => s,
@@ -1299,8 +1459,16 @@ async fn get_package(
 
 /// The soonest a client should ask again about a queued package: a second per batch ahead of it,
 /// from 1 s to 10 s.
-fn poll_after_ms(ahead: u64, max_batch: u32) -> u64 {
-    (1 + ahead / u64::from(max_batch.max(1))).min(10) * 1000
+fn poll_after_ms(ahead: u64, batch: u32) -> u64 {
+    (1 + ahead / u64::from(batch.max(1))).min(10) * 1000
+}
+
+/// Packages of the election's last formed batch, or `max_batch` before its first.
+fn batch_size(app: &AppState, eid: &ElectionId) -> u32 {
+    match app.worker(eid).map(|w| w.stats().last_k) {
+        Some(k) if k > 0 => k,
+        _ => app.config.max_batch,
+    }
 }
 
 /// An organizer-signed later tally deadline (SPEC.md "Election states").
@@ -1345,7 +1513,7 @@ async fn extend_tally_deadline(
         Ok(Ok(at)) => ok(&ExtendResponse {
             tally_deadline: u64::try_from(at / 1000).unwrap_or(0),
         }),
-        Ok(Err(e)) => Err(ApiErr(e)),
+        Ok(Err(e)) => Err(ApiErr::from(e)),
         Err(_) => Err(unless_stopping(
             &app,
             err(ErrorCode::InvalidState, "election is terminal"),

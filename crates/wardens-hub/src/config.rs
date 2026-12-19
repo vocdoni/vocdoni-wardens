@@ -234,6 +234,11 @@ pub struct HubConfig {
     /// Unverified elections: after a custody quorum, the longest wait for the other connected
     /// members (default 1 s; 0 allowed); it keeps slower wardens in step (SPEC.md "Election states").
     pub straggler_grace: Duration,
+    /// Close-time admission (SPEC.md "Ingest queue"): this long before `end` (default 300 s) a
+    /// request is refused `Busy` once the queue could not drain by `end + close_drain`.
+    pub close_guard: Duration,
+    /// Least logging rate, rows per second, the close-time admission assumes (default 20).
+    pub close_guard_floor: u32,
     /// Verified elections: packages of one voter rejected by valid complaints (default 3)
     /// beyond which its packages are refused (`TooManyRejected`).
     pub max_rejected_per_voter: u32,
@@ -333,6 +338,8 @@ impl fmt::Debug for HubConfig {
             .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("silent_batches", &self.silent_batches)
             .field("straggler_grace", &self.straggler_grace)
+            .field("close_guard", &self.close_guard)
+            .field("close_guard_floor", &self.close_guard_floor)
             .field("max_rejected_per_voter", &self.max_rejected_per_voter)
             .field("organizers", &self.organizers)
             .field("allow_any_organizer", &self.allow_any_organizer)
@@ -402,6 +409,8 @@ impl HubConfig {
             max_unproven_nacks: 8,
             silent_batches: 3,
             straggler_grace: Duration::from_secs(1),
+            close_guard: Duration::from_secs(300),
+            close_guard_floor: 20,
             max_rejected_per_voter: 3,
             organizers: None,
             allow_any_organizer: false,
@@ -473,7 +482,12 @@ mod tests {
         assert_eq!(c.max_queued_per_voter, 2);
         assert_eq!(
             (c.batch_linger, c.fill(), c.close_drain),
-            (Duration::from_millis(250), 512, Duration::from_secs(45))
+            (Duration::from_millis(250), 1024, Duration::from_secs(45))
+        );
+        assert_eq!(c.max_batch, 1024);
+        assert_eq!(
+            (c.close_guard, c.close_guard_floor, c.straggler_grace),
+            (Duration::from_secs(300), 20, Duration::from_secs(1))
         );
         assert_eq!(c.timeouts, t);
         assert_eq!(

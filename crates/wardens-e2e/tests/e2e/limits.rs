@@ -43,11 +43,13 @@ async fn ac_e20_oversized_body_and_batch_rejected_before_parsing() {
     let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
     let path = routes::batches(&e.id);
 
-    // 64 MiB + 1 of zeros after the election id: declared length and chunked. If the hub
-    // parsed anything it would answer BadRequest, not BodyTooLarge.
+    // 64 MiB + 1 of zeros after the election id and a count of 1 (the count is checked from
+    // the first bytes): declared length and chunked. If the hub parsed anything it would answer
+    // BadRequest, not BodyTooLarge.
+    let first = [e.id.as_slice(), &[1]].concat();
     for chunked in [false, true] {
         let (status, body) =
-            raw_post(c.hub_addr(), &path, &e.id, MAX_BODY_BYTES + 1, chunked).await;
+            raw_post(c.hub_addr(), &path, &first, MAX_BODY_BYTES + 1, chunked).await;
         let err: ApiError = decode(&body).expect("ApiError body");
         assert_eq!(
             (status, err.code),

@@ -159,6 +159,8 @@ pub struct EnqueueJob {
     pub voter_cap: u32,
     /// Verified elections: `max_rejected_per_voter`.
     pub max_rejected: Option<u32>,
+    /// Close-time admission: the most rows the election's queue may hold after this job.
+    pub close_cap: Option<u64>,
     pub rows: Vec<QueueIn>,
 }
 
@@ -261,7 +263,8 @@ fn enqueue_job(
         a.saturating_add(envelope_bytes(&r.envelope) as u64)
     });
     let n = job.rows.len() as u64;
-    if u(rows).saturating_add(n) > limits.rows
+    let row_cap = job.close_cap.map_or(limits.rows, |c| c.min(limits.rows));
+    if u(rows).saturating_add(n) > row_cap
         || u(bytes).saturating_add(add) > limits.bytes
         || total.saturating_add(add) > limits.total_bytes
     {

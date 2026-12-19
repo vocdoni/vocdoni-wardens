@@ -984,8 +984,25 @@ envelopes and the header `wardens-protocol: 11`; without it, or with another val
 nothing. The hub then checks, cheapest first: the election takes ballots now (`ready`, no
 organizer close, `start <= now < end`), the election's and the hub's queue caps from counts it
 keeps in memory (503 `Busy` with a random 2-5 s `Retry-After` over a cap, before the body is
-decoded), the body caps of [Limits](#155-limits), the envelope count, and the election's queue
-cap again with that count, so a request the queue has no room for costs no signature check. The
+decoded), the body caps of [Limits](#155-limits), the path's election id and the envelope count
+from the first bytes of the body, and the election's queue cap again with that count, so a request
+the queue has no room for costs no signature check. The id and the count are read under a 64 KiB
+share of the body budget within 10 s; a wrong id, a count of 0 (`EmptyBatch`) or one over
+`max_batch` (413 `BatchTooLarge`) is answered without taking the budget for the rest, whose bytes
+are read and dropped (while they keep coming at least every 500 ms, within `body_read_timeout`),
+so an HTTP/1 client still uploading reads the answer rather than a reset.
+
+**Close-time admission.** Within `--close-guard-secs` (300 s) of the scheduled `end`, a request is
+refused 503 `Busy` when the election's queued and offered rows plus its envelopes exceed
+`c × (end + close_drain − now − t_batch)`: `c` is the rows the election logged per second over its
+current busy period (from the earlier of its previous commit, when a batch formed within a second
+of it, and the batch's formation), at least `--close-guard-floor` (20/s), and `t_batch` its last
+custody round. Before a batch is logged after start-up there is no `c` and nothing is refused.
+The same cap is checked in the enqueue transaction, so concurrent requests cannot pass it
+together, and the `Retry-After` of a refused batch never points past `end`. It is best effort: a
+slower round, the shared capacity of other elections or an organizer's early close (not
+predicted) can still leave rows to the drain, which then refuses them `ElectionClosed` after the
+voter got a 202. The
 counts follow every enqueue and every worker transaction that takes rows out of the queue, and are
 read again every second while a queue is at a cap. Each envelope whose
 header names this election and whose key matches its voter id is looked up by its package digest
@@ -1055,7 +1072,7 @@ After three refused offers of one batch only its first half is offered, the seco
 three times alone is refused `CustodyRefused` and logged at `error` with the wardens' last
 refusal. Each new composition backs off from 1 s again. So, whatever the backlog, an envelope the
 committee refuses keeps the others out for at most `3 × (ceil(log2 max_batch) + 1)` failed offers
-(30 at 512), each composition backing off from 1 s.
+(33 at 1,024), each composition backing off from 1 s.
 
 **Close.** The election stops taking ballots at the first of: the organizer's close accepted, `now
 >= end`. From then the enqueue transaction refuses every request (`NotOpen`), and the trigger
@@ -1072,7 +1089,8 @@ held packages as before.
 `Refused { error, at_ms }`, else `Unknown`, all read in one snapshot, so a ballot that moves from
 the queue to the log or the quarantine meanwhile is never `Unknown`. `ahead = seq - queue_head` is an upper bound (rows
 refused in between are counted) read from two rows, so no status query scans the queue;
-`retry_after_ms` is one second per batch ahead, 1 to 10 s; `blocked` is `Committee` while fewer
+`retry_after_ms` is one second per batch ahead (counted at the size of the election's last formed
+batch, else `max_batch`), 1 to 10 s; `blocked` is `Committee` while fewer
 than q members are connected and `HeldCaps` as above. Only the worker writes `ingest_refused`, and
 only for rows that were queued.
 
@@ -2379,7 +2397,8 @@ Both binaries stop gracefully on SIGINT or SIGTERM. While the hub stops, request
 `Unavailable` with `Retry-After: 1`, which the SDK retries. The hub's timeouts are flags:
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`,
 `--partial-grace-secs` and `--straggler-grace-ms`. The ingest queue has `--max-batch`, `--batch-fill`,
-`--batch-linger-ms`, `--close-drain-secs`, `--admission-wait-ms`, `--max-queued-ballots`,
+`--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
+`--admission-wait-ms`, `--max-queued-ballots`,
 `--max-queued-bytes`, `--max-queue-bytes-total` and `--max-queued-per-voter` ([Ingest
 queue](#65-ingest-queue)); `--max-queued-batches`, `--batch-queue-wait-ms` and
 `--max-batch-waiters` are accepted and ignored with a warning, for one release. `--heavy-reads` sizes the seats of large reads, and `--cors-origin`
@@ -3197,7 +3216,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   census is decoded or any signature verified (`Unauthorized` otherwise). It holds at most 16 live
   elections per organizer and 1,000 in all (`--max-live-elections-per-organizer`,
   `--max-live-elections`); a creation over either cap gets `InvalidState` (409).
-- By default at most 512 packages per batch (`max_batch`; the simulator raises the hub's limit to
+- By default at most 1,024 packages per batch (`max_batch`, `DEFAULT_MAX_BATCH`; at ν = 5 the
+  48 MiB byte cap below binds at about 880 unverified ballots; the simulator raises the hub's limit to
   its `--batch` if that is larger), and never more than 4,096 (`MAX_BATCH_PACKAGES`, which wardens
   enforce whatever the hub's setting); with real ballots the 48 MiB byte cap below binds long
   before either (about 70 ballots of 8 fields at ν = 5 with their proofs). A request is capped
@@ -3210,7 +3230,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   The SDK also retries a 502, 503 or 504 whose body is not a hub error, as from a proxy. Request
   bodies being read or admitted share a hub-wide budget of 256 MiB (four 64 MiB bodies); a body
   that finds no room within `--admission-wait-ms` (5 s) gets `Busy`. A body not complete within
-  `body_read_timeout` (120 s) of its reservation, whether no byte comes or it trickles in, is
+  `body_read_timeout` (120 s) of its reservation (a batch: of its prefix check), whether no byte
+  comes or it trickles in, is
   refused with `BadRequest` and its reservation freed, so stalled uploads hold the budget for at
   most that long each. A batch for an unknown, finished, failed or not yet open election, or for one
   in key ceremony, closing, tallying or with an organizer close accepted and pending, is refused

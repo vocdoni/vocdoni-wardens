@@ -186,7 +186,9 @@ pub async fn start(
         "--registry".into(),
         registry.into(),
         "--max-batch".into(),
-        opts.batch.max(512).to_string().into(),
+        (opts.batch.max(wardens_protocol::wire::DEFAULT_MAX_BATCH))
+            .to_string()
+            .into(),
         "--ack-timeout-secs".into(),
         opts.ack_timeout_secs.to_string().into(),
         "--partial-grace-secs".into(),

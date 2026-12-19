@@ -97,6 +97,13 @@ struct Args {
     /// members, in milliseconds (default 1000; 0 allowed).
     #[arg(long)]
     straggler_grace_ms: Option<u64>,
+    /// Seconds before `end` from which a batch is refused `Busy` if the queue could not drain
+    /// by `end` plus the close drain (default 300).
+    #[arg(long)]
+    close_guard_secs: Option<u64>,
+    /// Least logging rate, rows per second, the close guard assumes (default 20).
+    #[arg(long)]
+    close_guard_floor: Option<u32>,
     /// An origin whose pages may read the GET routes (repeatable; `*` for any). Without it the
     /// hub sends no CORS headers.
     #[arg(long = "cors-origin", value_name = "ORIGIN")]
@@ -208,6 +215,10 @@ async fn main() -> anyhow::Result<()> {
     secs(args.close_drain_secs, &mut cfg.close_drain);
     if let Some(ms) = args.straggler_grace_ms {
         cfg.straggler_grace = Duration::from_millis(ms);
+    }
+    secs(args.close_guard_secs, &mut cfg.close_guard);
+    if let Some(n) = args.close_guard_floor {
+        cfg.close_guard_floor = n;
     }
     cfg.organizers = args.organizers;
     cfg.allow_any_organizer = args.allow_any_organizer;

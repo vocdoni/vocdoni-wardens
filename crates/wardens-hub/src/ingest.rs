@@ -121,10 +121,22 @@ impl QueueGauge {
     }
 
     /// `Busy` unless the election's queue has room for `count` more envelopes and one more byte,
-    /// and the hub's for one more byte.
-    pub fn check(&self, app: &AppState, eid: &ElectionId, count: u64) -> Result<(), ApiError> {
+    /// and the hub's for one more byte; `close_cap` is the close-time admission's row cap.
+    pub fn check(
+        &self,
+        app: &AppState,
+        eid: &ElectionId,
+        count: u64,
+        close_cap: Option<u64>,
+    ) -> Result<(), ApiError> {
         let limits = self.limits(app);
         let (rows, bytes) = self.per().get(eid).copied().unwrap_or((0, 0));
+        if close_cap.is_some_and(|cap| rows.saturating_add(count) > cap) {
+            return Err(api_error(
+                ErrorCode::Busy,
+                "the election's queue would not drain before the close",
+            ));
+        }
         if rows.saturating_add(count) > limits.rows || bytes >= limits.bytes {
             return Err(api_error(
                 ErrorCode::Busy,

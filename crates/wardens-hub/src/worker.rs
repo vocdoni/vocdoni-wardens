@@ -123,6 +123,13 @@ pub struct QueueStats {
     /// The last refusal a warden sent for an offer, as it sent it.
     pub last_refusal: Option<String>,
     pub blocked: Option<QueueBlock>,
+    /// Rows logged per 1000 s over the current busy period (SPEC.md "Ingest queue"); `None`
+    /// until a batch is logged after start-up.
+    pub rate_milli: Option<u64>,
+    /// The last custody round, from the offer to the commit (ms).
+    pub round_ms: u64,
+    /// Packages of the last batch formed.
+    pub last_k: u32,
     /// Turns of the worker's run loop, for tests of its idle wait.
     #[cfg(feature = "test-hooks")]
     pub steps: u64,
@@ -305,6 +312,9 @@ struct Worker {
     closing_at: Option<i64>,
     /// When this worker froze the exclusion set (ms); not kept across a restart.
     tallying_at: Option<i64>,
+    /// Rows logged and milliseconds of the current busy period, and the last commit.
+    busy: (u64, u64),
+    last_commit_at: Option<Instant>,
     theta_reached_at: Option<i64>,
     inflight: Option<InFlight>,
     close_pending: bool,
@@ -433,6 +443,8 @@ impl Worker {
             created_at: e.created_at,
             closing_at: e.closing_at,
             tallying_at: None,
+            busy: (0, 0),
+            last_commit_at: None,
             theta_reached_at: e.theta_reached_at,
             app,
             eid,
@@ -692,7 +704,7 @@ impl Worker {
         #[allow(unused_mut)] mut batch: AdmittedBatch,
         readmission: bool,
     ) -> Result<(OfferEnd, Vec<Digest>), Stop> {
-        let eid = self.eid;
+        let (eid, formed) = (self.eid, Instant::now());
         let digests = batch.digests.clone();
         let voter_nonces: Vec<_> = batch
             .voter_ids
@@ -783,6 +795,9 @@ impl Worker {
             if k == 0 {
                 return Ok((OfferEnd::Refused, isolated(&removed)));
             }
+            if !readmission {
+                self.handle.set_stats(|s| s.last_k = k);
+            }
             let d_b = batch_digest(&self.eid, &batch.digests);
             // The offer owns the envelopes and ciphertexts while they are split per member and
             // encoded off the executor (up to 48 MiB); they move back, and the encoding is kept
@@ -863,7 +878,11 @@ impl Worker {
                     let Some(inf) = self.inflight.take() else {
                         return Ok((OfferEnd::Failed { refused: false }, isolated(&removed)));
                     };
+                    let k = inf.k;
                     let end = self.commit(inf).await?;
+                    if matches!(end, OfferEnd::Logged) {
+                        self.note_logged(k, formed);
+                    }
                     return Ok((end, isolated(&removed)));
                 }
                 BatchEnd::Removed(out) => {
@@ -1610,6 +1629,30 @@ impl Worker {
         } else {
             BatchEnd::Removed(parked)
         }
+    }
+
+    /// Close-time admission's rate (SPEC.md "Ingest queue"): rows logged over the time the queue
+    /// was busy, counted from the previous commit when this batch formed within a second of it,
+    /// else from its formation, which starts a new period.
+    fn note_logged(&mut self, k: u32, formed: Instant) {
+        let now = Instant::now();
+        let from = match self.last_commit_at {
+            Some(prev) if formed <= prev + std::time::Duration::from_secs(1) => prev,
+            _ => {
+                self.busy = (0, 0);
+                formed
+            }
+        };
+        let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.busy.0 = self.busy.0.saturating_add(u64::from(k));
+        self.busy.1 = self.busy.1.saturating_add(ms(now - from));
+        self.last_commit_at = Some(now);
+        let rate = self.busy.0.saturating_mul(1_000_000) / self.busy.1.max(1);
+        let round = ms(now - formed);
+        self.handle.set_stats(|s| {
+            s.rate_milli = Some(rate);
+            s.round_ms = round;
+        });
     }
 
     /// Remembers an offer for late answers, dropping those older than `nack_grace`.

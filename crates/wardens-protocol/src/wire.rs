@@ -36,7 +36,8 @@ pub const MAX_WS_MESSAGE_BYTES: usize = CHUNK_BYTES + 64 * 1024;
 /// Largest message sent in chunks (its encoding). Below sqlite's default 1e9-byte blob limit, so
 /// a stored message fits one row.
 pub const MAX_TRANSFER_BYTES: usize = 768 * 1024 * 1024;
-pub const DEFAULT_MAX_BATCH: u32 = 512;
+/// A hub's default `max_batch`: at ν = 5 the `MAX_BATCH_BYTES` cap binds at about 880 envelopes.
+pub const DEFAULT_MAX_BATCH: u32 = 1024;
 /// Hard upper bound on the packages of one batch (`K`), whatever a hub's configured
 /// `max_batch`: a warden refuses a `CustodyOffer` with more before storing anything.
 pub const MAX_BATCH_PACKAGES: u32 = 4096;

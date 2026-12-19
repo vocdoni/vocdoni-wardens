@@ -82,7 +82,7 @@ async fn a_ballot_is_queued_without_any_warden_and_logged_when_they_return() {
 }
 
 /// AC4: 2,000 single-envelope posts while no warden is connected, then q wardens connect:
-/// exactly four batches, of 512, 512, 512 and 464.
+/// exactly two batches of the default `max_batch`, 1024 and 976.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lone_ballots_form_full_batches() {
     let mut c = Cluster::start("ingest_fill", 3, |cfg| {
@@ -117,7 +117,7 @@ async fn lone_ballots_form_full_batches() {
     };
     assert_eq!(
         done,
-        Some(vec![512, 512, 512, 464]),
+        Some(vec![1024, 976]),
         "{:?}",
         batch_sizes(&c, &eid).await
     );
@@ -930,5 +930,104 @@ async fn a_ballot_is_certified_from_its_batch_digests() {
         .cert
         .verify_with_digests(&org.params, &trusted(5), &got.digests)
         .unwrap();
+    c.kill().await;
+}
+
+/// AC6 (SPEC.md "Ingest queue"): near `end` a batch is refused `Busy` once the election's queue
+/// could not drain by `end + close_drain` at its measured rate, with a `Retry-After` not past
+/// `end`; every ballot accepted before is logged, none refused `ElectionClosed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn near_the_end_a_queue_that_cannot_drain_takes_no_more() {
+    let c = Cluster::start("ingest_close_guard", 3, |cfg| {
+        cfg.max_batch = 1;
+        cfg.close_drain = Duration::from_secs(2);
+        cfg.close_guard_floor = 0;
+    })
+    .await;
+    let mut spec = ElectionSpec::new(3, 2, 2, 1, 40);
+    spec.end = now_s() + 10;
+    let mut org = Org::new(207, &spec);
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack_delay = Duration::from_millis(500));
+    }
+    // One logged batch gives the rate: about two rows a second.
+    let first = org.ballot(&vks, 0, &[1]);
+    let mut accepted = vec![org.digest(&first)];
+    c.http
+        .submit_logged(&org.params, &org.batch(vec![first]))
+        .await;
+    let mut busy = None;
+    for v in 1..40 {
+        let e = org.ballot(&vks, v, &[1]);
+        let d = org.digest(&e);
+        let body = encode(&org.batch(vec![e])).unwrap();
+        let (s, ra, b) = c
+            .http
+            .post_retry_after(&routes::batches(&org.eid()), body)
+            .await;
+        if s == 503 {
+            busy = Some((decode::<ApiError>(&b).unwrap().code, ra));
+            break;
+        }
+        assert_eq!(s, 202, "{:?}", decode::<ApiError>(&b));
+        accepted.push(d);
+    }
+    let (code, ra) = busy.expect("refused before the end");
+    assert_eq!(code, ErrorCode::Busy);
+    let ra: u64 = ra.unwrap().parse().unwrap();
+    assert!(
+        now_s() + ra <= org.params.end,
+        "Retry-After {ra} s passes the end"
+    );
+    let statuses = c.http.settle(&org.eid(), &accepted, T).await;
+    assert!(
+        statuses
+            .iter()
+            .all(|s| matches!(s, PackageStatus::Logged { .. })),
+        "{statuses:?}"
+    );
+    c.kill().await;
+}
+
+/// AC6: before a batch was logged since start-up the close guard has no rate and refuses
+/// nothing; an idle election with a rate takes a ballot two seconds before its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_close_guard_needs_a_rate_and_spares_an_idle_election() {
+    let c = Cluster::start("ingest_close_guard_cold", 3, |cfg| {
+        cfg.max_batch = 1;
+        cfg.close_guard_floor = 0;
+    })
+    .await;
+    let mut spec = ElectionSpec::new(3, 2, 2, 1, 20);
+    spec.end = now_s() + 8;
+    let mut org = Org::new(208, &spec);
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    for v in 0..20 {
+        let e = org.ballot(&vks, v, &[1]);
+        let out = c.http.submit(&org.batch(vec![e])).await;
+        assert!(queued(&out), "{v}: {out:?}");
+    }
+    c.kill().await;
+
+    let c = Cluster::start("ingest_close_guard_idle", 3, |_| {}).await;
+    let mut spec = ElectionSpec::new(3, 2, 2, 1, 3);
+    spec.end = now_s() + 8;
+    let mut org = Org::new(209, &spec);
+    let vks = c.ready(&mut org).await;
+    let first = org.ballot(&vks, 0, &[1]);
+    c.http
+        .submit_logged(&org.params, &org.batch(vec![first]))
+        .await;
+    let wait = (org.params.end - 2).saturating_sub(now_s());
+    tokio::time::sleep(Duration::from_secs(wait)).await;
+    let e = org.ballot(&vks, 1, &[1]);
+    let d = org.digest(&e);
+    assert!(queued(&c.http.submit(&org.batch(vec![e])).await));
+    let s = c.http.settle(&org.eid(), &[d], T).await;
+    assert!(matches!(s[..], [PackageStatus::Logged { .. }]), "{s:?}");
     c.kill().await;
 }

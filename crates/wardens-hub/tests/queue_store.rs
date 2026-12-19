@@ -65,6 +65,7 @@ fn job(rows: Vec<QueueIn>) -> EnqueueJob {
         end: u64::MAX,
         voter_cap: 1000,
         max_rejected: None,
+        close_cap: None,
         rows,
     }
 }
@@ -858,5 +859,29 @@ fn a_status_read_sees_one_snapshot_of_the_log_and_the_queue() {
             }
         ),
         "{s:?}"
+    );
+}
+
+/// SPEC.md "Ingest queue": the close-time admission cap is checked in the enqueue transaction,
+/// so requests that passed the API's check together cannot overshoot it.
+#[test]
+fn the_close_cap_is_checked_in_the_enqueue_transaction() {
+    let mut conn = store("close_cap");
+    let capped = |rows| EnqueueJob {
+        close_cap: Some(2),
+        ..job(rows)
+    };
+    let jobs = [
+        capped(vec![row(1, 1, 1, 10)]),
+        capped(vec![row(2, 2, 2, 10)]),
+        capped(vec![row(3, 3, 3, 10)]),
+    ];
+    let r = hub_store::enqueue(&mut conn, &jobs, NOW, ROOMY).unwrap();
+    assert!(
+        matches!(
+            r[..],
+            [Enqueued::Done(_), Enqueued::Done(_), Enqueued::Full]
+        ),
+        "{r:?}"
     );
 }

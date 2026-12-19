@@ -371,10 +371,11 @@ async fn body_over_64_mib_and_batch_over_max_are_rejected_before_parsing() {
     // A declared length over 64 MiB, and a chunked body that grows past it: both 413
     // BodyTooLarge before any decoding.
     for chunked in [false, true] {
+        // Count 1 passes the prefix check: the size alone refuses it.
         let (s, b) = raw_post(
             hub.addr(),
             &routes::batches(&eid),
-            &eid,
+            &[eid.as_slice(), &[1]].concat(),
             MAX_BODY_BYTES + 1,
             chunked,
         )
@@ -396,6 +397,20 @@ async fn body_over_64_mib_and_batch_over_max_are_rejected_before_parsing() {
             (413, ErrorCode::BodyTooLarge)
         );
     }
+
+    // A count of 0 is answered from the prefix, the rest of a chunked body drained unread.
+    let (s, b) = raw_post(
+        hub.addr(),
+        &routes::batches(&eid),
+        &eid,
+        MAX_BODY_BYTES + 1,
+        true,
+    )
+    .await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (400, ErrorCode::EmptyBatch)
+    );
 
     // K = 3 > max_batch followed by garbage: refused on the count alone, nothing is parsed.
     let mut body = eid.to_vec();
@@ -446,6 +461,23 @@ async fn post_head_only(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 11\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// [`post_head_only`] followed by a batch body's first bytes, the id and a count of 1: the hub
+/// then takes the budget for the whole declared length (SPEC.md "Limits").
+async fn post_prefix_only(
+    addr: std::net::SocketAddr,
+    path: &str,
+    len: usize,
+    eid: &wardens_protocol::ElectionId,
+) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = post_head_only(addr, path, len).await;
+    stream
+        .write_all(&[eid.as_slice(), &[1]].concat())
+        .await
+        .unwrap();
     stream
 }
 
@@ -552,7 +584,8 @@ async fn a_batch_outside_the_ready_state_is_refused_unread() {
     c.kill().await;
 }
 
-/// Bodies being read hold a hub-wide byte budget: a batch finding no room is `Busy`.
+/// Bodies being read hold a hub-wide byte budget once their prefix passed: a batch finding no
+/// room is `Busy`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_bodies_share_a_hub_wide_byte_budget() {
     let c = Cluster::start("api_body_budget", 3, |cfg| {
@@ -564,7 +597,7 @@ async fn request_bodies_share_a_hub_wide_byte_budget() {
     let vks = c.ready(&mut org).await;
     let path = routes::batches(&org.eid());
     // A slow upload declaring the largest body holds the whole budget.
-    let slow = post_head_only(c.addr(), &path, MAX_BODY_BYTES).await;
+    let slow = post_prefix_only(c.addr(), &path, MAX_BODY_BYTES, &org.eid()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let ballot = org.ballot(&vks, 0, &[1]);
     let batch = org.batch(vec![ballot]);
@@ -605,7 +638,7 @@ async fn stalled_and_trickling_bodies_free_the_budget_on_their_own() {
         async move { (http.post(&path, body).await.0 == 202).then_some(()) }
     };
     // Header only, kept open: the budget is full until its deadline, not until it disconnects.
-    let _stalled = post_head_only(c.addr(), &path, MAX_BODY_BYTES).await;
+    let _stalled = post_prefix_only(c.addr(), &path, MAX_BODY_BYTES, &org.eid()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (s, e) = c.http.post_err(&path, &batch).await;
     assert_eq!((s, e.code), (503, ErrorCode::Busy));
@@ -614,7 +647,7 @@ async fn stalled_and_trickling_bodies_free_the_budget_on_their_own() {
         "the stalled upload's budget comes back while it stays connected"
     );
     // A trickle of one byte per 100 ms holds it no longer.
-    let mut trickle = post_head_only(c.addr(), &path, MAX_BODY_BYTES).await;
+    let mut trickle = post_prefix_only(c.addr(), &path, MAX_BODY_BYTES, &org.eid()).await;
     let feeder = tokio::spawn(async move {
         while trickle.write_all(&[0]).await.is_ok() {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1143,7 +1176,7 @@ async fn queue_wait_times_out_with_busy() {
     let mut org = Org::new(45, &ElectionSpec::new(3, 2, 2, 1, 3));
     let vks = c.ready(&mut org).await;
     let path = routes::batches(&org.eid());
-    let _stalled = post_head_only(c.addr(), &path, MAX_BODY_BYTES).await;
+    let _stalled = post_prefix_only(c.addr(), &path, MAX_BODY_BYTES, &org.eid()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let body = batches(&mut org, &vks, 0..1).remove(0);
     let t = std::time::Instant::now();
@@ -1173,7 +1206,7 @@ async fn shutdown_wakes_queue_waiters_with_unavailable() {
     let mut org = Org::new(46, &ElectionSpec::new(3, 2, 2, 1, 4));
     let vks = c.ready(&mut org).await;
     let path = routes::batches(&org.eid());
-    let _stalled = post_head_only(c.addr(), &path, MAX_BODY_BYTES).await;
+    let _stalled = post_prefix_only(c.addr(), &path, MAX_BODY_BYTES, &org.eid()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut tasks = Vec::new();
     for body in batches(&mut org, &vks, 0..2) {
@@ -1807,5 +1840,51 @@ async fn the_log_is_served_from_a_batch_number() {
         let code = decode::<ApiError>(&b).unwrap().code;
         assert_eq!((s, code), (400, ErrorCode::BadRequest), "{q}");
     }
+    c.kill().await;
+}
+
+/// AC4 (SPEC.md "Limits"): a body declaring more than `max_batch` envelopes is answered from its
+/// first bytes: a client that stalls after them gets `BatchTooLarge` at once, and one that
+/// uploads the whole body reads `BatchTooLarge`, not a reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_over_max_batch_is_refused_from_its_first_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let c = Cluster::start("api_count_prefix", 3, |cfg| cfg.max_batch = 2).await;
+    let mut org = Org::new(47, &ElectionSpec::new(3, 2, 2, 1, 3));
+    c.ready(&mut org).await;
+    let path = routes::batches(&org.eid());
+    let mut prefix = org.eid().to_vec();
+    prefix.push(3);
+    prefix.resize(64 * 1024, 0);
+    let mut tcp = tokio::net::TcpStream::connect(c.addr()).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: hub\r\ncontent-type: application/octet-stream\r\n\
+         {}: {}\r\ncontent-length: {}\r\n\r\n",
+        wardens_protocol::wire::PROTOCOL_HEADER,
+        wardens_protocol::wire::PROTOCOL_VERSION,
+        32 << 20
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(&prefix).await.unwrap();
+    let started = std::time::Instant::now();
+    let mut resp = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(3), tcp.read(&mut resp))
+        .await
+        .expect("answered while the client stalls")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    let text = String::from_utf8_lossy(&resp[..n]);
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+    let mut body = prefix;
+    body.resize(32 << 20, 0);
+    let (s, b) = c.http.post(&path, body).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (413, ErrorCode::BatchTooLarge)
+    );
     c.kill().await;
 }
