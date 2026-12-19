@@ -1070,7 +1070,7 @@ const PURGE: [(&str, Option<u32>); 5] = [
     (
         "DELETE FROM complaints WHERE rowid IN
          (SELECT rowid FROM complaints WHERE election_id = ?1 LIMIT ?2)",
-        Some(64),
+        Some(16),
     ),
     (
         "DELETE FROM census WHERE election_id = ?1 AND voter_id IN

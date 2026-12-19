@@ -2737,8 +2737,9 @@ that records it and deletes the warden's own ciphertexts and its validated packa
 deleted in a separate step that never delays or fails the first: a purge task, woken after every
 destruction (a terminal push or poll, the expiry at `end + MAX_TALLY_DEADLINE`, start-up) and
 every 60 s, deletes the election's `packages` with their public bytes, `batches`, `acks`,
-`quarantine`, `complaints` and `census`, with `secure_delete` off, in transactions of at most
-1,024 packages (about 52 MiB) or one chunk of the smaller tables, and releases the database
+`quarantine`, `complaints` and `census` once the seed file is gone as well, with `secure_delete`
+off, in transactions of at most 1,024 packages (about 52 MiB), 16 complaints (about 40 MB) or
+one chunk of the smaller tables, and releases the database
 between them, so the custody of other elections goes on. Its last transaction sets
 `elections.purged`; a purge cut short resumes at the next start-up or pass. The `elections` row
 and the publish-once rows (`tally_manifest`, `tally_exclusion`, `exclusion_report`,
@@ -2746,7 +2747,9 @@ and the publish-once rows (`tally_manifest`, `tally_exclusion`, `exclusion_repor
 again or signing a second, different message. A destroyed election is at no manifest: a
 `TallyStart` for it is refused (`InvalidState`) before its purged log is read, so the warden never
 binds a manifest or signs a report over an empty log. The warden then gives the space back by
-`incremental_vacuum` steps of at most 16 MiB, logging any step over 1 s, and truncates its WAL.
+`incremental_vacuum` steps of at most 16 MiB, logging any step over 1 s, and truncates its WAL;
+each pass does so while the free list is not empty, so a stop between a purge and its vacuum
+loses nothing.
 The session forgets the election's entries when its worker is released and when it is purged.
 After the purge a warden holds no ballot data of the election, and no longer re-derives the log
 head from its own copy: the hub's archive is the only copy ([What the hub can and cannot
@@ -2767,7 +2770,8 @@ with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze
 `partials`, `abstains`, `results`, `election_metadata`, `election_events` and `election_wardens`;
 `wardens` and `warden_seen` are not per election. The last transaction sets
 `elections.purged_at`; `incremental_vacuum` steps of at most 16 MiB, each its own writer job
-(one over 1 s is logged), then a WAL truncate give the space back. The time of every terminal
+(one over 1 s is logged), then a WAL truncate give the space back, on every pass while the free
+list is not empty. The time of every terminal
 transaction and purge is logged. Only the `no_delete` triggers of the purged tables are relaxed,
 each to terminal elections, and the complaints trigger still refuses a listed one. New hub files
 are created with incremental auto-vacuum; an older one is switched once, offline, with no

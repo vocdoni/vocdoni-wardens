@@ -529,8 +529,13 @@ impl Core {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Ok(Vec::new()),
         };
+        // Only once the seed file is gone too (SPEC.md "Retention").
+        let kept: HashSet<ElectionId> = self.secrets.list()?.into_iter().collect();
+        let todo: Vec<ElectionId> = (self.with_db(|c| store::unpurged(c))?.into_iter())
+            .filter(|e| !kept.contains(e))
+            .collect();
         let mut done = Vec::new();
-        while let Some(eid) = self.with_db(|c| store::unpurged(c))?.first().copied() {
+        for eid in todo {
             let (started, mut steps) = (Instant::now(), 1u32);
             while !self.with_db(|c| store::purge_step(c, &eid))? {
                 if !go() {
@@ -546,14 +551,17 @@ impl Core {
             );
             done.push(eid);
         }
-        if !done.is_empty() {
-            self.give_back(go)?;
+        // Also after a stop between a purge and its vacuum: the free list says what is left.
+        let freed = self.give_back(go)?;
+        if (freed > 0 || !done.is_empty()) && !self.with_db(|c| store::truncate_wal(c))? {
+            tracing::debug!("WAL not truncated after a purge: a reader holds it");
         }
         Ok(done)
     }
 
-    /// Bounded `incremental_vacuum` steps, then a WAL truncate; a step over 1 s is logged.
-    fn give_back(&self, go: &dyn Fn() -> bool) -> Result<(), NodeError> {
+    /// Bounded `incremental_vacuum` steps; returns the pages freed. A step over 1 s is logged.
+    fn give_back(&self, go: &dyn Fn() -> bool) -> Result<i64, NodeError> {
+        let mut freed = 0;
         while go() {
             let started = Instant::now();
             let pages = self.with_db(|c| store::vacuum_step(c))?;
@@ -568,11 +576,9 @@ impl Core {
             if pages == 0 {
                 break;
             }
+            freed += pages;
         }
-        if !self.with_db(|c| store::truncate_wal(c))? {
-            tracing::debug!("WAL not truncated after a purge: a reader holds it");
-        }
-        Ok(())
+        Ok(freed)
     }
 
     /// When [`Core::expire_due`] has work next: the earliest retention deadline still pending.

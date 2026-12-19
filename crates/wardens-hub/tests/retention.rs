@@ -282,3 +282,30 @@ async fn a_finished_election_is_purged_and_the_explorer_says_so() {
     );
     c.kill().await;
 }
+
+/// SPEC.md "Retention": space left free by a stop between a purge and its vacuum is given back
+/// by the hub's first purge pass after it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn space_freed_before_a_stop_is_given_back_at_start_up() {
+    let dir = tmpdir("hub_vacuum_resumes");
+    let path = dir.join("hub.db");
+    let mut c = hub_store::open(&path).unwrap();
+    c.execute_batch("CREATE TABLE filler (b BLOB)").unwrap();
+    for _ in 0..64 {
+        c.execute("INSERT INTO filler VALUES (zeroblob(65536))", [])
+            .unwrap();
+    }
+    hub_store::truncate_wal(&mut c).unwrap();
+    let full = std::fs::metadata(&path).unwrap().len();
+    c.execute("DELETE FROM filler", []).unwrap();
+    hub_store::truncate_wal(&mut c).unwrap();
+    drop(c);
+    let hub = start_hub(hub_config(&dir, 3)).await;
+    let shrunk = wait_for(Duration::from_secs(20), || {
+        let path = path.clone();
+        async move { (std::fs::metadata(&path).unwrap().len() < full / 2).then_some(()) }
+    })
+    .await;
+    assert!(shrunk.is_some(), "the free pages were given back");
+    hub.kill().await;
+}

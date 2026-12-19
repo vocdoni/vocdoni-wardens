@@ -47,25 +47,26 @@ pub async fn purge_all(app: &AppState) -> Result<Vec<ElectionId>, HubError> {
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(election = %hex32(&eid), steps, ms, "election data purged");
     }
-    if !todo.is_empty() {
-        loop {
-            let started = Instant::now();
-            let pages = app.db.write(store::vacuum_step).await?;
-            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if ms > 1000 {
-                tracing::warn!(
-                    pages,
-                    ms,
-                    "incremental vacuum step held the writer over 1 s"
-                );
-            }
-            if pages == 0 {
-                break;
-            }
+    // Also after a stop between a purge and its vacuum: the free list says what is left.
+    let mut freed = 0;
+    loop {
+        let started = Instant::now();
+        let pages = app.db.write(store::vacuum_step).await?;
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if ms > 1000 {
+            tracing::warn!(
+                pages,
+                ms,
+                "incremental vacuum step held the writer over 1 s"
+            );
         }
-        if !app.db.write(store::truncate_wal).await? {
-            tracing::debug!("WAL not truncated after a purge: a reader holds it");
+        if pages == 0 {
+            break;
         }
+        freed += pages;
+    }
+    if (freed > 0 || !todo.is_empty()) && !app.db.write(store::truncate_wal).await? {
+        tracing::debug!("WAL not truncated after a purge: a reader holds it");
     }
     Ok(todo)
 }

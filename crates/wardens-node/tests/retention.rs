@@ -452,3 +452,43 @@ async fn a_schema_15_file_goes_back_to_14_and_migrates_again() {
     let b = h.ballot(1, &[1]);
     h.commit(vec![b]).await;
 }
+
+/// SPEC.md "Retention": the purge waits for the seed file to be gone, not only for the recorded
+/// destruction (an erasure that failed keeps the data until it is retried).
+#[tokio::test]
+async fn the_purge_waits_for_the_seed_file_to_be_gone() {
+    let h = with_data("purge_after_file", 100).await;
+    let eid = h.e.eid();
+    // Destruction recorded, file still there (a crash or a failed erasure in between).
+    h.db()
+        .execute("UPDATE elections SET secrets_destroyed = 1", [])
+        .unwrap();
+    assert!(read_node_seed(&h.dir, &eid).is_some());
+    assert!(h.node.purge_destroyed().unwrap().is_empty());
+    assert!(h.count("SELECT COUNT(*) FROM packages") > 0);
+    // The expiry timer's sweep erases the file; the next pass purges.
+    h.node.expire_due().unwrap();
+    assert!(read_node_seed(&h.dir, &eid).is_none());
+    assert_minimal(&h, "after the file");
+}
+
+/// SPEC.md "Retention": space left free by a stop between a purge and its vacuum is given back
+/// by the next pass, though it purges nothing.
+#[tokio::test]
+async fn space_freed_before_a_stop_is_given_back_by_the_next_pass() {
+    let h = Harness::new("vacuum_resumes", election(&[0, 1, 2], 2, 2, 1, 3, 101));
+    let path = h.dir.join(wardens_node::DB_FILE);
+    let eid = [0x54; 32];
+    synthetic(&h.db(), eid, 3000);
+    let mut c = store::open(&path).unwrap();
+    store::truncate_wal(&c).unwrap();
+    let full = std::fs::metadata(&path).unwrap().len();
+    while !store::purge_step(&mut c, &eid).unwrap() {}
+    drop(c);
+    assert!(
+        h.node.purge_destroyed().unwrap().is_empty(),
+        "already purged"
+    );
+    let after = std::fs::metadata(&path).unwrap().len();
+    assert!(after < full / 4, "{full} -> {after}");
+}
