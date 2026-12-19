@@ -320,7 +320,11 @@ pub struct Rerun {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 pub enum GroupStatus {
     /// Every shard covered, every unverified one `Consistent`.
     Complete { reruns: Vec<Rerun> },
@@ -607,8 +611,8 @@ impl Ctx<'_> {
         }
     }
 
-    /// The final election at each of its URLs until one gives a covered outcome; else the
-    /// first URL's outcome, the others in `tried`.
+    /// The final election at each of its URLs until one gives a verified final state; else
+    /// the first URL's outcome, the others in `tried`.
     async fn final_election(&self, index: u16, t: &Target) -> ShardResult {
         let mut first: Option<ShardResult> = None;
         let mut tried = Vec::new();
@@ -619,7 +623,8 @@ impl Ctx<'_> {
                     .because(e.to_string()),
             };
             tried.push((url.clone(), r.summary()));
-            if r.is_covered() {
+            // A verified final state, counted or closed early, is the shard's answer.
+            if r.covered.is_some() {
                 let mut r = r;
                 r.url = Some(url.clone());
                 r.tried = tried;
@@ -1036,7 +1041,11 @@ mod tests {
         assert_eq!(at(&fork, 1), None);
         let off = view(vec![amend(&m, 1, 0x99, 0x31)]);
         assert_eq!(at(&off, 1), None, "an amendment of another election");
-        assert_eq!(shard_for(&m, &[0; 32]), None, "district: the link names the shard");
+        assert_eq!(
+            shard_for(&m, &[0; 32]),
+            None,
+            "district: the link names the shard"
+        );
     }
 
     #[test]
@@ -1050,7 +1059,10 @@ mod tests {
         let tally_timeout = Some(ElectionState::Failed(FailReason::TallyTimeout));
         assert!(cause_fits(&a, Some(&seen(tally_timeout, true))).is_ok());
         assert!(cause_fits(&a, Some(&seen(Some(ElectionState::Finished), true))).is_err());
-        assert!(cause_fits(&a, Some(&seen(None, true))).is_err(), "not proven");
+        assert!(
+            cause_fits(&a, Some(&seen(None, true))).is_err(),
+            "not proven"
+        );
         assert!(cause_fits(&a, None).is_err(), "unreachable");
         let mut nm = a.clone();
         nm.cause = AmendCause::NoManifest;

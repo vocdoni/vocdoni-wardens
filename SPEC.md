@@ -947,8 +947,9 @@ the other shards summed.
    stated failure is served as that state (`Failed(Inconsistent)` only once it verifies as one),
    a missing manifest is not held there, an unavailable election is not served finished; an
    early close is the organizer's statement. A rerun is reported with every election and state.
-4. The final election is tried at each of its URLs until one gives a covered outcome; otherwise
-   the first URL's outcome is reported, with what each URL gave. At a URL: the params must fit
+4. The final election is tried at each of its URLs until one serves a verified final state
+   (covered, or closed early); otherwise the first URL's outcome is reported, with what each URL
+   gave. At a URL: the params must fit
    the manifest entry (original) or the amendment (rerun) and the common params
    (`check_shard_params`), the hub must hold a manifest byte-equal to the pinned one, the
    description must be a valid v2 one naming this group, index, `S` and attempt, and a verified

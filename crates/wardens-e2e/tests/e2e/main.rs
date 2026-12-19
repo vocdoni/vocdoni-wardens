@@ -12,6 +12,7 @@ mod copy_attack;
 mod csp;
 mod custody;
 mod eligibility;
+mod groups;
 mod happy;
 mod inconsistent;
 mod limits;

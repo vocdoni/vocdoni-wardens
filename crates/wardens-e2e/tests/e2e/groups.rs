@@ -1,0 +1,527 @@
+//! S2 AC4-AC6: a national vote as a group of four hash-rule shards on two hubs, end to end.
+//! One shard fails its cross-check (one modified client), the group is `Incomplete` naming it,
+//! the organizer reruns it under an amendment and the group is `Complete` with the rerun. On
+//! the same data: a stale first URL, an unreachable hub, a wrong pin, a watcher's early close,
+//! a signed transcript, and tampered hub answers, each reported for its shard alone.
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use wardens_hub::HubTimeouts;
+use wardens_protocol::ElectionId;
+use wardens_protocol::group::{AmendCause, RULE_HASH, ShardCode, UrlPolicy};
+use wardens_protocol::params::CensusEntry;
+use wardens_protocol::state::{ElectionState, FailReason};
+use wardens_protocol::wire::{GroupObjectsResponse, encode};
+use wardens_sdk::group::{
+    Gap, GroupCheckError, GroupOptions, GroupOutcome, GroupSpec, GroupStatus, HubDirectory, Hubs,
+    Observation, ShardFault, ShardPlan, amend_shard, create_group, post_result, split_by_hash,
+    verify_group,
+};
+use wardens_sdk::metadata::MetadataDraft;
+use wardens_sdk::{ElectionSpec, HubClient, Organizer, SdkError, Transcript};
+
+use crate::harness::*;
+
+fn timeouts() -> HubTimeouts {
+    HubTimeouts {
+        ack_timeout: Duration::from_secs(20),
+        ceremony_timeout: Duration::from_secs(60),
+        report_timeout: Duration::from_secs(10),
+        tally_deadline: Duration::from_secs(120),
+        // Every partial is in before the hub decides, so the modified ballot fails the shard.
+        partial_grace: Duration::from_secs(10),
+        tick: Duration::from_millis(200),
+        auth_timeout: Duration::from_secs(60),
+        ready_deadline: Duration::from_secs(60),
+        transfer_idle: Duration::from_secs(60),
+        transfer_deadline: Duration::from_secs(900),
+        quarantine_timeout: Duration::from_secs(120),
+        nack_grace: Duration::from_millis(300),
+        reconnect_grace: Duration::from_secs(2),
+        progress_stall: Duration::from_secs(60),
+        offer_backoff: Duration::from_millis(500),
+        offer_backoff_max: Duration::from_secs(5),
+    }
+}
+
+/// A port nothing listens on: the stale or dead first URL of shard 0.
+const DEAD: &str = "http://127.0.0.1:9";
+const SHARDS: u16 = 4;
+const ROLL: u32 = 4_400;
+
+fn draft() -> MetadataDraft {
+    serde_json::from_value(serde_json::json!({
+        "title": "National vote",
+        "description": "",
+        "questions": [{"title": "Yes or no", "description": "", "type": "single",
+            "options": [{"title": "Yes", "description": ""}, {"title": "No", "description": ""}]}],
+        "access": "links"
+    }))
+    .unwrap()
+}
+
+/// Clients by URL with per-URL overrides (a replayed transcript, an unreachable hub), each
+/// recording what it reads.
+#[derive(Default)]
+struct Dir {
+    replay: BTreeMap<String, Transcript>,
+    down: Vec<String>,
+    recorded: Mutex<BTreeMap<String, HubClient>>,
+}
+
+impl HubDirectory for Dir {
+    fn client(&self, url: &str) -> Result<HubClient, SdkError> {
+        if self.down.iter().any(|d| d == url) {
+            return Err(SdkError::InvalidInput("hub down"));
+        }
+        if let Some(t) = self.replay.get(url) {
+            return Ok(HubClient::replay(t.clone()));
+        }
+        let mut rec = self.recorded.lock().unwrap();
+        if let Some(c) = rec.get(url) {
+            return Ok(c.clone());
+        }
+        let c = HubClient::new(url, Duration::from_secs(120))?.recording();
+        rec.insert(url.to_string(), c.clone());
+        Ok(c)
+    }
+}
+
+impl Dir {
+    fn transcript(&self, url: &str) -> Transcript {
+        self.recorded.lock().unwrap()[url].transcript().unwrap()
+    }
+}
+
+fn opts<'a>(observations: &'a [Observation]) -> GroupOptions<'a> {
+    GroupOptions {
+        urls: UrlPolicy {
+            loopback_http: true,
+        },
+        observations,
+        ..GroupOptions::default()
+    }
+}
+
+fn codes(o: &GroupOutcome) -> Vec<ShardCode> {
+    o.shards.iter().map(|s| s.code).collect()
+}
+
+fn not_covered(o: &GroupOutcome) -> Vec<(u16, Gap)> {
+    match &o.status {
+        GroupStatus::Incomplete { not_covered, .. } => not_covered
+            .iter()
+            .map(|n| (n.index, n.reason.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+async fn until(t: u64) {
+    while now_s() < t {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The shard elections' key sets, once ready.
+async fn ready(org: &Organizer, c: &Cluster, id: &ElectionId) -> Election {
+    let keys = org
+        .wait_ready(id, &c.trusted(), CONNECT_TIMEOUT)
+        .await
+        .expect("key ceremony");
+    Election {
+        id: *id,
+        params: keys.params.clone(),
+        keys,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
+    let cfg = || ClusterConfig {
+        groups: true,
+        ..ClusterConfig::new(3, timeouts())
+    };
+    let (a, b) = (
+        Cluster::start("s2-group-a", cfg()).await,
+        Cluster::start("s2-group-b", cfg()).await,
+    );
+    let (url_a, url_b) = (a.hub_url(), b.hub_url());
+    let (org_a, org_b) = (a.organizer(), b.organizer());
+    let trusted = a.trusted();
+
+    // The roll, frozen, then the nonce, then the split by the hash rule.
+    let roll: Vec<CensusEntry> = (0..ROLL).map(|n| CensusEntry::unit(voter_vid(n))).collect();
+    let pk = organizer_sk().public_key().as_bytes().to_vec();
+    let nonce = [0x5b; 32];
+    let parts = split_by_hash(&pk, &nonce, roll, SHARDS);
+    assert!(
+        parts.iter().all(|p| p.len() >= 1_000),
+        "{:?}",
+        parts.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    let voters_of = |i: u16| -> Vec<u32> {
+        (0..ROLL)
+            .filter(|n| wardens_protocol::group::shard_of(&pk, &nonce, &voter_vid(*n), SHARDS) == i)
+            .collect()
+    };
+    let start = now_s() + sc(Duration::from_secs(40)).as_secs();
+    let end = start + sc(Duration::from_secs(25)).as_secs();
+    let spec = GroupSpec {
+        rule: RULE_HASH,
+        nonce,
+        election: ElectionSpec {
+            nu: 3,
+            theta: 2,
+            quorum_q: 2,
+            num_fields: 2,
+            max_value: 1,
+            start,
+            end,
+            allow_theta_one: false,
+            verified: false,
+            ballot_rules: [0x52; 32],
+            committee: Some((1..=3).map(warden_wid).collect()),
+            organizer_nonce: None,
+        },
+        draft: draft(),
+        policy: Vec::new(),
+    };
+    // Shards 0 and 2 on hub A, 1 and 3 on hub B; shard 0 lists a dead mirror first.
+    let urls = |i: u16| match i {
+        0 => vec![DEAD.to_string(), url_a.clone()],
+        i if i % 2 == 0 => vec![url_a.clone()],
+        _ => vec![url_b.clone()],
+    };
+    let plans: Vec<ShardPlan> = (0..SHARDS)
+        .map(|i| ShardPlan {
+            census: parts[usize::from(i)].clone(),
+            urls: urls(i),
+        })
+        .collect();
+    let orgs: Vec<&Organizer> = (0..SHARDS)
+        .map(|i| {
+            if i % 2 == 0 {
+                org_a.as_ref()
+            } else {
+                org_b.as_ref()
+            }
+        })
+        .collect();
+    let group = create_group(&orgs, &spec, plans, &trusted)
+        .await
+        .expect("group");
+    let cluster = |i: u16| if i.is_multiple_of(2) { &a } else { &b };
+    let mut shards = Vec::new();
+    for (i, p) in (0..SHARDS).zip(&group.elections) {
+        shards.push(ready(orgs[usize::from(i)], cluster(i), &p.election_id).await);
+    }
+
+    // Before `end`: a verification sees no shard finished. Its recording of hub A is the
+    // stale mirror used below.
+    let early = Dir::default();
+    let o = verify_group(&early, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    // With no covered answer, a shard reports its first URL's: shard 0's dead mirror.
+    assert_eq!(
+        codes(&o),
+        [
+            ShardCode::Unavailable,
+            ShardCode::Unfinished,
+            ShardCode::Unfinished,
+            ShardCode::Unfinished
+        ]
+    );
+    assert!(
+        o.shards[0].tried[1].1.starts_with("Unfinished"),
+        "{:?}",
+        o.shards[0].tried
+    );
+    let stale = early.transcript(&url_a);
+
+    // Twenty voters per shard; shard 3 gets one modified client, which fails its cross-check.
+    until(start).await;
+    let mut planned = [0u64; 2];
+    let mut votes_of = BTreeMap::new();
+    for i in 0..SHARDS {
+        let votes: Vec<Vote> = voters_of(i)
+            .into_iter()
+            .take(20)
+            .map(|n| (n, if n % 3 == 0 { vec![1, 0] } else { vec![0, 1] }))
+            .collect();
+        let e = &shards[usize::from(i)];
+        let mut ballots = build_ballots(&e.keys, &votes).await;
+        if i == 3 {
+            let (n, v) = votes.last().unwrap().clone();
+            ballots.pop();
+            ballots.push(build_ballot_off_polynomial(&e.keys, n, v, vec![1]).await);
+        } else {
+            for (t, x) in planned.iter_mut().zip(expected_tally(2, &votes, &[])) {
+                *t += x;
+            }
+        }
+        votes_of.insert(i, votes);
+        cluster(i).submit(e, ballots).await;
+    }
+    // No shard closes early, and its result waits for the group's end.
+    assert!(org_a.close(&shards[0].id).await.is_err());
+    assert!(a.client().result(&shards[0].id).await.is_err());
+    until(end).await;
+    for i in 0..SHARDS {
+        let r = cluster(i)
+            .wait_terminal(&shards[usize::from(i)].id, Duration::from_secs(120))
+            .await;
+        let want = if i == 3 {
+            ElectionState::Failed(FailReason::Inconsistent)
+        } else {
+            ElectionState::Finished
+        };
+        assert_eq!(r.state, want, "shard {i}");
+    }
+
+    // Incomplete: shard 3 failed, its census not covered; the others summed.
+    let hubs = Hubs::any(Duration::from_secs(120));
+    let o = verify_group(&hubs, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        not_covered(&o),
+        [(3, Gap::Failed("failed_inconsistent".into()))]
+    );
+    let GroupStatus::Incomplete {
+        voters_not_covered, ..
+    } = &o.status
+    else {
+        unreachable!()
+    };
+    assert_eq!(*voters_not_covered, parts[3].len() as u64);
+    assert_eq!(
+        o.totals,
+        planned.iter().map(|&v| u128::from(v)).collect::<Vec<_>>()
+    );
+    assert!(!o.signable);
+    // Shard 0 answered at its second URL; the dead first one is in `tried`.
+    assert_eq!(o.shards[0].url.as_deref(), Some(url_a.as_str()));
+    assert_eq!(o.shards[0].tried[0].0, DEAD);
+    // Each small shard is warned.
+    assert!(o.warnings.len() >= 3);
+
+    // The rerun of shard 3 on hub B, same census, a window of its own.
+    let start2 = now_s() + sc(Duration::from_secs(20)).as_secs();
+    let end2 = (start2 + sc(Duration::from_secs(20)).as_secs()).max(end);
+    let (rerun, _) = amend_shard(
+        &org_b,
+        Some(org_b.as_ref()),
+        &group.view(),
+        3,
+        (
+            AmendCause::Failed,
+            Some(ElectionState::Failed(FailReason::Inconsistent)),
+        ),
+        &spec,
+        parts[3].clone(),
+        (start2, end2),
+        vec![url_b.clone()],
+        &trusted,
+    )
+    .await
+    .expect("amend");
+    let e3 = ready(&org_b, &b, &rerun.election_id).await;
+    until(start2).await;
+    let votes = votes_of[&3].clone();
+    for (t, x) in planned.iter_mut().zip(expected_tally(2, &votes, &[])) {
+        *t += x;
+    }
+    b.submit(&e3, build_ballots(&e3.keys, &votes).await).await;
+    until(end2).await;
+    assert_eq!(
+        b.wait_terminal(&e3.id, Duration::from_secs(120))
+            .await
+            .state,
+        ElectionState::Finished
+    );
+
+    // Complete with the rerun; totals are the plan; the transcript is stable and signable.
+    let o = verify_group(&hubs, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    let GroupStatus::Complete { reruns } = &o.status else {
+        panic!("{:?}", o.status)
+    };
+    assert_eq!(reruns.len(), 1);
+    assert_eq!(reruns[0].index, 3);
+    assert_eq!(
+        reruns[0].attempts,
+        [
+            (
+                hex::encode(shards[3].id),
+                Some("failed_inconsistent".to_string())
+            ),
+            (hex::encode(e3.id), Some("finished".to_string())),
+        ]
+    );
+    assert_eq!(
+        o.totals,
+        planned.iter().map(|&v| u128::from(v)).collect::<Vec<_>>()
+    );
+    assert!(o.signable && !o.transcript_signed);
+    let again = verify_group(&hubs, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    assert_eq!(again.transcript, o.transcript);
+    let mut view = group.view();
+    view.amendments = wardens_sdk::group::fetch_group(
+        &b.client(),
+        &group.manifest.group_id,
+        &group.digest,
+        UrlPolicy {
+            loopback_http: true,
+        },
+    )
+    .await
+    .unwrap()
+    .amendments;
+    post_result(&org_a, &view, &o.transcript, &hubs)
+        .await
+        .unwrap();
+    let signed = verify_group(&hubs, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    assert!(signed.transcript_signed);
+
+    // A watcher saw shard 0 close early: `ClosedEarly`, never counted.
+    let seen = [Observation {
+        index: 0,
+        election_id: shards[0].id,
+        // Before `end − 60 s`; this test's window is shorter than that slack.
+        at: end - 120,
+        what: "closing or later".into(),
+    }];
+    let o = verify_group(&hubs, &group.signed, &group.digest, &trusted, opts(&seen))
+        .await
+        .unwrap();
+    assert_eq!(not_covered(&o), [(0, Gap::ClosedEarly)]);
+    // A wrong pin is an error for the whole group.
+    assert!(matches!(
+        verify_group(&hubs, &group.signed, &[0; 32], &trusted, opts(&[])).await,
+        Err(GroupCheckError::ManifestMismatch)
+    ));
+    // Hub B unreachable: its shards are `Unavailable`, hub A's still summed.
+    let down = Dir {
+        down: vec![url_b.clone()],
+        ..Dir::default()
+    };
+    let o = verify_group(&down, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        codes(&o),
+        [
+            ShardCode::Covered,
+            ShardCode::Unavailable,
+            ShardCode::Covered,
+            ShardCode::Unavailable
+        ]
+    );
+    // A stale first URL (the recording from before `end`) and the current hub second.
+    let stale_first = Dir {
+        replay: [(DEAD.to_string(), stale)].into(),
+        ..Dir::default()
+    };
+    let o = verify_group(
+        &stale_first,
+        &group.signed,
+        &group.digest,
+        &trusted,
+        opts(&[]),
+    )
+    .await
+    .unwrap();
+    assert!(o.status.is_complete(), "{:?}", o.status);
+    assert_eq!(o.shards[0].url.as_deref(), Some(url_a.as_str()));
+    assert!(
+        o.shards[0].tried[0].1.starts_with("Unfinished"),
+        "{:?}",
+        o.shards[0].tried
+    );
+
+    // Tampered answers, replayed from a recording: each is `Invalid` for its shard alone.
+    let rec = Dir::default();
+    let o = verify_group(&rec, &group.signed, &group.digest, &trusted, opts(&[]))
+        .await
+        .unwrap();
+    assert!(o.status.is_complete());
+    let (ta, tb) = (rec.transcript(&url_a), rec.transcript(&url_b));
+    let tampered = |edit: &dyn Fn(&mut Transcript, &mut Transcript)| {
+        let (mut x, mut y) = (ta.clone(), tb.clone());
+        edit(&mut x, &mut y);
+        // Shard 0's dead mirror answers as its hub does, so its first URL is the tampered one.
+        Dir {
+            replay: [
+                (url_a.clone(), x.clone()),
+                (DEAD.to_string(), x),
+                (url_b.clone(), y),
+            ]
+            .into(),
+            ..Dir::default()
+        }
+    };
+    let path = |id: &ElectionId, tail: &str| format!("/v1/elections/{}{tail}", hex::encode(id));
+    let cases: Vec<(u16, Dir)> = vec![
+        // Shard 0's hub serves no manifest.
+        (
+            0,
+            tampered(&|x, _| {
+                let empty = encode(&GroupObjectsResponse { objects: vec![] }).unwrap();
+                x.responses
+                    .insert(path(&shards[0].id, "/group"), (200, empty));
+            }),
+        ),
+        // Shard 1's batch 0 has a flipped signature byte.
+        (
+            1,
+            tampered(&|_, y| {
+                let key = y
+                    .responses
+                    .keys()
+                    .find(|k| k.starts_with(&path(&shards[1].id, "/batches/0")))
+                    .cloned()
+                    .unwrap();
+                let body = &mut y.responses.get_mut(&key).unwrap().1;
+                let at = body.len() - 100;
+                body[at] ^= 1;
+            }),
+        ),
+        // Shard 2's description is another group's.
+        (
+            2,
+            tampered(&|x, _| {
+                let doc = x.responses[&path(&shards[0].id, "/metadata")].clone();
+                x.responses.insert(path(&shards[2].id, "/metadata"), doc);
+            }),
+        ),
+    ];
+    for (bad, dir) in cases {
+        let o = verify_group(&dir, &group.signed, &group.digest, &trusted, opts(&[]))
+            .await
+            .unwrap();
+        let gaps = not_covered(&o);
+        assert_eq!(gaps.len(), 1, "shard {bad}: {gaps:?}");
+        assert_eq!(gaps[0].0, bad);
+        assert!(matches!(gaps[0].1, Gap::Invalid(_)), "{gaps:?}");
+        let mut want = vec![0u128; 2];
+        for s in o.shards.iter().filter(|s| s.index != bad) {
+            for (w, v) in want.iter_mut().zip(&s.tally) {
+                *w += u128::from(*v);
+            }
+        }
+        assert_eq!(o.totals, want, "the others summed");
+        if bad == 0 {
+            assert_eq!(gaps[0].1, Gap::Invalid(ShardFault::Manifest));
+        }
+    }
+    a.shutdown().await;
+    b.shutdown().await;
+}

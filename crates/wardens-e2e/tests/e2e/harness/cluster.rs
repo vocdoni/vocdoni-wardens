@@ -126,6 +126,9 @@ pub struct ClusterConfig {
     pub proving_slots: Option<usize>,
     /// The hub waits out the whole partial grace, so a test acts while it is `Tallying`.
     pub hold_partial_grace: bool,
+    /// Election groups over loopback `http` hubs, reruns with no lead time (SPEC.md "Election
+    /// groups").
+    pub groups: bool,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -166,6 +169,7 @@ impl ClusterConfig {
             complaint_provers: Vec::new(),
             proving_slots: None,
             hold_partial_grace: false,
+            groups: false,
         }
     }
 }
@@ -303,6 +307,10 @@ impl Cluster {
         hub_config.skip_admission = cfg.skip_admission;
         hub_config.hold_partial_grace = cfg.hold_partial_grace;
         hub_config.hold_purge = cfg.hold_purge;
+        if cfg.groups {
+            hub_config.group_loopback_http = true;
+            hub_config.group_amend_lead = Duration::ZERO;
+        }
         let seeds: SeedLog = Arc::default();
         let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
         hub_config.complaint_verifier = complaint_verifier.clone();
