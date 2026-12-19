@@ -1000,18 +1000,13 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         api,
         config.trusted.clone(),
         config.timeouts.clone(),
+        config.proofs.clone(),
     )?
-    .with_validator(config.validator.clone())
-    .with_complaints(
-        config.complaint_prover.clone(),
-        config.complaint_verifier.clone(),
-    )
     .with_proving_slots(config.proving_slots);
     #[cfg(feature = "test-hooks")]
     let node = node.with_hooks(config.hooks.clone());
     let node = blocking(move || {
         node.destroy_terminal_on_startup()?;
-        node.log_unservable_verified()?;
         Ok(node)
     })
     .await?;

@@ -1,5 +1,7 @@
-//! D5.3 key ceremony: validate against the local `TrustedWardens`, durably write `rho_i`
-//! (file and directory fsynced) **before** the key is returned, sign `WardenElectionKey`.
+//! D5.3 key ceremony: validate against the local `TrustedWardens`, fetch and check the ballot
+//! policy and the census, durably write `rho_i` (file and directory fsynced) **before** the key
+//! is returned, sign `WardenElectionKey`.
+use wardens_ballot::validator::policy_of;
 use wardens_crypto::{KemSeed, os_rng};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::params::ElectionParams;
@@ -9,27 +11,11 @@ use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::{Core, Node, Outcome, blocking, now_secs, store};
 
-/// D5.3 checks of a ceremony request; returns this warden's committee index.
+/// D5.3 checks of a ceremony request, nothing fetched yet; returns this warden's committee index.
 fn check_request(core: &Core, params: &ElectionParams, sig: &[u8]) -> Result<u8, NodeError> {
     params
         .validate(&core.trusted, Some(now_secs()))
         .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
-    // A verified election needs all three to ack, prove and check (SPEC.md "Verified mode"):
-    // without them this warden would key an election it can never serve.
-    if params.verified()
-        && (core.validator.is_none()
-            || core.complaint_prover.is_none()
-            || core.complaint_verifier.is_none())
-    {
-        return Err(NodeError::refused(
-            ErrorCode::InvalidParams,
-            "verified election, but this warden has no ballot validator or complaint prover and verifier",
-        ));
-    }
-    if let Some(v) = &core.validator {
-        v.serves(params)
-            .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
-    }
     params
         .verify_create_sig(sig)
         .map_err(|e| NodeError::refused(ErrorCode::BadSignature, e.to_string()))?;
@@ -80,9 +66,19 @@ impl<A: HubApi> Node<A> {
         if let Some(key) = stored {
             return Ok(Outcome::Reply(WardenToHub::ElectionKey(key)));
         }
+        // The policy comes from the hub, untrusted: only the one whose rules and wardens params
+        // the organizer signed passes. A failure keys nothing; the hub's next request retries.
+        let policy_bytes = self.api.policy(&params.election_id).await?;
+        let p = params.clone();
+        let policy = blocking(move || {
+            policy_of(&p, &policy_bytes)
+                .map(|policy| (policy, policy_bytes))
+                .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, format!("policy: {e}")))
+        })
+        .await?;
         // In census mode every ballot is checked against this census: it is fetched and checked
-        // against the signed census root, and against the validator's weight bound, before any
-        // key exists. A CSP election has none: its ballots carry credentials.
+        // against the signed census root and the policy's weight bounds before any key exists.
+        // A CSP election has none: its ballots carry credentials.
         let census = match params.csp_key() {
             Some(_) => Vec::new(),
             None => self.api.census(&params.election_id).await?,
@@ -90,14 +86,18 @@ impl<A: HubApi> Node<A> {
         let core = self.core.clone();
         let key = blocking(move || {
             let now = now_secs();
-            let max_weight = core.validator.as_ref().and_then(|v| v.max_weight(&params));
+            let (policy, policy_bytes) = policy;
             params
-                .check_creation_census(&census, max_weight)
+                .check_creation_census(&census, Some(policy.max_weight))
                 .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
-            if let Some(v) = &core.validator {
-                v.check_census(&params, &census)
+            if params.csp_key().is_none() {
+                policy
+                    .check_census(&census)
                     .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
             }
+            core.validator
+                .register(&policy)
+                .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
             let eid = params.election_id;
             if let Some(key) = stored_key(&core, &params)? {
                 return Ok(key);
@@ -124,7 +124,16 @@ impl<A: HubApi> Node<A> {
             drop(seed);
             let key_bytes = encode(&key)?;
             let inserted = core.with_db(|c| {
-                store::insert_election(c, &params, &organizer_sig, index, &key_bytes, &census, now)
+                store::insert_election(
+                    c,
+                    &params,
+                    &organizer_sig,
+                    index,
+                    &key_bytes,
+                    &census,
+                    &policy_bytes,
+                    now,
+                )
             });
             match inserted {
                 Ok(()) => {}
@@ -135,6 +144,7 @@ impl<A: HubApi> Node<A> {
                     // rather than leave an orphan until the next start-up. Never touch the
                     // seed of an election whose row does exist.
                     if !core.with_db(|c| store::has_election(c, &eid))? {
+                        core.validator.unregister(&eid);
                         core.secrets.destroy(&eid)?;
                         tracing::warn!(election = %hex32(&eid), error = %e,
                             "key ceremony: storing the election failed; seed destroyed");

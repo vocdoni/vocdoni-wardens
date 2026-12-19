@@ -4,14 +4,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use wardens_ballot::params::MAX_POLICY_LEN;
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchResponse, CensusResponse, ComplaintResponse, ElectionInfo, ErrorCode,
-    ExclusionsResponse, FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, ManifestResponse,
-    ReadyResponse, ReadyStatus, WardenToHub, decode, routes,
+    FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, ManifestResponse, ReadyResponse,
+    ReadyStatus, WardenToHub, decode, routes,
 };
 
 use crate::error::NodeError;
@@ -38,6 +39,9 @@ pub trait HubApi: Send + Sync {
         &self,
         id: &ElectionId,
     ) -> impl Future<Output = Result<Vec<CensusEntry>, NodeError>> + Send;
+    /// The election's ballot policy as the hub serves it, at most `MAX_POLICY_LEN` bytes: the
+    /// caller checks it against the signed params.
+    fn policy(&self, id: &ElectionId) -> impl Future<Output = Result<Vec<u8>, NodeError>> + Send;
     /// The log entries from batch `from` (`GET /log?from=`); a hub that ignores the parameter
     /// answers the whole log, which the caller accepts.
     fn log(
@@ -55,10 +59,6 @@ pub trait HubApi: Send + Sync {
         &self,
         id: &ElectionId,
     ) -> impl Future<Output = Result<Option<FinalManifest>, NodeError>> + Send;
-    fn exclusions(
-        &self,
-        id: &ElectionId,
-    ) -> impl Future<Output = Result<ExclusionsResponse, NodeError>> + Send;
     /// Verified elections: the freeze request and certificate, each once it exists.
     fn freeze(
         &self,
@@ -186,6 +186,10 @@ impl HubApi for HttpHubApi {
         Ok(decode::<CensusResponse>(&self.get(&routes::census(id)).await?)?.census)
     }
 
+    async fn policy(&self, id: &ElectionId) -> Result<Vec<u8>, NodeError> {
+        self.get_limited(&routes::policy(id), MAX_POLICY_LEN).await
+    }
+
     async fn log(&self, id: &ElectionId, from: u32) -> Result<LogResponse, NodeError> {
         let path = format!("{}?from={from}", routes::log(id));
         Ok(decode(&self.get_limited(&path, MAX_LOG_BYTES).await?)?)
@@ -204,10 +208,6 @@ impl HubApi for HttpHubApi {
             }) => Ok(None),
             Err(e) => Err(e),
         }
-    }
-
-    async fn exclusions(&self, id: &ElectionId) -> Result<ExclusionsResponse, NodeError> {
-        Ok(decode(&self.get(&routes::exclusions(id)).await?)?)
     }
 
     async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {

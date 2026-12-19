@@ -94,16 +94,17 @@ async fn a_wrong_or_withheld_catch_up_ciphertext_stores_nothing_and_blames_no_on
 }
 
 /// Kill test of the one above: with the count and hash checks off, a flipped catch-up
-/// ciphertext is stored and its package reported, as if its voter were at fault.
+/// ciphertext is stored and its package marked `bad_transport` and queued for a complaint, as if
+/// its voter were at fault.
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-async fn without_the_checks_a_flipped_catch_up_ciphertext_is_reported() {
+async fn without_the_checks_a_flipped_catch_up_ciphertext_blames_its_voter() {
     let mut h = Harness::new("cts_hub_fault_kill", election(&[0, 1, 2], 2, 2, 1, 3, 82));
     let hooks = wardens_node::hooks::NodeHooks {
         skip_ct_check: true,
         ..Default::default()
     };
-    h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+    h.node = open_node(&h.dir, &h.hub, &h.e).with_hooks(hooks);
     h.ready().await;
     let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
     let flipped = h.digest(&packages[0]);
@@ -111,8 +112,16 @@ async fn without_the_checks_a_flipped_catch_up_ciphertext_is_reported() {
     h.hub.with(|s| s.cts_edit = Some(bad_answers()[1].1));
     assert_eq!(announce(&h, 0).await, Some(WardenToHub::Ok));
     h.node.idle().await;
-    let report = h.tally_start().await;
-    assert_eq!(report.bad, vec![flipped]);
+    let blamed: Vec<u8> = h
+        .db()
+        .query_row(
+            "SELECT pkg_digest FROM packages WHERE status = 'bad_transport'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(blamed, flipped.to_vec());
+    assert_eq!(h.count("SELECT COUNT(*) FROM complaints"), 1);
 }
 
 #[tokio::test]
@@ -158,8 +167,9 @@ async fn recovery_repairs_missing_own_ciphertexts_with_the_log_in_sync() {
     );
 }
 
-/// Two packages committed by catch-up, one own ciphertext lost before the close, the set
-/// frozen: the tally is refused (no abstain) and the hub is in `Tallying`.
+/// Two packages committed by catch-up, one own ciphertext lost before the close, the freeze
+/// request refused (no ack); the hub froze and certified without the node and is in
+/// `Tallying`.
 async fn tallying_without_one_own_ct(h: &mut Harness) {
     h.ready().await;
     let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
@@ -168,10 +178,20 @@ async fn tallying_without_one_own_ct(h: &mut Harness) {
     h.db()
         .execute("DELETE FROM own_cts WHERE position = 1", [])
         .unwrap();
-    let report = h.tally_start().await;
-    assert!(report.bad.is_empty());
-    let set = h.freeze(&[report]);
-    let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    let (own, proofs) = h.tally_start_ready().await;
+    assert_eq!(own.digests().count(), 0);
+    h.store_complaints(&own, &proofs);
+    let req = h.freeze_request(vec![own, h.sim_ready(2, &[]), h.sim_ready(3, &[])]);
+    let push = HubToWarden::FreezeRequest {
+        request: req.clone(),
+    };
+    let r = h.node.handle_push(push).await;
+    let cert = h.certificate(&req.freeze(), &[1, 2, 3]);
+    h.hub.with(|s| {
+        s.freeze_request = Some(req);
+        s.certificate = Some(cert);
+        s.info.as_mut().unwrap().state = ElectionState::Tallying;
+    });
     assert!(
         matches!(
             r,

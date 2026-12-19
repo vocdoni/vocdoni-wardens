@@ -8,10 +8,10 @@ use wardens_protocol::batch::LogEntryInfo;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::CensusEntry;
-use wardens_protocol::tally::{ExclusionSet, FinalManifest};
+use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, FreezeSummary,
-    LogResponse, ReadyResponse, ReadyStatus,
+    BatchResponse, ElectionInfo, ErrorCode, FreezeResponse, FreezeSummary, LogResponse,
+    ReadyResponse, ReadyStatus,
 };
 use wardens_protocol::{Digest, ElectionId};
 
@@ -25,7 +25,10 @@ pub struct State {
     /// The full form of the packages of each batch, which only the hub holds.
     pub full: Vec<Vec<Vec<u8>>>,
     pub manifest: Option<FinalManifest>,
-    pub set: Option<ExclusionSet>,
+    /// The ballot policy served for each election, which may differ from the signed one.
+    pub policies: BTreeMap<ElectionId, Vec<u8>>,
+    /// `GET /policy` requests served.
+    pub policy_calls: usize,
     pub unreachable: bool,
     /// Answers a status that is not an `ApiError`, as a proxy in front of a hub can.
     pub bad_answer: bool,
@@ -93,6 +96,19 @@ impl HubApi for FakeHub {
         })
     }
 
+    async fn policy(&self, id: &ElectionId) -> Result<Vec<u8>, NodeError> {
+        self.with(|s| {
+            if s.unreachable {
+                return Err(NodeError::Unreachable("connection refused (fake)".into()));
+            }
+            s.policy_calls += 1;
+            s.policies.get(id).cloned().ok_or(NodeError::Hub {
+                code: ErrorCode::NotFound,
+                detail: "no policy".into(),
+            })
+        })
+    }
+
     async fn census(&self, id: &ElectionId) -> Result<Vec<CensusEntry>, NodeError> {
         self.with(|s| {
             if s.unreachable {
@@ -138,15 +154,6 @@ impl HubApi for FakeHub {
     async fn manifest(&self, id: &ElectionId) -> Result<Option<FinalManifest>, NodeError> {
         self.check(id)?;
         Ok(self.with(|s| s.manifest.clone()))
-    }
-
-    async fn exclusions(&self, id: &ElectionId) -> Result<ExclusionsResponse, NodeError> {
-        self.check(id)?;
-        Ok(self.with(|s| ExclusionsResponse {
-            frozen_reports: vec![],
-            late_reports: vec![],
-            set: s.set.clone(),
-        }))
     }
 
     async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {

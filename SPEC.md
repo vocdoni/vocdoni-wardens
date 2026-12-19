@@ -561,7 +561,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `GROUP_VERSION` | 1 | `wardens_protocol::group` | The group manifest and the rerun amendment ([Election groups](#54-election-groups)) |
 | `HUB_SCHEMA_VERSION` | 21 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of v2 descriptions and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)) |
-| `NODE_SCHEMA_VERSION` | 16 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`) |
+| `NODE_SCHEMA_VERSION` | 17 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`); 17 stores each election's ballot policy (`election_policies`) and refuses a file holding an unfinished or unverified election |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
 a version 16 to 20 file to 21 and the warden a version 14 or 15 file to 16, each in the transaction
@@ -2072,16 +2072,30 @@ into the params, build the policy and check the census against it with
 `StarkValidator`, then create the election. `check_census` refuses a census the params do not
 commit to, a weight above `max_weight` (no proof can carry it, so that voter could never vote),
 under `cost_from_weight` a weight below the larger of `min_value_sum` and the cheapest ballot's
-cost (`CensusBelowCost`: that voter could cast no ballot) and, as the wardens do, any weight but 1
-in an unverified election. A CSP election has no census to check: its CSP must not issue a weight
+cost (`CensusBelowCost`: that voter could cast no ballot). A CSP election has no census to check: its CSP must not issue a weight
 below that floor, and a voter with one gets `CostAboveLimit` from its own prover. The hub at creation and every
 warden at the key ceremony also run it themselves, through their validator
 (`BallotValidator::check_census`, which `StarkValidator` answers with the registered policy's
 `check_census`), and refuse a census weight above their validator's `max_weight`: a census it
 refuses gets `CensusMismatch`, and no election or key. A
 voter enrolled after the census was fixed is refused as not in the census; enrol it with CSP mode
-instead. With the production binaries, registering means installing the policy file
-([Verified binaries and policy files](#133-verified-binaries-and-policy-files)).
+instead.
+
+A warden at a key ceremony request (`KeyCeremonyRequest` is unchanged): validates the params and
+verifies the organizer's signature; returns its stored key if the election is stored, with no
+fetch; otherwise fetches the policy from the hub's policy route (`HubApi::policy`, at most
+`MAX_POLICY_LEN` = 8,192 bytes), decodes it strictly and requires its wardens params to be the
+signed params (`wardens_ballot::validator::policy_of`), fetches the census and checks it against
+the params and the policy (`check_creation_census` with the policy's `max_weight`, then
+`StarkElectionParams::check_census`), registers the policy with its validator
+(`PolicyValidator::register`), and stores params, key, census and policy bytes (table
+`election_policies`) in the one transaction that inserts the election row, after the seed is
+durable. A failed fetch or check answers the request with an error and keys nothing; the hub's
+repeated request retries it until `ceremony_timeout`. On start a warden registers the stored
+policy of every election it holds before it connects, and never fetches a policy for an election
+it has stored; a stored policy that no longer registers is logged and that election's batches get
+no ack. The purge of a destroyed election deletes its policy with the rest of its data
+([Retention](#137-retention)).
 
 In CSP mode there is no census to fix first: put the CSP key and `max_voters` in the params, derive
 `ballot_rules(mode, max_weight, max_voters)` and the shape from that cap, build and install the
@@ -2701,16 +2715,22 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 20 for the hub, 16 for a warden),
-and a binary refuses any other version and leaves the file as it is. Both warden binaries migrate
-a version 14 or 15 file on open, in the transaction that reads the version, by adding the
-`elections` column `purged` (version 15) and the table `package_bodies`, the `packages` column
-`body_id` and its index (version 16; stored packages keep their bytes in `package_blobs`); a
-warden's database is never replaced by a new one while it serves a live election. `warden
-check-upgrade --data-dir <dir>` prints what a start would do without changing the file. To go
-back, stop the warden and run `warden downgrade-schema --data-dir <dir> [VERSION]` (both warden
-binaries; one version back by default): 16 to 15 moves the bodies back to `package_blobs`, 64 MiB
-a transaction, then drops what 16 added; 15 to 14, one transaction, drops `purged`, and the
+Both databases carry a schema version (`PRAGMA user_version`: 20 for the hub, 17 for a warden),
+and a binary refuses any other version and leaves the file as it is. The warden migrates a
+version 14 to 16 file on open, in the transaction that reads the version, by adding the
+`elections` column `purged` (version 15), the table `package_bodies`, the `packages` column
+`body_id` and its index (version 16; stored packages keep their bytes in `package_blobs`) and the
+table `election_policies` (version 17). Before any change, in that transaction, it refuses to
+start, naming the first such election and their count, while the file holds an election that is
+not finished (its last hub state not terminal and its seed kept) or one without `FLAG_VERIFIED`,
+finished ones included: finish them with the previous build or wipe the data directory. Finished
+verified elections migrate with no stored policy. A warden's database is never replaced by a new
+one while it serves a live election. `warden check-upgrade --data-dir <dir>` prints what a start
+would do, the same refusal included, without changing the file. To go back, stop the warden and
+run `warden downgrade-schema --data-dir <dir> [VERSION]` (one version back by default): 17 does
+not go back (the command refuses: its elections are verified-only, which no earlier build
+serves; wipe the data directory to run one); 16 to 15 moves the bodies back to `package_blobs`,
+64 MiB a transaction, then drops what 16 added; 15 to 14, one transaction, drops `purged`, and the
 previous release opens the file; a purged election is purged again, at once, after the next
 upgrade. A running hub or warden
 holds an exclusive lock on `<data-dir>/lock`; `--vacuum`, `--downgrade-schema`, `warden vacuum`
@@ -3065,7 +3085,8 @@ deleted in a separate step that never delays or fails the first: a purge task, w
 destruction (a terminal push or poll, the expiry at `end + MAX_TALLY_DEADLINE`, start-up) and
 every 60 s, deletes the election's `packages` with their public bytes (`package_blobs`, then
 `package_bodies`), `batches`, `acks`,
-`quarantine`, `complaints` and `census` once the seed file is gone as well, with `secure_delete`
+`quarantine`, `complaints`, `census` and its ballot policy (`election_policies`, which the
+validator then forgets) once the seed file is gone as well, with `secure_delete`
 off, in transactions of at most 1,024 packages (about 52 MiB), 16 complaints (about 40 MB) or
 one chunk of the smaller tables, and releases the database
 between them, so the custody of other elections goes on. Its last transaction sets
@@ -3074,7 +3095,7 @@ and the publish-once rows (`tally_manifest`, `tally_exclusion`, `exclusion_repor
 `tally_output`, `freeze_ack`, a few KB) stay: they stop the warden from acting on the election
 again or signing a second, different message. A destroyed election is at no manifest: a
 `TallyStart` for it is refused (`InvalidState`) before its purged log is read, so the warden never
-binds a manifest or signs a report over an empty log. The warden then gives the space back by
+binds a manifest or signs a Ready over an empty log. The warden then gives the space back by
 paced `incremental_vacuum` steps and truncates its WAL; each pass does so while the free list is
 not empty, so a stop between a purge and its vacuum loses nothing. The pace
 (`wardens_protocol::vacuum`) holds each step near 100 ms: the first frees 256 pages, a step that

@@ -38,6 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
+use wardens_ballot::validator::PolicyValidator;
 use wardens_crypto::lattice::{Commitment, Matrix, Opening, check};
 use wardens_crypto::{
     Ciphertext, KemDecapsKey, KemSeed, WardenSigningKey, ballot_ctx, lattice_seed,
@@ -59,12 +60,11 @@ use wardens_protocol::params::{
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::LoggedPackage;
 use wardens_protocol::vacuum::VacuumPace;
-use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
-pub use config::{NodeTimeouts, WardenConfig};
+pub use config::{NodeTimeouts, Proofs, WardenConfig};
 pub use error::NodeError;
 pub use session::{WardenHandle, run};
 
@@ -84,10 +84,20 @@ pub fn check_upgrade(data_dir: &std::path::Path) -> Result<String, NodeError> {
 
 /// `warden downgrade-schema [VERSION]`: back to `to` (one version back by default), 16 to 15
 /// ([`store::downgrade_to_15`], 64 MiB a transaction) then 15 to 14 ([`store::downgrade_to_14`]).
+/// Schema 17 does not go back: its elections are verified-only, with stored policies, and the
+/// previous builds cannot serve them (SPEC.md "Signals, timeouts and versions").
 pub fn downgrade_schema(data_dir: &std::path::Path, to: Option<i64>) -> Result<i64, NodeError> {
     let _lock = store::lock_data_dir(data_dir)?;
     let path = data_dir.join(DB_FILE);
     let mut v = store::schema_version(&path)?;
+    if v == 17 {
+        return Err(store::StoreError::Schema(
+            "schema 17 does not go back: keep this build, or wipe the data directory and run \
+             the previous one"
+                .into(),
+        )
+        .into());
+    }
     let to = to.unwrap_or(v - 1);
     if !(14..v).contains(&to) {
         return Err(
@@ -120,11 +130,11 @@ pub(crate) struct Core {
     db: Mutex<Connection>,
     pub(crate) secrets: SecretStore,
     pub(crate) trusted: TrustedWardens,
-    /// Checks the ballot proofs of verified elections; without one such batches get no ack.
-    pub(crate) validator: Option<Arc<dyn BallotValidator>>,
-    /// Proves this warden's complaints and checks everyone's, in verified elections.
-    pub(crate) complaint_prover: Option<Arc<dyn ComplaintProver>>,
-    pub(crate) complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+    /// Checks every ballot proof against the election's registered policy.
+    pub(crate) validator: Arc<dyn PolicyValidator>,
+    /// Proves this warden's complaints and checks everyone's.
+    pub(crate) complaint_prover: Arc<dyn ComplaintProver>,
+    pub(crate) complaint_verifier: Arc<dyn ComplaintVerifier>,
     /// Shared by the complaint proofs of every election.
     pub(crate) budget: ProvingBudget,
     /// Each election's lattice matrix, expanded once (public data).
@@ -588,6 +598,8 @@ impl Core {
                 }
                 steps += 1;
             }
+            // Its policy row went with the rest: no ballot of it is checked again.
+            self.validator.unregister(&eid);
             tracing::info!(
                 election = %hex32(&eid),
                 steps,
@@ -662,7 +674,7 @@ impl Core {
     /// proves due complaints within the proving budget, persists each proof, and retries a
     /// failed one with backoff without holding up the others.
     pub(crate) fn kick_prover(self: &Arc<Self>, eid: ElectionId) {
-        if self.complaint_prover.is_none() || self.is_dead() {
+        if self.is_dead() {
             return;
         }
         {
@@ -699,13 +711,11 @@ impl Core {
     /// One prover pass: the due complaints of committed, still final packages, in parallel.
     /// Returns how many were tried.
     fn prove_due(&self, eid: &ElectionId) -> Result<usize, NodeError> {
-        let Some(prover) = self.complaint_prover.clone() else {
-            return Ok(0);
-        };
+        let prover = self.complaint_prover.clone();
         let Some(row) = self.with_db(|c| store::election(c, eid))? else {
             return Ok(0);
         };
-        if !row.params.verified() || row.secrets_destroyed || self.seed_expired(&row) {
+        if row.secrets_destroyed || self.seed_expired(&row) {
             return Ok(0);
         }
         let threads = self.budget.slots();
@@ -882,16 +892,14 @@ impl Core {
                 self.with_db(|c| store::drop_own_ct(c, eid, n, pos))?;
             }
             self.with_db(|c| store::set_statuses(c, eid, &results))?;
-            if row.params.verified() {
-                let bad: Vec<_> = results
-                    .iter()
-                    .filter(|r| r.3 == Status::BadTransport)
-                    .map(|r| (r.0, r.1, r.2))
-                    .collect();
-                if !bad.is_empty() {
-                    self.with_db(|c| store::queue_complaints(c, eid, &bad))?;
-                    self.kick_prover(*eid);
-                }
+            let bad: Vec<_> = results
+                .iter()
+                .filter(|r| r.3 == Status::BadTransport)
+                .map(|r| (r.0, r.1, r.2))
+                .collect();
+            if !bad.is_empty() {
+                self.with_db(|c| store::queue_complaints(c, eid, &bad))?;
+                self.kick_prover(*eid);
             }
         }
     }
@@ -933,7 +941,6 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::ElectionFailed { election_id, .. }
         | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest, .. } => Some(manifest.election_id),
-        HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
         HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),
         HubToWarden::Challenge { .. }
@@ -959,6 +966,7 @@ impl<A: HubApi> Node<A> {
         api: A,
         trusted: TrustedWardens,
         timeouts: NodeTimeouts,
+        proofs: Proofs,
     ) -> Node<A> {
         let warden_id = warden_id(&sk.public_key());
         Node {
@@ -968,9 +976,9 @@ impl<A: HubApi> Node<A> {
                 db: Mutex::new(db),
                 secrets,
                 trusted,
-                validator: None,
-                complaint_prover: None,
-                complaint_verifier: None,
+                validator: proofs.validator,
+                complaint_prover: proofs.complaint_prover,
+                complaint_verifier: proofs.complaint_verifier,
                 budget: ProvingBudget::new(1),
                 matrices: Mutex::default(),
                 csp_keys: Mutex::default(),
@@ -1001,44 +1009,43 @@ impl<A: HubApi> Node<A> {
         }
     }
 
-    /// Opens `<data_dir>/warden.db` and `<data_dir>/secrets` (removing stale tmp seeds).
+    /// Opens `<data_dir>/warden.db` and `<data_dir>/secrets` (removing stale tmp seeds), then
+    /// registers the stored policy of every election it holds, before any session exists.
     pub fn open(
         data_dir: &Path,
         sk: WardenSigningKey,
         api: A,
         trusted: TrustedWardens,
         timeouts: NodeTimeouts,
+        proofs: Proofs,
     ) -> Result<Node<A>, NodeError> {
         identity::create_data_dir(data_dir)?;
         let db = store::open(&data_dir.join(DB_FILE))?;
         let secrets = SecretStore::open(data_dir)?;
-        Ok(Node::new(sk, db, secrets, api, trusted, timeouts))
+        let node = Node::new(sk, db, secrets, api, trusted, timeouts, proofs);
+        node.register_stored_policies()?;
+        Ok(node)
     }
 
-    /// Installs the ballot validator of verified elections; call before the node is shared.
-    pub fn with_validator(mut self, validator: Option<Arc<dyn BallotValidator>>) -> Node<A> {
-        match Arc::get_mut(&mut self.core) {
-            Some(core) => core.validator = validator,
-            None => tracing::error!("with_validator called on a shared node; not installed"),
-        }
-        self
-    }
-
-    /// Installs the complaint prover and verifier of verified elections; call before the node is
-    /// shared.
-    pub fn with_complaints(
-        mut self,
-        prover: Option<Arc<dyn ComplaintProver>>,
-        verifier: Option<Arc<dyn ComplaintVerifier>>,
-    ) -> Node<A> {
-        match Arc::get_mut(&mut self.core) {
-            Some(core) => {
-                core.complaint_prover = prover;
-                core.complaint_verifier = verifier;
+    /// Registers each stored policy with the validator; one that no longer registers (another
+    /// proof suite after an upgrade) is logged and its election gets no ack, as a policy that
+    /// never registered.
+    pub fn register_stored_policies(&self) -> Result<usize, NodeError> {
+        let mut n = 0;
+        for (eid, bytes) in self.core.with_db(|c| store::stored_policies(c))? {
+            let Some(row) = self.core.with_db(|c| store::election(c, &eid))? else {
+                continue;
+            };
+            let checked = wardens_ballot::validator::policy_of(&row.params, &bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|p| self.core.validator.register(&p).map_err(|e| e.to_string()));
+            match checked {
+                Ok(()) => n += 1,
+                Err(e) => tracing::error!(election = %hex32(&eid), error = %e,
+                    "stored ballot policy does not register: no batch of it will be acked"),
             }
-            None => tracing::error!("with_complaints called on a shared node; not installed"),
         }
-        self
+        Ok(n)
     }
 
     /// Slots of the proving budget (see [`config::proving_slots_for`]); call before the node is
@@ -1077,27 +1084,6 @@ impl<A: HubApi> Node<A> {
         locked(&self.core.checked_offers)
             .get(eid)
             .map_or(0, custody::CheckedOffer::len)
-    }
-
-    /// Logs an error for each open verified election this node cannot serve: without a
-    /// validator it acks no batch, without the complaint pair it proves or checks no complaint.
-    pub fn log_unservable_verified(&self) -> Result<(), NodeError> {
-        let core = &self.core;
-        for eid in core.with_db(|c| store::non_terminal(c))? {
-            let Some(row) = core.with_db(|c| store::election(c, &eid))? else {
-                continue;
-            };
-            if !row.params.verified() {
-                continue;
-            }
-            if core.validator.is_none() {
-                tracing::error!(election = %hex32(&eid), "verified election, but no ballot validator: no batch will be acked");
-            }
-            if core.complaint_prover.is_none() || core.complaint_verifier.is_none() {
-                tracing::error!(election = %hex32(&eid), "verified election, but no complaint prover or verifier: no complaint will be proved or checked");
-            }
-        }
-        Ok(())
     }
 
     pub fn metrics(&self) -> Snapshot {
@@ -1230,9 +1216,6 @@ impl<A: HubApi> Node<A> {
                 .on_tally_start(&manifest, close_sig.as_ref())
                 .await
                 .map(|o| (o, None)),
-            HubToWarden::ExclusionSet { set } => {
-                self.on_exclusion_set(&set).await.map(|o| (o, None))
-            }
             HubToWarden::FreezeRequest { request } => {
                 self.on_freeze_request(&request).await.map(|o| (o, None))
             }

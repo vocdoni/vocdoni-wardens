@@ -3,12 +3,7 @@
 //! committed prefix plus the offered or caught-up batch.
 mod common;
 
-use std::sync::Arc;
-
 use common::*;
-use wardens_protocol::package::Package;
-use wardens_protocol::params::ElectionParams;
-use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
 fn refusal(r: Option<WardenToHub>) -> (ErrorCode, String) {
@@ -27,7 +22,7 @@ fn acked(r: &Option<WardenToHub>) -> bool {
 /// batch, whatever the hub admitted.
 #[tokio::test]
 async fn an_honest_warden_refuses_the_voter_over_the_cap() {
-    let mut h = Harness::new("cap_offer", csp_election(&[0, 1, 2], 4, 40, 0, 2));
+    let mut h = Harness::new("cap_offer", csp_election(&[0, 1, 2], 4, 40, 2));
     h.ready().await;
     let b = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
     h.commit(b).await;
@@ -55,7 +50,7 @@ async fn an_honest_warden_refuses_the_voter_over_the_cap() {
 /// committed prefix alone, so the replaced batch's voter takes no slot.
 #[tokio::test]
 async fn a_pending_replacement_at_the_cap_does_not_count_the_replaced_batch() {
-    let mut h = Harness::new("cap_replace", csp_election(&[0, 1, 2], 4, 41, 0, 2));
+    let mut h = Harness::new("cap_replace", csp_election(&[0, 1, 2], 4, 41, 2));
     h.ready().await;
     let b = vec![h.ballot(0, &[1])];
     h.commit(b).await;
@@ -71,7 +66,7 @@ async fn a_pending_replacement_at_the_cap_does_not_count_the_replaced_batch() {
 /// A caught-up batch over the cap is not stored.
 #[tokio::test]
 async fn a_caught_up_batch_over_the_cap_is_refused() {
-    let mut h = Harness::new("cap_catch_up", csp_election(&[0, 1, 2], 4, 42, 0, 1));
+    let mut h = Harness::new("cap_catch_up", csp_election(&[0, 1, 2], 4, 42, 1));
     h.ready().await;
     let b = vec![h.ballot(0, &[1])];
     h.commit(b).await;
@@ -95,41 +90,15 @@ async fn a_caught_up_batch_over_the_cap_is_refused() {
     );
 }
 
-/// Bounds every weight at 2.
-struct MaxWeightTwo;
-
-impl BallotValidator for MaxWeightTwo {
-    fn check(
-        &self,
-        _: &ElectionParams,
-        _: &Package,
-        _: u64,
-        _: Option<&[u8]>,
-    ) -> Result<(), ValidityError> {
-        Ok(())
-    }
-
-    fn max_weight(&self, _: &ElectionParams) -> Option<u64> {
-        Some(2)
-    }
-}
-
-/// A census weight above the validator's `max_weight` is refused at the ceremony, before any
-/// key or seed exists.
+/// A census weight above the policy's `max_weight` is refused at the ceremony, before any key
+/// or seed exists.
 #[tokio::test]
 async fn the_ceremony_refuses_a_census_weight_above_max_weight() {
-    let mut h = Harness::new(
+    let heavy = wardens_ballot::testing::TEST_MAX_WEIGHT + 1;
+    let h = Harness::new(
         "cap_max_weight",
-        weighted_election(&[0, 1, 2], 3, 43, &[(1, 3)]),
+        weighted_election(&[0, 1, 2], 3, 43, &[(1, heavy)]),
     );
-    h.node = open_node(&h.dir, &h.hub, trusted_all())
-        .with_validator(Some(Arc::new(MaxWeightTwo)))
-        .with_complaints(
-            Some(Arc::new(
-                wardens_protocol::complaint_testing::TagComplaintProver,
-            )),
-            Some(complaint_verifier(&h.dir, &h.e)),
-        );
     let (code, detail) = refusal(h.node.handle_push(h.e.ceremony_request()).await);
     assert_eq!(code, ErrorCode::CensusMismatch, "{detail}");
     assert!(detail.contains("max_weight"), "{detail}");
@@ -140,9 +109,9 @@ async fn the_ceremony_refuses_a_census_weight_above_max_weight() {
 /// Ready from the warden, so it acks no freeze and publishes nothing.
 #[tokio::test]
 async fn a_log_over_the_voter_cap_gets_no_ready() {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 3, 44);
+    let e = election(&[0, 1, 2], 2, 2, 1, 3, 44);
     let mut h = Harness::new("cap_no_ready", e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let over: Vec<Vec<u8>> = (0..3).map(|v| h.ballot(v, &[1])).collect();
     // Three census voters, so `N = 3`; a fourth voter id, an outsider's package, goes in the

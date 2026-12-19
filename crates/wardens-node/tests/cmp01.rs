@@ -39,9 +39,9 @@ async fn assert_replay_refused(h: &Harness, n: u32, bad: &[u8]) {
 
 #[tokio::test]
 async fn reused_nonce_offer_is_refused_before_it_is_opened() {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 5, 41);
+    let e = election(&[0, 1, 2], 2, 2, 1, 5, 41);
     let mut h = Harness::new("cmp01_nonce_reuse", e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e).with_proving_slots(2);
+    h.node = open_node(&h.dir, &h.hub, &h.e).with_proving_slots(2);
     h.ready().await;
     // The victim's honest package is logged and committed at this warden.
     let victim = h.ballot(0, &[1]);
@@ -60,9 +60,9 @@ async fn reused_nonce_offer_is_refused_before_it_is_opened() {
 /// of that batch may not swap it for a package with its nonce.
 #[tokio::test]
 async fn reused_nonce_in_a_replacement_of_the_pending_batch_is_refused() {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 5, 42);
+    let e = election(&[0, 1, 2], 2, 2, 1, 5, 42);
     let mut h = Harness::new("cmp01_pending", e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e).with_proving_slots(2);
+    h.node = open_node(&h.dir, &h.hub, &h.e).with_proving_slots(2);
     h.ready().await;
     let victim = h.ballot(0, &[1]);
     let r = h

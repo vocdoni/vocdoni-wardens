@@ -9,28 +9,37 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::testing::{DigestBoundProof, fake_proof_of, test_policy};
+use wardens_ballot::validator::PolicyValidator;
 use wardens_crypto::lattice::{Matrix, OpeningSum};
 use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
-use wardens_node::{Node, NodeTimeouts};
+use wardens_node::{Node, NodeTimeouts, Proofs};
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
-use wardens_protocol::complaint::{ComplaintVerifier, Ready};
+use wardens_protocol::complaint::{
+    ComplaintProver, ComplaintVerifier, Ready, ReadyEntry, complaint_digest, complaint_inputs,
+    encode_complaint,
+};
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
+use wardens_protocol::freeze::{
+    Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
+};
 use wardens_protocol::package::{
     BallotEnvelope, Package, PackageLayout, build_package, check_full_share, full_pkg_digest,
     parse_full_package, public_form,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, SignedClose,
-    TrustedWardens, census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, PARAMS_VERSION, SignedClose, TrustedWardens,
+    census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags;
 use wardens_protocol::tally::{
-    CommitmentSums, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
+    CommitmentSums, ExclusionSet, FinalManifest, LoggedPackage, counted_set,
 };
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{ElectionInfo, HubToWarden, WardenToHub};
@@ -56,6 +65,13 @@ pub fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+/// The first [`now`] of this test binary: every election of one seed has the same params, so
+/// the policy a fake hub serves for it is the one the test signed.
+pub fn epoch() -> u64 {
+    static T: OnceLock<u64> = OnceLock::new();
+    *T.get_or_init(now)
 }
 
 /// Five warden identities, generated once per test binary. Warden 0 is the node under test.
@@ -102,8 +118,11 @@ pub struct Election {
     /// `ct_1..ct_ν` of every package made into an envelope, by its `pkgDigest`: what the hub
     /// keeps to offer each warden its own.
     pub cts: Arc<std::sync::Mutex<std::collections::HashMap<Digest, Vec<Vec<u8>>>>>,
+    /// The ballot policy the params' `ballot_rules` bind (`wardens_ballot::testing::test_mode`).
+    pub policy: StarkElectionParams,
 }
 
+/// A signed election under the test policy of `nf` fields, one lane each (`test_policy`).
 pub fn election(
     members: &[usize],
     theta: u8,
@@ -112,73 +131,23 @@ pub fn election(
     n_voters: usize,
     seed: u64,
 ) -> Election {
-    election_flags(members, theta, q, nf, n_voters, seed, 0)
-}
-
-/// [`election`] with `FLAG_VERIFIED`.
-pub fn verified_election(
-    members: &[usize],
-    theta: u8,
-    q: u8,
-    nf: u8,
-    n_voters: usize,
-    seed: u64,
-) -> Election {
-    election_flags(members, theta, q, nf, n_voters, seed, FLAG_VERIFIED)
-}
-
-fn election_flags(
-    members: &[usize],
-    theta: u8,
-    q: u8,
-    nf: u8,
-    n_voters: usize,
-    seed: u64,
-    flags: u8,
-) -> Election {
-    election_weighted(members, theta, q, nf, n_voters, seed, flags, &[], None)
+    election_weighted(members, theta, q, nf, n_voters, seed, &[], None)
 }
 
 /// [`election`] in CSP mode with `max_voters`: no census, and every envelope carries a
 /// credential of a fixed CSP key for its package's weight.
-pub fn csp_election(
-    members: &[usize],
-    n_voters: usize,
-    seed: u64,
-    flags: u8,
-    max_voters: u32,
-) -> Election {
-    election_weighted(
-        members,
-        2,
-        2,
-        1,
-        n_voters,
-        seed,
-        flags,
-        &[],
-        Some(max_voters),
-    )
+pub fn csp_election(members: &[usize], n_voters: usize, seed: u64, max_voters: u32) -> Election {
+    election_weighted(members, 2, 2, 1, n_voters, seed, &[], Some(max_voters))
 }
 
-/// [`verified_election`] where voter `v` weighs `w` for each `(v, w)` of `weights`.
+/// [`election`] where voter `v` weighs `w` for each `(v, w)` of `weights`.
 pub fn weighted_election(
     members: &[usize],
     n_voters: usize,
     seed: u64,
     weights: &[(usize, u64)],
 ) -> Election {
-    election_weighted(
-        members,
-        2,
-        2,
-        1,
-        n_voters,
-        seed,
-        FLAG_VERIFIED,
-        weights,
-        None,
-    )
+    election_weighted(members, 2, 2, 1, n_voters, seed, weights, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,7 +158,6 @@ fn election_weighted(
     nf: u8,
     n_voters: usize,
     seed: u64,
-    flags: u8,
     weights: &[(usize, u64)],
     csp_max: Option<u32>,
 ) -> Election {
@@ -210,7 +178,7 @@ fn election_weighted(
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let mut organizer_nonce = [0u8; 32];
     organizer_nonce[..8].copy_from_slice(&seed.to_le_bytes());
-    let t = now();
+    let t = epoch();
     let params = ElectionParams {
         version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
@@ -222,7 +190,7 @@ fn election_weighted(
         max_value: 10,
         start: t - 10,
         end: t + 3600,
-        flags,
+        flags: 0,
         organizer_pk,
         eligibility: Eligibility::Census {
             root: census_root(&census).unwrap(),
@@ -244,6 +212,7 @@ fn election_weighted(
         census.clear();
         csp
     });
+    let policy = test_policy(&mut params);
     let organizer_sig = sign_create(&params, &organizer, &mut r).unwrap();
     let close_sig = sign_close(&params.election_id, params.start, &organizer, &mut r).unwrap();
     let early_close =
@@ -265,6 +234,7 @@ fn election_weighted(
         matrix,
         csp,
         cts: Arc::default(),
+        policy,
     }
 }
 
@@ -291,8 +261,8 @@ impl Election {
     }
 
     /// Full-form `pkg` as its voter's hub would forward it: signed by the voter its header names
-    /// (no key or signature if none does), with the test proof in a verified election, in the
-    /// public form (bytes that do not parse are kept as they are).
+    /// (no key or signature if none does), with the fake ballot proof (one byte for bytes that
+    /// do not parse), in the public form (bytes that do not parse are kept as they are).
     pub fn envelope(&self, pkg: &[u8]) -> BallotEnvelope {
         let named = pkg.get(33..65);
         let mut env = match self
@@ -313,9 +283,7 @@ impl Election {
                 csp_sig: None,
             },
         };
-        if self.params.verified() {
-            env.validity_proof = Some(vec![1]);
-        }
+        env.validity_proof = Some(fake_proof_of(&self.params, pkg).unwrap_or_else(|| vec![1]));
         if let (Some(csp), Some(vid), Some(w)) = (&self.csp, named, pkg.get(97..105)) {
             let vid: VoterId = vid.try_into().unwrap();
             let weight = u64::from_le_bytes(w.try_into().unwrap());
@@ -416,9 +384,9 @@ impl Election {
         sums
     }
 
-    pub fn report(&self, index: u8, head: Digest, bad: Vec<Digest>) -> ExclusionReport {
-        ExclusionReport::create(self.eid(), index, head, bad, &self.sk(index), &mut rng(99))
-            .unwrap()
+    /// The encoded policy the hub serves for this election.
+    pub fn policy_bytes(&self) -> Vec<u8> {
+        self.policy.encode()
     }
 }
 
@@ -468,24 +436,115 @@ pub struct Harness {
     pub rng: ChaCha20Rng,
 }
 
-pub fn open_node(dir: &Path, hub: &FakeHub, trusted: TrustedWardens) -> Node<FakeHub> {
-    Node::open(dir, warden_sk(0), hub.clone(), trusted, test_timeouts()).unwrap()
+/// The node (warden 0) on `dir`, trusting every test warden, with [`proofs`].
+pub fn open_node(dir: &Path, hub: &FakeHub, e: &Election) -> Node<FakeHub> {
+    open_node_trusting(dir, hub, trusted_all(), e)
 }
 
-/// Accepts any package that carries a proof (the node tests do not test proof systems).
-pub struct AnyProof;
+/// [`open_node`] with another trusted list.
+pub fn open_node_trusting(
+    dir: &Path,
+    hub: &FakeHub,
+    trusted: TrustedWardens,
+    e: &Election,
+) -> Node<FakeHub> {
+    Node::open(
+        dir,
+        warden_sk(0),
+        hub.clone(),
+        trusted,
+        test_timeouts(),
+        proofs(dir, e),
+    )
+    .unwrap()
+}
 
-impl BallotValidator for AnyProof {
+/// The fakes: `DigestBoundProof`, the test complaint prover and [`complaint_verifier`].
+pub fn proofs(dir: &Path, e: &Election) -> Proofs {
+    proofs_with(
+        dir,
+        e,
+        Arc::new(DigestBoundProof::new()),
+        Arc::new(TagComplaintProver),
+    )
+}
+
+/// [`proofs`] with another validator and prover.
+pub fn proofs_with(
+    dir: &Path,
+    e: &Election,
+    validator: Arc<dyn PolicyValidator>,
+    prover: Arc<dyn ComplaintProver>,
+) -> Proofs {
+    Proofs {
+        validator,
+        complaint_prover: prover,
+        complaint_verifier: complaint_verifier(dir, e),
+    }
+}
+
+/// The fakes for a node whose tests prove and check no complaint.
+pub fn plain_proofs() -> Proofs {
+    Proofs {
+        validator: Arc::new(DigestBoundProof::new()),
+        complaint_prover: Arc::new(TagComplaintProver),
+        complaint_verifier: Arc::new(DecapsComplaintVerifier::new(lookup_in(Vec::new()))),
+    }
+}
+
+/// `DigestBoundProof`, counting its proof checks.
+pub struct CountingProof {
+    pub checks: Arc<std::sync::atomic::AtomicUsize>,
+    inner: DigestBoundProof,
+}
+
+impl CountingProof {
+    pub fn new() -> (Arc<CountingProof>, Arc<std::sync::atomic::AtomicUsize>) {
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let v = CountingProof {
+            checks: checks.clone(),
+            inner: DigestBoundProof::new(),
+        };
+        (Arc::new(v), checks)
+    }
+}
+
+impl BallotValidator for CountingProof {
     fn check(
         &self,
-        _: &ElectionParams,
-        _: &Package,
-        _: u64,
+        params: &ElectionParams,
+        package: &Package,
+        weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
-        proof
-            .map(|_| ())
-            .ok_or(ValidityError::Invalid("missing proof".into()))
+        (self.checks).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.check(params, package, weight, proof)
+    }
+
+    fn serves(&self, params: &ElectionParams) -> Result<(), ValidityError> {
+        self.inner.serves(params)
+    }
+
+    fn max_weight(&self, params: &ElectionParams) -> Option<u64> {
+        self.inner.max_weight(params)
+    }
+
+    fn check_census(
+        &self,
+        params: &ElectionParams,
+        census: &[CensusEntry],
+    ) -> Result<(), ValidityError> {
+        self.inner.check_census(params, census)
+    }
+}
+
+impl PolicyValidator for CountingProof {
+    fn register(&self, policy: &StarkElectionParams) -> Result<(), ValidityError> {
+        self.inner.register(policy)
+    }
+
+    fn unregister(&self, election_id: &ElectionId) {
+        self.inner.unregister(election_id)
     }
 }
 
@@ -498,16 +557,6 @@ pub fn complaint_verifier(dir: &Path, e: &Election) -> Arc<dyn ComplaintVerifier
         all.extend(read_node_seed(&dir, &eid));
         lookup_in(all)(ek)
     })))
-}
-
-/// A node with the test validator and complaint pair, for verified elections.
-pub fn open_verified_node(dir: &Path, hub: &FakeHub, e: &Election) -> Node<FakeHub> {
-    open_node(dir, hub, trusted_all())
-        .with_validator(Some(Arc::new(AnyProof)))
-        .with_complaints(
-            Some(Arc::new(TagComplaintProver)),
-            Some(complaint_verifier(dir, e)),
-        )
 }
 
 pub fn test_timeouts() -> NodeTimeouts {
@@ -531,6 +580,7 @@ impl Harness {
                 s.censuses.insert(e.eid(), e.census.clone());
             }
             s.my_index = e.my_index();
+            s.policies.insert(e.eid(), e.policy_bytes());
             s.info = Some(ElectionInfo {
                 params: e.params.clone(),
                 organizer_sig: e.organizer_sig.clone(),
@@ -541,7 +591,7 @@ impl Harness {
                 close_sig: None,
             })
         });
-        let node = open_node(&dir, &hub, trusted_all());
+        let node = open_node(&dir, &hub, &e);
         Harness {
             dir,
             hub,
@@ -754,25 +804,7 @@ impl Harness {
         }
     }
 
-    /// Closes on the hub side (an organizer close) and sends TallyStart; returns the node's
-    /// report.
-    pub async fn tally_start(&mut self) -> ExclusionReport {
-        let m = self.manifest();
-        let sig = self.e.close_sig.clone();
-        self.hub.with(|s| {
-            s.manifest = Some(m.clone());
-            let info = s.info.as_mut().unwrap();
-            info.state = ElectionState::Closing;
-            info.close_sig = Some(sig);
-        });
-        match self.node.handle_push(self.close_push(m)).await {
-            Some(WardenToHub::ExclusionReport(r)) => r,
-            other => panic!("expected ExclusionReport, got {other:?}"),
-        }
-    }
-
-    /// Verified elections: closes on the hub side and sends TallyStart until the node answers
-    /// with its Ready (it reports progress while the background prover runs); returns the Ready
+    /// Closes on the hub side and sends TallyStart until the node answers with its Ready (it reports progress while the background prover runs); returns the Ready
     /// and its complaint proofs, from the node's database, in list order.
     pub async fn tally_start_ready(&mut self) -> (Ready, Vec<Vec<u8>>) {
         let m = self.manifest();
@@ -814,14 +846,145 @@ impl Harness {
             .ok()
     }
 
-    /// Freezes X from `reports` on the hub side and returns the set.
-    pub fn freeze(&self, reports: &[ExclusionReport]) -> ExclusionSet {
-        let set = ExclusionSet::from_reports(self.e.eid(), self.head, reports);
+    /// Puts a Ready's complaints on the fake hub, where the node fetches them.
+    pub fn store_complaints(&self, ready: &Ready, complaints: &[Vec<u8>]) {
         self.hub.with(|s| {
-            s.set = Some(set.clone());
+            for (d, p) in ready.digests().zip(complaints) {
+                s.complaints.insert((ready.index, *d), p.clone());
+            }
+        });
+    }
+
+    /// Simulated warden `index`'s Ready listing the packages at `positions` (true or not), with
+    /// test complaints stored on the fake hub.
+    pub fn sim_ready(&self, index: u8, positions: &[usize]) -> Ready {
+        let ek = self.hub.with(|s| {
+            let ks = s.info.as_ref().unwrap().key_set.clone().unwrap();
+            ks.keys[usize::from(index - 1)].ek.clone()
+        });
+        let logged = self.logged();
+        let mut entries = Vec::new();
+        let mut proofs = Vec::new();
+        for &pos in positions {
+            let (lp, bytes) = &logged[pos];
+            let pkg = parse_full_package(&self.e.params, bytes).unwrap();
+            let (_, ctx, _) = complaint_inputs(index, &pkg).unwrap();
+            let ct = pkg.ct(index).unwrap();
+            let (claim, tag) = TagComplaintProver
+                .prove(&self.e.params, index, self.e.seed(index), &ek, ct, &ctx)
+                .unwrap();
+            let proof = encode_complaint(&claim, ct, &tag);
+            entries.push(ReadyEntry {
+                digest: lp.digest,
+                proof_digest: complaint_digest(&proof),
+            });
+            proofs.push(proof);
+        }
+        entries.sort_by_key(|e| e.digest);
+        let ready = Ready::create(
+            &self.manifest(),
+            index,
+            entries,
+            &self.e.sk(index),
+            &mut rng(u64::from(index)),
+        )
+        .unwrap();
+        // Proofs in list order.
+        let proofs: Vec<Vec<u8>> = ready
+            .digests()
+            .map(|d| {
+                let pos = logged.iter().position(|(lp, _)| lp.digest == *d).unwrap();
+                proofs[positions.iter().position(|p| *p == pos).unwrap()].clone()
+            })
+            .collect();
+        self.store_complaints(&ready, &proofs);
+        ready
+    }
+
+    /// A freeze request over `readys`: `X` their union and the counted set that follows.
+    pub fn freeze_request(&self, readys: Vec<Ready>) -> FreezeRequest {
+        let set = ExclusionSet::from_digests(
+            self.e.eid(),
+            self.head,
+            readys.iter().flat_map(|r| r.digests().copied()),
+        );
+        let logged = self.logged();
+        let log: Vec<LoggedPackage> = logged.iter().map(|(p, _)| *p).collect();
+        let counted = counted_set(&self.e.params, &log, &set.as_set()).unwrap();
+        let mut sums = CommitmentSums::new(&self.e.params);
+        for c in &counted {
+            let (_, bytes) = logged.iter().find(|(p, _)| p == c).unwrap();
+            sums.add(&parse_full_package(&self.e.params, bytes).unwrap())
+                .unwrap();
+        }
+        FreezeRequest {
+            manifest: self.manifest(),
+            set,
+            readys,
+            counted_set_digest: counted_set_digest(&self.e.eid(), &counted),
+            sums_digest: sums.digest(&self.e.eid()),
+        }
+    }
+
+    /// Acks of `indices` over `f`, each signed with its member's key.
+    pub fn certificate(&self, f: &Freeze, indices: &[u8]) -> FreezeCertificate {
+        let acks = indices
+            .iter()
+            .map(|&i| {
+                FreezeAck::create(f.clone(), i, &self.e.sk(i), &mut rng(u64::from(i))).unwrap()
+            })
+            .collect();
+        FreezeCertificate {
+            freeze: f.clone(),
+            acks,
+        }
+    }
+
+    /// The close and the freeze as the hub runs them: TallyStart until the node's Ready, then a
+    /// request over it and the empty Readys of the next members up to the freeze quorum, served
+    /// by the fake hub. Nothing is pushed.
+    pub async fn close_and_freeze(&mut self) -> FreezeRequest {
+        let (own, proofs) = self.tally_start_ready().await;
+        self.store_complaints(&own, &proofs);
+        let mut readys = vec![own];
+        for i in 1..=self.e.params.nu {
+            if readys.len() < self.e.params.freeze_quorum() && i != self.e.my_index() {
+                readys.push(self.sim_ready(i, &[]));
+            }
+        }
+        readys.sort_by_key(|r| r.index);
+        let req = self.freeze_request(readys);
+        self.hub.with(|s| s.freeze_request = Some(req.clone()));
+        req
+    }
+
+    /// The certificate of `req`'s Ready signers, served by the fake hub, now `Tallying`, and
+    /// pushed; the node's output (a partial, an abstain, nothing for an empty counted set, or an
+    /// error).
+    pub async fn certify(&self, req: &FreezeRequest) -> Option<WardenToHub> {
+        let indices: Vec<u8> = req.readys.iter().map(|r| r.index).collect();
+        let cert = self.certificate(&req.freeze(), &indices);
+        self.hub.with(|s| {
+            s.certificate = Some(cert.clone());
             s.info.as_mut().unwrap().state = ElectionState::Tallying;
         });
-        set
+        (self.node)
+            .handle_push(HubToWarden::FreezeCertificate { certificate: cert })
+            .await
+    }
+
+    /// The whole tally of the committed log ([`Self::close_and_freeze`], the node's ack, then
+    /// [`Self::certify`]); returns the request and the node's output.
+    pub async fn verified_tally(&mut self) -> (FreezeRequest, Option<WardenToHub>) {
+        let req = self.close_and_freeze().await;
+        let ack = (self.node)
+            .handle_push(HubToWarden::FreezeRequest {
+                request: req.clone(),
+            })
+            .await;
+        assert!(matches!(ack, Some(WardenToHub::FreezeAck(_))), "{ack:?}");
+        let out = self.certify(&req).await;
+        (req, out)
     }
 
     /// Every committed package of the fake log, in log order, for selection.

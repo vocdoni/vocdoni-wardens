@@ -82,18 +82,8 @@ async fn each_ineligible_offer_is_refused(mut h: Harness) {
 }
 
 #[tokio::test]
-async fn an_unverified_warden_refuses_each_ineligible_ballot() {
-    let h = Harness::new("elig_unverified", election(&[0, 1, 2], 2, 2, 1, 3, 81));
-    each_ineligible_offer_is_refused(h).await;
-}
-
-#[tokio::test]
-async fn a_verified_warden_refuses_each_ineligible_ballot() {
-    let mut h = Harness::new(
-        "elig_verified",
-        verified_election(&[0, 1, 2], 2, 2, 1, 3, 82),
-    );
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+async fn a_warden_refuses_each_ineligible_ballot() {
+    let h = Harness::new("elig_verified", election(&[0, 1, 2], 2, 2, 1, 3, 82));
     each_ineligible_offer_is_refused(h).await;
 }
 
@@ -168,42 +158,21 @@ async fn an_election_without_a_stored_census_is_refused() {
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
 }
 
-/// Accepts a proof iff it is the weight it is checked for, as LE bytes.
-struct WeightProof;
-
-impl wardens_protocol::validator::BallotValidator for WeightProof {
-    fn check(
-        &self,
-        _: &wardens_protocol::params::ElectionParams,
-        _: &wardens_protocol::package::Package,
-        weight: u64,
-        proof: Option<&[u8]>,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        (proof == Some(&weight.to_le_bytes()[..]))
-            .then_some(())
-            .ok_or(wardens_protocol::validator::ValidityError::Invalid(
-                "weight".into(),
-            ))
-    }
-}
-
 /// The weight a warden checks a proof with is the one it stored at the ceremony.
 #[tokio::test]
 async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
     let e = weighted_election(&[0, 1, 2], 3, 86, &[(1, 3)]);
     let mut h = Harness::new("elig_weight", e);
-    h.node = open_node(&h.dir, &h.hub, trusted_all())
-        .with_validator(Some(std::sync::Arc::new(WeightProof)))
-        .with_complaints(
-            Some(std::sync::Arc::new(
-                wardens_protocol::complaint_testing::TagComplaintProver,
-            )),
-            Some(complaint_verifier(&h.dir, &h.e)),
-        );
     h.ready().await;
+    // The fake proof of the package for weight `w`.
+    let eid = h.e.eid();
     let proven = |env: &BallotEnvelope, w: u64| BallotEnvelope {
         version: wardens_protocol::package::ENVELOPE_VERSION,
-        validity_proof: Some(w.to_le_bytes().to_vec()),
+        validity_proof: Some(wardens_ballot::testing::fake_proof(
+            &eid,
+            &wardens_protocol::package::pkg_digest(&env.package),
+            w,
+        )),
         ..env.clone()
     };
     let light = signed(&mut h, 0, 1);

@@ -134,7 +134,7 @@ fn config(name: &str, hub_url: String) -> WardenConfig {
     let key = dir.join(wardens_node::identity::IDENTITY_FILE);
     std::fs::write(&key, warden_sk(0).to_bytes().as_slice()).unwrap();
     std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let mut c = WardenConfig::with_defaults(hub_url, dir, trusted_all());
+    let mut c = WardenConfig::with_defaults(hub_url, dir, trusted_all(), plain_proofs());
     c.timeouts = NodeTimeouts {
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(200),
@@ -157,12 +157,18 @@ fn ws_url_is_derived_from_the_hub_url() {
         "http://127.0.0.1:8700/".into(),
         "x".into(),
         TrustedWardens::default(),
+        plain_proofs(),
     );
     assert_eq!(
         c.ws_url().unwrap(),
         "ws://127.0.0.1:8700/v1/wardens/session"
     );
-    let c = WardenConfig::with_defaults("ftp://h".into(), "x".into(), TrustedWardens::default());
+    let c = WardenConfig::with_defaults(
+        "ftp://h".into(),
+        "x".into(),
+        TrustedWardens::default(),
+        plain_proofs(),
+    );
     assert!(c.ws_url().is_err());
 }
 
@@ -540,7 +546,8 @@ async fn hanging_http_server() -> String {
             tokio::spawn(async move {
                 let mut head = [0u8; 2048];
                 let n = tcp.peek(&mut head).await.unwrap_or(0);
-                if String::from_utf8_lossy(&head[..n]).contains("/census") {
+                let head = String::from_utf8_lossy(&head[..n]);
+                if head.contains("/census") || head.contains("/policy") {
                     answer_http(tcp, census_route).await;
                 } else {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -624,13 +631,17 @@ async fn answer_http(mut tcp: TcpStream, route: fn(&str) -> (u16, Vec<u8>)) {
 /// Seeds of the elections whose ceremony these tests run; their censuses depend only on it.
 const CEREMONY_SEEDS: [u64; 6] = [40, 41, 42, 44, 45, 46];
 
-/// `GET /census` of the elections of [`CEREMONY_SEEDS`]; anything else is 404.
+/// `GET /census` and `GET /policy` of the elections of [`CEREMONY_SEEDS`]; anything else is
+/// 404.
 fn census_route(path: &str) -> (u16, Vec<u8>) {
     for seed in CEREMONY_SEEDS {
         let e = election(&[0, 1, 2], 2, 2, 1, 2, seed);
         if path == wardens_protocol::wire::routes::census(&e.eid()) {
             let body = wardens_protocol::wire::CensusResponse { census: e.census };
             return (200, encode(&body).unwrap());
+        }
+        if path == wardens_protocol::wire::routes::policy(&e.eid()) {
+            return (200, e.policy_bytes());
         }
     }
     let e = ApiError {
@@ -678,7 +689,7 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
         } else if path == format!("{base}/log?from=3") {
             let log = wardens_protocol::wire::LogResponse { entries: vec![] };
             (200, encode(&log).unwrap())
-        } else if path == format!("{base}/exclusions") {
+        } else if path == format!("{base}/policy") {
             let e = ApiError {
                 code: ErrorCode::InvalidState,
                 detail: "x".into(),
@@ -694,7 +705,7 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
     assert_eq!(api.election(&eid()).await.unwrap(), info_fixture());
     assert_eq!(api.manifest(&eid()).await.unwrap(), None);
     assert!(matches!(
-        api.exclusions(&eid()).await,
+        api.policy(&eid()).await,
         Err(NodeError::Hub {
             code: ErrorCode::InvalidState,
             ..

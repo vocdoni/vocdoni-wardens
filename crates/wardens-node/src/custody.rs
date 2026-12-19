@@ -470,7 +470,7 @@ impl<A: HubApi> Node<A> {
             check_batch_known(
                 &params,
                 census.as_ref(),
-                core.validator.as_deref(),
+                Some(&*core.validator),
                 &envelopes,
                 crate::OFFER_FORM,
                 &known,
@@ -522,24 +522,17 @@ impl<A: HubApi> Node<A> {
             })
             .await
             .inspect_err(|e| self.core.count_refusal(e))?;
-        // Verified elections: every package must open here before anything is acked; the ones
-        // that do not are NACKed, kept to prove their complaint, and nothing is stored.
-        let opened = if row.params.verified() {
-            let (core, r2, rows2) = (self.core.clone(), row.clone(), rows.clone());
+        // Every package must open here before anything is acked; the ones that do not are
+        // NACKed, kept to prove their complaint, and nothing is stored.
+        let (core, r2, rows2) = (self.core.clone(), row.clone(), rows.clone());
+        let opened =
             match blocking(move || nack_unopenable(&core, &r2, n, prev_head, d_b, &rows2)).await? {
                 Opened::Nack(nack) => {
                     return Ok((Outcome::Reply(WardenToHub::CustodyNack(nack)), None));
                 }
                 Opened::All => true,
                 Opened::Unchecked => false,
-            }
-        } else {
-            // A custodian acks only what it can open later (SPEC.md "Custody"): no usable
-            // seed, no ack.
-            let (core, r2) = (self.core.clone(), row.clone());
-            blocking(move || core.load_seed(&r2).map(drop)).await?;
-            false
-        };
+            };
         // D6.5.5.4: durable store (one transaction, synchronous=FULL) before any ack; the voter
         // cap is checked in that transaction.
         let cap = row.params.voter_cap();
@@ -632,9 +625,7 @@ impl<A: HubApi> Node<A> {
             self.catch_up(&eid).await?;
         }
         // Complaints are proved once their package is committed: start them now, during voting.
-        if row.params.verified() {
-            self.core.kick_prover(eid);
-        }
+        self.core.kick_prover(eid);
         Ok(Outcome::Reply(WardenToHub::Ok))
     }
 }

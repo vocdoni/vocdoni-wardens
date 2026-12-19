@@ -76,7 +76,7 @@ fn binding_detects_conflicts_and_halts() {
     };
     assert_eq!(bind_manifest(&mut conn, &m).unwrap(), Binding::Fresh);
     assert_eq!(bind_manifest(&mut conn, &m).unwrap(), Binding::Same);
-    let set = ExclusionSet::from_reports(eid, [9; 32], &[]);
+    let set = ExclusionSet::from_digests(eid, [9; 32], []);
     assert_eq!(bind_exclusion(&mut conn, &set).unwrap(), Binding::Fresh);
     assert_eq!(bind_exclusion(&mut conn, &set).unwrap(), Binding::Same);
     assert!(!is_halted(&conn, &eid).unwrap());
@@ -109,7 +109,7 @@ fn exclusion_set_before_manifest_is_refused_and_binds_nothing() {
     let eid = [3u8; 32];
     let mut conn = node_with_election(&dir, eid);
     // S (head H1) arrives before any manifest: refused, nothing bound, not halted.
-    let s = ExclusionSet::from_reports(eid, [1; 32], &[]);
+    let s = ExclusionSet::from_digests(eid, [1; 32], []);
     assert!(matches!(
         bind_exclusion(&mut conn, &s),
         Err(StoreError::ManifestNotBound(id)) if id == eid
@@ -201,7 +201,6 @@ fn pending_entries_are_replaced_and_committed_in_order() {
     assert_eq!(logged.len(), 2);
     assert_eq!(logged[0].1, None);
     assert_eq!(logged[1].1, Some(Status::BadTransport));
-    assert_eq!(bad_digests(&conn, &eid).unwrap(), vec![[3u8; 32]]);
     // Catch-up replaces a pending entry with a different D_b for the same batch_no (F13).
     store_pending(&mut conn, &eid, 1, &[7; 32], &[6; 32], &[pkg(6)], u32::MAX).unwrap();
     let cert = wardens_protocol::batch::CustodyCertificate {
@@ -380,7 +379,7 @@ fn any_other_schema_version_is_refused() {
 /// package's bytes once per election.
 #[test]
 fn schema_7_to_13_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 16);
+    assert_eq!(NODE_SCHEMA_VERSION, 17);
     for old in [7i64, 8, 9, 10, 11, 12, 13] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
@@ -575,7 +574,19 @@ fn the_census_is_stored_with_the_election() {
             weight: 3,
         },
     ];
-    insert_election(&mut conn, &params, b"sig", 1, b"key", &entries, 0).unwrap();
+    insert_election(
+        &mut conn, &params, b"sig", 1, b"key", &entries, b"policy", 0,
+    )
+    .unwrap();
+    // The policy is stored with the row, once.
+    assert_eq!(
+        stored_policy(&conn, &[7; 32]).unwrap(),
+        Some(b"policy".to_vec())
+    );
+    assert!(
+        conn.execute("UPDATE election_policies SET policy = x'00'", [])
+            .is_err()
+    );
     assert!(has_census(&conn, &[7; 32]).unwrap());
     assert_eq!(census_weight(&conn, &[7; 32], &[1; 32]).unwrap(), Some(1));
     assert_eq!(census_weight(&conn, &[7; 32], &[2; 32]).unwrap(), Some(3));
@@ -1254,8 +1265,9 @@ fn under_two_gib_free_a_batch_is_busy() {
     assert_eq!(bodies(&conn), 1);
 }
 
-/// Schema 16 goes back to 15, a live election too (its bodies are public bytes): they come back
-/// to `package_blobs` and read the same after the next upgrade; `check-upgrade` never writes.
+/// Schema 16 goes back to 15 (its bodies are public bytes): they come back to `package_blobs` and
+/// read the same after the next upgrade, which needs the election finished and verified;
+/// `check-upgrade` never writes.
 #[test]
 fn bodies_go_back_to_package_blobs_and_read_the_same() {
     let dir = tmpdir("bodies_downgrade");
@@ -1272,8 +1284,20 @@ fn bodies_go_back_to_package_blobs_and_read_the_same() {
         u32::MAX,
     )
     .unwrap();
+    let mut finished = params_fixture();
+    finished.flags =
+        wardens_protocol::params::FLAG_VERIFIED | wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
+    conn.execute(
+        "UPDATE elections SET hub_state = 'finished', params = ?1",
+        params![finished.canonical()],
+    )
+    .unwrap();
     drop(conn);
-    assert_eq!(check_upgrade(&path).unwrap(), "schema 16: nothing to do");
+    assert_eq!(check_upgrade(&path).unwrap(), "schema 17: nothing to do");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE election_policies; PRAGMA user_version = 16;")
+        .unwrap();
     downgrade_to_15(&path, 1).unwrap();
     assert!(matches!(
         downgrade_to_15(&path, 1),
@@ -1286,7 +1310,7 @@ fn bodies_go_back_to_package_blobs_and_read_the_same() {
         .unwrap();
     assert_eq!(blobs, 2);
     drop(c);
-    assert!(check_upgrade(&path).unwrap().starts_with("schema 15 to 16"));
+    assert!(check_upgrade(&path).unwrap().starts_with("schema 15 to 17"));
     let conn = open(&path).unwrap();
     assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
     assert_eq!(

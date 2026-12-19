@@ -26,8 +26,8 @@ use wardens_protocol::package::kem_ct_digest;
 use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
-    Abstain, CommitmentSums, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, counted_set, final_digests,
+    Abstain, CommitmentSums, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
+    counted_set, final_digests,
 };
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{ErrorCode, FreezeSummary, WardenToHub, decode, encode, hex32};
@@ -286,13 +286,12 @@ fn tamper(core: &Core, sum: &mut OpeningSum, lanes: usize) -> Result<(), NodeErr
         .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))
 }
 
-/// The tally inputs of one publication; in a verified election, the counted set of the acked
-/// freeze.
+/// The tally inputs of one publication, with the counted set of the acked freeze.
 struct TallyInputs {
     manifest_head: Digest,
     exclusion_digest: Digest,
     excluded: Vec<Digest>,
-    acked_counted_set: Option<Digest>,
+    acked_counted_set: Digest,
 }
 
 /// D7.5 over the counted set, then D7.8 publish-once: the aggregate opening of the counted set
@@ -321,7 +320,7 @@ fn tally_and_publish(
     let counted = counted_set(&row.params, &packages, &x)
         .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?;
     let counted_set = counted_set_digest(&eid, &counted);
-    if acked_counted_set.is_some_and(|acked| acked != counted_set) {
+    if acked_counted_set != counted_set {
         return Err(NodeError::Verify(
             "local counted set differs from the acked freeze".into(),
         ));
@@ -443,12 +442,6 @@ fn ready_or_progress(
         }
     }
     if missing > 0 {
-        if core.complaint_prover.is_none() {
-            return Err(NodeError::refused(
-                ErrorCode::InvalidState,
-                "no complaint prover configured; no Ready",
-            ));
-        }
         locked(&core.proving_at_close).insert(eid);
         core.kick_prover(eid);
         let at = u64::try_from(crate::now_ms()).unwrap_or(0);
@@ -608,7 +601,7 @@ impl<A: HubApi> Node<A> {
         self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)
             .await?;
         self.open_all(eid).await?;
-        // SPEC.md "Custody": the report is signed once, so not over packages left unopened for
+        // SPEC.md "Custody": the Ready is signed once, so not over packages left unopened for
         // want of their own ciphertext; the next poll repairs the row first, then retries.
         let (core, row2) = (self.core.clone(), row.clone());
         blocking(move || {
@@ -621,99 +614,17 @@ impl<A: HubApi> Node<A> {
         let core = self.core.clone();
         let manifest = m.clone();
         let msg = blocking(move || {
-            let msg = if row.params.verified() {
-                ready_or_progress(&core, &row, &manifest)?
-            } else {
-                let bad = core.with_db(|c| store::bad_digests(c, &eid))?;
-                let (head, index) = (manifest.manifest_head, row.my_index);
-                let r = ExclusionReport::create(eid, index, head, bad, &core.sk, &mut os_rng())?;
-                WardenToHub::ExclusionReport(r)
-            };
+            let msg = ready_or_progress(&core, &row, &manifest)?;
             // Progress is not stored: the next call reports the count then.
             if matches!(msg, WardenToHub::Progress(_)) {
                 return Ok(msg);
             }
             let bytes = core.with_db(|c| store::store_report(c, &eid, &encode(&msg)?))?;
-            tracing::info!(election = %hex32(&eid), "Ready or exclusion report stored");
+            tracing::info!(election = %hex32(&eid), "Ready stored");
             Ok(decode(&bytes)?)
         })
         .await?;
         Ok(Outcome::Reply(msg))
-    }
-
-    pub(crate) async fn on_exclusion_set(&self, set: &ExclusionSet) -> Result<Outcome, NodeError> {
-        let eid = set.election_id;
-        let row = self
-            .core
-            .db(move |c| store::election(c, &eid))
-            .await?
-            .ok_or_else(|| NodeError::refused(ErrorCode::NotFound, "unknown election"))?;
-        if row.params.verified() {
-            return Err(NodeError::refused(
-                ErrorCode::InvalidState,
-                "a verified election tallies only under a freeze certificate",
-            ));
-        }
-        set.check()
-            .map_err(|e| NodeError::refused(ErrorCode::BadRequest, e.to_string()))?;
-        let s = set.clone();
-        let bound = self
-            .core
-            .db(move |c| {
-                // Preflight F9: without a bound manifest the set is refused and binds nothing.
-                let Some(manifest) = store::bound_manifest(c, &eid)? else {
-                    return Ok(None);
-                };
-                if store::is_halted(c, &eid)? {
-                    return Ok(Some((manifest, Binding::Conflict)));
-                }
-                let b = store::bind_exclusion(c, &s)?;
-                if b != Binding::Conflict && row.hub_state != ElectionState::Tallying {
-                    store::set_hub_state(c, &eid, ElectionState::Tallying)?;
-                }
-                Ok(Some((manifest, b)))
-            })
-            .await?;
-        let Some(((batch_count, _), binding)) = bound else {
-            return Err(NodeError::refused(
-                ErrorCode::InvalidState,
-                "no manifest bound; exclusion set refused",
-            ));
-        };
-        if binding == Binding::Conflict {
-            return Err(conflicting(
-                "exclusion set differs from the bound one; election halted",
-            ));
-        }
-        if let Some(bytes) = self.core.db(move |c| store::stored_output(c, &eid)).await? {
-            return Ok(Outcome::Reply(decode(&bytes)?));
-        }
-        let (manifest_head, exclusion_digest, excluded) = self
-            .core
-            .db(move |c| store::bound_tally_inputs(c, &eid))
-            .await?
-            .ok_or(NodeError::Store(StoreError::Corrupt("bound tally inputs")))?;
-        self.ensure_at_manifest(eid, batch_count, manifest_head)
-            .await?;
-        self.open_all(eid).await?;
-
-        let core = self.core.clone();
-        let inputs = TallyInputs {
-            manifest_head,
-            exclusion_digest,
-            excluded,
-            acked_counted_set: None,
-        };
-        let bytes = blocking(move || tally_and_publish(&core, &row, inputs)).await?;
-        #[cfg(feature = "test-hooks")]
-        if self
-            .core
-            .crash_at(crate::hooks::NodeCrashPoint::AfterOutputCommit)
-        {
-            return Ok(Outcome::Silent);
-        }
-        tracing::info!(election = %hex32(&eid), "tally output published");
-        Ok(Outcome::Reply(decode(&bytes)?))
     }
 
     async fn verified_row(&self, eid: ElectionId) -> Result<ElectionRow, NodeError> {
@@ -722,12 +633,6 @@ impl<A: HubApi> Node<A> {
             .db(move |c| store::election(c, &eid))
             .await?
             .ok_or_else(|| NodeError::refused(ErrorCode::NotFound, "unknown election"))?;
-        if !row.params.verified() {
-            return Err(NodeError::refused(
-                ErrorCode::InvalidState,
-                "not a verified election",
-            ));
-        }
         Ok(row)
     }
 
@@ -978,7 +883,7 @@ impl<A: HubApi> Node<A> {
                                 .checked_sub(1)
                                 .and_then(|k| eks.get(k))
                                 .ok_or_else(|| NodeError::Verify("index".into()))?;
-                            let verifier = core.complaint_verifier.as_deref();
+                            let verifier = Some(&*core.complaint_verifier);
                             check_entry(&params, &matrix, i, &e, ek, &pkg, &proof, verifier)
                                 .map_err(|x| NodeError::Verify(x.to_string()))?;
                             locked(&core.checked_complaints).insert(key);
@@ -1188,9 +1093,16 @@ impl<A: HubApi> Node<A> {
             manifest_head,
             exclusion_digest,
             excluded,
-            acked_counted_set: Some(freeze.counted_set_digest),
+            acked_counted_set: freeze.counted_set_digest,
         };
         let bytes = blocking(move || tally_and_publish(&core, &row, inputs)).await?;
+        #[cfg(feature = "test-hooks")]
+        if self
+            .core
+            .crash_at(crate::hooks::NodeCrashPoint::AfterOutputCommit)
+        {
+            return Ok(Outcome::Silent);
+        }
         tracing::info!(election = %hex32(&eid), "verified tally output published");
         Ok(Outcome::Reply(decode(&bytes)?))
     }

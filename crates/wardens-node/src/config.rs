@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use wardens_ballot::validator::PolicyValidator;
 use wardens_protocol::complaint::{ComplaintProver, ComplaintVerifier};
 use wardens_protocol::params::TrustedWardens;
-use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::routes;
 
 use crate::error::NodeError;
@@ -82,6 +82,16 @@ fn parse_mem_available(info: &str) -> Option<u64> {
     }
 }
 
+/// What a warden checks and proves with (SPEC.md "Verified mode"): the daemons inject the ballot
+/// STARK's validator and the complaint prover and verifier, tests the fakes.
+#[derive(Clone)]
+pub struct Proofs {
+    /// Checks every ballot proof; each election's policy is registered at its key ceremony.
+    pub validator: Arc<dyn PolicyValidator>,
+    pub complaint_prover: Arc<dyn ComplaintProver>,
+    pub complaint_verifier: Arc<dyn ComplaintVerifier>,
+}
+
 #[derive(Clone)]
 pub struct WardenConfig {
     /// Hub base URL, e.g. `http://127.0.0.1:8700`; the session URL is derived from it.
@@ -90,13 +100,7 @@ pub struct WardenConfig {
     /// From local config, never from the hub (D2 trust anchor).
     pub trusted: TrustedWardens,
     pub timeouts: NodeTimeouts,
-    /// Ballot proof checker for verified elections; `None` refuses every verified batch.
-    pub validator: Option<Arc<dyn BallotValidator>>,
-    /// Complaint prover for verified elections; `None` sends no Ready while a final package
-    /// does not open.
-    pub complaint_prover: Option<Arc<dyn ComplaintProver>>,
-    /// Complaint checker for verified elections; `None` acks no freeze holding a complaint.
-    pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+    pub proofs: Proofs,
     /// Slots of the one proving budget of all elections (default: [`default_proving_slots`]); an
     /// explicit value wins.
     pub proving_slots: usize,
@@ -105,15 +109,18 @@ pub struct WardenConfig {
 }
 
 impl WardenConfig {
-    pub fn with_defaults(hub_url: String, data_dir: PathBuf, trusted: TrustedWardens) -> Self {
+    pub fn with_defaults(
+        hub_url: String,
+        data_dir: PathBuf,
+        trusted: TrustedWardens,
+        proofs: Proofs,
+    ) -> Self {
         WardenConfig {
             hub_url,
             data_dir,
             trusted,
             timeouts: NodeTimeouts::default(),
-            validator: None,
-            complaint_prover: None,
-            complaint_verifier: None,
+            proofs,
             proving_slots: default_proving_slots(),
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),

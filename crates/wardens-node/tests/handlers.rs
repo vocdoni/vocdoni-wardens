@@ -9,11 +9,8 @@ use wardens_protocol::ceremony::seed_commit;
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::parse_full_package;
-use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
-use wardens_protocol::tally::{
-    ExclusionSet, PartialResult, compute_tally, counted_set, exclusion_digest,
-};
+use wardens_protocol::tally::{ExclusionSet, PartialResult, compute_tally, counted_set};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, encode, hex32};
 
 fn err_code(r: Option<WardenToHub>) -> ErrorCode {
@@ -109,7 +106,7 @@ async fn ceremony_rejects_untrusted_committee_and_bad_organizer_sig() {
     // Warden 2 is not in this node's local trusted set.
     let dir = tmpdir("ceremony_untrusted");
     let hub = fake_hub::FakeHub::default();
-    let node = open_node(&dir, &hub, trusted(&[0, 1]));
+    let node = open_node_trusting(&dir, &hub, trusted(&[0, 1]), &e);
     assert_eq!(
         err_code(node.handle_push(e.ceremony_request()).await),
         ErrorCode::InvalidParams
@@ -154,8 +151,7 @@ async fn custody_stores_then_acks_then_opens() {
     h.ready().await;
     let good = h.ballot(0, &[1, 2]);
     let good2 = h.ballot(1, &[0, 3]);
-    let bad = h.bad_ballot(2, &[4, 4], 1);
-    let packages = vec![good.clone(), bad.clone(), good2.clone()];
+    let packages = vec![good.clone(), good2.clone()];
     let genesis = h.head;
     let reply = h.node.handle_push(h.offer(0, genesis, &packages)).await;
     let Some(WardenToHub::CustodyAck(ack)) = reply else {
@@ -164,27 +160,22 @@ async fn custody_stores_then_acks_then_opens() {
     ack.verify(&h.e.params, &trusted_all()).unwrap();
     assert_eq!(
         (ack.batch_no, ack.prev_head, ack.k, ack.index),
-        (0, genesis, 3, 1)
+        (0, genesis, 2, 1)
     );
     // Stored durably together with the ack.
-    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 3);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 2);
     assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 1);
     assert_eq!(
         h.count("SELECT COUNT(*) FROM batches WHERE committed = 0"),
         1
     );
-    // Opened after the reply; only statuses are persisted.
+    // Opened before the ack (a package that does not open gets a NACK instead, complaints.rs);
+    // only statuses are persisted.
     h.node.idle().await;
-    assert_eq!(status_counts(&h), (2, 1, 0));
-    let bad_status: String = h
-        .db()
-        .query_row("SELECT status FROM packages WHERE position = 1", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(bad_status, "bad_transport");
+    assert_eq!(status_counts(&h), (2, 0, 0));
+    // Opened inline by the NACK check, not by the background open.
     let m = h.node.metrics();
-    assert_eq!((m.packages_opened, m.acks_signed), (3, 1));
+    assert_eq!((m.packages_opened, m.acks_signed), (0, 1));
     // No recovered share, K_i or seed bytes anywhere in the DB files.
     let seed = read_node_seed(&h.dir, &h.e.eid()).unwrap();
     for p in [&good, &good2] {
@@ -356,7 +347,7 @@ async fn offers_rejected_after_closing_seen() {
     h.ready().await;
     let b0 = vec![h.ballot(0, &[1])];
     h.commit(b0).await;
-    h.tally_start().await;
+    h.tally_start_ready().await;
     let b1 = vec![h.ballot(1, &[1])];
     assert_eq!(
         err_code(h.node.handle_push(h.offer(1, h.head, &b1)).await),
@@ -385,7 +376,7 @@ async fn an_unsigned_early_closing_poll_does_not_disable_custody() {
         s.manifest = None;
         s.info.as_mut().unwrap().state = ElectionState::Ready;
     });
-    let restarted = open_node(&h.dir, &h.hub, trusted_all());
+    let restarted = open_node(&h.dir, &h.hub, &h.e);
     drop(std::mem::replace(&mut h.node, restarted));
     let b1 = vec![h.ballot(1, &[1])];
     h.commit(b1).await;
@@ -395,10 +386,10 @@ async fn an_unsigned_early_closing_poll_does_not_disable_custody() {
     );
 }
 
-/// A ciphertext or a `t0` that fails toward this warden is reported; one that fails elsewhere is
-/// not.
+/// A ciphertext or a `t0` that fails toward this warden is listed in its Ready; one that fails
+/// elsewhere is not. Custody NACKs them, so they come by catch-up, the residual path.
 #[tokio::test]
-async fn tally_start_reports_bad_transport_packages() {
+async fn tally_start_lists_bad_transport_packages() {
     let mut h = Harness::new("tally_start_report", election(&[0, 1, 2], 2, 2, 1, 5, 10));
     h.ready().await;
     let bad_here = h.bad_ballot(0, &[1], 1);
@@ -407,7 +398,7 @@ async fn tally_start_reports_bad_transport_packages() {
     let t0_here = h.bad_t0_ballot(3, &[1], 1);
     let t0_elsewhere = h.bad_t0_ballot(4, &[1], 2);
     parse_full_package(&h.e.params, &t0_here).expect("an altered t0 still parses");
-    h.commit(vec![
+    h.commit_by_catch_up(vec![
         ok,
         bad_here.clone(),
         bad_elsewhere,
@@ -415,16 +406,17 @@ async fn tally_start_reports_bad_transport_packages() {
         t0_elsewhere,
     ])
     .await;
-    let report = h.tally_start().await;
-    report.verify(&h.e.params, &trusted_all()).unwrap();
-    assert_eq!(report.index, 1);
-    assert_eq!(report.manifest_head, h.head);
+    let (ready, _) = h.tally_start_ready().await;
+    let finals = h.logged().iter().map(|(p, _)| p.digest).collect();
+    (ready.verify(&h.e.params, &trusted_all(), &h.manifest(), &finals)).unwrap();
+    assert_eq!(ready.index, 1);
+    assert_eq!(ready.manifest_head, h.head);
     let mut want = vec![h.digest(&bad_here), h.digest(&t0_here)];
     want.sort();
-    assert_eq!(report.bad, want);
+    assert_eq!(ready.digests().copied().collect::<Vec<_>>(), want);
     // Re-sent unchanged (stored, not re-signed).
     let again = h.node.handle_push(h.close_push(h.manifest())).await;
-    assert_eq!(again, Some(WardenToHub::ExclusionReport(report)));
+    assert_eq!(again, Some(WardenToHub::Ready(ready)));
     assert_eq!(h.count("SELECT closing_seen FROM elections"), 1);
 }
 
@@ -456,13 +448,8 @@ async fn partial_is_a_valid_aggregate_opening() {
     h.commit(b0).await;
     let b1 = vec![h.ballot(0, &[0, 7]), h.ballot(3, &[2, 1])]; // voter 0 revotes
     h.commit(b1).await;
-    let mine = h.tally_start().await;
-    let theirs = h.e.report(2, h.head, vec![]);
-    let set = h.freeze(&[mine, theirs]);
-    let reply = h
-        .node
-        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
-        .await;
+    let (req, reply) = h.verified_tally().await;
+    let set = req.set.clone();
     let Some(WardenToHub::PartialResult(p)) = reply.clone() else {
         panic!("expected PartialResult, got {reply:?}");
     };
@@ -491,11 +478,8 @@ async fn partial_is_a_valid_aggregate_opening() {
     let out = compute_tally(2, 2, &[(1, mine), (2, w2)]).unwrap();
     // Last votes: v0 [0,7] (revote), v1 [3,0], v2 [5,5], v3 [2,1].
     assert_eq!(out.tally, vec![10, 13]);
-    // Re-sent byte-identical on a repeated ExclusionSet.
-    assert_eq!(
-        h.node.handle_push(HubToWarden::ExclusionSet { set }).await,
-        reply
-    );
+    // Re-sent byte-identical on a repeated certificate.
+    assert_eq!(h.certify(&req).await, reply);
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
 }
 
@@ -512,13 +496,9 @@ async fn parallel_reopen_sum_equals_the_sequential_sum() {
     h.commit(batch).await;
     let revote = vec![h.ballot(0, &[9, 9])];
     h.commit(revote).await;
-    let mine = h.tally_start().await;
-    assert!(mine.bad.is_empty());
-    let set = h.freeze(&[mine]);
-    let reply = h
-        .node
-        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
-        .await;
+    let (req, reply) = h.verified_tally().await;
+    assert!(req.set.excluded.is_empty());
+    let set = req.set;
     let Some(WardenToHub::PartialResult(p)) = reply else {
         panic!("expected PartialResult, got {reply:?}");
     };
@@ -538,41 +518,32 @@ async fn restart_republishes_the_same_partial_bytes() {
     h.ready().await;
     let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
     h.commit(batch).await;
-    let mine = h.tally_start().await;
-    let set = h.freeze(&[mine]);
-    let first = h
-        .node
-        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
-        .await
-        .unwrap();
+    let (req, first) = h.verified_tally().await;
+    let first = first.unwrap();
     assert!(matches!(first, WardenToHub::PartialResult(_)), "{first:?}");
     let stored: Vec<u8> = h
         .db()
         .query_row("SELECT message FROM tally_output", [], |r| r.get(0))
         .unwrap();
     assert_eq!(encode(&first).unwrap(), stored);
-    let old = std::mem::replace(&mut h.node, open_node(&h.dir, &h.hub, trusted_all()));
+    let old = std::mem::replace(&mut h.node, open_node(&h.dir, &h.hub, &h.e));
     drop(old);
-    let again = h
-        .node
-        .handle_push(HubToWarden::ExclusionSet { set })
-        .await
-        .unwrap();
+    let again = h.certify(&req).await.unwrap();
     assert_eq!(encode(&again).unwrap(), stored);
-    assert_eq!(h.node.reconcile_all().await, vec![first]);
+    assert_eq!(h.node.reconcile_all().await.last(), Some(&first));
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
 }
 
-/// A counted package stored as `ok` whose bytes no longer open here: re-opening it at the tally
-/// fails, so the warden abstains instead of publishing a sum.
+/// A counted package stored as `ok` whose stored bytes changed: the certificate's check of the
+/// counted packages refuses it, and the warden publishes nothing (no sum over other bytes).
 #[tokio::test]
-async fn a_counted_package_that_no_longer_opens_abstains() {
+async fn a_counted_package_whose_stored_bytes_changed_publishes_nothing() {
     let mut h = Harness::new("reopen_fails", election(&[0, 1, 2], 2, 2, 1, 3, 36));
     h.ready().await;
     let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
     h.commit(batch.clone()).await;
-    let mine = h.tally_start().await;
-    assert!(mine.bad.is_empty());
+    let req = h.close_and_freeze().await;
+    assert!(req.set.excluded.is_empty());
     let altered = corrupt_t0(&h.e.params, batch[1].clone(), 1);
     h.db()
         .execute_batch("DROP TRIGGER package_bodies_written_once")
@@ -584,37 +555,37 @@ async fn a_counted_package_that_no_longer_opens_abstains() {
             [altered],
         )
         .unwrap();
-    let set = h.freeze(&[mine]);
-    let reply = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
-    let Some(WardenToHub::Abstain(a)) = reply else {
-        panic!("expected Abstain, got {reply:?}");
-    };
-    a.verify(&h.e.params, &trusted_all()).unwrap();
-    let kind: String = h
-        .db()
-        .query_row("SELECT kind FROM tally_output", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(kind, "abstain");
+    let reply = h.certify(&req).await;
+    assert_eq!(err_code(reply), ErrorCode::Conflict);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }
 
-/// AC-E14 unit: a counted package is bad at this warden and not in X -> Abstain.
+/// AC-E14 unit: a counted package is bad at this warden and not in X -> Abstain. Four
+/// members: the freeze quorum of 3 forms without this warden's Ready, which lists it.
 #[tokio::test]
 async fn sit_out_abstains_when_counted_package_bad() {
-    let mut h = Harness::new("sit_out", election(&[0, 1, 2], 2, 2, 1, 3, 13));
+    let mut h = Harness::new("sit_out", election(&[0, 1, 2, 3], 2, 2, 1, 3, 13));
     h.ready().await;
     let bad = h.bad_ballot(0, &[1], 1);
     let batch = vec![bad.clone(), h.ballot(1, &[1])];
 
-    h.commit(batch).await;
-    let mine = h.tally_start().await;
-    assert_eq!(mine.bad, vec![h.digest(&bad)]);
-    // X frozen before this warden's report arrived: only warden 2's (empty) report.
-    let set = h.freeze(&[h.e.report(2, h.head, vec![])]);
+    h.commit_by_catch_up(batch).await;
+    let (mine, proofs) = h.tally_start_ready().await;
+    h.store_complaints(&mine, &proofs);
+    assert_eq!(
+        mine.digests().copied().collect::<Vec<_>>(),
+        vec![h.digest(&bad)]
+    );
+    // X frozen without this warden's Ready: the others' (empty) ones.
+    let req = h.freeze_request(vec![
+        h.sim_ready(2, &[]),
+        h.sim_ready(3, &[]),
+        h.sim_ready(4, &[]),
+    ]);
+    h.hub.with(|s| s.freeze_request = Some(req.clone()));
+    let set = req.set.clone();
     assert!(set.excluded.is_empty());
-    let reply = h
-        .node
-        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
-        .await;
+    let reply = h.certify(&req).await;
     let Some(WardenToHub::Abstain(a)) = reply else {
         panic!("expected Abstain, got {reply:?}");
     };
@@ -640,50 +611,43 @@ async fn sit_out_follows_persisted_status() {
     h.ready().await;
     let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
     h.commit(batch).await;
-    let mine = h.tally_start().await;
-    assert!(mine.bad.is_empty());
+    let req = h.close_and_freeze().await;
+    assert!(req.set.excluded.is_empty());
     h.db()
         .execute(
             "UPDATE packages SET status = 'bad_transport' WHERE position = 1",
             [],
         )
         .unwrap();
-    let set = h.freeze(&[mine]);
-    let reply = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    let reply = h.certify(&req).await;
     assert!(matches!(reply, Some(WardenToHub::Abstain(_))), "{reply:?}");
 }
 
-/// AC-E13(a) unit.
+/// AC-E13(a) unit: after its partial, a valid freeze over another exclusion set (warden 2 lists
+/// voter 0's package, bad at warden 2 only) halts the warden; one output stays.
 #[tokio::test]
 async fn conflicting_exclusion_set_answers_conflicting_tally_input_and_keeps_one_output() {
     let mut h = Harness::new("conflicting_set", election(&[0, 1, 2], 2, 2, 1, 3, 14));
     h.ready().await;
-    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
+    let batch = vec![h.bad_ballot(0, &[1], 2), h.ballot(1, &[1])];
 
-    h.commit(batch).await;
-    let mine = h.tally_start().await;
-    let set = h.freeze(&[mine]);
-    let first = h
-        .node
-        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
-        .await;
+    h.commit_by_catch_up(batch).await;
+    let (req, first) = h.verified_tally().await;
     assert!(matches!(first, Some(WardenToHub::PartialResult(_))));
     let stored: Vec<u8> = h
         .db()
         .query_row("SELECT message FROM tally_output", [], |r| r.get(0))
         .unwrap();
-    // set' = X plus one digest, digest recomputed.
-    let mut other = set.clone();
-    other.excluded.push([0xFF; 32]);
-    other.exclusion_digest =
-        exclusion_digest(&other.election_id, &other.manifest_head, &other.excluded);
-    other.check().unwrap();
+    // The same Ready of this warden and warden 3, warden 2's listing voter 0.
+    let other = h.freeze_request(vec![
+        req.readys[0].clone(),
+        h.sim_ready(2, &[0]),
+        req.readys[2].clone(),
+    ]);
+    assert_ne!(other.set.excluded, req.set.excluded);
+    let push = HubToWarden::FreezeRequest { request: other };
     assert_eq!(
-        err_code(
-            h.node
-                .handle_push(HubToWarden::ExclusionSet { set: other })
-                .await
-        ),
+        err_code(h.node.handle_push(push).await),
         ErrorCode::ConflictingTallyInput
     );
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
@@ -695,7 +659,7 @@ async fn conflicting_exclusion_set_answers_conflicting_tally_input_and_keeps_one
     assert_eq!(h.count("SELECT halted FROM elections"), 1);
     // Halted: nothing more is published, not even the stored output.
     assert_eq!(
-        err_code(h.node.handle_push(HubToWarden::ExclusionSet { set }).await),
+        err_code(h.certify(&req).await),
         ErrorCode::ConflictingTallyInput
     );
     assert!(h.node.reconcile_all().await.is_empty());
@@ -714,23 +678,6 @@ async fn conflicting_exclusion_set_answers_conflicting_tally_input_and_keeps_one
     assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
 }
 
-/// Preflight F9 at the handler: an ExclusionSet before any TallyStart binds nothing.
-#[tokio::test]
-async fn exclusion_set_before_tally_start_is_invalid_state() {
-    let mut h = Harness::new("set_before_manifest", election(&[0, 1, 2], 2, 2, 1, 2, 15));
-    h.ready().await;
-    let batch = vec![h.ballot(0, &[1])];
-
-    h.commit(batch).await;
-    let set = ExclusionSet::from_reports(h.e.eid(), h.head, &[]);
-    assert_eq!(
-        err_code(h.node.handle_push(HubToWarden::ExclusionSet { set }).await),
-        ErrorCode::InvalidState
-    );
-    assert_eq!(h.count("SELECT COUNT(*) FROM tally_exclusion"), 0);
-    assert_eq!(h.count("SELECT halted FROM elections"), 0);
-}
-
 /// AC-E9 / E15 / E16 unit: terminal push after an accepted close, start-up retry, 24 h
 /// fallback.
 #[tokio::test]
@@ -746,7 +693,7 @@ async fn destroy_on_terminal_and_startup_retry() {
         ErrorCode::InvalidState
     );
     assert!(seed_path(&h.dir, &eid).exists());
-    h.tally_start().await;
+    h.tally_start_ready().await;
     let r = h.node.handle_push(finished.clone()).await;
     assert_eq!(r, Some(WardenToHub::Ok));
     assert!(!seed_path(&h.dir, &eid).exists());
@@ -763,8 +710,10 @@ async fn destroy_on_terminal_and_startup_retry() {
     // ElectionFailed push (ceremony timeout) for a second election on the same node: kept until
     // `end`, which makes the hub's terminal state provable, then destroyed.
     let e2 = election(&[0, 1, 2], 2, 2, 1, 2, 17);
-    h.hub
-        .with(|s| s.censuses.insert(e2.eid(), e2.census.clone()));
+    h.hub.with(|s| {
+        s.policies.insert(e2.eid(), e2.policy_bytes());
+        s.censuses.insert(e2.eid(), e2.census.clone())
+    });
     assert!(matches!(
         h.node.handle_push(e2.ceremony_request()).await,
         Some(WardenToHub::ElectionKey(_))
@@ -800,9 +749,11 @@ async fn destroy_on_terminal_and_startup_retry() {
         )
         .unwrap();
     assert!(seed_path(&h.dir, &eid).exists());
-    let Harness { dir, hub, node, .. } = h;
+    let Harness {
+        dir, hub, node, e, ..
+    } = h;
     drop(node);
-    let node = open_node(&dir, &hub, trusted_all());
+    let node = open_node(&dir, &hub, &e);
     node.destroy_terminal_on_startup().unwrap();
     assert!(!seed_path(&dir, &eid).exists());
     let destroyed: i64 = rusqlite::Connection::open(dir.join("warden.db"))
@@ -910,8 +861,8 @@ async fn early_close_needs_the_organizer_and_a_refused_manifest_binds_nothing() 
     assert_eq!(state(&h), before);
     assert!(seed_path(&h.dir, &eid).exists());
     // The authorized, matching manifest still binds and tallies.
-    let report = h.tally_start().await;
-    assert!(report.bad.is_empty());
+    let (ready, _) = h.tally_start_ready().await;
+    assert_eq!(ready.digests().count(), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_manifest"), 1);
 
     // A warden that missed the close destroys its seed on a terminal state once the close is
@@ -982,7 +933,7 @@ async fn early_close_needs_the_organizer_and_a_refused_manifest_binds_nothing() 
         .unwrap();
     assert!(matches!(
         h.node.handle_push(bare).await,
-        Some(WardenToHub::ExclusionReport(_))
+        Some(WardenToHub::Ready(_))
     ));
 }
 
@@ -994,16 +945,20 @@ async fn orphan_seed_without_election_row_is_destroyed_at_startup() {
     let kept = h.e.eid();
     // A seed written by a ceremony that crashed before inserting its row.
     let e2 = election(&[0, 1, 2], 2, 2, 1, 2, 22);
-    h.hub
-        .with(|s| s.censuses.insert(e2.eid(), e2.census.clone()));
+    h.hub.with(|s| {
+        s.policies.insert(e2.eid(), e2.policy_bytes());
+        s.censuses.insert(e2.eid(), e2.census.clone())
+    });
     let orphan = KemSeed::generate(&mut rng(5));
     wardens_node::secrets::SecretStore::open(&h.dir)
         .unwrap()
         .write_seed(&e2.eid(), &orphan)
         .unwrap();
-    let Harness { dir, hub, node, .. } = h;
+    let Harness {
+        dir, hub, node, e, ..
+    } = h;
     drop(node);
-    let node = open_node(&dir, &hub, trusted_all());
+    let node = open_node(&dir, &hub, &e);
     node.destroy_terminal_on_startup().unwrap();
     assert!(!seed_path(&dir, &e2.eid()).exists());
     assert!(
@@ -1035,9 +990,7 @@ async fn db_and_wal_contain_no_seed_bytes() {
         .map(|p| node_secrets_for(&h.e, &seed, p))
         .collect();
     h.commit(batch).await;
-    let mine = h.tally_start().await;
-    let set = h.freeze(&[mine]);
-    let out = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    let (_, out) = h.verified_tally().await;
     assert!(matches!(out, Some(WardenToHub::PartialResult(_))));
     // Before destruction the seed is only in secrets/<eid>.seed.
     for f in ["warden.db", "warden.db-wal", "warden.db-shm"] {
@@ -1060,7 +1013,7 @@ async fn db_and_wal_contain_no_seed_bytes() {
     );
 }
 
-/// D7.0: reconciliation drives catch-up, the report and the partial from the polled state.
+/// D7.0: reconciliation drives catch-up, the Ready and the partial from the polled state.
 #[tokio::test]
 async fn reconcile_reports_and_publishes_from_polled_state() {
     let mut h = Harness::new("reconcile_polled", election(&[0, 1, 2], 2, 2, 1, 3, 24));
@@ -1086,18 +1039,31 @@ async fn reconcile_reports_and_publishes_from_polled_state() {
     });
     assert!(h.node.reconcile_all().await.is_empty());
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_manifest"), 0);
-    // With it (served with the election): the report is returned for sending.
+    // With it (served with the election): the Ready is returned for sending.
     let sig = h.e.close_sig.clone();
     h.hub
         .with(|s| s.info.as_mut().unwrap().close_sig = Some(sig));
     let out = h.node.reconcile_all().await;
-    let [WardenToHub::ExclusionReport(r)] = out.as_slice() else {
-        panic!("expected one report, got {out:?}");
+    let [WardenToHub::Ready(r)] = out.as_slice() else {
+        panic!("expected one Ready, got {out:?}");
     };
-    // Tallying: the stored output is returned, byte-identical on every poll.
-    h.freeze(std::slice::from_ref(r));
+    // Tallying under a certificate over this Ready: the stored output is returned,
+    // byte-identical on every poll, after the stored Ready.
+    let req = h.freeze_request(vec![r.clone(), h.sim_ready(2, &[]), h.sim_ready(3, &[])]);
+    let cert = h.certificate(&req.freeze(), &[1, 2, 3]);
+    h.hub.with(|s| {
+        s.freeze_request = Some(req);
+        s.certificate = Some(cert);
+        s.info.as_mut().unwrap().state = ElectionState::Tallying;
+    });
     let out1 = h.node.reconcile_all().await;
-    assert!(matches!(out1.as_slice(), [WardenToHub::PartialResult(_)]));
+    assert!(
+        matches!(
+            out1.as_slice(),
+            [WardenToHub::Ready(_), WardenToHub::PartialResult(_)]
+        ),
+        "{out1:?}"
+    );
     assert_eq!(h.node.reconcile_all().await, out1);
     // Finished: destroyed, then nothing more to reconcile.
     h.hub
@@ -1130,7 +1096,7 @@ mod hooks {
             rng,
         } = h;
         drop(node);
-        let node = open_node(&dir, &hub, trusted_all()).with_hooks(hooks);
+        let node = open_node(&dir, &hub, &e).with_hooks(hooks);
         Harness {
             dir,
             hub,
@@ -1209,6 +1175,17 @@ mod hooks {
         ));
     }
 
+    /// The close and the freeze over the committed log, acked by the node; returns the request.
+    async fn acked(h: &mut Harness) -> wardens_protocol::freeze::FreezeRequest {
+        let req = h.close_and_freeze().await;
+        let push = HubToWarden::FreezeRequest {
+            request: req.clone(),
+        };
+        let ack = h.node.handle_push(push).await;
+        assert!(matches!(ack, Some(WardenToHub::FreezeAck(_))), "{ack:?}");
+        req
+    }
+
     /// AC-E13(b) unit.
     #[tokio::test]
     async fn crash_after_output_commit_resends_identical_bytes_after_restart() {
@@ -1217,8 +1194,7 @@ mod hooks {
         let batch = vec![h.ballot(0, &[1])];
 
         h.commit(batch).await;
-        let mine = h.tally_start().await;
-        let set = h.freeze(&[mine]);
+        let req = acked(&mut h).await;
         let h = with_hooks(
             h,
             NodeHooks {
@@ -1226,22 +1202,13 @@ mod hooks {
                 ..NodeHooks::default()
             },
         );
-        assert_eq!(
-            h.node
-                .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
-                .await,
-            None
-        );
+        assert_eq!(h.certify(&req).await, None);
         let stored: Vec<u8> = h
             .db()
             .query_row("SELECT message FROM tally_output", [], |r| r.get(0))
             .unwrap();
         let h = with_hooks(h, NodeHooks::default());
-        let reply = h
-            .node
-            .handle_push(HubToWarden::ExclusionSet { set })
-            .await
-            .unwrap();
+        let reply = h.certify(&req).await.unwrap();
         assert_eq!(encode(&reply).unwrap(), stored);
         assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
     }
@@ -1257,18 +1224,13 @@ mod hooks {
         h.ready().await;
         let batch = vec![h.ballot(0, &[1, 2]), h.ballot(1, &[3, 4])];
         h.commit(batch).await;
-        let mine = h.tally_start().await;
-        let set = h.freeze(&[mine]);
+        let req = acked(&mut h).await;
         let h = with_hooks(h, hooks);
-        let Some(WardenToHub::PartialResult(p)) = h
-            .node
-            .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
-            .await
-        else {
+        let Some(WardenToHub::PartialResult(p)) = h.certify(&req).await else {
             panic!("expected PartialResult");
         };
         p.verify(&h.e.params, &trusted_all()).unwrap();
-        (h, set, p)
+        (h, req.set, p)
     }
 
     /// The node's honest opening sum of the counted set.
@@ -1287,8 +1249,7 @@ mod hooks {
         h.ready().await;
         let batch = vec![h.ballot(0, &[1, 2]), h.ballot(1, &[3, 4])];
         h.commit(batch).await;
-        let mine = h.tally_start().await;
-        let set = h.freeze(&[mine]);
+        let req = acked(&mut h).await;
         let db = h.dir.join(wardens_node::DB_FILE);
         let hooks = NodeHooks {
             reopen_chunk_read: Some(Arc::new(move |_| {
@@ -1300,7 +1261,7 @@ mod hooks {
             ..NodeHooks::default()
         };
         let h = with_hooks(h, hooks);
-        let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+        let r = h.certify(&req).await;
         assert_eq!(err_code(r), ErrorCode::InvalidState);
         assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
     }
@@ -1377,8 +1338,8 @@ async fn replaced_seed_is_refused_and_never_marks_packages_bad() {
         assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
 
         std::fs::write(seed_path(&h.dir, &eid), original).unwrap();
-        let report = h.tally_start().await;
-        assert!(report.bad.is_empty(), "{name}");
+        let (ready, _) = h.tally_start_ready().await;
+        assert_eq!(ready.digests().count(), 0, "{name}");
         assert_eq!(status_counts(&h), (2, 0, 0), "{name}");
     }
 }
@@ -1574,155 +1535,6 @@ async fn live_reconcile_defers_catch_up_for_queued_offers_and_small_lag() {
     );
 }
 
-/// A validator that serves no election.
-struct ServesNothing;
-
-impl wardens_protocol::validator::BallotValidator for ServesNothing {
-    fn check(
-        &self,
-        _: &ElectionParams,
-        _: &wardens_protocol::package::Package,
-        _: u64,
-        _: Option<&[u8]>,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        Ok(())
-    }
-
-    fn serves(&self, _: &ElectionParams) -> Result<(), wardens_protocol::validator::ValidityError> {
-        Err(wardens_protocol::validator::ValidityError::Invalid(
-            "not an election this warden serves".into(),
-        ))
-    }
-}
-
-/// A validator whose own census check refuses every census (as a policy whose cheapest
-/// ballot costs more than a voter's weight).
-struct RefusesCensus;
-
-impl wardens_protocol::validator::BallotValidator for RefusesCensus {
-    fn check(
-        &self,
-        _: &ElectionParams,
-        _: &wardens_protocol::package::Package,
-        _: u64,
-        _: Option<&[u8]>,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        Ok(())
-    }
-
-    fn check_census(
-        &self,
-        _: &ElectionParams,
-        _: &[wardens_protocol::params::CensusEntry],
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        Err(wardens_protocol::validator::ValidityError::Invalid(
-            "a weight below the cheapest ballot".into(),
-        ))
-    }
-}
-
-/// The validator's census check runs at the key ceremony: a census it refuses gets no key,
-/// no seed and no row.
-#[tokio::test]
-async fn a_census_the_validator_refuses_gets_no_key() {
-    let mut h = Harness::new("census_refused", election(&[0, 1, 2], 2, 2, 1, 2, 30));
-    let node = open_node(&h.dir, &h.hub, trusted_all())
-        .with_validator(Some(std::sync::Arc::new(RefusesCensus)));
-    drop(std::mem::replace(&mut h.node, node));
-    let r = h.node.handle_push(h.e.ceremony_request()).await;
-    assert_eq!(err_code(r), ErrorCode::CensusMismatch);
-    assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
-    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
-}
-
-/// A warden whose validator does not serve the election refuses its ceremony before it
-/// writes a seed or stores anything.
-#[tokio::test]
-async fn a_ceremony_the_validator_does_not_serve_is_refused() {
-    let mut h = Harness::new("not_served", election(&[0, 1, 2], 2, 2, 1, 2, 29));
-    let node = open_node(&h.dir, &h.hub, trusted_all())
-        .with_validator(Some(std::sync::Arc::new(ServesNothing)));
-    drop(std::mem::replace(&mut h.node, node));
-    let r = h.node.handle_push(h.e.ceremony_request()).await;
-    assert_eq!(err_code(r), ErrorCode::InvalidParams);
-    assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
-    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
-}
-
-/// A log over the voter cap, here written into the store past every custody check, has no
-/// counted set: the warden signs neither a partial nor an abstain for the election.
-#[tokio::test]
-async fn a_log_over_the_voter_cap_publishes_nothing() {
-    let mut h = Harness::new("over_cap", election(&[0, 1, 2], 2, 2, 1, 2, 39));
-    h.ready().await;
-    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
-    h.commit(batch).await;
-    let outsider = wardens_crypto::UserSigningKey::from_seed(&[0x77; 32]);
-    let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
-    let vks = h.vks.clone().unwrap();
-    let pkg = wardens_protocol::package::build_package(
-        &vks,
-        &h.e.matrix,
-        &vid,
-        1,
-        vks.params.start,
-        &[1],
-        &mut h.rng,
-    )
-    .unwrap();
-    let entry = h.hub_commit(vec![pkg.clone()], vec![], &[2, 3]);
-    let row = h.row(&pkg);
-    wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &[row], u32::MAX)
-        .unwrap();
-    let report = h.tally_start().await;
-    let set = h.freeze(&[report]);
-    let reply = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
-    assert!(
-        matches!(&reply, Some(WardenToHub::Error { detail, .. }) if detail.contains("voter cap")),
-        "{reply:?}"
-    );
-    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
-}
-
-/// SPEC.md "Verified mode": a warden keys a verified election only with a ballot validator, a
-/// complaint prover and a complaint verifier; otherwise it would sign a key it can never serve.
-#[tokio::test]
-async fn a_verified_ceremony_needs_the_validator_and_the_complaint_pair() {
-    use std::sync::Arc;
-    use wardens_protocol::complaint_testing::TagComplaintProver;
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 2, 90);
-    let h = Harness::new("ceremony_verified_needs_all", e);
-    let prover = || Some(Arc::new(TagComplaintProver) as Arc<_>);
-    let nodes = [
-        (
-            "no validator",
-            open_node(&h.dir, &h.hub, trusted_all())
-                .with_complaints(prover(), Some(complaint_verifier(&h.dir, &h.e))),
-        ),
-        (
-            "no prover",
-            open_node(&h.dir, &h.hub, trusted_all())
-                .with_validator(Some(Arc::new(AnyProof)))
-                .with_complaints(None, Some(complaint_verifier(&h.dir, &h.e))),
-        ),
-        (
-            "no verifier",
-            open_node(&h.dir, &h.hub, trusted_all())
-                .with_validator(Some(Arc::new(AnyProof)))
-                .with_complaints(prover(), None),
-        ),
-    ];
-    for (why, node) in nodes {
-        let r = node.handle_push(h.e.ceremony_request()).await;
-        assert_eq!(err_code(r), ErrorCode::InvalidParams, "{why}");
-        assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0, "{why}");
-        assert!(!seed_path(&h.dir, &h.e.eid()).exists(), "{why}: no seed");
-    }
-    let node = open_verified_node(&h.dir, &h.hub, &h.e);
-    let r = node.handle_push(h.e.ceremony_request()).await;
-    assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
-}
-
 /// SPEC.md "Custody": a warden acks no offer after `end + CLOSE_SKEW`, so a hub that does not
 /// close cannot keep logging ballots past the signed end.
 #[tokio::test]
@@ -1768,7 +1580,7 @@ async fn a_late_readmission_of_packages_validated_before_the_deadline_is_acked()
             [(now() - skew - 5) as i64],
         )
         .unwrap();
-    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     for (why, batch) in [
         ("never offered before the deadline", vec![unseen.clone()]),
         ("one of them unseen", vec![honest.clone(), unseen]),
@@ -1889,7 +1701,7 @@ async fn an_offer_read_before_the_deadline_counts_as_in_time() {
     // The hub commits `other` without this warden; `held` is re-admitted after a restart.
     h.commit_by_catch_up(vec![other]).await;
     assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 1);
-    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     let r = h
         .node
         .handle_push(h.offer(1, h.head, std::slice::from_ref(&unseen)))
@@ -1908,15 +1720,16 @@ async fn an_offer_read_before_the_deadline_counts_as_in_time() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 94);
+    let e = election(&[0, 1, 2], 2, 2, 1, 4, 94);
     let mut h = Harness::new("reoffer_cache", e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let eid = h.e.eid();
     let (a, b) = (h.ballot(0, &[1]), h.ballot(1, &[1]));
     for i in 0..20u8 {
-        let mut envs = h.e.envelopes(&[a.clone(), b.clone()]);
-        envs[0].validity_proof = Some(vec![i; 8]);
+        // A new valid package of voter 2 each time: twenty distinct offers.
+        let c = h.ballot(2, &[1]);
+        let envs = h.e.envelopes(&[c, b.clone()]);
         let HubToWarden::CustodyOffer {
             batch_no,
             prev_head,
@@ -1992,9 +1805,9 @@ fn oversized_envelopes(
 /// by catch-up, so no warden acks or stores a batch a lagging warden could never fetch.
 #[tokio::test]
 async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 8, 92);
+    let e = election(&[0, 1, 2], 2, 2, 1, 8, 92);
     let mut h = Harness::new("batch_over_bytes", e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let (packages, envs) = oversized_envelopes(&mut h);
     let offer = h.offer_envelopes(0, h.head, envs.clone());
@@ -2040,11 +1853,14 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
         open_delay: Some((b.eid(), Duration::from_secs(8))),
         ..NodeHooks::default()
     };
-    h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+    h.node = open_node(&h.dir, &h.hub, &h.e).with_hooks(hooks);
     h.ready().await;
     // Election B: keyed, its genesis set as catch-up would, and one acked batch whose
     // background open is now held.
-    h.hub.with(|s| s.censuses.insert(b.eid(), b.census.clone()));
+    h.hub.with(|s| {
+        s.policies.insert(b.eid(), b.policy_bytes());
+        s.censuses.insert(b.eid(), b.census.clone())
+    });
     let Some(WardenToHub::ElectionKey(key)) = h.node.handle_push(b.ceremony_request()).await else {
         panic!("B keyed");
     };
@@ -2080,8 +1896,8 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
     let ballot = h.ballot(0, &[1]);
     h.commit(vec![ballot]).await;
     let t = Instant::now();
-    let report = h.tally_start().await;
-    assert!(report.bad.is_empty());
+    let (ready, _) = h.tally_start_ready().await;
+    assert_eq!(ready.digests().count(), 0);
     assert!(
         t.elapsed() < Duration::from_secs(5),
         "A's close waited {:?} for B's open",
@@ -2089,38 +1905,26 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
     );
 }
 
-/// Counts the proofs it checks, accepting any.
-struct CountingProof(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-impl wardens_protocol::validator::BallotValidator for CountingProof {
-    fn check(
-        &self,
-        _: &ElectionParams,
-        _: &wardens_protocol::package::Package,
-        _: u64,
-        _: Option<&[u8]>,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-}
-
 /// R-O17: an exact retransmission of an acked pending offer gets the stored ack back without
 /// a second admission; a different batch under the same claimed `D_b` gets no shortcut.
 #[tokio::test]
 async fn an_exact_retransmission_resends_the_ack_without_checking_again() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use wardens_protocol::complaint_testing::TagComplaintProver;
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 96);
+    let e = election(&[0, 1, 2], 2, 2, 1, 4, 96);
     let mut h = Harness::new("custody_retransmit", e);
-    let checks = Arc::new(AtomicUsize::new(0));
-    h.node = open_node(&h.dir, &h.hub, trusted_all())
-        .with_validator(Some(Arc::new(CountingProof(checks.clone()))))
-        .with_complaints(
-            Some(Arc::new(TagComplaintProver)),
-            Some(complaint_verifier(&h.dir, &h.e)),
-        );
+    let (validator, checks) = CountingProof::new();
+    let proofs = proofs_with(&h.dir, &h.e, validator, Arc::new(TagComplaintProver));
+    h.node = wardens_node::Node::open(
+        &h.dir,
+        warden_sk(0),
+        h.hub.clone(),
+        trusted_all(),
+        test_timeouts(),
+        proofs,
+    )
+    .unwrap();
     h.ready().await;
     let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
     let offer = h.offer(0, h.head, &batch);
@@ -2214,7 +2018,7 @@ async fn a_held_ballot_outlives_its_voters_abandoned_revotes_up_to_k() {
         "one voter, K rows"
     );
     past_deadline(&h);
-    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     let late_a = h.offer(0, h.head, std::slice::from_ref(&held));
     assert!(
         acked(h.node.handle_push(late_a.clone()).await),

@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyAck, LogEntryInfo};
 use wardens_protocol::complaint::complaint_digest;
 use wardens_protocol::freeze::Freeze;
-use wardens_protocol::params::{CensusEntry, ElectionParams};
+use wardens_protocol::params::{CensusEntry, ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage};
 use wardens_protocol::wire::{WardenToHub, decode, encode};
@@ -283,14 +283,68 @@ ALTER TABLE packages ADD COLUMN body_id INTEGER REFERENCES package_bodies(id);
 CREATE INDEX IF NOT EXISTS packages_by_body ON packages(body_id) WHERE body_id IS NOT NULL;
 "#;
 
-/// Schema version kept in `PRAGMA user_version`. Versions 14 and 15 are migrated on open; any
-/// other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 16;
+/// What schema 17 adds to 16: each election's ballot policy, stored with its row at the key
+/// ceremony and written once (SPEC.md "Ballot policy"); the purge deletes it.
+pub const NODE_SCHEMA_17: &str = r#"
+CREATE TABLE IF NOT EXISTS election_policies (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    policy      BLOB NOT NULL                     -- StarkElectionParams::encode
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS election_policies_written_once BEFORE UPDATE ON election_policies
+BEGIN SELECT RAISE(ABORT, 'a ballot policy is written once'); END;
+"#;
+
+/// Schema version kept in `PRAGMA user_version`. Versions 14 to 16 are migrated on open unless
+/// [`upgrade_refusal`] names an election; any other is refused.
+pub const NODE_SCHEMA_VERSION: i64 = 17;
+
+/// Why a schema 14 to 16 file cannot move to 17: an election still running, or one without
+/// `FLAG_VERIFIED` (finished included); a build of 17 can neither serve nor read them. The
+/// first such election and the count, `None` when there is none.
+pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, StoreError> {
+    let live = ids(
+        conn,
+        &format!(
+            "SELECT election_id FROM elections WHERE hub_state NOT IN ({}) AND secrets_destroyed = 0
+             ORDER BY election_id",
+            terminal_list()
+        ),
+    )?;
+    if let Some(first) = live.first() {
+        return Ok(Some(format!(
+            "election {} is not finished ({} such): finish it with the previous build or wipe \
+             the data directory",
+            wardens_protocol::wire::hex32(first),
+            live.len()
+        )));
+    }
+    let mut stock = Vec::new();
+    let mut stmt =
+        conn.prepare("SELECT election_id, params FROM elections ORDER BY election_id")?;
+    for row in stmt.query_map([], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (id, params) = row?;
+        let params = ElectionParams::decode_canonical(&params)?;
+        if params.flags & FLAG_VERIFIED == 0 {
+            stock.push(to32(id, "election_id")?);
+        }
+    }
+    Ok(stock.first().map(|first| {
+        format!(
+            "election {} is not verified ({} such): no build after schema 16 reads it; wipe the \
+             data directory",
+            wardens_protocol::wire::hex32(first),
+            stock.len()
+        )
+    }))
+}
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
-/// file gets [`NODE_SCHEMA`] to [`NODE_SCHEMA_16`]; a version 14 or 15 file is migrated in the
-/// transaction that reads its version; any other version is refused and left as it is. The own
-/// ciphertexts of elections already destroyed are deleted before it is used (idempotent).
+/// file gets [`NODE_SCHEMA`] to [`NODE_SCHEMA_17`]; a version 14 to 16 file is migrated in the
+/// transaction that reads its version, after [`upgrade_refusal`] found nothing; any other
+/// version, or a refusal, leaves the file as it is. The own ciphertexts of elections already
+/// destroyed are deleted before it is used (idempotent).
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
     // Takes effect only on a new file, before WAL; `vacuum` switches an older one.
@@ -312,15 +366,23 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
             tx.execute_batch(NODE_SCHEMA)?;
             tx.execute_batch(NODE_SCHEMA_15)?;
             tx.execute_batch(NODE_SCHEMA_16)?;
+            tx.execute_batch(NODE_SCHEMA_17)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
-        14 => {
-            tx.execute_batch(NODE_SCHEMA_15)?;
-            tx.execute_batch(NODE_SCHEMA_16)?;
-            tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
-        }
-        15 => {
-            tx.execute_batch(NODE_SCHEMA_16)?;
+        14..=16 => {
+            // Before any change: the refused file stays byte for byte as it was.
+            if let Some(why) = upgrade_refusal(&tx)? {
+                return Err(StoreError::Schema(format!(
+                    "schema {version} to {NODE_SCHEMA_VERSION} refused: {why}"
+                )));
+            }
+            if version == 14 {
+                tx.execute_batch(NODE_SCHEMA_15)?;
+            }
+            if version <= 15 {
+                tx.execute_batch(NODE_SCHEMA_16)?;
+            }
+            tx.execute_batch(NODE_SCHEMA_17)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         v => {
@@ -835,7 +897,8 @@ fn to32(v: Vec<u8>, what: &'static str) -> Result<Digest, StoreError> {
     v.try_into().map_err(|_| StoreError::Corrupt(what))
 }
 
-/// Stores a new election with its checked census, in one transaction.
+/// Stores a new election with its checked census and its checked policy, in one transaction.
+#[allow(clippy::too_many_arguments)]
 pub fn insert_election(
     conn: &mut Connection,
     params: &ElectionParams,
@@ -843,6 +906,7 @@ pub fn insert_election(
     index: u8,
     key_bytes: &[u8],
     census: &[CensusEntry],
+    policy: &[u8],
     now: u64,
 ) -> Result<(), StoreError> {
     let end = i64::try_from(params.end).map_err(|_| StoreError::Corrupt("end"))?;
@@ -874,8 +938,38 @@ pub fn insert_election(
             ])?;
         }
     }
+    tx.execute(
+        "INSERT INTO election_policies (election_id, policy) VALUES (?1, ?2)",
+        params![params.election_id.as_slice(), policy],
+    )?;
     tx.commit()?;
     Ok(())
+}
+
+/// The stored ballot policy of the election, `None` before the key ceremony or after the purge.
+pub fn stored_policy(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT policy FROM election_policies WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Every stored ballot policy, by election id.
+pub fn stored_policies(conn: &Connection) -> Result<Vec<(ElectionId, Vec<u8>)>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT election_id, policy FROM election_policies ORDER BY election_id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, policy) = row?;
+        out.push((to32(id, "election_id")?, policy));
+    }
+    Ok(out)
 }
 
 /// True once a census is stored for the election.
@@ -1092,17 +1186,25 @@ pub fn mark_destroyed(conn: &mut Connection, eid: &ElectionId) -> Result<(), Sto
 }
 
 /// What opening `path` with this build would do (`warden check-upgrade`), read without
-/// changing the file: schema 14 and 15 gain `package_bodies` and keep their rows as they are.
+/// changing the file: the refusal [`open`] would give, or what the migration adds.
 pub fn check_upgrade(path: &std::path::Path) -> Result<String, StoreError> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let to = NODE_SCHEMA_VERSION;
+    if (14..to).contains(&v)
+        && let Some(why) = upgrade_refusal(&conn)?
+    {
+        return Err(StoreError::Schema(format!(
+            "schema {v} to {to} refused: {why}"
+        )));
+    }
     Ok(match v {
         _ if v == to => format!("schema {v}: nothing to do"),
         14 | 15 => format!(
-            "schema {v} to {to}: adds package_bodies; stored packages keep their bytes in \
-             package_blobs until the purge"
+            "schema {v} to {to}: adds package_bodies and election_policies; stored packages \
+             keep their bytes in package_blobs until the purge"
         ),
+        16 => format!("schema {v} to {to}: adds election_policies"),
         _ => {
             return Err(StoreError::Schema(format!(
                 "schema {v}: this build reads 14 to {to}"
@@ -1187,7 +1289,7 @@ pub const PURGE_PACKAGES: u32 = 1024;
 
 /// The purge deletes, in this order, at most `limit` rows of each statement per transaction
 /// (`None`: every row of the election, a few per batch).
-const PURGE: [(&str, Option<u32>); 6] = [
+const PURGE: [(&str, Option<u32>); 7] = [
     (
         "DELETE FROM packages WHERE rowid IN
          (SELECT rowid FROM packages WHERE election_id = ?1 LIMIT ?2)",
@@ -1218,6 +1320,7 @@ const PURGE: [(&str, Option<u32>); 6] = [
          (SELECT voter_id FROM census WHERE election_id = ?1 LIMIT ?2)",
         Some(65536),
     ),
+    ("DELETE FROM election_policies WHERE election_id = ?1", None),
 ];
 
 /// One transaction of the purge of a destroyed election (SPEC.md "Retention"), `secure_delete`
@@ -2517,22 +2620,6 @@ pub fn committed_package_by_digest(
         )?
         .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
         .optional()?)
-}
-
-/// `pkgDigest`s of committed packages with status `bad_transport`, sorted and unique.
-pub fn bad_digests(conn: &Connection, eid: &ElectionId) -> Result<Vec<Digest>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT p.pkg_digest
-         FROM packages p JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
-         WHERE p.election_id = ?1 AND b.committed = 1 AND p.status = 'bad_transport'
-         ORDER BY p.pkg_digest",
-    )?;
-    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(to32(row?, "pkg_digest")?);
-    }
-    Ok(out)
 }
 
 /// Stores the warden's exclusion report message once; returns the stored bytes (the first

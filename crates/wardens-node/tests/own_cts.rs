@@ -77,16 +77,8 @@ fn assert_untouched(h: &Harness, what: &str) {
 
 #[tokio::test]
 async fn an_offer_whose_own_ciphertexts_do_not_bind_is_refused_before_anything_else() {
-    for verified in [false, true] {
-        let e = if verified {
-            verified_election(&[0, 1, 2], 2, 2, 1, 3, 70)
-        } else {
-            election(&[0, 1, 2], 2, 2, 1, 3, 70)
-        };
-        let mut h = Harness::new(&format!("own_cts_refused_{verified}"), e);
-        if verified {
-            h.node = open_verified_node(&h.dir, &h.hub, &h.e);
-        }
+    {
+        let mut h = Harness::new("own_cts_refused", election(&[0, 1, 2], 2, 2, 1, 3, 70));
         h.ready().await;
         let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
         for (what, cts) in bad_edits(&h, &packages) {
@@ -103,34 +95,33 @@ async fn an_offer_whose_own_ciphertexts_do_not_bind_is_refused_before_anything_e
     }
 }
 
-/// Kill test of the one above: with the check off, the flipped ciphertext is acked, so the
-/// refusal there comes from the binding check alone, and the hub's fault would be pinned on the
-/// voter as `bad_transport`.
+/// Kill test of the one above: with the check off, the flipped ciphertext is NACKed with a
+/// complaint, so the refusal there comes from the binding check alone, and the hub's fault would
+/// be pinned on the voter.
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-async fn without_the_ct_check_a_flipped_ciphertext_is_acked() {
+async fn without_the_ct_check_a_flipped_ciphertext_is_nacked() {
     let mut h = Harness::new("own_cts_kill", election(&[0, 1, 2], 2, 2, 1, 3, 71));
     let hooks = wardens_node::hooks::NodeHooks {
         skip_ct_check: true,
         ..Default::default()
     };
-    h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+    h.node = open_node(&h.dir, &h.hub, &h.e).with_hooks(hooks);
     h.ready().await;
     let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
     let cts = bad_edits(&h, &packages).remove(0).1;
     let offer = edit_cts(h.offer(0, h.head, &packages), |c| *c = cts);
     let r = h.node.handle_push(offer).await;
-    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
-    h.node.idle().await;
+    assert!(matches!(r, Some(WardenToHub::CustodyNack(_))), "{r:?}");
     assert_eq!(
-        h.count("SELECT COUNT(*) FROM packages WHERE status = 'bad_transport'"),
-        1
+        h.count("SELECT COUNT(*) FROM complaints"),
+        1,
+        "the voter's package is blamed"
     );
-    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 2);
 }
 
 /// A stored own ciphertext that no longer hashes to its `cd_i` is dropped for a repair, and its
-/// package stays unopened: never `bad_transport`, and no report until the repair brings it back.
+/// package stays unopened: never `bad_transport`, and no Ready until the repair brings it back.
 #[tokio::test]
 async fn a_stored_ciphertext_that_no_longer_binds_is_dropped_not_blamed() {
     let mut h = Harness::new("own_cts_unbound", election(&[0, 1, 2], 2, 2, 1, 3, 75));
@@ -152,10 +143,10 @@ async fn a_stored_ciphertext_that_no_longer_binds_is_dropped_not_blamed() {
     );
     // The next poll repairs the row from the hub first; both packages then open.
     let out = h.node.reconcile_all().await;
-    let [WardenToHub::ExclusionReport(report)] = &out[..] else {
-        panic!("expected one ExclusionReport, got {out:?}");
+    let [WardenToHub::Ready(ready)] = &out[..] else {
+        panic!("expected one Ready, got {out:?}");
     };
-    assert!(report.bad.is_empty());
+    assert_eq!(ready.digests().count(), 0);
     assert_eq!(
         h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
         2
@@ -188,17 +179,15 @@ async fn an_own_ciphertext_that_stops_binding_at_the_tally_is_refetched_not_abst
     h.db()
         .execute("UPDATE own_cts SET ct = ?1 WHERE position = 0", [ct])
         .unwrap();
-    let report = h.tally_start().await;
-    let set = h.freeze(&[report]);
-    let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
-    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    let req = refused_freeze(&mut h).await;
     assert_eq!(
         h.count("SELECT COUNT(*) FROM tally_output"),
         0,
         "no abstain"
     );
     assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1, "dropped");
-    // The next poll repairs the row and publishes the aggregate.
+    // The next poll repairs the row and publishes the aggregate under the certificate.
+    certified(&h, req);
     let out = h.node.reconcile_all().await;
     assert!(
         out.iter()
@@ -232,12 +221,10 @@ async fn every_unbound_own_ciphertext_of_a_chunk_is_dropped_at_once() {
             )
             .unwrap();
     }
-    let report = h.tally_start().await;
-    let set = h.freeze(&[report]);
-    let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
-    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    let req = refused_freeze(&mut h).await;
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1, "both dropped");
+    certified(&h, req);
     let out = h.node.reconcile_all().await;
     assert!(
         out.iter()
@@ -251,9 +238,9 @@ async fn every_unbound_own_ciphertext_of_a_chunk_is_dropped_at_once() {
 /// after a NACK whose packages hit the opening cache, and an offer of a committed batch.
 #[tokio::test]
 async fn retransmissions_and_cache_hits_check_the_ciphertexts_too() {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 72);
+    let e = election(&[0, 1, 2], 2, 2, 1, 4, 72);
     let mut h = Harness::new("own_cts_shortcuts", e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let flip = |c: &mut Vec<Vec<u8>>| c[0][9] ^= 1;
     // A NACK leaves `a` in the opening cache; its re-offer alone must still bind.
@@ -348,7 +335,37 @@ async fn only_the_public_form_and_the_own_ciphertext_are_stored() {
     }
 }
 
-/// The close of the fake hub's log, as `Harness::tally_start` sends it, with the node's reply.
+/// The freeze over the node's Ready and the empty ones of wardens 2 and 3, refused by the node
+/// (an own ciphertext of a counted package no longer binds); returns the request.
+async fn refused_freeze(h: &mut Harness) -> wardens_protocol::freeze::FreezeRequest {
+    let (own, proofs) = h.tally_start_ready().await;
+    h.store_complaints(&own, &proofs);
+    let req = h.freeze_request(vec![own, h.sim_ready(2, &[]), h.sim_ready(3, &[])]);
+    let push = HubToWarden::FreezeRequest {
+        request: req.clone(),
+    };
+    let (code, detail) = match h.node.handle_push(push).await {
+        Some(WardenToHub::Error { code, detail }) => (code, detail),
+        other => panic!("expected an error, got {other:?}"),
+    };
+    assert_eq!(code, ErrorCode::InvalidState, "{detail}");
+    assert!(detail.contains("no longer binds"), "{detail}");
+    req
+}
+
+/// The hub froze `req` without the node: it serves the request and a certificate of the whole
+/// committee, and is tallying.
+fn certified(h: &Harness, req: wardens_protocol::freeze::FreezeRequest) {
+    let cert = h.certificate(&req.freeze(), &[1, 2, 3]);
+    h.hub.with(|s| {
+        s.freeze_request = Some(req);
+        s.certificate = Some(cert);
+        s.info.as_mut().unwrap().state = wardens_protocol::state::ElectionState::Tallying;
+    });
+}
+
+/// The close of the fake hub's log, as `Harness::tally_start_ready` sends it, with the node's
+/// reply.
 async fn close(h: &Harness) -> Option<WardenToHub> {
     let m = h.manifest();
     h.hub.with(|s| {
@@ -375,10 +392,10 @@ async fn committed_without_one_own_ct(h: &mut Harness) -> Vec<wardens_node::stor
     rows
 }
 
-/// SPEC.md "Custody": the report is signed once, so a warden that lacks the own ciphertext of an
+/// SPEC.md "Custody": the Ready is signed once, so a warden that lacks the own ciphertext of an
 /// unopened package signs none; with the row back (as a repair puts it), the same close gets it.
 #[tokio::test]
-async fn a_missing_own_ciphertext_gets_no_report() {
+async fn a_missing_own_ciphertext_gets_no_ready() {
     let mut h = Harness::new("own_cts_no_report", election(&[0, 1, 2], 2, 2, 1, 3, 79));
     let rows = committed_without_one_own_ct(&mut h).await;
     let r = close(&h).await;
@@ -391,20 +408,21 @@ async fn a_missing_own_ciphertext_gets_no_report() {
         )
         .unwrap();
     let r = close(&h).await;
-    let Some(WardenToHub::ExclusionReport(report)) = r else {
-        panic!("expected ExclusionReport, got {r:?}");
+    let Some(WardenToHub::Ready(ready)) = r else {
+        panic!("expected a Ready, got {r:?}");
     };
-    assert!(report.bad.is_empty(), "both packages open");
+    assert_eq!(ready.digests().count(), 0, "both packages open");
     assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 1);
 }
 
 /// A committed package whose own ciphertext is gone is left unopened, never `bad_transport` or
-/// reported, and the tally refuses (no partial, no abstain) until the row is back.
+/// listed, and the tally refuses (no ack, no partial, no abstain) until the row is back.
 #[tokio::test]
 async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregate() {
-    let mut h = Harness::new("own_cts_missing", election(&[0, 1, 2], 2, 2, 1, 3, 74));
+    // Four members: the freeze quorum of 3 forms without the node's Ready.
+    let mut h = Harness::new("own_cts_missing", election(&[0, 1, 2, 3], 2, 2, 1, 3, 74));
     let rows = committed_without_one_own_ct(&mut h).await;
-    // No report either (a_missing_own_ciphertext_gets_no_report): the set comes from the others.
+    // No Ready either (a_missing_own_ciphertext_gets_no_ready): the freeze comes from the others.
     assert_eq!(err_code(close(&h).await), ErrorCode::InvalidState);
     assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
     assert_eq!(
@@ -415,12 +433,17 @@ async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregat
         h.count("SELECT COUNT(*) FROM packages WHERE status = 'bad_transport'"),
         0
     );
-    let set = h.freeze(&[]);
-    let r = h
-        .node
-        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
-        .await;
+    let req = h.freeze_request(vec![
+        h.sim_ready(2, &[]),
+        h.sim_ready(3, &[]),
+        h.sim_ready(4, &[]),
+    ]);
+    let freeze = HubToWarden::FreezeRequest {
+        request: req.clone(),
+    };
+    let r = h.node.handle_push(freeze.clone()).await;
     assert_eq!(err_code(r), ErrorCode::InvalidState);
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
     // Back (as a repair puts it): the package opens and the partial covers both packages.
     h.hub.with(|s| s.cts_edit = None);
@@ -430,7 +453,12 @@ async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregat
             rusqlite::params![h.e.eid().as_slice(), rows[1].own_ct],
         )
         .unwrap();
-    let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    let r = h.node.handle_push(freeze).await;
+    assert!(matches!(r, Some(WardenToHub::FreezeAck(_))), "{r:?}");
+    let certificate = h.certificate(&req.freeze(), &[1, 2, 3]);
+    let r = (h.node)
+        .handle_push(HubToWarden::FreezeCertificate { certificate })
+        .await;
     assert!(matches!(r, Some(WardenToHub::PartialResult(_))), "{r:?}");
 }
 
@@ -449,7 +477,7 @@ async fn own_ciphertexts_go_with_the_seed_and_only_after_an_authorized_close() {
     let _ = h.node.handle_push(finished.clone()).await;
     assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1, "no close yet");
     assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 0);
-    h.tally_start().await;
+    close(&h).await;
     let _ = h.node.handle_push(finished).await;
     assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
     assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 0);

@@ -197,7 +197,7 @@ impl<A: HubApi> Node<A> {
                 check_batch(
                     &params,
                     census.as_ref(),
-                    core.validator.as_deref(),
+                    Some(&*core.validator),
                     &b.envelopes,
                     crate::OFFER_FORM,
                 )

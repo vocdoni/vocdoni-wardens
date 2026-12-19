@@ -20,20 +20,10 @@ fn err(r: Option<WardenToHub>) -> (ErrorCode, String) {
 }
 
 #[tokio::test]
-async fn a_missing_seed_refuses_custody_in_both_modes() {
-    for (name, verified) in [
-        ("missing_seed_plain", false),
-        ("missing_seed_verified", true),
-    ] {
-        let e = if verified {
-            verified_election(&[0, 1, 2], 2, 2, 1, 3, 71)
-        } else {
-            election(&[0, 1, 2], 2, 2, 1, 3, 72)
-        };
-        let mut h = Harness::new(name, e);
-        if verified {
-            h.node = open_verified_node(&h.dir, &h.hub, &h.e);
-        }
+async fn a_missing_seed_refuses_custody() {
+    {
+        let name = "missing_seed";
+        let mut h = Harness::new(name, election(&[0, 1, 2], 2, 2, 1, 3, 71));
         h.ready().await;
         std::fs::remove_file(seed_path(&h)).unwrap();
         let batch = vec![h.ballot(0, &[1])];

@@ -344,9 +344,7 @@ impl<A: HubApi> Node<A> {
             Outcome::Silent => Vec::new(),
         };
         // Retries failed complaint proofs, and resumes proving after a restart.
-        if row.params.verified() {
-            self.core.kick_prover(eid);
-        }
+        self.core.kick_prover(eid);
         // SPEC.md "Custody": own ciphertexts are repaired apart from the log, also after the close.
         if matches!(info.state, ElectionState::Closing | ElectionState::Tallying)
             && let Err(e) = self.repair_own_cts(&row).await
@@ -389,30 +387,22 @@ impl<A: HubApi> Node<A> {
             ElectionState::Tallying => {
                 let mut out = Vec::new();
                 if let Some(m) = self.api.manifest(&eid).await? {
+                    // A late Ready or progress still goes to the hub.
                     let o = self.on_tally_start(&m, info.close_sig.as_ref()).await?;
-                    // A late Ready or progress still goes to the hub; a report is not needed.
-                    if row.params.verified() {
-                        out.extend(reply(o));
-                    }
+                    out.extend(reply(o));
                 }
-                if row.params.verified() {
-                    // Publish under a certificate (acked or not); before one exists, ack the
-                    // freeze or re-send the stored ack.
-                    let freeze = self.api.freeze(&eid).await?;
-                    if let Some(cert) = freeze.certificate {
-                        out.extend(reply(self.on_freeze_certificate(&cert).await?));
-                        return Ok(out);
-                    }
-                    if let Some(summary) = freeze.summary {
-                        let req = self.fetch_freeze_request(&eid, summary).await?;
-                        out.extend(reply(self.on_freeze_request(&req).await?));
-                    }
+                // Publish under a certificate (acked or not); before one exists, ack the
+                // freeze or re-send the stored ack.
+                let freeze = self.api.freeze(&eid).await?;
+                if let Some(cert) = freeze.certificate {
+                    out.extend(reply(self.on_freeze_certificate(&cert).await?));
                     return Ok(out);
                 }
-                match self.api.exclusions(&eid).await?.set {
-                    Some(set) => Ok(reply(self.on_exclusion_set(&set).await?)),
-                    None => Ok(Vec::new()),
+                if let Some(summary) = freeze.summary {
+                    let req = self.fetch_freeze_request(&eid, summary).await?;
+                    out.extend(reply(self.on_freeze_request(&req).await?));
                 }
+                Ok(out)
             }
             // Destroyed above.
             ElectionState::Finished | ElectionState::Failed(_) => Ok(Vec::new()),

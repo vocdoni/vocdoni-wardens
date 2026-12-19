@@ -3177,8 +3177,6 @@ dependencies = [
 name = "wardens-node"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "clap",
  "futures-util",
  "rand 0.10.4",
  "reqwest",
@@ -3188,7 +3186,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
- "tracing-subscriber",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-protocol",
  "zeroize",

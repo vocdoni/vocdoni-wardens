@@ -21,9 +21,9 @@ use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 /// 0..n vote 1, and the voters in `bad` send a ciphertext that fails at the given index.
 async fn closed(name: &str, nu: usize, n: usize, bad: &[(usize, u8)]) -> (Harness, Ready) {
     let members: Vec<usize> = (0..nu).collect();
-    let e = verified_election(&members, 2, 2, 1, n + 2, 31);
+    let e = election(&members, 2, 2, 1, n + 2, 31);
     let mut h = Harness::new(name, e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let packages = (0..n)
         .map(|v| match bad.iter().find(|(b, _)| *b == v) {
@@ -195,9 +195,9 @@ async fn the_ready_lists_unopenable_final_packages_with_valid_complaints() {
 
 #[tokio::test]
 async fn a_superseded_package_is_never_listed() {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 32);
+    let e = election(&[0, 1, 2], 2, 2, 1, 4, 32);
     let mut h = Harness::new("ready_superseded", e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let first = vec![h.bad_ballot(0, &[1], 1), h.ballot(1, &[1])];
     h.commit_by_catch_up(first).await;
@@ -220,7 +220,7 @@ async fn freeze_ack_is_signed_once_and_resent_after_a_restart() {
     assert_eq!((first.freeze.clone(), first.index), (req.freeze(), 1));
     first.verify(&h.e.params, &trusted_all()).unwrap();
 
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     let again = push(&h, freeze_msg(&req)).await;
     assert_eq!(again, Some(WardenToHub::FreezeAck(first)), "same bytes");
     assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 1);
@@ -397,7 +397,7 @@ async fn a_certificate_over_another_freeze_halts_durably() {
     let valid = certificate(&h, &f, &[1, 3, 4]);
     let (code, _) = refused(push(&h, cert_msg(valid.clone())).await);
     assert_eq!(code, ErrorCode::ConflictingTallyInput, "retry");
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     let (code, _) = refused(push(&h, cert_msg(valid)).await);
     assert_eq!(code, ErrorCode::ConflictingTallyInput, "after a restart");
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
@@ -592,7 +592,7 @@ async fn without_the_check_an_unbound_own_ciphertext_gets_a_freeze_ack() {
             skip_ct_check: true,
             ..Default::default()
         };
-        h.node = open_verified_node(&h.dir, &h.hub, &h.e).with_hooks(hooks);
+        h.node = open_node(&h.dir, &h.hub, &h.e).with_hooks(hooks);
         let reply = push(&h, freeze_msg(&req)).await;
         assert!(
             matches!(reply, Some(WardenToHub::FreezeAck(_))),
