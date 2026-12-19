@@ -169,6 +169,8 @@ export interface VerifyGroupOptions extends GroupOptions {
   parallel?: number;
   /** A watcher's report (`wardens-cli watch group`). */
   observations?: unknown[];
+  /** Contact only these hubs (a browser app's configured hubs); default: any the manifest lists. */
+  allowedHubs?: string[];
   signal?: AbortSignal;
 }
 
@@ -195,6 +197,7 @@ export const verifyGroup = async (
       options?.parallel ?? 4,
       options?.observations ? JSON.stringify(options.observations) : null,
       options?.loopbackHttp ?? false,
+      options?.allowedHubs ? JSON.stringify(options.allowedHubs) : null,
     ],
     { signal: options?.signal }
   )) as GroupReport;

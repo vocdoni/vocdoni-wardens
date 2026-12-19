@@ -246,7 +246,8 @@ export function verify_group(
   check_ballot_proofs: boolean,
   parallel: number,
   observations_json: string | null | undefined,
-  loopback_http: boolean
+  loopback_http: boolean,
+  allowed_hubs_json: string | null | undefined
 ): Promise<unknown>;
 export function metadata_nonce_hex(doc: Uint8Array): string;
 export function ballot_encode(doc: Uint8Array, answers_json: string): BigUint64Array;

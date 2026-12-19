@@ -92,7 +92,7 @@ const ElectionDetailPage = () => {
           Shard {election.group.shard + 1} of {election.group.shards}
           {election.group.attempt > 0 ? `, rerun ${election.group.attempt}` : ''}.{' '}
           {election.group.manifestDigest ? (
-            <RouterLink to={`/groups/${election.group.groupId}?digest=${election.group.manifestDigest}`}>
+            <RouterLink to={`/groups/${election.group.groupId}?digest=${election.group.manifestDigest}&from=hub`}>
               Open the group with the manifest this hub holds
             </RouterLink>
           ) : (

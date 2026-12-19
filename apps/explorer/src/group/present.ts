@@ -1,4 +1,4 @@
-import type { ElectionDetail, Group, ResultDetail } from '@vocdoni/wardens-sdk'
+import { normalizeHubUrl, type ElectionDetail, type Group, type ResultDetail } from '@vocdoni/wardens-sdk'
 
 /** One shard as its hub serves it: `null` fields while unread or unreachable. */
 export interface ShardRow {
@@ -52,3 +52,20 @@ export const shardOfElection = (group: Group, electionId: string): number | null
   const i = group.current.findIndex((c) => c?.electionId === id)
   return i < 0 ? null : i
 }
+
+/** The first of a shard's URLs that is a hub of this site; the page contacts no other unasked. */
+export const siteHub = (urls: readonly string[], configured: readonly string[]): string | null => {
+  for (const raw of urls) {
+    try {
+      const url = normalizeHubUrl(raw)
+      if (configured.includes(url)) return url
+    } catch {
+      // A URL the SDK refuses is never contacted.
+    }
+  }
+  return null
+}
+
+/** `hub` when the digest came from a hub's own link or list (`from=hub`), `link` when the reader brought it. */
+export const digestOrigin = (search: string): 'hub' | 'link' =>
+  new URLSearchParams(search).get('from') === 'hub' ? 'hub' : 'link'

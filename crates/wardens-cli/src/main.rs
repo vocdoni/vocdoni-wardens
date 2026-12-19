@@ -205,6 +205,7 @@ async fn group_report(
                 parallel,
                 seen.as_deref(),
                 g.dev,
+                None,
             )
             .await
         }

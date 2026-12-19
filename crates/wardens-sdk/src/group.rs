@@ -70,17 +70,26 @@ impl Hubs {
         }
     }
 
+    /// URLs compare without a trailing `/`.
     pub fn allowlist(urls: impl IntoIterator<Item = String>, timeout: Duration) -> Hubs {
         Hubs {
             timeout,
-            allow: Some(urls.into_iter().collect()),
+            allow: Some(
+                urls.into_iter()
+                    .map(|u| u.trim_end_matches('/').to_string())
+                    .collect(),
+            ),
         }
     }
 }
 
 impl HubDirectory for Hubs {
     fn client(&self, url: &str) -> Result<HubClient, SdkError> {
-        if self.allow.as_ref().is_some_and(|a| !a.contains(url)) {
+        if self
+            .allow
+            .as_ref()
+            .is_some_and(|a| !a.contains(url.trim_end_matches('/')))
+        {
             return Err(SdkError::InvalidInput("hub URL not in the allowlist"));
         }
         HubClient::new(url, self.timeout)

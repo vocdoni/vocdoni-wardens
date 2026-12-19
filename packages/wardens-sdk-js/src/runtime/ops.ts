@@ -428,7 +428,8 @@ export const OPS = {
       checkBallotProofs: boolean,
       parallel: number,
       observationsJson: string | null,
-      loopbackHttp: boolean
+      loopbackHttp: boolean,
+      allowedHubsJson: string | null
     ) =>
       glue.verify_group(
         hubUrl,
@@ -438,7 +439,8 @@ export const OPS = {
         checkBallotProofs,
         parallel,
         observationsJson,
-        loopbackHttp
+        loopbackHttp,
+        allowedHubsJson
       )
   ),
   verify_election_bytes: def(

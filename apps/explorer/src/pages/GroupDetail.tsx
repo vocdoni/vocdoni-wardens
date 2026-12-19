@@ -10,8 +10,8 @@ import {
 } from '@vocdoni/wardens-sdk'
 import { Notice, PageHeader, PageSection, QueryError, retryQuery as retry, useHub } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
-import { Link as RouterLink, useParams, useSearchParams } from 'react-router'
-import { servedSum, shardOfElection, shardRow, type ShardRow } from '~group/present'
+import { Link as RouterLink, useLocation, useParams, useSearchParams } from 'react-router'
+import { digestOrigin, servedSum, shardOfElection, shardRow, siteHub, type ShardRow } from '~group/present'
 import { verifierRuntime } from '~verify/runtime'
 
 /**
@@ -23,8 +23,12 @@ const GroupDetailPage = () => {
   const groupId = (useParams().groupId ?? '').toLowerCase()
   const [search] = useSearchParams()
   const digest = (search.get('digest') ?? '').toLowerCase()
-  const { hubUrl, sdk, trust } = useHub()
+  const { hubUrl, hubs, sdk, trust } = useHub()
   const pinned = isId(groupId) && isId(digest)
+  const origin = digestOrigin(useLocation().search)
+  // Only hubs of this site are contacted, unless the reader allows the manifest's others.
+  const configured = [...new Set([hubUrl, ...hubs.map((h) => h.url)])]
+  const [anyHub, setAnyHub] = useState(false)
   const runtime = verifierRuntime()
 
   const served = useQuery({
@@ -40,7 +44,7 @@ const GroupDetailPage = () => {
     retry: false,
   })
   const rows = useQuery({
-    queryKey: ['group-shards', groupId, digest],
+    queryKey: ['group-shards', groupId, digest, anyHub],
     enabled: Boolean(group.data),
     queryFn: async ({ signal }): Promise<ShardRow[]> => {
       const g = group.data!
@@ -48,14 +52,20 @@ const GroupDetailPage = () => {
         g.shards.map(async (_, i) => {
           const now = g.current[i]
           if (!now) return shardRow(g, i, null, null, null)
-          try {
-            const api = new ExplorerApi({ hubUrl: now.urls[0] })
-            const detail = await api.elections.get(now.electionId, { signal })
-            const result = await api.elections.result(now.electionId, { signal }).catch(() => null)
-            return shardRow(g, i, detail, result, result ? null : 'result embargoed until the end')
-          } catch (err) {
-            return shardRow(g, i, null, null, err instanceof Error ? err.message : 'unreachable')
+          const urls = anyHub ? now.urls : [siteHub(now.urls, configured)].filter((u): u is string => u !== null)
+          if (urls.length === 0) return shardRow(g, i, null, null, `${now.urls[0] ?? ''}: not a hub of this site`)
+          let last = 'unreachable'
+          for (const url of urls) {
+            try {
+              const api = new ExplorerApi({ hubUrl: url })
+              const detail = await api.elections.get(now.electionId, { signal })
+              const result = await api.elections.result(now.electionId, { signal }).catch(() => null)
+              return shardRow(g, i, detail, result, result ? null : 'result embargoed until the end')
+            } catch (err) {
+              last = err instanceof Error ? err.message : 'unreachable'
+            }
           }
+          return shardRow(g, i, null, null, last)
         }),
       )
     },
@@ -85,7 +95,7 @@ const GroupDetailPage = () => {
     if (!anchor) return
     setChecking(true)
     try {
-      setReport(await verifyGroup(hubUrl, groupId, digest, anchor, { runtime }))
+      setReport(await verifyGroup(hubUrl, groupId, digest, anchor, { runtime, allowedHubs: anyHub ? undefined : configured }))
     } finally {
       setChecking(false)
     }
@@ -99,6 +109,12 @@ const GroupDetailPage = () => {
       <Text fontSize='sm' color='fg.muted'>
         Group <Code>{groupId}</Code>
       </Text>
+      {pinned && (
+        <Box fontSize='sm' data-testid='group-digest'>
+          Manifest digest <Code wordBreak='break-all'>{digest}</Code>{' '}
+          {origin === 'hub' ? 'hub-supplied, not pinned by you: ' : ''}compare with the digest the organizer published.
+        </Box>
+      )}
       {!pinned && (
         <PageSection title='Manifests this hub holds'>
           {served.isError && <QueryError error={served.error} onRetry={() => void served.refetch()} />}
@@ -108,7 +124,7 @@ const GroupDetailPage = () => {
           </Text>
           {served.data?.manifests.map((m) => (
             <Box key={m.manifestDigest}>
-              <RouterLink to={`/groups/${groupId}?digest=${m.manifestDigest}`}>
+              <RouterLink to={`/groups/${groupId}?digest=${m.manifestDigest}&from=hub`}>
                 <Code>{m.manifestDigest}</Code>
               </RouterLink>{' '}
               {m.shards.length} shards, {m.rule} rule
@@ -152,6 +168,11 @@ const GroupDetailPage = () => {
               ))}
             </Table.Body>
           </Table.Root>
+          {!anyHub && (rows.data ?? []).some((r) => r.note?.endsWith('not a hub of this site')) && (
+            <Button size='xs' variant='outline' mt={2} onClick={() => setAnyHub(true)}>
+              Contact the other hubs the manifest lists
+            </Button>
+          )}
           {sum && sum.shards > 0 && (
             <Text mt={3} fontSize='sm' data-testid='group-served-sum'>
               Sum as served by {sum.shards} of {group.data.shards.length} shards:{' '}

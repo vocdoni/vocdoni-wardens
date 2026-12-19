@@ -255,7 +255,14 @@ pub async fn verify_group(
     parallel: u32,
     observations_json: Option<String>,
     loopback_http: bool,
+    allowed_hubs_json: Option<String>,
 ) -> Result<JsValue, Error> {
+    let allowed: Option<Vec<String>> = match allowed_hubs_json.as_deref().map(serde_json::from_str)
+    {
+        None => None,
+        Some(Ok(l)) => Some(l),
+        Some(Err(e)) => return Err(Error::invalid("allowedHubs", e.to_string())),
+    };
     let r = crate::group::verify_group(
         &hub_url,
         &group_id_hex,
@@ -265,6 +272,7 @@ pub async fn verify_group(
         usize::try_from(parallel).unwrap_or(1),
         observations_json.as_deref(),
         loopback_http,
+        allowed,
     )
     .await;
     JSON::parse(&r.to_json()).map_err(|_| Error::new(Kind::Internal, "json", "group report"))

@@ -380,6 +380,7 @@ pub async fn verify_group(
     parallel: usize,
     observations_json: Option<&str>,
     loopback_http: bool,
+    allowed_hubs: Option<Vec<String>>,
 ) -> GroupReport {
     let set = match crate::trust::trusted_parse(trusted_list_text) {
         Ok(s) => s,
@@ -415,7 +416,11 @@ pub async fn verify_group(
         observations: &observations,
         ..GroupOptions::default()
     };
-    let hubs = Hubs::any(REQUEST_TIMEOUT);
+    // A browser app passes its configured hubs: no other host is contacted.
+    let hubs = match allowed_hubs {
+        Some(list) => Hubs::allowlist(list, REQUEST_TIMEOUT),
+        None => Hubs::any(REQUEST_TIMEOUT),
+    };
     match sdk_verify_group(&hubs, &view.signed, &pinned, set.trusted(), opts).await {
         Ok(o) => GroupReport {
             verdict: match o.status {

@@ -1,6 +1,6 @@
 import type { Group } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
-import { servedSum, shardOfElection, shardRow } from './present'
+import { digestOrigin, servedSum, shardOfElection, shardRow, siteHub } from './present'
 
 const id = (c: string) => c.repeat(64)
 const group: Group = {
@@ -44,5 +44,19 @@ describe('group presentation', () => {
   it('finds a receipt election among the current shard elections only', () => {
     expect(shardOfElection(group, id('9').toUpperCase())).toBe(1)
     expect(shardOfElection(group, id('1'))).toBeNull()
+  })
+})
+
+describe('group hubs (gate G5)', () => {
+  it('contacts only the first URL that is a hub of this site', () => {
+    const site = ['https://h1.example', 'https://r1.example']
+    expect(siteHub(['https://x.example', 'https://r1.example/'], site)).toBe('https://r1.example')
+    expect(siteHub(['https://x.example'], site)).toBeNull()
+    expect(siteHub(['not a url'], site)).toBeNull()
+  })
+
+  it('names where the digest came from', () => {
+    expect(digestOrigin('?digest=ab')).toBe('link')
+    expect(digestOrigin('?digest=ab&from=hub')).toBe('hub')
   })
 })

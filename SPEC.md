@@ -995,6 +995,17 @@ or later or serves a final manifest, a result or partials early; its report is
 close can drop it from the election info afterwards: an audit run after `end` alone cannot tell
 an early close from a close at `end`, so only observers that watched before `end` detect one.
 
+#### Apps
+
+The voting app's link is `/vote/g/:groupId/:manifestDigest?hub=<hint>[&shard=<district index>]#<key>`:
+the hint only reads the manifest, which counts with the pinned digest and its signature, and the
+app follows only shard URLs that are hubs of the site. The explorer's group page shows the
+manifest digest in full, says when it came from a hub rather than the reader ("hub-supplied, not
+pinned by you"), contacts only hubs of the site unless the reader allows the others, and runs
+`verifyGroup` with those hubs only. Not built yet, follow-ups next to AC7: the receipt page and
+link carrying `groupId`, `manifestDigest` and the shard URL, and the explorer asking the shard's
+hub for a receipt code (it names the shard and its hub).
+
 #### Transcript
 
 A group's final state is one digest that two auditors compare:
