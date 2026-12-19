@@ -570,14 +570,17 @@ fn cts_of(conn: &Connection, d: u8) -> i64 {
     .unwrap()
 }
 
-/// A one-byte body, behind the store's back.
+/// A one-byte package in a body, behind the store's back.
 fn raw_body(conn: &Connection) -> i64 {
-    conn.execute(
-        "INSERT INTO ballot_bodies (election_id, len, envelope) VALUES (?1, 1, x'00')",
-        [EID.as_slice()],
-    )
-    .unwrap();
-    conn.last_insert_rowid()
+    let env = BallotEnvelope {
+        version: ENVELOPE_VERSION,
+        package: vec![0],
+        voter_pk: vec![],
+        voter_sig: vec![],
+        validity_proof: None,
+        csp_sig: None,
+    };
+    hub_store::insert_body(conn, &EID, &env).unwrap()
 }
 
 /// Inserts a queue row for digest `d` behind the store's back, as no enqueue would.

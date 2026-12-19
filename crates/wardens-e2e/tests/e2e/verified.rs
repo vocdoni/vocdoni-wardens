@@ -232,26 +232,44 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     // A dishonest hub serves batch 0 with one proof replaced.
     let hub_db = rusqlite::Connection::open(c.hub_db_path()).unwrap();
     hub_db.busy_timeout(sc(Duration::from_secs(10))).unwrap();
-    let body = "(SELECT body_id FROM log_packages WHERE batch_no = 0 AND position = 1)";
-    let original: Vec<u8> = hub_db
+    let body: i64 = hub_db
         .query_row(
-            &format!("SELECT proof FROM ballot_bodies WHERE id = {body}"),
+            "SELECT body_id FROM log_packages WHERE batch_no = 0 AND position = 1",
             [],
             |r| r.get(0),
         )
         .unwrap();
+    let (envelope, original) = wardens_hub::store::read_body(&hub_db, body).unwrap();
+    let original = original.unwrap();
+    // A dishonest hub owns its database: the write-once triggers do not stop it.
+    hub_db
+        .execute_batch(
+            "DROP TRIGGER ballot_bodies_written_once; DROP TRIGGER ballot_body_parts_written_once",
+        )
+        .unwrap();
     let set_proof = |p: &[u8]| {
+        let all = [envelope.as_slice(), p].concat();
         hub_db
             .execute(
-                &format!("UPDATE ballot_bodies SET proof = ?1 WHERE id = {body}"),
-                [p],
+                "DELETE FROM ballot_body_parts WHERE id >= ?1 * 4096 AND id < (?1 + 1) * 4096",
+                [body],
+            )
+            .unwrap();
+        for (k, part) in (0i64..).zip(all.chunks(4064)) {
+            hub_db
+                .execute(
+                    "INSERT INTO ballot_body_parts (id, bytes) VALUES (?1, ?2)",
+                    rusqlite::params![body * 4096 + k, part],
+                )
+                .unwrap();
+        }
+        hub_db
+            .execute(
+                "UPDATE ballot_bodies SET len = ?2 WHERE id = ?1",
+                rusqlite::params![body, all.len() as i64],
             )
             .unwrap();
     };
-    // A dishonest hub owns its database: the write-once trigger does not stop it.
-    hub_db
-        .execute_batch("DROP TRIGGER ballot_bodies_written_once")
-        .unwrap();
     set_proof(&[0u8; 32]);
     c.restart_warden(3).await;
     c.wait_connected(&[3], CONNECT_TIMEOUT).await;

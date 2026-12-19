@@ -989,9 +989,12 @@ the status route. The triggers keep the invariants: a row is inserted only while
 insert and delete.
 
 **Storage.** Each envelope is written once, by the enqueue transaction that admits it, after
-every check of that transaction passed: table `ballot_bodies` holds its public form as admitted
-(`postcard(BallotEnvelope)` with `validity_proof` None, so it keeps its version byte) and, in a
-verified election, its ballot proof apart, with `len`, their total length. A queue row, then the
+every check of that transaction passed: a `ballot_bodies` row holds its `len` and `env_len`, and
+`ballot_body_parts` its bytes, the public form as admitted (`postcard(BallotEnvelope)` with
+`validity_proof` None, so it keeps its version byte) followed, in a verified election, by its
+ballot proof. The bytes go in parts of a quarter page (4,064 bytes at 16 KiB), part `k` of body
+`b` keyed `b × 4096 + k`, so parts are appended in arrival order, four fill a page and a body is
+read by key range; a body has at most 4,096 parts. A queue row, then the
 log row (`log_packages.body_id`) or the quarantine row that takes the package over, references
 the body, and each keeps `head` (the header and `cd_1..cd_ν`, what the explorer reads) and
 `pkg_len`; `commit_batch` takes each package's reference from its queue row, or for a re-admitted

@@ -207,22 +207,7 @@ fn stage(conn: &rusqlite::Connection, eid: [u8; 32], inf: &InFlight) -> Vec<[u8;
         if known || !open {
             continue;
         }
-        let public = BallotEnvelope {
-            validity_proof: None,
-            ..env.clone()
-        };
-        let bytes = wardens_protocol::wire::encode(&public).unwrap();
-        conn.execute(
-            "INSERT INTO ballot_bodies (election_id, len, envelope, proof) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                eid.as_slice(),
-                bytes.len() as i64,
-                bytes,
-                env.validity_proof
-            ],
-        )
-        .unwrap();
-        let body = conn.last_insert_rowid();
+        let body = hub_store::insert_body(conn, &eid, env).unwrap();
         let cast_at = wardens_protocol::package::header_cast_at(&env.package).unwrap_or(0) as i64;
         conn.execute(
             "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,

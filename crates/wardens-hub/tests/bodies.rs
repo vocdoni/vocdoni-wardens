@@ -411,12 +411,8 @@ fn a_rejected_package_keeps_its_body_until_the_purge() {
     hold(&mut conn, &r);
     let id = count(&conn, "SELECT body_id FROM quarantine");
     assert!(hub_store::reject_held(&conn, &EID, &[1; 32], 1).unwrap());
-    let proof: Vec<u8> = conn
-        .query_row("SELECT proof FROM ballot_bodies WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(Some(proof), r.envelope.validity_proof);
+    let (_, proof) = hub_store::read_body(&conn, id).unwrap();
+    assert_eq!(proof, r.envelope.validity_proof);
     assert_eq!(count(&conn, "SELECT body_id FROM quarantine"), id);
     // Its storage is fixed: the trigger refuses to move or free the body of a rejected row.
     assert!(
@@ -574,8 +570,9 @@ fn a_damaged_body_fails_its_read_and_is_refused_when_queued() {
     enqueue(&mut conn, vec![row(1, 1), row(2, 2)]);
     let before = hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed);
     conn.execute_batch(
-        "DROP TRIGGER ballot_bodies_written_once;
-         UPDATE ballot_bodies SET envelope = x'02ff' WHERE id = (SELECT min(id) FROM ballot_bodies);",
+        "DROP TRIGGER ballot_body_parts_written_once;
+         UPDATE ballot_body_parts SET bytes = x'02ff'
+         WHERE id = (SELECT min(id) FROM ballot_body_parts);",
     )
     .unwrap();
     let (rows, damaged) = hub_store::load_queued(&conn, &EID, &[0, 1], 2).unwrap();
@@ -629,14 +626,35 @@ fn the_body_check_finds_a_body_that_is_not_its_package() {
         Vec::<String>::new()
     );
     let conn = Connection::open(&path).unwrap();
-    let other = encode(&public(&row_of(3, 3, 10, 300, false).envelope)).unwrap();
-    conn.execute_batch("DROP TRIGGER ballot_bodies_written_once")
+    // The log row's body swapped for another package's, as a damaged file could hold it.
+    let other =
+        hub_store::insert_body(&conn, &EID, &row_of(3, 3, 10, 300, false).envelope).unwrap();
+    let id: i64 = conn
+        .query_row("SELECT body_id FROM log_packages", [], |r| r.get(0))
         .unwrap();
-    conn.execute(
-        "UPDATE ballot_bodies SET envelope = ?1 WHERE id = (SELECT body_id FROM log_packages)",
-        [other],
+    conn.execute_batch(
+        "DROP TRIGGER ballot_body_parts_written_once; DROP TRIGGER ballot_bodies_written_once",
     )
     .unwrap();
+    conn.execute(
+        "DELETE FROM ballot_body_parts WHERE id >= ?1 * 4096 AND id < (?1 + 1) * 4096",
+        [id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE ballot_body_parts SET id = id - (?2 - ?1) * 4096
+         WHERE id >= ?2 * 4096 AND id < (?2 + 1) * 4096",
+        [id, other],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE ballot_bodies SET (len, env_len) = (SELECT len, env_len FROM ballot_bodies WHERE id = ?2)
+         WHERE id = ?1",
+        [id, other],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM ballot_bodies WHERE id = ?1", [other])
+        .unwrap();
     drop(conn);
     let found = hub_store::check_bodies(&path, None).unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
@@ -761,13 +779,36 @@ fn a_ballots_ciphertexts_are_appended_under_its_body() {
     sound(&conn);
 }
 
+/// Lever (b): a body's bytes fill their pages, four parts to a 16 KiB page: 64 envelopes of
+/// 57,374 bytes take about 3.5 pages each, where one record per body took a leaf to itself and
+/// three overflow pages. Each reads back as written, its proof apart.
+#[test]
+fn bodies_fill_their_pages() {
+    let (_, conn) = store("page_fill");
+    let used = |c: &Connection| count(c, "PRAGMA page_count") - count(c, "PRAGMA freelist_count");
+    let before = used(&conn);
+    let env = row_of(1, 1, 10, 57_374 - 5_300, true).envelope;
+    let ids: Vec<i64> = (0..64)
+        .map(|_| hub_store::insert_body(&conn, &EID, &env).unwrap())
+        .collect();
+    let pages = (used(&conn) - before) as f64 / 64.0;
+    assert!(pages < 3.75, "{pages} pages per body");
+    let (stored, proof) = hub_store::read_body(&conn, ids[7]).unwrap();
+    assert_eq!(stored, encode(&public(&env)).unwrap());
+    assert_eq!(proof, env.validity_proof);
+}
+
 /// A body is written once: the trigger refuses any update.
 #[test]
 fn a_body_is_written_once() {
     let (_, mut conn) = store("once");
     enqueue(&mut conn, vec![row(1, 1)]);
     assert!(
-        conn.execute("UPDATE ballot_bodies SET envelope = x'00'", [])
+        conn.execute("UPDATE ballot_bodies SET len = 1", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute("UPDATE ballot_body_parts SET bytes = x'00'", [])
             .is_err()
     );
     assert!(

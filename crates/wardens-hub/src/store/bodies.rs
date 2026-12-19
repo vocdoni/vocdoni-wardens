@@ -15,16 +15,28 @@ use super::HubStoreError;
 /// reference columns of the log and the quarantine, and the triggers that free a body with its
 /// last reference. A new file and a migrated one both run it; `downgrade_to_19` undoes it.
 pub const HUB_SCHEMA_20: &str = r#"
--- One admitted envelope: the public form (`validity_proof` None) and, verified, its proof.
+-- One admitted envelope: the public form (postcard `BallotEnvelope`, `validity_proof` None, as
+-- admitted) then, verified, its proof; `len` bytes in all, the first `env_len` the envelope.
 CREATE TABLE IF NOT EXISTS ballot_bodies (
     id          INTEGER PRIMARY KEY,
     election_id BLOB NOT NULL REFERENCES elections(election_id),
-    len         INTEGER NOT NULL CHECK (len > 0),  -- length(envelope) + length(proof)
-    envelope    BLOB NOT NULL,                     -- postcard BallotEnvelope, as admitted
-    proof       BLOB
+    len         INTEGER NOT NULL CHECK (len > 0),
+    env_len     INTEGER NOT NULL CHECK (env_len > 0 AND env_len <= len)
 ) STRICT;
 CREATE TRIGGER IF NOT EXISTS ballot_bodies_written_once BEFORE UPDATE ON ballot_bodies
 BEGIN SELECT RAISE(ABORT, 'a ballot body is written once'); END;
+-- A body's bytes in parts of a quarter page, so pages fill: part k of body b is row
+-- b * 4096 + k, appended in body order and read by range (`BODY_PARTS`).
+CREATE TABLE IF NOT EXISTS ballot_body_parts (
+    id    INTEGER PRIMARY KEY,
+    bytes BLOB NOT NULL
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS ballot_body_parts_written_once BEFORE UPDATE ON ballot_body_parts
+BEGIN SELECT RAISE(ABORT, 'a ballot body is written once'); END;
+CREATE TRIGGER IF NOT EXISTS ballot_body_parts_gone AFTER DELETE ON ballot_bodies
+BEGIN
+    DELETE FROM ballot_body_parts WHERE id >= OLD.id * 4096 AND id < (OLD.id + 1) * 4096;
+END;
 
 -- Per election: the bodies stored and their `len`, kept by the triggers below.
 ALTER TABLE elections ADD COLUMN body_rows INTEGER NOT NULL DEFAULT 0 CHECK (body_rows >= 0);
@@ -268,6 +280,76 @@ pub(super) fn envelope_package(envelope: &[u8]) -> Option<&[u8]> {
     Some(package)
 }
 
+/// Parts one body has at most (the `4096` of the part ids).
+pub const BODY_PARTS: i64 = 4096;
+
+/// The bytes of a part: four parts and their cells fill a page.
+fn part_len(conn: &Connection) -> Result<usize, HubStoreError> {
+    let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok(usize::try_from(page / 4 - 32).unwrap_or(992).max(992))
+}
+
+/// The first `want` bytes of body `id` (all with `None`), read part by part; `Corrupt` (counted)
+/// when the parts do not add up to the body's `len`.
+fn body_bytes(
+    conn: &Connection,
+    id: i64,
+    want: Option<i64>,
+) -> Result<(Vec<u8>, i64), HubStoreError> {
+    let (len, env_len): (i64, i64) = conn
+        .prepare_cached("SELECT len, env_len FROM ballot_bodies WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| corrupt(id, "missing"))?;
+    let want = want.map_or(len, |w| w.min(len));
+    let mut stmt = conn.prepare_cached(
+        "SELECT bytes FROM ballot_body_parts WHERE id >= ?1 AND id < ?2 ORDER BY id",
+    )?;
+    let mut rows = stmt.query(params![id * BODY_PARTS, (id + 1) * BODY_PARTS])?;
+    let mut out = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
+    while (out.len() as i64) < want {
+        let Some(r) = rows.next()? else { break };
+        out.extend_from_slice(&r.get::<_, Vec<u8>>(0)?);
+    }
+    let whole = want == len;
+    if (out.len() as i64) < want || whole && ((out.len() as i64) > len || rows.next()?.is_some()) {
+        return Err(corrupt(id, "parts"));
+    }
+    out.truncate(usize::try_from(want).unwrap_or(0));
+    Ok((out, env_len))
+}
+
+/// Body `id` as stored: the envelope bytes and the ballot proof (None when it has none).
+pub fn read_body(conn: &Connection, id: i64) -> Result<(Vec<u8>, Option<Vec<u8>>), HubStoreError> {
+    let (mut all, env_len) = body_bytes(conn, id, None)?;
+    let proof = all.split_off(usize::try_from(env_len).unwrap_or(0));
+    Ok((all, (!proof.is_empty()).then_some(proof)))
+}
+
+/// The envelope bytes of body `id`, without reading its proof.
+pub(super) fn read_envelope(conn: &Connection, id: i64) -> Result<Vec<u8>, HubStoreError> {
+    let env_len: i64 = conn
+        .prepare_cached("SELECT env_len FROM ballot_bodies WHERE id = ?1")?
+        .query_row([id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| corrupt(id, "missing"))?;
+    Ok(body_bytes(conn, id, Some(env_len))?.0)
+}
+
+/// Body `id` decoded, its proof set.
+pub(super) fn load_body(conn: &Connection, id: i64) -> Result<BallotEnvelope, HubStoreError> {
+    let (env, proof) = read_body(conn, id)?;
+    decode_body(id, &env, proof)
+}
+
+/// The package bytes of body `id`.
+pub(super) fn body_package(conn: &Connection, id: i64) -> Result<Vec<u8>, HubStoreError> {
+    let env = read_envelope(conn, id)?;
+    envelope_package(&env)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| corrupt(id, "package"))
+}
+
 /// A stored envelope decoded, its proof set from the `proof` column.
 pub(super) fn decode_body(
     id: i64,
@@ -282,9 +364,9 @@ pub(super) fn decode_body(
     Ok(env)
 }
 
-/// Stores `env` as a new body of `eid` in the caller's transaction; returns its id.
-pub(super) fn insert_body(
-    tx: &rusqlite::Transaction<'_>,
+/// Stores `env` as a new body of `eid`, in the caller's transaction; returns its id.
+pub fn insert_body(
+    tx: &Connection,
     eid: &[u8],
     env: &BallotEnvelope,
 ) -> Result<i64, HubStoreError> {
@@ -296,19 +378,25 @@ pub(super) fn insert_body(
         validity_proof: None,
         csp_sig: env.csp_sig.clone(),
     };
-    let bytes = encode(&public)?;
-    let proof = env.validity_proof.as_deref();
-    let len = bytes.len().saturating_add(proof.map_or(0, <[u8]>::len));
-    tx.prepare_cached(
-        "INSERT INTO ballot_bodies (election_id, len, envelope, proof) VALUES (?1, ?2, ?3, ?4)",
-    )?
-    .execute(params![
-        eid,
-        i64::try_from(len).unwrap_or(i64::MAX),
-        bytes,
-        proof
-    ])?;
-    Ok(tx.last_insert_rowid())
+    let mut bytes = encode(&public)?;
+    let env_len = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    bytes.extend_from_slice(env.validity_proof.as_deref().unwrap_or_default());
+    let part = part_len(tx)?;
+    if bytes.len().div_ceil(part) > BODY_PARTS as usize {
+        return Err(HubStoreError::Corrupt("body over its parts"));
+    }
+    tx.prepare_cached("INSERT INTO ballot_bodies (election_id, len, env_len) VALUES (?1, ?2, ?3)")?
+        .execute(params![
+            eid,
+            i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+            env_len
+        ])?;
+    let id = tx.last_insert_rowid();
+    let mut ins = tx.prepare_cached("INSERT INTO ballot_body_parts (id, bytes) VALUES (?1, ?2)")?;
+    for (k, chunk) in (0i64..).zip(bytes.chunks(part)) {
+        ins.execute(params![id * BODY_PARTS + k, chunk])?;
+    }
+    Ok(id)
 }
 
 /// Where a package to log or hold takes its body from: `(body_id, head, pkg_len)`.
@@ -827,6 +915,9 @@ pub fn downgrade_to_19(path: &std::path::Path, chunk: u64) -> Result<(), HubStor
          DROP TRIGGER ballot_bodies_counted;
          DROP TRIGGER ballot_bodies_uncounted;
          DROP TRIGGER ballot_bodies_written_once;
+         DROP TRIGGER ballot_body_parts_gone;
+         DROP TRIGGER ballot_body_parts_written_once;
+         DROP TABLE ballot_body_parts;
          DROP TABLE ballot_bodies;
          ALTER TABLE elections DROP COLUMN body_rows;
          ALTER TABLE elections DROP COLUMN body_bytes;",
@@ -847,7 +938,7 @@ fn inline_chunk(conn: &mut Connection, chunk: u64) -> Result<u64, HubStoreError>
     let (mut moved, mut total) = (0u64, 0u64);
     {
         let mut stmt = tx.prepare(
-            "SELECT p.election_id, p.batch_no, p.position, b.id, b.len, b.envelope, b.proof
+            "SELECT p.election_id, p.batch_no, p.position, b.id, b.len
              FROM log_packages p JOIN ballot_bodies b ON b.id = p.body_id LIMIT 4096",
         )?;
         let mut rows = stmt.query([])?;
@@ -859,7 +950,7 @@ fn inline_chunk(conn: &mut Connection, chunk: u64) -> Result<u64, HubStoreError>
             total = total.saturating_add(len as u64);
             let (eid, n, pos, id): (Vec<u8>, i64, i64, i64) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-            let env = decode_body(id, &r.get::<_, Vec<u8>>(5)?, r.get(6)?)?;
+            let env = load_body(&tx, id)?;
             tx.prepare_cached(
                 "UPDATE log_packages SET bytes = ?4, body_id = NULL, head = NULL, pkg_len = NULL
                  WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
@@ -891,7 +982,7 @@ fn inline_chunk(conn: &mut Connection, chunk: u64) -> Result<u64, HubStoreError>
     }
     {
         let mut stmt = tx.prepare(
-            "SELECT h.election_id, h.pkg_digest, b.id, b.len, b.envelope, b.proof
+            "SELECT h.election_id, h.pkg_digest, b.id, b.len
              FROM quarantine h JOIN ballot_bodies b ON b.id = h.body_id LIMIT 4096",
         )?;
         let mut rows = stmt.query([])?;
@@ -902,7 +993,7 @@ fn inline_chunk(conn: &mut Connection, chunk: u64) -> Result<u64, HubStoreError>
             }
             total = total.saturating_add(len as u64);
             let (eid, d, id): (Vec<u8>, Vec<u8>, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-            let env = decode_body(id, &r.get::<_, Vec<u8>>(4)?, r.get(5)?)?;
+            let env = load_body(&tx, id)?;
             tx.prepare_cached(
                 "UPDATE quarantine SET package = ?3, voter_pk = ?4, voter_sig = ?5, csp_sig = ?6,
                      proof = CASE state WHEN 'rejected' THEN X'' ELSE ?7 END,
@@ -1031,15 +1122,16 @@ pub fn check_bodies(
         ("quarantine", "'held'"),
     ] {
         let mut stmt = conn.prepare(&format!(
-            "SELECT t.pkg_digest, {row}, b.id, b.envelope FROM {table} t
-             JOIN ballot_bodies b ON b.id = t.body_id WHERE ?1 OR t.election_id = ?2"
+            "SELECT t.pkg_digest, {row}, t.body_id FROM {table} t
+             WHERE t.body_id IS NOT NULL AND (?1 OR t.election_id = ?2)"
         ))?;
         let mut rows = stmt.query(params![all, e])?;
         while let Some(r) = rows.next()? {
-            let (digest, at, id, env): (Vec<u8>, String, i64, Vec<u8>) =
-                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-            let ok = decode::<BallotEnvelope>(&env)
-                .is_ok_and(|v| wardens_protocol::package::pkg_digest(&v.package) == digest[..]);
+            let (digest, at, id): (Vec<u8>, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let ok = read_envelope(&conn, id)
+                .ok()
+                .and_then(|env| decode::<BallotEnvelope>(&env).ok())
+                .is_some_and(|v| wardens_protocol::package::pkg_digest(&v.package) == digest[..]);
             if !ok {
                 out.push(format!("{table} {at}: body {id} does not hold its package"));
             }

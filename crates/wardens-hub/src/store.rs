@@ -1478,10 +1478,8 @@ pub fn load_held(
     nu: u8,
 ) -> Result<Vec<Held>, HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT h.voter_id, h.nonce, h.package, h.proof, h.voter_pk, h.voter_sig, h.csp_sig,
-             b.id, b.envelope, b.proof
-         FROM quarantine h LEFT JOIN ballot_bodies b ON b.id = h.body_id
-         WHERE h.election_id = ?1 AND h.pkg_digest = ?2 AND h.state = 'held'",
+        "SELECT voter_id, nonce, package, proof, voter_pk, voter_sig, csp_sig, body_id
+         FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
     )?;
     let (mut out, mut bytes) = (Vec::new(), BATCH_FRAMING_BYTES);
     for d in digests {
@@ -1499,21 +1497,20 @@ pub fn load_held(
                         csp_sig: r.get(6)?,
                     },
                     r.get::<_, Option<i64>>(7)?,
-                    r.get::<_, Option<Vec<u8>>>(8)?,
-                    r.get::<_, Option<Vec<u8>>>(9)?,
                 ))
             })
             .optional()?;
-        let Some((v, n, inline, body_id, body, proof)) = row else {
+        let Some((v, n, inline, body_id)) = row else {
             continue;
         };
         // A damaged body is not offered, as damaged ciphertexts below are not.
-        let envelope = match (body_id, body) {
-            (Some(id), Some(b)) => match decode_body(id, &b, Some(proof.unwrap_or_default())) {
-                Ok(e) => e,
-                Err(_) => continue,
+        let envelope = match body_id.map(|id| load_body(conn, id)) {
+            Some(Ok(e)) => BallotEnvelope {
+                validity_proof: Some(e.validity_proof.clone().unwrap_or_default()),
+                ..e
             },
-            _ => inline,
+            Some(Err(_)) => continue,
+            None => inline,
         };
         // A package with damaged ciphertexts is not offered; the rest of the window is.
         let cts = match body_id
@@ -1730,29 +1727,29 @@ pub fn held_package(
     eid: &ElectionId,
     digest: &Digest,
 ) -> Result<Option<Vec<u8>>, HubStoreError> {
-    conn.prepare_cached(
-        "SELECT h.package, b.id, b.envelope FROM quarantine h
-             LEFT JOIN ballot_bodies b ON b.id = h.body_id
-             WHERE h.election_id = ?1 AND h.pkg_digest = ?2 AND h.state = 'held'",
-    )?
-    .query_row(params![eid.as_slice(), digest.as_slice()], body_or_inline)
-    .optional()?
-    .transpose()
+    let row = conn
+        .prepare_cached(
+            "SELECT package, body_id FROM quarantine
+             WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], inline_or_body)
+        .optional()?;
+    row.map(|r| package_of(conn, r)).transpose()
 }
 
-/// `(inline bytes, body id, body envelope)` of a row as the package bytes: the body's
-/// `package` field when the row is in a body.
-fn body_or_inline(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Vec<u8>, HubStoreError>> {
-    let (inline, id, env): (Vec<u8>, Option<i64>, Option<Vec<u8>>) =
-        (r.get(0)?, r.get(1)?, r.get(2)?);
-    Ok(match (id, env) {
-        (Some(id), Some(env)) => match envelope_package(&env) {
-            Some(p) => Ok(p.to_vec()),
-            None => Err(corrupt(id, "package")),
-        },
-        (Some(id), None) => Err(corrupt(id, "missing")),
-        _ => Ok(inline),
-    })
+fn inline_or_body(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Vec<u8>, Option<i64>)> {
+    Ok((r.get(0)?, r.get(1)?))
+}
+
+/// A row's package bytes: inline, or the `package` field of its body.
+fn package_of(
+    conn: &Connection,
+    (inline, body): (Vec<u8>, Option<i64>),
+) -> Result<Vec<u8>, HubStoreError> {
+    match body {
+        Some(id) => body_package(conn, id),
+        None => Ok(inline),
+    }
 }
 
 /// `GET /packages/{digest}`: logged, then quarantined or rejected, then queued, then refused out
@@ -1830,14 +1827,13 @@ pub fn package_by_digest(
     eid: &ElectionId,
     digest: &Digest,
 ) -> Result<Option<Vec<u8>>, HubStoreError> {
-    conn.prepare_cached(
-        "SELECT p.bytes, b.id, b.envelope FROM log_packages p
-             LEFT JOIN ballot_bodies b ON b.id = p.body_id
-             WHERE p.election_id = ?1 AND p.pkg_digest = ?2",
-    )?
-    .query_row(params![eid.as_slice(), digest.as_slice()], body_or_inline)
-    .optional()?
-    .transpose()
+    let row = conn
+        .prepare_cached(
+            "SELECT bytes, body_id FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], inline_or_body)
+        .optional()?;
+    row.map(|r| package_of(conn, r)).transpose()
 }
 
 /// Verified `Closing -> Tallying`: in one transaction, freeze `X` = the union of the lists of
@@ -2755,11 +2751,7 @@ pub fn batch(
                 inline = true;
                 e
             }
-            LoggedRow::Body {
-                id,
-                envelope,
-                proof,
-            } => decode_body(id, &envelope, proof)?,
+            LoggedRow::Body { id } => load_body(conn, id)?,
         });
     }
     if inline {
@@ -2885,11 +2877,7 @@ pub fn own_cts_of_batch(
 /// or a body (its envelope as admitted, and its ballot proof).
 enum LoggedRow {
     Inline(BallotEnvelope),
-    Body {
-        id: i64,
-        envelope: Vec<u8>,
-        proof: Option<Vec<u8>>,
-    },
+    Body { id: i64 },
 }
 
 /// A log entry and its packages as stored, in position order. An inline package without its
@@ -2921,19 +2909,14 @@ fn batch_rows(
     };
     let entry = entry_from_row(n, p, d, k, c, h)?;
     let mut stmt = conn.prepare(
-        "SELECT p.bytes, v.voter_pk, v.voter_sig, v.csp_sig, p.body_id, b.envelope, b.proof
+        "SELECT p.bytes, v.voter_pk, v.voter_sig, v.csp_sig, p.body_id
          FROM log_packages p
          LEFT JOIN log_voters v USING (election_id, batch_no, position)
-         LEFT JOIN ballot_bodies b ON b.id = p.body_id
          WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
         Ok(match r.get::<_, Option<i64>>(4)? {
-            Some(id) => LoggedRow::Body {
-                id,
-                envelope: r.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
-                proof: r.get(6)?,
-            },
+            Some(id) => LoggedRow::Body { id },
             None => LoggedRow::Inline(BallotEnvelope {
                 version: wardens_protocol::package::ENVELOPE_VERSION,
                 package: r.get(0)?,
@@ -2961,7 +2944,7 @@ pub fn batch_packages(
     for row in rows {
         envelopes.push(match row {
             LoggedRow::Inline(e) => e,
-            LoggedRow::Body { id, envelope, .. } => decode_body(id, &envelope, None)?,
+            LoggedRow::Body { id } => decode_body(id, &read_envelope(conn, id)?, None)?,
         });
     }
     Ok(Some((entry, envelopes)))
@@ -2987,10 +2970,7 @@ pub fn batch_packages_wire(
     for row in rows {
         match row {
             LoggedRow::Inline(e) => out.extend_from_slice(&encode(&e)?),
-            LoggedRow::Body { id, envelope, .. } if envelope.is_empty() => {
-                return Err(corrupt(id, "missing"));
-            }
-            LoggedRow::Body { envelope, .. } => out.extend_from_slice(&envelope),
+            LoggedRow::Body { id } => out.extend_from_slice(&read_envelope(conn, id)?),
         }
     }
     Ok(Some(out))
@@ -3268,16 +3248,15 @@ pub fn counted_package_bytes(
     mut f: impl FnMut(&[u8]) -> Result<(), HubStoreError>,
 ) -> Result<(), HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.bytes, b.id, b.envelope FROM log_packages p
-         LEFT JOIN ballot_bodies b ON b.id = p.body_id
-         WHERE p.election_id = ?1 AND p.batch_no = ?2 AND p.position = ?3",
+        "SELECT bytes, body_id FROM log_packages
+         WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
     )?;
     for p in counted {
-        let bytes = stmt.query_row(
+        let row = stmt.query_row(
             params![eid.as_slice(), p.batch_no, p.position],
-            body_or_inline,
-        )??;
-        f(&bytes)?;
+            inline_or_body,
+        )?;
+        f(&package_of(conn, row)?)?;
     }
     Ok(())
 }

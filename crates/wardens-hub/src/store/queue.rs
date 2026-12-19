@@ -11,8 +11,8 @@ use wardens_protocol::wire::{
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use super::{
-    HubStoreError, behind, body_cts, d32, decode_body, head_of, held_cast_at, in_quarantine,
-    insert_body, insert_cts, logged_cast_at, nonce_in_quarantine, rejected_count, stored_cast_at,
+    HubStoreError, behind, body_cts, d32, head_of, held_cast_at, in_quarantine, insert_body,
+    insert_cts, load_body, logged_cast_at, nonce_in_quarantine, rejected_count, stored_cast_at,
     voter_slots,
 };
 
@@ -593,9 +593,8 @@ pub fn load_queued(
     nu: u8,
 ) -> Result<(Vec<Queued>, Vec<u64>), HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT q.pkg_digest, q.voter_id, q.nonce, q.body_id, b.envelope, b.proof
-         FROM ingest_queue q LEFT JOIN ballot_bodies b ON b.id = q.body_id
-         WHERE q.election_id = ?1 AND q.seq = ?2",
+        "SELECT pkg_digest, voter_id, nonce, body_id FROM ingest_queue
+         WHERE election_id = ?1 AND seq = ?2",
     )?;
     let (mut out, mut damaged) = (Vec::with_capacity(seqs.len()), Vec::new());
     for seq in seqs {
@@ -607,16 +606,14 @@ pub fn load_queued(
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, Vec<u8>>(2)?,
                     r.get::<_, i64>(3)?,
-                    r.get::<_, Option<Vec<u8>>>(4)?,
-                    r.get::<_, Option<Vec<u8>>>(5)?,
                 ))
             })
             .optional()?;
-        let Some((d, v, n, body_id, body, proof)) = row else {
+        let Some((d, v, n, body_id)) = row else {
             continue;
         };
         // SPEC.md "Ingest queue": a damaged body is refused like damaged ciphertexts.
-        let Ok(envelope) = decode_body(body_id, &body.unwrap_or_default(), proof) else {
+        let Ok(envelope) = load_body(conn, body_id) else {
             damaged.push(*seq);
             continue;
         };
