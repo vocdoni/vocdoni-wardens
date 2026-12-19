@@ -605,9 +605,19 @@ pub fn move_into_bodies(
     chunk: u64,
     max_chunks: Option<usize>,
 ) -> Result<bool, HubStoreError> {
+    move_reporting(conn, chunk, max_chunks, &Default::default())
+}
+
+/// [`move_into_bodies`], reporting the rows moved to `progress`.
+pub(super) fn move_reporting(
+    conn: &mut Connection,
+    chunk: u64,
+    max_chunks: Option<usize>,
+    progress: &crate::startup::Progress,
+) -> Result<bool, HubStoreError> {
     // The old ciphertext rows are private: the pages they leave are zeroed.
     conn.pragma_update(None, "secure_delete", "ON")?;
-    let out = move_chunks(conn, chunk, max_chunks);
+    let out = move_chunks(conn, chunk, max_chunks, progress);
     conn.pragma_update(None, "secure_delete", "OFF")?;
     out
 }
@@ -616,11 +626,19 @@ fn move_chunks(
     conn: &mut Connection,
     chunk: u64,
     max_chunks: Option<usize>,
+    progress: &crate::startup::Progress,
 ) -> Result<bool, HubStoreError> {
     let mut done_chunks = 0usize;
     // Counted once: each round below only asks whether a source has a row left.
     let (queue_rows, held_rows, bytes) = pending_moves(conn)?;
     let to_move = queue_rows + held_rows + legacy_cts(conn)?;
+    if to_move > 0 {
+        progress.step(
+            crate::startup::Phase::Migrating,
+            "schema 20: moving envelopes and ciphertexts into bodies",
+            Some(to_move),
+        );
+    }
     let mut moved_so_far = 0u64;
     loop {
         let queue = any_row(conn, "ingest_queue_v19", "1")?;
@@ -648,6 +666,7 @@ fn move_chunks(
         tx.commit()?;
         done_chunks += 1;
         moved_so_far += moved;
+        progress.done(moved_so_far);
         tracing::info!(
             moved,
             moved_so_far,

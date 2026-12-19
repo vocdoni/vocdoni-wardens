@@ -455,9 +455,9 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
     c.kill().await;
 }
 
-/// S2: a warden that connects while a restarted hub is still resuming its elections must get
-/// the `KeyCeremonyRequest` again. The hub pauses between binding and resuming workers; the
-/// warden that never sent its key connects in that pause.
+/// S2: a warden that tries to connect while a restarted hub is still resuming its elections is
+/// refused with `Unavailable` (SPEC.md "Signals, timeouts and versions"), and gets the
+/// `KeyCeremonyRequest` again once it connects to the ready hub.
 #[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn warden_connected_during_startup_gets_the_key_request() {
@@ -497,12 +497,18 @@ async fn warden_connected_during_startup_gets_the_key_request() {
     })
     .await
     .expect("hub did not bind");
-    // Warden 2 first: it connects while the hub is still in its startup pause.
+    // A session in the startup pause is refused, retryably.
+    let url = format!("ws://{addr}{}", routes::SESSION);
+    match tokio_tungstenite::connect_async(url).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 503),
+        other => panic!("a session during the start-up: {:?}", other.map(|_| ())),
+    }
+    c.hub = Some(starting.await.unwrap().unwrap());
+    // Warden 2 first, as soon as the hub serves sessions.
     c.wardens[2].reconnect(addr).await;
     for i in 0..2 {
         c.wardens[i].reconnect(addr).await;
     }
-    c.hub = Some(starting.await.unwrap().unwrap());
     c.http = Http::new(addr);
     c.http
         .wait_state(&org.eid(), T, |s| s == ElectionState::Ready)

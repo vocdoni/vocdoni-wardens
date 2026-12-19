@@ -147,12 +147,15 @@ pub fn write_lists(work: &Path, keys: &[WardenPublicKey]) -> Result<PathBuf> {
     Ok(trusted)
 }
 
+/// Waits until the hub is ready: a starting hub answers its health with another status.
 pub async fn wait_health(hub_url: &str) -> Result<()> {
     let http = reqwest::Client::new();
     let url = format!("{hub_url}{}", routes::HEALTH);
     for _ in 0..200 {
         if let Ok(r) = http.get(&url).send().await
             && r.status().is_success()
+            && let Ok(body) = r.bytes().await
+            && serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|v| v["status"] == "ok")
         {
             return Ok(());
         }

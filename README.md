@@ -146,6 +146,11 @@ time with `warden downgrade-schema --data-dir ...`, stopped; never replace its `
 hub, every warden, the SDKs and the web apps speak protocol 11 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
+Before a hub rollout, run `wardens-hub --check-upgrade --data-dir ...` (stopped) to see the
+migration ahead. A starting hub listens at once: `/v1/health` answers 200 with
+`"status":"starting"` or `"migrating"` and the current step (rows done and total where known)
+while every other route answers 503 `Unavailable`, so a health check on any 200 survives a long
+migration; `{"status":"ok"}` means ready. The hub logs the step every 10 s.
 The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
 hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
 not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).

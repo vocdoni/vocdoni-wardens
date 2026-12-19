@@ -573,6 +573,14 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     open_upgrading(path, MOVE_CHUNK_BYTES, None)
 }
 
+/// [`open`], reporting each migration and sweep step to `progress` (`/v1/health`).
+pub fn open_reporting(
+    path: &std::path::Path,
+    progress: &crate::startup::Progress,
+) -> Result<Connection, HubStoreError> {
+    open_with(path, MOVE_CHUNK_BYTES, None, progress)
+}
+
 /// [`open`], moving at most `max_chunks` chunks of `chunk` bytes into bodies (tests stop an
 /// upgrade half way with it; the next `open` finishes it).
 pub fn open_upgrading(
@@ -580,6 +588,16 @@ pub fn open_upgrading(
     chunk: u64,
     max_chunks: Option<usize>,
 ) -> Result<Connection, HubStoreError> {
+    open_with(path, chunk, max_chunks, &Default::default())
+}
+
+fn open_with(
+    path: &std::path::Path,
+    chunk: u64,
+    max_chunks: Option<usize>,
+    progress: &crate::startup::Progress,
+) -> Result<Connection, HubStoreError> {
+    use crate::startup::Phase;
     let mut conn = Connection::open(path)?;
     // Both take effect only on a new file, before WAL: 16 KiB pages suit the large package
     // rows, and `--vacuum` switches an older file to incremental auto-vacuum.
@@ -599,6 +617,12 @@ pub fn open_upgrading(
     let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
     if (16..HUB_SCHEMA_VERSION).contains(&version) {
         upgrade_room(&tx, path)?;
+        // Its DDL reads every row of the tables it indexes: no row count to report.
+        progress.step(
+            Phase::Migrating,
+            format!("schema {version} to {HUB_SCHEMA_VERSION}"),
+            None,
+        );
     }
     match version {
         HUB_SCHEMA_VERSION => {}
@@ -647,7 +671,7 @@ pub fn open_upgrading(
     if queued + held > 0 {
         room_for_moves(path, queued, held)?;
     }
-    if !move_into_bodies(&mut conn, chunk, max_chunks)? {
+    if !bodies::move_reporting(&mut conn, chunk, max_chunks, progress)? {
         return Ok(conn);
     }
     let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
@@ -659,6 +683,11 @@ pub fn open_upgrading(
     }
     // Before anything is served: the ciphertexts of elections already terminal are deleted,
     // whatever stopped an earlier run before it did (idempotent).
+    progress.step(
+        Phase::Starting,
+        "deleting the ciphertexts of finished elections",
+        None,
+    );
     erasing(&mut conn, |tx| {
         tx.execute(
             &format!(

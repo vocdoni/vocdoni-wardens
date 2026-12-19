@@ -2463,7 +2463,14 @@ for wardens and SDK clients.
 ### 13.2 Signals, timeouts and versions
 
 Both binaries stop gracefully on SIGINT or SIGTERM. While the hub stops, requests get 503
-`Unavailable` with `Retry-After: 1`, which the SDK retries. The hub's timeouts are flags:
+`Unavailable` with `Retry-After: 1`, which the SDK retries. The hub listens before it opens
+hub.db: until its store is open, migrated and swept and its elections are resumed,
+`GET /v1/health` answers 200 with `{"status":"starting"|"migrating","step":...,"secs":...}`,
+plus `done` and `total` rows where the step knows them (the schema DDL does not, moving envelopes
+into bodies does), and every other route, a warden's session included, answers the same 503
+`Unavailable`, which wardens retry like any refused session. A ready hub answers
+`{"status":"ok"}`. Meanwhile the hub logs the step at `info` every 10 s with its rows done, rate
+and time left. The hub's timeouts are flags:
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`,
 `--partial-grace-secs` and `--straggler-grace-ms`. The ingest queue has `--max-batch`, `--batch-fill`,
 `--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
@@ -2513,7 +2520,9 @@ zeroed), a WAL checkpoint and a progress line after each; a cut upgrade goes on 
 next start, and an upgrade with envelopes to move is refused, the file unchanged, with less than
 2 GiB plus 64 MiB free. `wardens-hub --data-dir <dir> --check-upgrade` prints what a start would
 do (the version, the queued and held envelopes and bytes to move, the free space and what is
-needed) without changing the file, and exits non-zero if the start would refuse it. Logged packages stay inline. No other table changes, and a failure leaves
+needed) without changing the file, and exits non-zero if the start would refuse it. Run it
+before a rollout; a long migration keeps the health route up (`migrating`), so a deploy whose
+health check accepts any 200 does not stop the hub half way. Logged packages stay inline. No other table changes, and a failure leaves
 the file as it was. An older binary refuses a newer file; `wardens-hub --data-dir <dir>
 --downgrade-schema 19` takes a version 20 file back to 19 ([Ingest queue](#65-ingest-queue)),
 `--downgrade-schema 18` a version 19 file to 18 (what a purge deleted stays deleted), and
