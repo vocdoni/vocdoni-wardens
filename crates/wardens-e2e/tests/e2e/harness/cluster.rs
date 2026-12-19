@@ -560,11 +560,20 @@ impl Cluster {
     /// Waits until the hub and every running warden purged the terminal election `id` (SPEC.md
     /// "Retention"), then checks that its deleted tables hold nothing of it.
     pub async fn wait_purged(&self, id: &ElectionId) {
-        let hub = self.hub_db_path();
-        let e = hex32(id);
         let running: Vec<usize> = (1..=self.wardens.len())
             .filter(|i| self.wardens[i - 1].handle.is_some())
             .collect();
+        self.wait_purged_by(id, running).await;
+    }
+
+    /// [`Cluster::wait_purged`] for the hub only: wardens still busy may purge later.
+    pub async fn wait_hub_purged(&self, id: &ElectionId) {
+        self.wait_purged_by(id, Vec::new()).await;
+    }
+
+    async fn wait_purged_by(&self, id: &ElectionId, running: Vec<usize>) {
+        let hub = self.hub_db_path();
+        let e = hex32(id);
         wait_until("hub and wardens purged", Duration::from_secs(60), || {
             let (hub, e, running) = (hub.clone(), e.clone(), running.clone());
             async move {

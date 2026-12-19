@@ -329,3 +329,83 @@ async fn the_offline_commands_refuse_a_running_hub() {
     hub.kill().await;
     hub_store::vacuum(&path).unwrap();
 }
+
+/// AC7 (SPEC.md "Retention"): a Failed election is purged too, and every explorer read of it
+/// still answers 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purged_failed_election_reads_on_every_route() {
+    let c = Cluster::start("retention_failed", 3, |cfg| {
+        cfg.timeouts.report_timeout = Duration::from_secs(1);
+        cfg.timeouts.tally_deadline = Duration::from_secs(3);
+    })
+    .await;
+    let mut org = Org::new(402, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let ballot = org.ballot(&vks, 0, &[1]);
+    let logged = org.digest(&ballot);
+    c.http
+        .submit_logged(&org.params, &org.batch(vec![ballot]))
+        .await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.tally = fake_warden::Tally::Silent);
+    }
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    let info = c
+        .http
+        .wait_state(&org.eid(), Duration::from_secs(60), |s| s.is_terminal())
+        .await;
+    assert!(
+        matches!(info.state, ElectionState::Failed(_)),
+        "{:?}",
+        info.state
+    );
+    let db = c.dir.join("hub.db");
+    let purged = wait_for(Duration::from_secs(20), || {
+        let db = db.clone();
+        async move {
+            let c = Connection::open(db).unwrap();
+            (count(
+                &c,
+                "SELECT count(*) FROM elections WHERE purged_at IS NOT NULL",
+            ) == 1)
+                .then_some(())
+        }
+    })
+    .await;
+    assert!(purged.is_some(), "purged by the hub's task");
+    let ex = Explorer::new(c.addr()).await;
+    let e = format!("/elections/{}", wardens_protocol::wire::hex32(&org.eid()));
+    let d = wardens_protocol::wire::hex32(&logged);
+    assert_eq!(ex.ok("/elections/{electionId}", &e).await["pruned"], true);
+    for (route, path) in [
+        ("/elections/{electionId}/batches", format!("{e}/batches")),
+        (
+            "/elections/{electionId}/batches/{batchNo}",
+            format!("{e}/batches/0"),
+        ),
+        (
+            "/elections/{electionId}/batches/{batchNo}/ballots",
+            format!("{e}/batches/0/ballots"),
+        ),
+        (
+            "/elections/{electionId}/ballots/{pkgDigest}",
+            format!("{e}/ballots/{d}"),
+        ),
+        ("/elections/{electionId}/result", format!("{e}/result")),
+        (
+            "/elections/{electionId}/exclusions",
+            format!("{e}/exclusions"),
+        ),
+        (
+            "/elections/{electionId}/complaints",
+            format!("{e}/complaints"),
+        ),
+        ("/elections/{electionId}/activity", format!("{e}/activity")),
+    ] {
+        ex.ok(route, &path).await;
+    }
+    c.kill().await;
+}
