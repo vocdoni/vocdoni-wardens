@@ -26,6 +26,20 @@ export interface MetadataQuestion {
   blank?: boolean;
 }
 
+/**
+ * The group a shard's description binds its election to (SPEC.md "Election groups"). It is a
+ * claim until a manifest with the pinned digest lists the election: show "claims a group
+ * (unverified)" until then.
+ */
+export interface MetadataGroup {
+  /** The group id, 64 lowercase hex characters. */
+  id: string;
+  shard: number;
+  shards: number;
+  /** 0 for the original election, `k` for the k-th rerun. */
+  attempt: number;
+}
+
 /** What an organizer writes; `buildMetadata` adds `v` and a random `salt`. */
 export interface MetadataDraft {
   title: string;
@@ -35,11 +49,13 @@ export interface MetadataDraft {
   access: AccessMode;
   /** The gate's base URL, for `open` access only. */
   gate?: string;
+  /** A shard's group: the document is then version 2. */
+  group?: MetadataGroup;
 }
 
-/** The stored document (SPEC.md "Election metadata"). */
+/** The stored document (SPEC.md "Election metadata"): version 2 is a shard's, with `group`. */
 export interface ElectionMetadata extends MetadataDraft {
-  v: 1;
+  v: 1 | 2;
   salt: string;
 }
 
@@ -106,7 +122,7 @@ const layoutOf = ({ questions, ...rest }: LayoutJson): MetadataLayout => ({
 const bytesOf = (doc: Uint8Array | MetadataDocument): Uint8Array =>
   doc instanceof Uint8Array ? doc : doc.bytes;
 
-/** The document of `draft` with `v: 1` and a fresh salt, checked by its own rules. */
+/** The document of `draft` with `v: 1` (`v: 2` with a group) and a fresh salt, checked by its own rules. */
 export const buildMetadata = async (
   draft: MetadataDraft,
   options?: Opts

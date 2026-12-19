@@ -15,6 +15,7 @@ export {
 export * from './csp';
 export * from './errors';
 export * from './gate';
+export * from './group';
 export * from './hub';
 export * from './integers';
 export * from './keys';

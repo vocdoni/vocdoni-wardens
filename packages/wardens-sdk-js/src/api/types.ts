@@ -24,8 +24,18 @@ export type ApiErrorBody = Schemas['ErrorBody'];
 
 /** `title` is the hub's reading of the description, unchecked: show it as such. */
 export type ElectionSummary = Since17<Schemas['ElectionSummary'], 'title'>;
-/** `pruned` comes from hubs of schema 19 on; an older hub keeps every record and sends none. */
-export type ElectionDetail = Since17<Schemas['ElectionDetail'], 'title' | 'timeline' | 'pruned'>;
+/**
+ * `pruned` comes from hubs of schema 19 on, `group` from schema 21 on; an older hub sends
+ * neither. `group` is the description's claim: show it only once a pinned manifest lists it.
+ */
+export type ElectionDetail = Since17<
+  Schemas['ElectionDetail'],
+  'title' | 'timeline' | 'pruned' | 'group'
+>;
+/** The group the election's description claims, and the manifest this hub stored for it. */
+export type ElectionGroupClaim = Schemas['ElectionGroup'];
+/** Every manifest and amendment a hub holds for a group, as signed, hub-reported. */
+export type GroupDetail = Schemas['GroupView'];
 /** A step of an election's life as the hub's clock saw it (unix ms), unsigned. */
 export type TimelineStep = Schemas['TimelineStep'];
 /** Logged packages per bucket by their voter-signed cast time, revotes included. */

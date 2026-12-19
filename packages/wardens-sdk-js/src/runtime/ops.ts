@@ -354,6 +354,25 @@ export const OPS = {
   gate_invitations_signing: def(UNTRUSTED, ({ glue }, id: string, invitationsJson: string) =>
     glue.gate_invitations_signing(id, invitationsJson)
   ),
+  group_open: def(
+    UNTRUSTED,
+    ({ glue }, objects: Bytes, groupId: string, manifestDigest: string, loopbackHttp: boolean) =>
+      glue.group_open(objects, groupId, manifestDigest, loopbackHttp)
+  ),
+  group_manifest_check: def(UNTRUSTED, ({ glue }, canonical: Bytes, loopbackHttp: boolean) =>
+    glue.group_manifest_check(canonical, loopbackHttp)
+  ),
+  group_shard_of: def(
+    UNTRUSTED,
+    ({ glue }, organizerPk: string, groupNonce: string, voterId: string, shards: number) =>
+      glue.group_shard_of(organizerPk, groupNonce, voterId, shards)
+  ),
+  group_amend_decode: def(UNTRUSTED, ({ glue }, canonical: Bytes, loopbackHttp: boolean) =>
+    glue.group_amend_decode(canonical, loopbackHttp)
+  ),
+  group_transcript_hex: def(UNTRUSTED, ({ glue }, manifestDigest: string, recordsJson: string) =>
+    glue.group_transcript_hex(manifestDigest, recordsJson)
+  ),
 
   verify_election: def(
     VERIFY,
@@ -396,6 +415,30 @@ export const OPS = {
         trustedListText,
         trustSource,
         expectedParamsHex
+      )
+  ),
+  verify_group: def(
+    VERIFY,
+    (
+      { glue },
+      hubUrl: string,
+      groupId: string,
+      manifestDigest: string,
+      trustedListText: string,
+      checkBallotProofs: boolean,
+      parallel: number,
+      observationsJson: string | null,
+      loopbackHttp: boolean
+    ) =>
+      glue.verify_group(
+        hubUrl,
+        groupId,
+        manifestDigest,
+        trustedListText,
+        checkBallotProofs,
+        parallel,
+        observationsJson,
+        loopbackHttp
       )
   ),
   verify_election_bytes: def(

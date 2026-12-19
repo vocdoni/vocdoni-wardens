@@ -7,7 +7,7 @@ import { messageOf } from './protocol';
 import type { Role, RuntimeOptions, WardensRuntime, WorkerLike } from './types';
 import { WorkChannel } from './work';
 
-type VerifyOp = 'verify_election' | 'check_receipt' | 'verify_election_bytes';
+type VerifyOp = 'verify_election' | 'check_receipt' | 'verify_election_bytes' | 'verify_group';
 
 export interface VerifyCallOptions {
   signal?: AbortSignal;

@@ -223,6 +223,31 @@ export function credential_verify(
 export function metadata_build(draft_json: string): string;
 export function metadata_open(doc: Uint8Array, params: Uint8Array, election_id_hex: string): string;
 export function metadata_layout(doc: Uint8Array): string;
+export function group_open(
+  objects: Uint8Array,
+  group_id_hex: string,
+  manifest_digest_hex: string,
+  loopback_http: boolean
+): string;
+export function group_manifest_check(canonical: Uint8Array, loopback_http: boolean): string;
+export function group_shard_of(
+  organizer_pk_hex: string,
+  group_nonce_hex: string,
+  voter_id_hex: string,
+  shards: number
+): number;
+export function group_amend_decode(canonical: Uint8Array, loopback_http: boolean): string;
+export function group_transcript_hex(manifest_digest_hex: string, records_json: string): string;
+export function verify_group(
+  hub_url: string,
+  group_id_hex: string,
+  manifest_digest_hex: string,
+  trusted_list_text: string,
+  check_ballot_proofs: boolean,
+  parallel: number,
+  observations_json: string | null | undefined,
+  loopback_http: boolean
+): Promise<unknown>;
 export function metadata_nonce_hex(doc: Uint8Array): string;
 export function ballot_encode(doc: Uint8Array, answers_json: string): BigUint64Array;
 export function tally_decode(

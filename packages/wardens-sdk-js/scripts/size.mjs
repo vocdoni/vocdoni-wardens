@@ -10,7 +10,8 @@ const MIB = 1024 * 1024;
 // Minified limits (ruling R33 amends AC14: the facade holds every service, 84 kB measured).
 const INDEX_LIMIT = 100 * KB;
 const WORKER_LIMIT = 60 * KB;
-const WASM_RAW = 4 * MIB;
+// S2 decision D11: election groups (`verify_group` in the browser) add about 345 kB raw.
+const WASM_RAW = 4.5 * MIB;
 const WASM_GZIP = 1.5 * MIB;
 
 const rows = [];

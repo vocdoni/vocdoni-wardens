@@ -32,6 +32,7 @@ import {
   type ElectionsQuery,
   type ElectionSummary,
   type Exclusion,
+  type GroupDetail,
   type HubInfo,
   type Page,
   type PageQuery,
@@ -86,6 +87,7 @@ export class ExplorerApi {
   readonly hubUrl: string;
   readonly elections: ElectionsApi;
   readonly wardens: WardensApi;
+  readonly groups: GroupsApi;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
@@ -107,6 +109,7 @@ export class ExplorerApi {
       this.request<T>(path, query, call, raw);
     this.elections = new ElectionsApi(get, options.openMetadata);
     this.wardens = new WardensApi(get);
+    this.groups = new GroupsApi(get);
   }
 
   /** Versions, whether the hub is a verified one, and counts of wardens and elections. */
@@ -458,6 +461,29 @@ export class WardensApi {
       );
     } catch (err) {
       if (absent(err, 4045)) return null;
+      throw err;
+    }
+  }
+}
+
+/** The group route: `sdk.api.groups`. */
+export class GroupsApi {
+  constructor(private readonly fetchJson: Getter) {}
+
+  /**
+   * Every manifest and amendment the hub holds for the group, unchecked: `null` when it holds
+   * none (or lacks the route). Follow only the manifest whose digest the link pinned, after
+   * `openGroup` checked its signature.
+   */
+  async get(groupId: Hex, options?: CallOptions): Promise<GroupDetail | null> {
+    try {
+      return await this.fetchJson<GroupDetail>(
+        `/groups/${id(groupId, 'group id')}`,
+        undefined,
+        options
+      );
+    } catch (err) {
+      if (absent(err, 4048)) return null;
       throw err;
     }
   }

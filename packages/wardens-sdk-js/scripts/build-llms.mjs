@@ -47,6 +47,10 @@ const SECTIONS = [
         'cast a ballot, recover with `onBuilt`, revotes, signers, CSP credentials, the private envelope and ballot statuses.',
       ],
       [
+        'guides/groups.md',
+        'election groups: fetch a group by its pinned manifest digest, route a voter to its shard and its reruns, verify a whole group.',
+      ],
+      [
         'guides/descriptions.md',
         'election descriptions (questions and options), ballots by question, results with their sum checks, verification codes and the gate client.',
       ],
