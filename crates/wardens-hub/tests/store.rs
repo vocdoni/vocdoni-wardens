@@ -1810,3 +1810,27 @@ fn logged_latest_uses_the_voter_index() {
         "{plan:?}"
     );
 }
+
+/// SPEC.md "Retention": a writer job's hold, which paces the vacuum, runs from the connection
+/// taken to after the forced WAL checkpoint that follows the job, here slowed by a hook.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_job_hold_counts_its_forced_checkpoint() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+    let path = tmpdir("store_write_held").join("hub.db");
+    let mut conn = hub_store::open(&path).unwrap();
+    let watch = Arc::new(hub_store::WalWatch::default());
+    hub_store::install_wal_hook(&mut conn, watch.clone()).unwrap();
+    // As if the WAL had passed the writer's bound.
+    let page = watch.page.load(Relaxed);
+    watch
+        .frames
+        .store(hub_store::WAL_POLICY.forced / page + 1, Relaxed);
+    let db = hub_store::Db::new(conn, Default::default())
+        .with_wal(watch.clone())
+        .with_checkpoint_delay(Duration::from_millis(300));
+    let ((), held) = db.write_held(|_| Ok(())).await.unwrap();
+    assert_eq!(watch.forced.load(Relaxed), 1, "no forced checkpoint ran");
+    assert!(held >= Duration::from_millis(300), "{held:?}");
+}

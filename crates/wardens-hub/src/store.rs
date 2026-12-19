@@ -3684,6 +3684,9 @@ pub struct Db {
     dead: Arc<std::sync::atomic::AtomicBool>,
     /// The writer's WAL, checked after every writer job ([`forced_restart`]).
     wal: Option<Arc<WalWatch>>,
+    /// Test hook: a forced checkpoint after a job takes this much longer.
+    #[cfg(feature = "test-hooks")]
+    checkpoint_delay: Option<std::time::Duration>,
 }
 
 impl Db {
@@ -3694,6 +3697,8 @@ impl Db {
             readers: None,
             dead,
             wal: None,
+            #[cfg(feature = "test-hooks")]
+            checkpoint_delay: None,
         }
     }
 
@@ -3719,6 +3724,15 @@ impl Db {
     pub fn with_wal(self, wal: Arc<WalWatch>) -> Db {
         Db {
             wal: Some(wal),
+            ..self
+        }
+    }
+
+    /// Test hook: each forced checkpoint after a writer job takes `d` longer.
+    #[cfg(feature = "test-hooks")]
+    pub fn with_checkpoint_delay(self, d: std::time::Duration) -> Db {
+        Db {
+            checkpoint_delay: Some(d),
             ..self
         }
     }
@@ -3776,20 +3790,40 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
+        Ok(self.write_held(f).await?.0)
+    }
+
+    /// [`Db::write`], with how long the job held the writer: from taking the connection to
+    /// after the forced checkpoint that may follow it, without the wait for the connection.
+    pub async fn write_held<T, F>(&self, f: F) -> Result<(T, std::time::Duration), HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
         let (conn, wal) = (self.conn.clone(), self.wal.clone());
         let dead = self.dead.clone();
+        #[cfg(feature = "test-hooks")]
+        let delay = self.checkpoint_delay;
         tokio::task::spawn_blocking(move || {
             let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
+            let started = std::time::Instant::now();
             if dead.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(HubError::Stopped);
             }
             let out = f(&mut guard).map_err(HubError::from);
-            if let Some(w) = wal
-                && let Err(e) = forced_restart(&guard, &w, WAL_POLICY)
-            {
-                tracing::warn!(error = %e, "forced WAL checkpoint failed");
+            if let Some(w) = wal {
+                match forced_restart(&guard, &w, WAL_POLICY) {
+                    Err(e) => tracing::warn!(error = %e, "forced WAL checkpoint failed"),
+                    #[cfg(feature = "test-hooks")]
+                    Ok(true) => {
+                        if let Some(d) = delay {
+                            std::thread::sleep(d);
+                        }
+                    }
+                    Ok(_) => {}
+                }
             }
-            out
+            out.map(|v| (v, started.elapsed()))
         })
         .await
         .map_err(|e| HubError::Join(e.to_string()))?

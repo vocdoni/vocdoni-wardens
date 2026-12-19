@@ -84,16 +84,15 @@ async fn give_back(app: &AppState, pace: &mut VacuumPace) -> Result<Option<i64>,
         let n = pace.pages();
         #[cfg(feature = "test-hooks")]
         let hook = app.config.slow_vacuum_step.clone();
-        // The hold is the writer job's run, not its wait in the writer's queue.
+        // The hold is the writer job's run and checkpoint, not its wait in the writer's queue.
         let (pages, held) = app
             .db
-            .write(move |c| {
-                let started = Instant::now();
+            .write_held(move |c| {
                 #[cfg(feature = "test-hooks")]
                 if let Some(h) = &hook {
                     h(n);
                 }
-                Ok((store::vacuum_step(c, n)?, started.elapsed()))
+                store::vacuum_step(c, n)
             })
             .await?;
         if pages == 0 {

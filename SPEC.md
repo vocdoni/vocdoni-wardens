@@ -2877,8 +2877,8 @@ with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze
 `partials`, `abstains`, `results`, `election_metadata`, `election_events` and `election_wardens`;
 `wardens` and `warden_seen` are not per election. The last transaction sets
 `elections.purged_at`; `incremental_vacuum` steps at the warden's pace and in the same bounded
-passes, each step its own writer job and none while an election has a batch offered or being
-committed, then a WAL truncate give the space back, on every pass while the free list is not
+passes, each step its own writer job (its hold counts the forced WAL checkpoint that may follow
+it) and none while an election has a batch offered or being committed, then a WAL truncate give the space back, on every pass while the free list is not
 empty. The time of every terminal
 transaction and purge is logged. Only the `no_delete` triggers of the purged tables are relaxed,
 each to terminal elections, and the complaints trigger still refuses a listed one. New hub files
