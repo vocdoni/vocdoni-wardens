@@ -94,7 +94,7 @@ jobs:
             id: crates
             packages: >-
               -p csp -p wardens-crypto -p wardens-protocol -p wardens-node -p wardens-sdk
-              -p wardens-gate -p wardens-sim
+              -p wardens-gate
     steps:
       - uses: actions/checkout@v7
       # A hub test file in neither hub leg would silently never run.
@@ -140,7 +140,7 @@ jobs:
       - run: cargo test --release -p wardens-e2e --locked -- --test-threads=1
 
   stark:
-    name: stark proof and verified-mode tests
+    name: stark proof and real-proof tests
     runs-on: self-hosted
     timeout-minutes: 90
     steps:
@@ -160,7 +160,7 @@ jobs:
       # Proving tests are CPU and memory heavy: two test threads at a time keep concurrent jobs on one host from starving.
       - run: >-
           cargo test --release --locked
-          -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-verified -p wardens-e2e-verified -p wardens-wasm
+          -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm
           -p wardens-sdk-wasm -p wardens-cli
           -- --test-threads=2
       # The test-hooks voter test and the ignored wasm32 export check of the shipped build.
@@ -250,19 +250,23 @@ jobs:
           # Incremental artifacts only grow; start over past 20 GB.
           if [ "$(du -sk "$dir" | cut -f1)" -gt 20971520 ]; then rm -rf "$dir"; mkdir -p "$dir"; fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
-      - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified -p wardens-cli -p wardens-gate
+      - run: cargo build --release --locked -p wardens-daemons --features wardens-daemons/parallel -p wardens-sim -p wardens-cli -p wardens-gate
       - name: release binaries contain no test hooks
         run: scripts/no-test-hooks.sh
-      - name: simulator smoke (separate processes, 200 voters)
+      # Builds a hub with the hooks on, in its own target dir, and expects the check above to flag it.
+      - name: the hook check flags a build with hooks
+        run: scripts/no-test-hooks.sh --self-test
+      # Real proofs; a step over two minutes fails the job.
+      - name: simulator smoke (separate processes, 100 voters)
         run: |
-          "$CARGO_TARGET_DIR/release/wardens-sim" run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
-            --voters 200 --revote 0.10 --batch 256 --mode processes \
+          timeout 120 "$CARGO_TARGET_DIR/release/wardens-sim" run --nu 5 --theta 3 --q 4 --ballot yesno:8 \
+            --voters 100 --revote 0.10 --batch 64 --mode processes \
             --hub-bin "$CARGO_TARGET_DIR/release/wardens-hub" --warden-bin "$CARGO_TARGET_DIR/release/warden" \
             --work-dir "$RUNNER_TEMP/smoke" --out "$RUNNER_TEMP/smoke.md"
-      - name: simulator smoke (in-process, 1000 voters)
+      - name: simulator smoke (in-process, 200 voters)
         run: |
-          "$CARGO_TARGET_DIR/release/wardens-sim" run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
-            --voters 1000 --revote 0.10 --batch 256 --mode in-process \
+          timeout 120 "$CARGO_TARGET_DIR/release/wardens-sim" run --nu 5 --theta 3 --q 4 --ballot yesno:8 \
+            --voters 200 --revote 0.10 --batch 64 --mode in-process \
             --hub-bin "$CARGO_TARGET_DIR/release/wardens-hub" --warden-bin "$CARGO_TARGET_DIR/release/warden" \
             --work-dir "$RUNNER_TEMP/inproc" --out "$RUNNER_TEMP/inproc.md"
       - uses: actions/upload-artifact@v7

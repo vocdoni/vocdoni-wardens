@@ -22,8 +22,8 @@ specifies how it works.
   Goldilocks and hash-based STARKs. No elliptic curves and no Poseidon.
 - Threshold tallying: fewer than θ of ν wardens learn nothing, and no ballot is ever decrypted.
 - An aggregate check in every election: each published sum must open the public commitment sum.
-- Verified elections: a zero-knowledge ballot STARK (Plonky3, in WASM or natively) per ballot, and
-  exclusions only with a zero-knowledge complaint proof.
+- Verified elections only: a zero-knowledge ballot STARK (Plonky3, in WASM or natively) on every
+  ballot, and exclusions only with a zero-knowledge complaint proof.
 - Census or CSP eligibility, public weights, revotes (the ballot with the latest signed cast time
   counts) and a voter cap.
 - Voter receipts: `verify_ballot_counted` answers "my ballot was counted" from public data.
@@ -53,27 +53,29 @@ specifies how it works.
 ### Build
 
 ```sh
-cargo build --release -p wardens-sim -p wardens-hub -p wardens-node   # simulator, hub, warden
-cargo build --release --locked -p wardens-verified --features parallel # verified-mode binaries
+cargo build --release --locked -p wardens-daemons --features parallel  # hub `wardens-hub`, warden `warden`
+cargo build --release --locked -p wardens-sim                          # simulator
 ```
 
-A plain `cargo build` or `cargo test` covers the nine workspace default members, the crates
+A plain `cargo build` or `cargo test` covers the eight workspace default members, the crates
 without STARK proofs. The proof crates need `--workspace` or `-p`.
 
 ### Quick start
 
 The simulator runs a whole election. This run starts a hub and five wardens as separate
-processes, casts 220 ballots (200 voters, 10% of them vote again), closes the election and
-verifies the result:
+processes, casts 110 ballots (100 voters, 10% of them vote again) with real ballot proofs, closes
+the election and verifies the result:
 
 ```sh
-target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
-  --voters 200 --revote 0.10 --batch 256 --mode processes \
+target/release/wardens-sim run --nu 5 --theta 3 --q 4 --ballot yesno:8 \
+  --voters 100 --revote 0.10 --batch 64 --mode processes \
   --work-dir target/sim/smoke --out target/sim/smoke.md
 ```
 
 It prints `RESULT OK` and exits 0 only if the hub's tally equals the expected one (each voter's last
-vote) and `verify_election` passes against the local trusted list. It writes a markdown report to
+vote) and the verification (ballot proofs included) passes against the local trusted list.
+`--ballot` names a ballot layout and its size ([Election metadata](SPEC.md#45-election-metadata)):
+`yesno:8` is eight statements. It writes a markdown report to
 `--out`; `--work-dir` must be empty or absent.
 
 ## Running the simulator
@@ -82,24 +84,25 @@ vote) and `verify_election` passes against the local trusted list. It writes a m
 for the result and writes the report. Voter keys and votes come from `--seed` (default 1); all
 ballot randomness comes from the OS CSPRNG. `--mode in-process` runs the hub and the wardens as
 tasks of the simulator process; `--mode processes` spawns `target/release/wardens-hub` and
-`target/release/warden` (`--hub-bin`, `--warden-bin`). `--ack-timeout-secs` (default 120) and
-`--partial-grace-secs` (default 2) set the hub's timers. The report gives the package size, the
+`target/release/warden` (`--hub-bin`, `--warden-bin`, both built from `wardens-daemons`). `--ack-timeout-secs` (default
+120) sets the hub's custody timer. The report gives the package size, the
 warden open time (a `check_share` micro-benchmark on 1,000 packages, plus `WardenHandle::metrics`
 in in-process mode), one `check_aggregate`, the machine details and the database sizes. The quick
-start with `--voters 10000 --mode in-process` and a new `--work-dir` measures a larger election.
+start with `--voters 1000 --mode in-process` and a new `--work-dir` measures a larger election;
+every ballot is proven, so the time grows with the voters.
 
 The simulator runs census elections only. CSP mode runs in `crates/wardens-e2e/tests/e2e/csp.rs`
 and `verified_csp_weighted_voters` in `crates/wardens-e2e-verified`.
 
 `wardens-sim stress` starts the hub and N wardens as processes and runs K elections in parallel,
 each with its own committee (ν of the N wardens), voters, revotes and concurrent submitters, through
-the ceremony, submission, close and tally, and checks every result with `verify_election`. The
+the ceremony, submission, close and tally, and checks every result with the verifier. The
 report gives throughput, per-batch latency percentiles, close times, and CPU, memory and database
-size per process. `--sdk-retry` submits through the stock SDK `Sequencer` and its default
+size per process. `--sdk-retry` submits through the SDK `Sequencer` and its default
 `RetryPolicy`; `--fault` injects warden and hub kills.
 
 ```sh
-target/release/wardens-sim stress --wardens 8 --elections 8 --nu 5 --theta 3 --q 4 --nf 16 \
+target/release/wardens-sim stress --wardens 8 --elections 8 --nu 5 --theta 3 --q 4 --ballot yesno:8 \
   --voters 5000 --revote 0.2 --work-dir target/stress/b8 --out target/stress/b8.md
 ```
 
@@ -140,17 +143,16 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 [`wardens-cli`](#cli), verifies. A binary refuses a database schema it does not know and never
 replaces it; never replace a warden or its database while an election it serves is live
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
-to 20 to schema 21 on start (19 to 20 moves queued and held ballots into bodies, a progress line
-per 64 MiB; 20 to 21 adds two empty tables and reads the election descriptions only), and this
-warden a schema 14 or 15 one to 16 (`warden check-upgrade --data-dir ...` shows what a start would
-do). The previous hub release cannot open schema 21: stop the hub and run `wardens-hub
---downgrade-schema 20 --data-dir ...`, refused while the file holds a group object; after it a
-shard's hub no longer gates ballots, closes or results by group. Schema 20 goes back to 19 with
-`--downgrade-schema 19`, refused while a live election holds a ballot (roll forward instead); 19
-goes back to 18
-the same way, and 18 to 17 once the ingest queue is empty. A warden goes back one schema at a
-time with `warden downgrade-schema --data-dir ...`, stopped; never replace its `warden.db`. The
-hub, every warden, the SDKs and the web apps speak protocol 11 together. Upgrade only while no
+to 21 to schema 22 on start (19 to 20 moves queued and held ballots into bodies, a progress line
+per 64 MiB; 22 adds the policy table and drops the report-based tally's rows), and this
+warden a schema 14 to 16 one to 17. Both refuse to start, naming the first election and their
+count, while the file holds an election that is not finished or one without the verified flag:
+finish them with the previous build or wipe the data directory (`wardens-hub --check-upgrade` and
+`warden check-upgrade --data-dir ...` show the same refusal without changing the file). Schema 22
+(hub) and 17 (warden) do not go back: the downgrade commands for them are not provided and refuse.
+The previous hub release cannot open schema 22; older steps are in
+[versions](SPEC.md#132-signals-timeouts-and-versions). Never replace a warden's `warden.db`. The
+hub, every warden, the SDKs and the web apps speak protocol 12 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
 Before a hub rollout, run `wardens-hub --check-upgrade --data-dir ...` (stopped) to see the
@@ -172,8 +174,7 @@ without them the hub sends no CORS header at all:
 | `--cors-write-origin <origin\|*>` | Pages of that origin may call the `POST` routes (create, close, submit); the warden WebSocket never carries CORS headers |
 | `--heavy-reads N` | Census, log and batch responses served at once (default 4, at least 1); `N / 2` of the seats are kept for requests without an `Origin` header, so browser pages cannot take them. Best effort, not a security boundary |
 
-[Explorer API](SPEC.md#135-explorer-api) has the CORS rules. `wardens-hub-verified` takes the same
-flags.
+[Explorer API](SPEC.md#135-explorer-api) has the CORS rules.
 
 ### Retention, disk space and metrics
 
@@ -185,54 +186,49 @@ Databases created by this release give the freed space back on their own. Run th
 rewrite once on files created by an earlier release, each process stopped:
 
 ```sh
-wardens-hub --data-dir $D/hub --vacuum      # every election finished or failed; also a verified hub's
+wardens-hub --data-dir $D/hub --vacuum      # every election finished or failed
 warden vacuum --data-dir $D/w1              # no election may still hold a seed; one warden at a time
 ```
 
 Each needs free space of twice the file. `GET /explorer/v1/metrics` reports per batch the phase
 times and per warden the time each custody offer waited and took to write, and the hub logs a
-summary every minute. Timers worth knowing at scale: `--straggler-grace-ms` (1,000) bounds the
-wait for slower wardens after a custody quorum, `--partial-grace-secs` (60) the wait for the
-remaining partial sums, and `--close-guard-secs` (300) / `--close-guard-floor` (20 ballots/s)
+summary every minute. Timers worth knowing at scale: `--nack-grace-secs` (10) bounds the
+wait for slower wardens after a custody quorum, and `--close-guard-secs` (300) / `--close-guard-floor` (20 ballots/s)
 start refusing ballots near the end that could not be logged before the close drain ends.
 
-## Running a verified deployment
+## Production binaries and the ballot policy
 
-`wardens-hub-verified` and `warden-verified` (crate `wardens-verified`) run like the stock hub and
-warden, with the ballot STARK validator and the complaint proofs always injected, and serve
-verified elections only. Build them on their own, as under [Build](#build), so no test-only
-feature is unified in. Each election needs its ballot policy, an unsigned file
-`<election id hex>.policy` that the organizer writes with
-`wardens_verified::policy::write_policy(dir, &policy)` and installs in the policy directory of
-the hub and of every warden before creating the election. No CLI builds one: the Rust API writes
-it, and the TypeScript SDK hands its bytes to an `installPolicy` hook.
+`wardens-hub` and `warden` (crate `wardens-daemons`) are the only hub and warden binaries. They
+always inject the ballot STARK validator and the complaint proofs, and serve verified elections
+only. Build them on their own, as under [Build](#build), so no test-only feature is unified in.
+There are no policy files or directories: the organizer sends the ballot policy with the create
+request, the hub stores and serves it, and each warden fetches it from the hub at the key ceremony
+and checks it against the organizer-signed params. A warden keys every well-formed election its
+hub forwards, so the hub's `--organizers` list is the only admission control.
 
 ```sh
-D=/tmp/wardens-verified-demo; mkdir -p $D
-for i in 1 2 3; do target/release/warden-verified keygen --data-dir $D/w$i; done \
+D=/tmp/wardens-demo; mkdir -p $D
+for i in 1 2 3; do target/release/warden keygen --data-dir $D/w$i; done \
   | awk '{print $1" warden-"NR}' > $D/trusted.txt     # `<slh_pk hex> <name>` per line
 cp $D/trusted.txt $D/registry.txt                     # the hub registry, same format
 echo "<organizer ML-DSA-65 public key hex>" > $D/organizers.txt  # who may create elections
 
-target/release/wardens-hub-verified --listen 127.0.0.1:8700 --data-dir $D/hub \
-  --registry $D/registry.txt --organizers $D/organizers.txt --policy-dir $D/hub/policies \
+target/release/wardens-hub --listen 127.0.0.1:8700 --data-dir $D/hub \
+  --registry $D/registry.txt --organizers $D/organizers.txt \
   --ready-deadline-secs 1800 --tally-deadline-secs 3600 &
 for i in 1 2 3; do
-  target/release/warden-verified run --data-dir $D/w$i --hub http://127.0.0.1:8700 \
-    --trusted $D/trusted.txt --policy-dir $D/w$i/policies --proving-slots 4 &
+  target/release/warden run --data-dir $D/w$i --hub http://127.0.0.1:8700 \
+    --trusted $D/trusted.txt --proving-slots 4 &
 done
-# per election, before CreateElection: install the organizer's policy file everywhere
-for d in $D/hub/policies $D/w1/policies $D/w2/policies $D/w3/policies; do
-  cp <election id hex>.policy $d/
-done
-target/release/warden-verified policy --file <election id hex>.policy  # what the policy commits to
+target/release/warden policy --data-dir $D/w1 --election <election id hex>  # what the stored policy commits to
 ```
 
-`crates/wardens-verified/tests/smoke.rs` runs one verified election on these entry points.
-[Verified binaries](SPEC.md#133-verified-binaries-and-policy-files) lists the extra flags and policy
-rules; size `--proving-slots` and the deadlines from [The residual](SPEC.md#105-the-residual). The
-tally deadline can be extended by the organizer up to 24 h after the close or the end, a protocol
-constant (`MAX_TALLY_DEADLINE`) that the hub and the wardens share, so neither has a flag for it.
+`crates/wardens-daemons/tests/smoke.rs` runs one election on these entry points.
+[Binaries and the ballot policy](SPEC.md#133-binaries-and-the-ballot-policy) lists the extra flags
+and the creation order; size `--proving-slots` and the deadlines from [The
+residual](SPEC.md#105-the-residual). The tally deadline can be extended by the organizer up to 24 h
+after the close or the end, a protocol constant (`MAX_TALLY_DEADLINE`) that the hub and the
+wardens share, so neither has a flag for it.
 
 ## CSP credentials and CSP elections
 
@@ -257,8 +253,8 @@ assert_eq!(weight, 7);
 
 The example trusts the identifier it is given; in a service it must come from your own
 authentication, never from the request body. `MemoryStore` is not durable. The organizer calls
-`Organizer::create_csp_election(spec, csp_pk, max_voters, &trusted)`; an unverified ballot uses
-`Voter::build_csp_ballot`, a verified one `wardens_circuit::voter::build_ballot` at its weight.
+`Organizer::create_csp_election(spec, csp_pk, max_voters, &trusted)`; the voter checks its credential
+and builds the proven ballot with `wardens_circuit::voter::build_ballot` at its weight.
 [Credentials (CSP)](SPEC.md#12-credentials-csp) gives the format, the rules and the caveats.
 
 ## Running the gate
@@ -286,64 +282,22 @@ and every route per client address.
 
 `wardens-sdk` holds the organizer, voter, sequencer and auditor clients (the
 [TypeScript SDK](#typescript-sdk) has the same flows). Every client checks what
-the hub returns against a locally loaded trusted list. A census election against the hub above:
+the hub returns against a locally loaded trusted list. A census election against the hub above: the organizer builds an `ElectionSpec` with a ballot mode
+and the weight bound, creates the election (the SDK builds the policy and sends it with the create
+request), waits for `Ready`, and closes it; each voter fetches the verified key set, builds a
+proven ballot (`wardens_circuit::voter::build_ballot`) and casts it through a `Sequencer` or
+`voter.cast`, and anyone audits the result with `verify_verified_election`.
+`crates/wardens-e2e-verified/tests/verified.rs` shows the whole flow with real proofs.
 
-```rust
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+A voter that submits its own ballot can call `voter.cast(&client, &keys, ..)`: the hub refuses a
+ballot cast before the voter's latest logged, held or queued one (`CastAtBehind { min }`, a device
+clock behind the earlier ballot), and `cast` signs it once more at `max(clock, min)` and submits it.
+It returns once the hub stored the ballot (`Cast`); `wait_logged` follows it until it is logged and
+certified. A sequencer cannot re-sign; it returns the refusal, and `SdkError::cast_at_behind` reads
+the bound.
 
-use wardens_crypto::{UserSigningKey, os_rng};
-use wardens_protocol::params::CensusEntry;
-use wardens_sdk::{
-    ElectionSpec, Fate, HubClient, Organizer, RetryPolicy, Sequencer, Voter,
-    fetch_verified_key_set, load_trusted_wardens, verify_election,
-};
-
-async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let trusted = load_trusted_wardens(trusted_file.as_ref())?;
-    let client = HubClient::new("http://127.0.0.1:8700", Duration::from_secs(60))?;
-
-    // Organizer: a census of one voter of weight 1, three wardens, threshold two.
-    let voter = Voter::new(UserSigningKey::generate(&mut os_rng()));
-    let organizer = Organizer::new(UserSigningKey::generate(&mut os_rng()), client.clone());
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let spec = ElectionSpec {
-        nu: 3, theta: 2, quorum_q: 2, num_fields: 2, max_value: 1,
-        start: now - 10, end: now + 3600,
-        allow_theta_one: false, verified: false, ballot_rules: [0; 32], committee: None,
-    };
-    let census = vec![CensusEntry::unit(voter.voter_id())];
-    let id = organizer.create_election(spec, census, &trusted).await?.election_id;
-    organizer.wait_ready(&id, &trusted, Duration::from_secs(60)).await?;
-
-    // Voter: check the key set against the local trusted list, build and queue a ballot, then
-    // wait until it is logged and certified.
-    let keys = fetch_verified_key_set(&client, &id, &trusted).await?;
-    let ballot = voter.build_ballot(&keys, &[1, 0])?;
-    let sequencer = Sequencer::new(client.clone(), trusted.clone());
-    let fates = sequencer
-        .submit_and_wait(&keys, vec![ballot], RetryPolicy::default(), Duration::from_secs(60))
-        .await?;
-    assert!(matches!(fates[0], Fate::Logged { .. }));
-
-    // Close, wait for the tally, then audit it as anyone could.
-    organizer.close(&id).await?;
-    organizer.wait_result(&id, Duration::from_secs(120)).await?;
-    let outcome = verify_election(&client, &id, &trusted).await?;
-    println!("{:?} {:?}", outcome.state, outcome.tally); // Finished [1, 0]
-    Ok(())
-}
-```
-
-A voter that submits its own ballot can call `voter.cast(&client, &keys, &[1, 0])` (or
-`cast_ballot` with its own builder, as a verified voter does): the hub refuses a ballot cast before
-the voter's latest logged, held or queued one (`CastAtBehind { min }`, a device clock behind the
-earlier ballot), and these sign it once more at `max(clock, min)` and submit it. Both return once
-the hub stored the ballot (`Cast`); `wait_logged` follows it until it is logged and certified. A sequencer cannot re-sign;
-it returns the refusal, and `SdkError::cast_at_behind` reads the bound.
-
-Verified elections use `verify_verified_election` and, for a voter's receipt,
-`verify_ballot_counted_online` (or `verify_ballot_counted` on fetched data);
-`crates/wardens-e2e-verified/tests/verified.rs` shows the whole flow. The online verifiers run their
+For a voter's receipt use `verify_ballot_counted_online` (or `verify_ballot_counted` on fetched
+data). The online verifiers run their
 CPU-heavy steps under `tokio::task::block_in_place`, so call them on a multi-thread Tokio runtime
 (`#[tokio::main]` is one); on a current-thread runtime they block it while they verify.
 
@@ -356,7 +310,7 @@ pin a `sha-` tag. The explorer image also serves trusted-wardens lists given as
 `EXPLORER_TRUSTED_LIST_<NAME>` variables at `/trusted/<name>.txt`, for hosts without a shared
 volume; the voting app image does the same with `VOTINGAPP_TRUSTED_LIST_<NAME>`.
 
-Against a running stock hub, `node scripts/testnet-smoke.mjs <hub url> <trusted list>` runs one
+Against a running hub, `node scripts/testnet-smoke.mjs <hub url> <trusted list>` runs one
 census election through the TypeScript SDK and checks the verified result, and
 `node scripts/testnet-populate.mjs <hub url> <trusted list> <out dir>` fills it with elections of
 different shapes.
@@ -386,8 +340,7 @@ console.log(report.verdict, report.tally);
 Every check runs against a trusted-wardens list that you supply, and what the hub merely reports
 is labelled as such. The [SDK README](packages/wardens-sdk-js/README.md) has the quick start, and
 its guides cover [trust](packages/wardens-sdk-js/guides/trust.md),
-[organizing](packages/wardens-sdk-js/guides/organizer.md) (with policy installation for verified
-elections), [voting](packages/wardens-sdk-js/guides/voting.md),
+[organizing](packages/wardens-sdk-js/guides/organizer.md), [voting](packages/wardens-sdk-js/guides/voting.md),
 [verifying](packages/wardens-sdk-js/guides/verify.md) and
 [errors](packages/wardens-sdk-js/guides/errors.md). [SPEC.md](SPEC.md#typescript-sdk) states its
 limits.
@@ -402,7 +355,7 @@ client needs even for a plain-HTTP hub.
 ```sh
 cargo build --release --locked -p wardens-cli
 target/release/wardens-cli verify election --hub http://127.0.0.1:8700 --trusted $D/trusted.txt \
-  --election <election id hex> [--proofs]
+  --election <election id hex> [--no-proofs]
 target/release/wardens-cli verify receipt --hub http://127.0.0.1:8700 --trusted $D/trusted.txt \
   --receipt receipt.json   # or --code <the 130-character verification code>
 target/release/wardens-cli verify group --hub https://hub.example --trusted $D/trusted.txt \
@@ -420,7 +373,7 @@ before `start`, records any shard closed early.
 is printed as JSON, and the exit code is 0 for `verified` (for a receipt: verified and counted), 1
 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything else. A
 receipt whose params are not the election's signed params is `incomplete` (2), never `refuted`:
-receipts are unsigned. `--proofs` also checks every ballot proof of a verified election. The CLI has no command
+receipts are unsigned. `verify` checks every ballot proof by default; `--no-proofs` skips that and the report says so. The CLI has no command
 to create elections, vote or issue credentials: use the SDKs.
 
 ## Explorer
@@ -435,7 +388,7 @@ from the verifier, against a trusted-wardens list that the reader supplies. See
 [apps/explorer/README.md](apps/explorer/README.md) for the trust rules and development.
 
 It reads the hub's JSON API under `/explorer/v1` ([Explorer API](SPEC.md#135-explorer-api)), served
-by stock and verified hubs. The OpenAPI document is at `/explorer/v1/openapi.json` and committed as
+by the hub. The OpenAPI document is at `/explorer/v1/openapi.json` and committed as
 `apps/explorer/openapi.json`. A hub serves a browser only with `--cors-origin`.
 
 ```sh
@@ -449,14 +402,14 @@ VITE_HUB_URL=http://localhost:8700 pnpm dev   # against a real hub started with 
 
 ### Voting app
 
-`apps/votingapp` is a demo for a test network. An organizer writes a titled vote (a description and
-up to 8 questions, single choice, multiple choice or ranked) on `/new`, chooses who can vote and
+`apps/votingapp` is a demo for a test network. An organizer writes a titled vote (a description and one ballot layout: single choice, multiple
+choice, ranked or yes/no statements, [Election metadata](SPEC.md#45-election-metadata)) on `/new`, chooses who can vote and
 shares it from `/manage/<id>`; each voter opens `/vote/<id>`, votes, receives a verification code
 and can change the vote until it closes. There are three access modes: personal links, e-mail
 invitations sent by the [gate](#running-the-gate), and an open link that asks for a robot check and
-a CSP credential. The description (title, questions, options) is bound to the election id and
-stored on the hub. The page checks a finished vote's results by itself and says so. A stock
-election does not prove its ballots valid, e-mail mode shows every voter's key to the organizer's
+a CSP credential. The description (title, layout, options) is bound to the election id and
+stored on the hub. The page checks a finished vote's results by itself and says so. Every ballot is proven in
+the voter's browser. E-mail mode shows every voter's key to the organizer's
 browser, the gate and the mail provider, and open mode is for informal polls. The app is built on
 the same SDK and shares the explorer's theme, components and hub and trust handling
 (`packages/wardens-ui`); it keeps its throwaway keys in the browser's storage and is not for a
@@ -476,15 +429,15 @@ VITE_HUB_URL=http://localhost:8700 VITE_EXPLORER_URL=http://localhost:8080 pnpm 
 
 | File | Runs |
 |---|---|
-| `docker/compose.hub.yml` | One hub and the explorer. Needs `REGISTRY_FILE` and `ORGANIZERS_FILE`; `HUB_BIN=wardens-hub-verified` selects a verified hub |
+| `docker/compose.hub.yml` | One hub and the explorer. Needs `REGISTRY_FILE` and `ORGANIZERS_FILE` |
 | `docker/compose.wardens.yml` | Three wardens against an existing hub (`HUB_URL`, `TRUSTED_FILE`); `docker compose -f docker/compose.wardens.yml --profile keygen run --rm keygen-1` (and `-2`, `-3`) prints a warden's public key and needs neither variable |
-| `docker/compose.testnet.yml` | A whole network of throwaway keys: a stock hub (8700) and a verified hub (8701), three wardens each, the explorer (8080) and the voting app (8090), both with the two hubs preset, and the stock hub's gate (8095), which writes its mail to the `gate-outbox` volume |
+| `docker/compose.testnet.yml` | A whole network of throwaway keys: one hub (8700) with three wardens, the explorer (8080) and the voting app (8090), both with the hub preset, and the hub's gate (8095), which writes its mail to the `gate-outbox` volume |
 
 ```sh
 docker compose -f docker/compose.testnet.yml up -d --wait
-# stock hub  http://localhost:8700   verified hub  http://localhost:8701
-# explorer   http://localhost:8080   voting app    http://localhost:8090   gate  http://localhost:8095
-# the trusted lists: http://localhost:8080/trusted/stock.txt and /trusted/verified.txt
+# hub        http://localhost:8700   explorer  http://localhost:8080
+# voting app http://localhost:8090   gate      http://localhost:8095
+# the trusted list: http://localhost:8080/trusted/hub.txt
 docker compose -f docker/compose.testnet.yml down -v
 ```
 
@@ -493,7 +446,7 @@ address that machine reaches the server by, and `EXPLORER_PORT` or `VOTINGAPP_PO
 8090 is taken:
 `PUBLIC_HOST=192.0.2.10 EXPLORER_PORT=8081 docker compose -f docker/compose.testnet.yml up -d --wait`.
 
-The test network starts its hubs with `--allow-any-organizer`, `--cors-origin '*'` and
+The test network starts its hub with `--allow-any-organizer`, `--cors-origin '*'` and
 `--cors-write-origin '*'`, and has no TLS. Use it for development and tests only: a real
 deployment lists its organizers, names its origins, terminates TLS and rate-limits in front of the
 hub ([Limits](SPEC.md#155-limits)). The image runs as user 10001 and holds no test hooks
@@ -504,8 +457,8 @@ whole workspace and the WebAssembly verifier, which takes a while.
 starts the network and runs the compose profile `e2e`:
 
 - `e2e-check` runs the SDK's e2e suite (`packages/wardens-sdk-js/test/e2e`) from the built package:
-  a verified census election with a revote and a voter in Chromium, a stock CSP election with a
-  recast, verified results and receipts, the JSON API, a scan of every `/explorer/v1` route for
+  a census election with a revote and a voter in Chromium, a CSP election with a
+  recast, each layout with browser-equivalent proving, verified results and receipts, the JSON API, a scan of every `/explorer/v1` route for
   the ballots' delivery ciphertexts, tampered hub answers that must be refuted, and the same checks
   through the native `wardens-cli`;
 - `e2e-explorer` runs the explorer's Playwright suite against the explorer on that data, in strict
@@ -513,7 +466,7 @@ starts the network and runs the compose profile `e2e`:
   so the browser reaches the hubs at the same `localhost` URLs as the explorer's presets. On Docker
   Desktop (macOS, Windows) host networking must be enabled in its settings, or this step cannot
   reach the hubs;
-- `e2e-gate` then runs, on the stock hub, an election in each access mode (links, e-mail through
+- `e2e-gate` then runs an election in each access mode (links, e-mail through
   the gate's outbox, open with gate credentials) with a revote, its results read by question and
   its receipts checked by verification code (`packages/wardens-sdk-js/test/e2e/gate.test.ts`);
 - `e2e-votingapp` runs the voting app's Playwright suite (`apps/votingapp/e2e`), strict too: each
@@ -524,7 +477,7 @@ starts the network and runs the compose profile `e2e`:
   block, participation, the committee and the glossary, with the same axe check.
 
 ```sh
-EXPLORER_PORT=8080 docker/e2e.sh   # ports 8700, 8701 and EXPLORER_PORT must be free
+EXPLORER_PORT=8080 docker/e2e.sh   # ports 8700 and EXPLORER_PORT must be free
 ```
 
 It removes the network and its volumes when it ends, exits with the first failing step's status
@@ -536,7 +489,7 @@ and copies the results (`demo.json`, receipts, the Playwright report; the logs o
 ```sh
 cargo test --release --all-features                         # fast crates, wardens end to end included
 cargo test --release --workspace                            # every test; proving tests need release
-cargo test --release -p wardens-e2e-verified -- --nocapture # verified end to end, with its timings
+cargo test --release -p wardens-e2e-verified -- --nocapture # end to end with real proofs, with its timings
 cargo test -p wardens-sim                                   # the simulator's five unit tests
 scripts/wasm-kat.sh                                         # lattice known answers under wasm32
 cargo fmt --all --check
@@ -551,7 +504,7 @@ crates/wardens-complaint/scripts/bench.sh                    # complaint proofs 
 The end-to-end tests start real hubs and wardens, so a full run takes several minutes. Debug
 builds prove slowly and their constraint checks panic instead of returning an error: run the STARK
 tests in release. CI (`.github/workflows/ci.yml`) runs lint, the unit and integration tests, the
-end-to-end tests, the STARK and verified-mode tests, a release build with a simulator smoke run,
+end-to-end tests, the STARK tests, a release build with a simulator smoke run (real proofs),
 and the wasm32 build with its known answers.
 
 `scripts/wasm-bench.sh` fails if the cold WASM call takes more than 15 s, the proof exceeds 4 MiB
@@ -566,8 +519,8 @@ BENCHMARK.md refreshes.
 |---|---|
 | `wardens-crypto` | Field, Shamir, lattice commitment, ML-KEM, SHAKE256 seeds, Blake3 and signature wrappers; no IO |
 | `wardens-protocol` | Encodings, params, eligibility, credentials, packages, batches, tally, complaints, wire types; no IO |
-| `wardens-hub` | The hub: HTTP API, warden sessions, sqlite batch log, election state machine (binary `wardens-hub`) |
-| `wardens-node` | The warden daemon: custody, catch-up, tally, secret destruction (binary `warden`) |
+| `wardens-hub` | The hub library: HTTP API, warden sessions, sqlite batch log, election state machine |
+| `wardens-node` | The warden daemon library: custody, catch-up, tally, secret destruction |
 | `wardens-sdk` | Organizer, voter, sequencer and verifier clients |
 | `csp` | Credential service provider library |
 | `wardens-gate` | The voting app's invitation mailer and challenge-gated CSP (binary `wardens-gate`) |
@@ -577,10 +530,10 @@ BENCHMARK.md refreshes.
 | `wardens-circuit` | The ballot STARK, its validator and the voter's prover ([STATEMENT.md](crates/wardens-circuit/STATEMENT.md)) |
 | `wardens-complaint` | The complaint proof ([README](crates/wardens-complaint/README.md), binary `complaint-bench`) |
 | `wardens-wasm` | The WASM ballot prover and its Node harnesses |
-| `wardens-verified` | The verified-mode binaries `wardens-hub-verified` and `warden-verified` |
+| `wardens-daemons` | The production binaries `wardens-hub` and `warden`, with the proof systems injected |
 | `wardens-sdk-wasm` | The SDK's WebAssembly and native exports: keys, organizer and voter operations, the whole-election and receipt verifier |
 | `wardens-cli` | `wardens-cli verify election`, `verify receipt`, `verify group` and `watch group` |
-| `wardens-e2e-verified` | End-to-end tests of verified elections |
+| `wardens-e2e-verified` | End-to-end tests with real proofs |
 
 The JavaScript side is a pnpm workspace: `packages/wardens-sdk-js` (the [TypeScript SDK](#typescript-sdk)),
 `packages/wardens-ui` (the theme, components and hub and trust handling both web apps import, as
