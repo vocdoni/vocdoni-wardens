@@ -1022,6 +1022,105 @@ pub fn mark_destroyed(conn: &mut Connection, eid: &ElectionId) -> Result<(), Sto
     })
 }
 
+/// Elections whose seed is destroyed and whose public data is not purged yet.
+pub fn unpurged(conn: &Connection) -> Result<Vec<ElectionId>, StoreError> {
+    ids(
+        conn,
+        "SELECT election_id FROM elections WHERE secrets_destroyed = 1 AND purged = 0
+         ORDER BY election_id",
+    )
+}
+
+/// Packages, with their public bytes (about 52 KB each), one purge transaction deletes at most.
+pub const PURGE_PACKAGES: u32 = 1024;
+
+/// The purge deletes, in this order, at most `limit` rows of each statement per transaction
+/// (`None`: every row of the election, a few per batch).
+const PURGE: [(&str, Option<u32>); 5] = [
+    (
+        "DELETE FROM packages WHERE rowid IN
+         (SELECT rowid FROM packages WHERE election_id = ?1 LIMIT ?2)",
+        Some(PURGE_PACKAGES),
+    ),
+    (
+        "DELETE FROM batches WHERE election_id = ?1; DELETE FROM acks WHERE election_id = ?1",
+        None,
+    ),
+    (
+        "DELETE FROM quarantine WHERE rowid IN
+         (SELECT rowid FROM quarantine WHERE election_id = ?1 LIMIT ?2)",
+        Some(256),
+    ),
+    (
+        "DELETE FROM complaints WHERE rowid IN
+         (SELECT rowid FROM complaints WHERE election_id = ?1 LIMIT ?2)",
+        Some(64),
+    ),
+    (
+        "DELETE FROM census WHERE election_id = ?1 AND voter_id IN
+         (SELECT voter_id FROM census WHERE election_id = ?1 LIMIT ?2)",
+        Some(65536),
+    ),
+];
+
+/// One transaction of the purge of a destroyed election (SPEC.md "Retention"), `secure_delete`
+/// off: the next chunk of [`PURGE`], or, once nothing is left, the `purged` flag. Returns whether
+/// the election is purged. The `elections` row and the publish-once rows stay.
+pub fn purge_step(conn: &mut Connection, eid: &ElectionId) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !secrets_destroyed(&tx, eid)? {
+        return Err(StoreError::Corrupt(
+            "purge of an election whose seed is kept",
+        ));
+    }
+    for (sql, limit) in PURGE {
+        let mut deleted = 0;
+        for one in sql.split_terminator(';') {
+            deleted += match limit {
+                Some(n) => tx.execute(one, params![eid.as_slice(), n])?,
+                None => tx.execute(one, params![eid.as_slice()])?,
+            };
+        }
+        if deleted > 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+    }
+    tx.execute(
+        "UPDATE elections SET purged = 1 WHERE election_id = ?1",
+        params![eid.as_slice()],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Bytes one `incremental_vacuum` step gives back at most.
+pub const VACUUM_STEP_BYTES: i64 = 16 * 1024 * 1024;
+
+/// One bounded `incremental_vacuum` step; returns the pages freed (0 when the free list is
+/// empty or the file is not in incremental mode).
+pub fn vacuum_step(conn: &Connection) -> Result<i64, StoreError> {
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    if mode != AUTO_VACUUM_INCREMENTAL || free == 0 {
+        return Ok(0);
+    }
+    let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let n = (VACUUM_STEP_BYTES / page.max(1)).clamp(1, free);
+    let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({n})"))?;
+    let mut rows = stmt.query([])?;
+    // Each step of the statement frees one page.
+    while rows.next()?.is_some() {}
+    Ok(n)
+}
+
+/// `wal_checkpoint(TRUNCATE)`; `false` when a reader kept the WAL from truncating.
+pub fn truncate_wal(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    })? == 0)
+}
+
 /// Least room for uncommitted validated packages per election (SPEC.md "Admission-time
 /// complaints"); see [`validated_cap`].
 pub const MIN_VALIDATED: u64 = 1 << 16;

@@ -1,10 +1,17 @@
-//! Retention at the warden (SPEC.md "Secrets and backups"): a schema 14 file migrates in place
-//! with its live seeds usable, and `vacuum` switches an existing file to incremental
-//! auto-vacuum, refused while an election holds a seed.
+//! Retention at the warden (SPEC.md "Secrets and backups", "Retention"): a schema 14 file
+//! migrates in place with its live seeds usable; `vacuum` switches an existing file to
+//! incremental auto-vacuum, refused while an election holds a seed; every seed-destruction path
+//! ends in a purge that leaves only the minimal record, in bounded, resumable transactions; an
+//! unreachable hub is logged quietly at first.
 mod common;
 
 use common::*;
+use rusqlite::params;
+use wardens_node::reconcile::FailureStreak;
 use wardens_node::store::{self, AUTO_VACUUM_INCREMENTAL, NODE_SCHEMA_VERSION, StoreError};
+use wardens_protocol::ElectionId;
+use wardens_protocol::state::{ElectionState, FailReason};
+use wardens_protocol::wire::{HubToWarden, WardenToHub};
 
 fn pragma(c: &rusqlite::Connection, name: &str) -> i64 {
     c.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
@@ -114,4 +121,260 @@ async fn vacuum_is_refused_while_an_election_holds_a_seed() {
         other => panic!("expected a refusal, got {other:?}"),
     }
     assert_eq!(pragma(&h.db(), "auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+}
+
+/// Tables of per-election data the purge empties.
+const PURGED: [&str; 10] = [
+    "batches",
+    "packages",
+    "package_blobs",
+    "own_cts",
+    "acks",
+    "census",
+    "quarantine",
+    "quarantine_cts",
+    "complaints",
+    "validated",
+];
+
+/// A ready election with one committed batch, one quarantined package and one complaint.
+async fn with_data(name: &str, seed: u64) -> Harness {
+    let mut h = Harness::new(name, election(&[0, 1, 2], 2, 2, 1, 3, seed));
+    h.ready().await;
+    let b = h.ballot(0, &[1]);
+    h.commit(vec![b]).await;
+    h.node.idle().await;
+    let eid = h.e.eid();
+    h.db()
+        .execute_batch(&format!(
+            "INSERT INTO quarantine VALUES (x'{e}', zeroblob(32), x'01');
+             INSERT INTO complaints (election_id, pkg_digest, batch_no, position, state)
+                 VALUES (x'{e}', zeroblob(32), -1, -1, 'pending');",
+            e = wardens_protocol::wire::hex32(&eid)
+        ))
+        .unwrap();
+    for t in [
+        "batches",
+        "packages",
+        "package_blobs",
+        "acks",
+        "census",
+        "quarantine",
+    ] {
+        assert!(h.count(&format!("SELECT COUNT(*) FROM {t}")) > 0, "{t}");
+    }
+    h
+}
+
+fn set_end(h: &Harness, end: i64) {
+    h.db()
+        .execute("UPDATE elections SET end_time = ?1", [end])
+        .unwrap();
+}
+
+/// After destruction and the purge only the minimal record is left, nothing in memory.
+fn assert_minimal(h: &Harness, path: &str) {
+    let eid = h.e.eid();
+    assert_eq!(h.node.purge_destroyed().unwrap(), vec![eid], "{path}");
+    assert!(read_node_seed(&h.dir, &eid).is_none(), "{path}");
+    for t in PURGED {
+        assert_eq!(
+            h.count(&format!("SELECT COUNT(*) FROM {t}")),
+            0,
+            "{path}: {t}"
+        );
+    }
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM elections WHERE secrets_destroyed = 1 AND purged = 1"),
+        1,
+        "{path}"
+    );
+    #[cfg(feature = "test-hooks")]
+    assert_eq!(h.node.checked_offer_entries(&eid), 0, "{path}");
+    assert!(
+        h.node.purge_destroyed().unwrap().is_empty(),
+        "{path}: idempotent"
+    );
+}
+
+#[tokio::test]
+async fn every_destruction_path_ends_in_a_purge_to_the_minimal_record() {
+    let now = now() as i64;
+    // Terminal pushes after `end`: Finished and Failed.
+    let pushes = [
+        HubToWarden::Finished {
+            election_id: [0; 32],
+        },
+        HubToWarden::ElectionFailed {
+            election_id: [0; 32],
+            reason: FailReason::TallyTimeout,
+        },
+    ];
+    for (i, push) in pushes.into_iter().enumerate() {
+        let h = with_data(&format!("purge_push_{i}"), 90 + i as u64).await;
+        set_end(&h, now - 60);
+        let push = match push {
+            HubToWarden::Finished { .. } => HubToWarden::Finished {
+                election_id: h.e.eid(),
+            },
+            _ => HubToWarden::ElectionFailed {
+                election_id: h.e.eid(),
+                reason: FailReason::TallyTimeout,
+            },
+        };
+        assert_eq!(h.node.handle_push(push).await, Some(WardenToHub::Ok));
+        assert_minimal(&h, &format!("push {i}"));
+    }
+    // Expiry at end + MAX_TALLY_DEADLINE.
+    let h = with_data("purge_expiry", 92).await;
+    set_end(&h, expired_end(30));
+    assert_eq!(h.node.expire_due().unwrap(), vec![h.e.eid()]);
+    assert_minimal(&h, "expiry");
+    // Start-up with a terminal state recorded and the seed still there.
+    let mut h = with_data("purge_startup", 93).await;
+    h.db()
+        .execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    h.node.destroy_terminal_on_startup().unwrap();
+    assert_minimal(&h, "start-up");
+    // Reconcile: the hub reports Finished after `end`.
+    let h = with_data("purge_reconcile", 94).await;
+    set_end(&h, now - 60);
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().state = ElectionState::Finished);
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_minimal(&h, "reconcile");
+}
+
+#[tokio::test]
+async fn an_interrupted_purge_keeps_the_seed_destroyed_and_the_next_start_finishes_it() {
+    let mut h = with_data("purge_interrupted", 95).await;
+    let eid = h.e.eid();
+    set_end(&h, expired_end(30));
+    assert_eq!(h.node.expire_due().unwrap(), vec![eid]);
+    // One transaction of the purge, then the process stops.
+    let mut c = store::open(&h.dir.join(wardens_node::DB_FILE)).unwrap();
+    assert!(!store::purge_step(&mut c, &eid).unwrap());
+    drop(c);
+    assert_eq!(h.count("SELECT purged FROM elections"), 0);
+    assert!(read_node_seed(&h.dir, &eid).is_none());
+    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    h.node.destroy_terminal_on_startup().unwrap();
+    assert_minimal(&h, "resumed");
+}
+
+/// A destroyed election of `packages` packages of 16 KiB, in batches of 1000, written directly.
+fn synthetic(conn: &rusqlite::Connection, eid: ElectionId, packages: u32) {
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key,
+             end_time, hub_state, secrets_destroyed, created_at)
+         VALUES (?1, x'00', x'00', 1, x'00', 0, 'finished', 1, 0)",
+        params![eid.as_slice()],
+    )
+    .unwrap();
+    for b in 0..packages.div_ceil(1000) {
+        conn.execute(
+            "INSERT INTO batches (election_id, batch_no, d_b, prev_head, k, committed, voters)
+             VALUES (?1, ?2, zeroblob(32), zeroblob(32), 1000, 1, 0)",
+            params![eid.as_slice(), b],
+        )
+        .unwrap();
+    }
+    for i in 0..packages {
+        let (b, p) = (i / 1000, i % 1000);
+        conn.execute(
+            "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, cast_at)
+             VALUES (?1, ?2, ?3, randomblob(32), randomblob(32), 0)",
+            params![eid.as_slice(), b, p],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO package_blobs VALUES (?1, ?2, ?3, randomblob(16384))",
+            params![eid.as_slice(), b, p],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_purge_transaction_deletes_at_most_purge_packages_and_never_a_live_election() {
+    let dir = tmpdir("purge_bounded");
+    let mut conn = store::open(&dir.join("warden.db")).unwrap();
+    let eid = [0x51; 32];
+    synthetic(&conn, eid, 3000);
+    let count = |c: &rusqlite::Connection, t: &str| -> i64 {
+        c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    let mut steps = 0;
+    let mut left = count(&conn, "packages");
+    while !store::purge_step(&mut conn, &eid).unwrap() {
+        steps += 1;
+        let now = count(&conn, "packages");
+        assert!(
+            left - now <= i64::from(store::PURGE_PACKAGES),
+            "step {steps}"
+        );
+        left = now;
+    }
+    // Three package chunks, then the batch rows; the last step sets the flag.
+    assert_eq!(steps, 4);
+    assert_eq!(count(&conn, "package_blobs") + count(&conn, "batches"), 0);
+    conn.execute("UPDATE elections SET secrets_destroyed = 0", [])
+        .unwrap();
+    assert!(matches!(
+        store::purge_step(&mut conn, &eid),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+async fn the_purge_gives_the_space_back() {
+    let h = Harness::new("purge_shrinks", election(&[0, 1, 2], 2, 2, 1, 3, 96));
+    let path = h.dir.join(wardens_node::DB_FILE);
+    let eid = [0x52; 32];
+    synthetic(&h.db(), eid, 3000);
+    let c = h.db();
+    c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    let full = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(h.node.purge_destroyed().unwrap(), vec![eid]);
+    let after = std::fs::metadata(&path).unwrap().len();
+    assert!(after < full / 4, "{full} -> {after}");
+    assert_eq!(
+        std::fs::metadata(h.dir.join("warden.db-wal"))
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn an_unreachable_hub_warns_on_the_sixth_failure_and_every_twentieth_after() {
+    let mut s = FailureStreak::default();
+    let warned: Vec<u32> = (1..=50u32).filter(|_| s.note()).collect();
+    assert_eq!(warned, vec![6, 26, 46]);
+}
+
+#[tokio::test]
+async fn reconcile_counts_transport_failures_and_never_polls_a_destroyed_election() {
+    let mut h = Harness::new("reconcile_streak", election(&[0, 1, 2], 2, 2, 1, 3, 97));
+    h.ready().await;
+    let eid = h.e.eid();
+    h.hub.with(|s| s.unreachable = true);
+    let mut streak = FailureStreak::default();
+    for n in 1..=6 {
+        h.node.reconcile_counted(&eid, None, &mut streak).await;
+        assert_eq!(streak.0, n);
+    }
+    h.hub.with(|s| s.unreachable = false);
+    h.node.reconcile_counted(&eid, None, &mut streak).await;
+    assert_eq!(streak.0, 0, "a reached hub starts the count over");
+    h.db()
+        .execute("UPDATE elections SET secrets_destroyed = 1", [])
+        .unwrap();
+    h.hub.with(|s| s.unreachable = true);
+    h.node.reconcile_counted(&eid, None, &mut streak).await;
+    assert_eq!(streak.0, 0, "a destroyed election is not polled");
 }

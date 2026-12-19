@@ -23,6 +23,22 @@ pub struct LiveHint {
     pub queued: usize,
 }
 
+/// Transport failures in a row logged at `debug` before the first `warn`.
+pub const QUIET_FAILURES: u32 = 5;
+
+/// Consecutive reconcile steps of one election that failed to reach the hub (SPEC.md
+/// "Reconciliation"); kept by the election's session worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FailureStreak(pub u32);
+
+impl FailureStreak {
+    /// Counts one transport failure; `true` when it logs at `warn`: the 6th and every 20th after.
+    pub fn note(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 > QUIET_FAILURES && (self.0 - QUIET_FAILURES - 1).is_multiple_of(20)
+    }
+}
+
 /// How a hinted reconcile treated the catch-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatchUpOutcome {
@@ -63,6 +79,8 @@ impl Core {
         if removed {
             tracing::info!(election = %hex32(eid), "election seed destroyed");
         }
+        // The public data goes in a separate step that never delays the seed (SPEC.md "Retention").
+        self.purge_wake.notify_one();
         Ok(())
     }
 
@@ -180,10 +198,34 @@ impl<A: HubApi> Node<A> {
         eid: &ElectionId,
         hint: Option<LiveHint>,
     ) -> (Vec<WardenToHub>, CatchUpOutcome) {
+        self.reconcile_counted(eid, hint, &mut FailureStreak::default())
+            .await
+    }
+
+    /// As [`Self::reconcile_hinted`]; a hub that cannot be reached is logged at `debug` until
+    /// `streak`, the election's count of such failures in a row, says otherwise.
+    pub async fn reconcile_counted(
+        &self,
+        eid: &ElectionId,
+        hint: Option<LiveHint>,
+        streak: &mut FailureStreak,
+    ) -> (Vec<WardenToHub>, CatchUpOutcome) {
         let mut outcome = CatchUpOutcome::Unsynced;
-        match self.reconcile_inner(*eid, hint, &mut outcome).await {
+        let r = self.reconcile_inner(*eid, hint, &mut outcome).await;
+        if !matches!(r, Err(NodeError::Http(_))) {
+            *streak = FailureStreak::default();
+        }
+        match r {
             Ok(v) => (v, outcome),
             Err(NodeError::Stopped) => (Vec::new(), CatchUpOutcome::Unsynced),
+            Err(e @ NodeError::Http(_)) => {
+                if streak.note() {
+                    tracing::warn!(election = %hex32(eid), error = %e, failures = streak.0, "reconciliation step failed: hub unreachable");
+                } else {
+                    tracing::debug!(election = %hex32(eid), error = %e, failures = streak.0, "reconciliation step failed: hub unreachable");
+                }
+                (Vec::new(), CatchUpOutcome::Unsynced)
+            }
             Err(e) => {
                 tracing::warn!(election = %hex32(eid), error = %e, "reconciliation step failed");
                 (Vec::new(), CatchUpOutcome::Unsynced)

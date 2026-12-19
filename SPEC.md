@@ -838,6 +838,9 @@ What a warden does when it comes back:
 
 - It restarts from its sqlite database and its seed file, reconnects to the hub (retrying every
   100 ms to 5 s) and asks for the state of each open election. It repeats that poll every 30 s.
+  A poll that cannot reach the hub is logged at `debug` for the first five in a row of an
+  election, then at `warn` on the sixth and every 20th after; an election whose seed is
+  destroyed is never polled.
 - During voting it catches up. It downloads the log and the batches it missed from the hub (the
   public form), and before storing anything it checks the key set, the chain of log heads, every
   certificate and the bytes of every batch against `D_b`. Its own ciphertext of each package comes
@@ -882,7 +885,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Have a warden blame a voter for a ciphertext the hub altered, swapped or withheld | A warden checks the count of its own ciphertexts and `H("kem-ct", ct_i) = cd_i` before it opens, stores or caches anything; a mismatch is the hub's fault, refused without a NACK, report or complaint ([Custody](#25-custody)) |
 | Forge a warden key, custody ack, exclusion report, partial sum or abstain | Each one carries an SLH-DSA signature that is checked against the local trusted list |
 | Swap in its own wardens or KEM keys, or another committee, θ or census | Voters and wardens verify the key set against their local list, and the params against the organizer's signature: the hub cannot pick another committee even from the trusted list. A warden also checks that the set holds its own key |
-| Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match. A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
+| Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match (until the purge after its seed destruction, [Retention](#137-retention)). A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
 | Close an election before its end, or poison a warden's manifest binding | A warden accepts a close only with the organizer's signed close request, issued from `start` on and at most `CLOCK_SKEW` ahead of its clock, or from `end − 60 s` on, and binds a manifest only once its own log reaches it. A close signed before `start` is never valid, so an old close cannot be replayed |
 | Make a warden destroy its seed while the election can still be tallied | A terminal state destroys a seed only after an authorized close (accepted here, signed by the organizer, or from `end − 60 s`), or past `end + MAX_TALLY_DEADLINE` |
 | Get a second partial sum from a warden | A warden binds to the first manifest and exclusion set it accepts. A different one gets `ConflictingTallyInput`, and the warden publishes nothing more for that election |
@@ -2677,6 +2680,30 @@ The `docker/` directory holds the images and compose files of a test network:
 The test network starts the hubs with `--allow-any-organizer`, `--cors-origin '*'` and
 `--cors-write-origin '*'`, which are for tests only. It has no TLS. A production deployment lists its organizers, names its origins and
 puts a TLS proxy and a per-client rate limit in front of the hub ([Limits](#155-limits)).
+
+### 13.7 Retention
+
+Once an election no longer needs a party, the party deletes what the audit does not need, at
+once and from memory too; nothing is kept for a grace period.
+
+A warden. Seed destruction ([Secrets and backups](#154-secrets-and-backups)) is one transaction
+that records it and deletes the warden's own ciphertexts and its validated packages with
+`secure_delete` on, followed by the erasure of the seed file. The public data of the election is
+deleted in a separate step that never delays or fails the first: a purge task, woken after every
+destruction (a terminal push or poll, the expiry at `end + MAX_TALLY_DEADLINE`, start-up) and
+every 60 s, deletes the election's `packages` with their public bytes, `batches`, `acks`,
+`quarantine`, `complaints` and `census`, with `secure_delete` off, in transactions of at most
+1,024 packages (about 52 MiB) or one chunk of the smaller tables, and releases the database
+between them, so the custody of other elections goes on. Its last transaction sets
+`elections.purged`; a purge cut short resumes at the next start-up or pass. The `elections` row
+and the publish-once rows (`tally_manifest`, `tally_exclusion`, `exclusion_report`,
+`tally_output`, `freeze_ack`, a few KB) stay: they stop the warden from acting on the election
+again or signing a second, different message. The warden then gives the space back by
+`incremental_vacuum` steps of at most 16 MiB, logging any step over 1 s, and truncates its WAL.
+The session forgets the election's entries when its worker is released and when it is purged.
+After the purge a warden holds no ballot data of the election, and no longer re-derives the log
+head from its own copy: the hub's archive is the only copy ([What the hub can and cannot
+do](#63-what-the-hub-can-and-cannot-do)).
 
 ## 14. Costs and benchmarks
 

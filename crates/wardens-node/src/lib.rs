@@ -124,6 +124,10 @@ pub(crate) struct Core {
     /// Serializes seed loads with seed destruction: once `destroy_election` returns, no load
     /// can start (SPEC.md "Secret lifecycle").
     seed_lock: Mutex<()>,
+    /// Woken after each destruction: the purge task starts at once (SPEC.md "Retention").
+    pub(crate) purge_wake: tokio::sync::Notify,
+    /// Held by the one purge running.
+    purge_lock: Mutex<()>,
     #[cfg(feature = "test-hooks")]
     pub(crate) hooks: hooks::NodeHooks,
     #[cfg(feature = "test-hooks")]
@@ -504,6 +508,64 @@ impl Core {
         Ok(due)
     }
 
+    /// Purges every destroyed election not purged yet (SPEC.md "Retention"), one bounded
+    /// transaction at a time with the connection released in between, while `go()` holds; then
+    /// gives the space back. A no-op while another purge runs. Returns the elections purged.
+    pub(crate) fn purge_destroyed(
+        &self,
+        go: &dyn Fn() -> bool,
+    ) -> Result<Vec<ElectionId>, NodeError> {
+        let _one = match self.purge_lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(Vec::new()),
+        };
+        let mut done = Vec::new();
+        while let Some(eid) = self.with_db(|c| store::unpurged(c))?.first().copied() {
+            let (started, mut steps) = (Instant::now(), 1u32);
+            while !self.with_db(|c| store::purge_step(c, &eid))? {
+                if !go() {
+                    return Ok(done);
+                }
+                steps += 1;
+            }
+            tracing::info!(
+                election = %hex32(&eid),
+                steps,
+                ms = started.elapsed().as_millis() as u64,
+                "election data purged"
+            );
+            done.push(eid);
+        }
+        if !done.is_empty() {
+            self.give_back(go)?;
+        }
+        Ok(done)
+    }
+
+    /// Bounded `incremental_vacuum` steps, then a WAL truncate; a step over 1 s is logged.
+    fn give_back(&self, go: &dyn Fn() -> bool) -> Result<(), NodeError> {
+        while go() {
+            let started = Instant::now();
+            let pages = self.with_db(|c| store::vacuum_step(c))?;
+            let ms = started.elapsed().as_millis() as u64;
+            if ms > 1000 {
+                tracing::warn!(
+                    pages,
+                    ms,
+                    "incremental vacuum step held the database over 1 s"
+                );
+            }
+            if pages == 0 {
+                break;
+            }
+        }
+        if !self.with_db(|c| store::truncate_wal(c))? {
+            tracing::debug!("WAL not truncated after a purge: a reader holds it");
+        }
+        Ok(())
+    }
+
     /// When [`Core::expire_due`] has work next: the earliest retention deadline still pending.
     pub(crate) fn next_expiry(&self) -> Result<Option<u64>, NodeError> {
         let end = self.with_db(|c| store::earliest_live_end(c))?;
@@ -837,6 +899,8 @@ impl<A: HubApi> Node<A> {
                 dead: watch::Sender::new(false),
                 busy: watch::Sender::new(HashMap::new()),
                 seed_lock: Mutex::default(),
+                purge_wake: tokio::sync::Notify::new(),
+                purge_lock: Mutex::default(),
                 #[cfg(feature = "test-hooks")]
                 hooks: hooks::NodeHooks::default(),
                 #[cfg(feature = "test-hooks")]
@@ -906,6 +970,12 @@ impl<A: HubApi> Node<A> {
             None => tracing::error!("with_hooks called on a shared node; hooks not installed"),
         }
         self
+    }
+
+    /// Purges the public data of every destroyed election (SPEC.md "Retention"); the session's
+    /// purge task runs it at start-up and after each destruction. Returns the elections purged.
+    pub fn purge_destroyed(&self) -> Result<Vec<ElectionId>, NodeError> {
+        self.core.purge_destroyed(&|| true)
     }
 
     pub fn warden_id(&self) -> WardenId {
