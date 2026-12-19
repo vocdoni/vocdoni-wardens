@@ -45,7 +45,7 @@
     "invariant.no_test_hooks_shipped": {
       "verifier_files": {
         "scripts/no-test-hooks.sh": {
-          "content_hash": "30779d1aa57ed36293ae6b8bc6894bc086be8f27d36a2d9c6326754933f5783a"
+          "content_hash": "aee2791e8b8cb131572237e96b992bd064d437891f96f8b93427513c9b49f543"
         }
       }
     },

@@ -1,7 +1,8 @@
-//! Schemas 17 to 19 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
+//! Schemas 17 to 20 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
 //! one election per state, written by the schema 16 store) migrates in one transaction with every
-//! committee backfilled; 17 migrates to 18 and an empty queue goes back to 17; other versions are
-//! refused untouched; the new tables keep their rules.
+//! committee backfilled; 17 migrates to 18 and an empty queue goes back to 17; a 19 file's queued
+//! and held envelopes move into bodies and come back inline; other versions are refused
+//! untouched; the new tables keep their rules.
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -51,8 +52,8 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
     let path = v16_copy("migrate_v16").join("hub.db");
     assert_eq!(version(&path), 16);
     let conn = hub_store::open(&path).unwrap();
-    // And on to 19 (`a_schema_18_file_gains_the_purge_column_and_goes_back`).
-    assert_eq!(version(&path), 19);
+    // And on to 20 (`a_schema_18_file_gains_the_purge_column_and_goes_back`, `bodies`).
+    assert_eq!(version(&path), 20);
     let rows: Vec<(Vec<u8>, String)> = conn
         .prepare("SELECT params, state FROM elections ORDER BY created_at")
         .unwrap()
@@ -90,9 +91,9 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
         .unwrap();
     assert_eq!(events, 0, "no step is invented for changes made before 17");
     drop(conn);
-    // Reopening a 19 file changes nothing.
+    // Reopening a 20 file changes nothing.
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 19);
+    assert_eq!(version(&path), 20);
 }
 
 /// The columns of `elections`, by name.
@@ -121,7 +122,9 @@ fn objects(c: &Connection) -> Vec<(String, String)> {
 #[test]
 fn an_empty_queue_goes_back_to_17_and_migrates_again() {
     let path = v16_copy("downgrade").join("hub.db");
-    let mut conn = hub_store::open(&path).unwrap();
+    drop(hub_store::open(&path).unwrap());
+    hub_store::downgrade_to_19(&path, hub_store::MOVE_CHUNK_BYTES).unwrap();
+    let mut conn = Connection::open(&path).unwrap();
     let eid: Vec<u8> = conn
         .query_row(
             "SELECT election_id FROM elections WHERE state = 'ready'",
@@ -163,7 +166,7 @@ fn an_empty_queue_goes_back_to_17_and_migrates_again() {
         Err(HubStoreError::Schema(_))
     ));
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 19);
+    assert_eq!(version(&path), 20);
     assert!(has_table(&Connection::open(&path).unwrap(), "ingest_queue"));
 }
 
@@ -187,8 +190,8 @@ fn a_failed_migration_leaves_the_file_at_16() {
 }
 
 #[test]
-fn versions_15_and_20_are_refused_untouched() {
-    for v in [15i64, 20] {
+fn versions_15_and_21_are_refused_untouched() {
+    for v in [15i64, 21] {
         let path = v16_copy(&format!("migrate_v{v}")).join("hub.db");
         Connection::open(&path)
             .unwrap()
@@ -341,6 +344,7 @@ fn state_changes_record_ready_and_the_end_once() {
 fn a_schema_18_file_gains_the_purge_column_and_goes_back() {
     let path = v16_copy("migrate_v18").join("hub.db");
     drop(hub_store::open(&path).unwrap());
+    hub_store::downgrade_to_19(&path, hub_store::MOVE_CHUNK_BYTES).unwrap();
     hub_store::downgrade_to_18(&path).unwrap();
     assert_eq!(version(&path), 18);
     let fresh = Connection::open_in_memory().unwrap();
@@ -369,11 +373,258 @@ fn a_schema_18_file_gains_the_purge_column_and_goes_back() {
         Err(HubStoreError::Schema(_))
     ));
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 19);
+    assert_eq!(version(&path), 20);
     let c = Connection::open(&path).unwrap();
     assert!(election_columns(&c).contains(&"purged_at".to_string()));
     let n: i64 = c
         .query_row("SELECT count(*) FROM elections", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 8);
+}
+
+/// Envelope `d` of voter `d` as a schema 19 hub held it: package, key, signature, a CSP
+/// signature for odd `d`, a proof, and two ciphertexts.
+fn v19_envelope(d: u8) -> wardens_protocol::package::BallotEnvelope {
+    use wardens_protocol::package::{CAST_AT_RANGE, ENVELOPE_VERSION, HEADER_LEN};
+    let mut package = vec![d; HEADER_LEN + 40];
+    package[CAST_AT_RANGE].copy_from_slice(&10u64.to_le_bytes());
+    wardens_protocol::package::BallotEnvelope {
+        version: ENVELOPE_VERSION,
+        package,
+        voter_pk: vec![d; 5],
+        voter_sig: vec![d; 9],
+        validity_proof: Some(vec![d ^ 0x55; 70]),
+        csp_sig: (d % 2 == 1).then(|| vec![d; 7]),
+    }
+}
+
+/// A schema 19 file with a live election, `queued` envelopes in its queue and package 100 held
+/// inline, each with two ciphertexts; returns the election id.
+fn v19_with_queue(path: &Path, queued: u8) -> [u8; 32] {
+    drop(hub_store::open(path).unwrap());
+    hub_store::downgrade_to_19(path, hub_store::MOVE_CHUNK_BYTES).unwrap();
+    let eid = [0x42u8; 32];
+    let c = Connection::open(path).unwrap();
+    c.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis)
+         VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
+        params![eid.as_slice(), [1u8; 32].as_slice()],
+    )
+    .unwrap();
+    let cts = |d: u8| {
+        for i in 1..=2u8 {
+            c.execute(
+                "INSERT INTO cts VALUES (?1, ?2, ?3, ?4)",
+                params![eid.as_slice(), [d; 32].as_slice(), i, vec![d ^ i; 1088]],
+            )
+            .unwrap();
+        }
+    };
+    for d in 1..=queued {
+        let e = v19_envelope(d);
+        c.execute(
+            "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+                 received_at, bytes, state, batch_pos, package, voter_pk, voter_sig, csp_sig, proof)
+             VALUES (?1, ?2, ?3, ?3, ?3, 10, 5, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                eid.as_slice(),
+                i64::from(d) - 1,
+                [d; 32].as_slice(),
+                wardens_protocol::wire::envelope_bytes(&e) as i64,
+                if d == 1 { "offered" } else { "queued" },
+                (d == 1).then_some(0),
+                e.package,
+                e.voter_pk,
+                e.voter_sig,
+                e.csp_sig,
+                e.validity_proof
+            ],
+        )
+        .unwrap();
+        cts(d);
+    }
+    let e = v19_envelope(100);
+    c.execute(
+        "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, cast_at, package, proof,
+             nacked_by, state, held_at, voter_pk, voter_sig, csp_sig)
+         VALUES (?1, ?2, ?2, ?2, 10, ?3, ?4, 1, 'held', 0, ?5, ?6, ?7)",
+        params![
+            eid.as_slice(),
+            [100u8; 32].as_slice(),
+            e.package,
+            e.validity_proof.clone().unwrap(),
+            e.voter_pk,
+            e.voter_sig,
+            e.csp_sig
+        ],
+    )
+    .unwrap();
+    cts(100);
+    assert_eq!(version(path), 19);
+    eid
+}
+
+fn queue_counters(c: &Connection, eid: &[u8; 32]) -> (i64, i64, i64, i64) {
+    c.query_row(
+        "SELECT queued_rows, queued_bytes, next_seq, queue_head FROM elections WHERE election_id = ?1",
+        [eid.as_slice()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .unwrap()
+}
+
+/// Logs `ds` (queued or held, two ciphertexts each) as batch `n`.
+fn commit_digests(c: &mut Connection, eid: &[u8; 32], n: u32, ds: &[u8]) {
+    use std::sync::Arc;
+    let envelopes: Vec<_> = ds.iter().map(|d| v19_envelope(*d)).collect();
+    let inf = wardens_hub::custody::InFlight {
+        batch_no: n,
+        prev_head: [1; 32],
+        d_b: [7; 32],
+        k: ds.len() as u32,
+        batch: Arc::new(wardens_hub::admission::AdmittedBatch {
+            envelopes,
+            digests: ds.iter().map(|d| [*d; 32]).collect(),
+            voter_ids: ds.iter().map(|d| [*d; 32]).collect(),
+            nonces: ds.iter().map(|d| [*d; 32]).collect(),
+            cts: ds
+                .iter()
+                .map(|d| vec![vec![d ^ 1; 1088], vec![d ^ 2; 1088]])
+                .collect(),
+        }),
+        acks: Default::default(),
+        nacked: Default::default(),
+        spent: Default::default(),
+        readmission: false,
+        parked: Default::default(),
+        deadline: tokio::time::Instant::now(),
+        offered_at: tokio::time::Instant::now(),
+        first_ack_at: None,
+        quorum_at: None,
+        offer: None,
+    };
+    let cert = wardens_protocol::batch::CustodyCertificate {
+        election_id: *eid,
+        batch_no: n,
+        prev_head: [1; 32],
+        d_b: [7; 32],
+        k: inf.k,
+        acks: vec![],
+    };
+    hub_store::commit_batch(c, eid, &inf, &cert, &[2; 32], 1, 1000, &[]).unwrap();
+}
+
+/// After the upgrade: no old queue, every queued and held envelope read back as it was, the
+/// counters as they were, and both logged from their bodies byte for byte.
+fn upgraded_intact(path: &Path, eid: &[u8; 32], queued: u8, counters: (i64, i64, i64, i64)) {
+    let mut c = hub_store::open(path).unwrap();
+    assert_eq!(version(path), 20);
+    assert!(!has_table(&c, "ingest_queue_v19"));
+    assert_eq!(queue_counters(&c, eid), counters);
+    let seqs: Vec<u64> = (0..u64::from(queued)).collect();
+    let (rows, damaged) = hub_store::load_queued(&c, eid, &seqs, 2).unwrap();
+    assert!(damaged.is_empty());
+    let got: Vec<_> = rows.iter().map(|r| r.envelope.clone()).collect();
+    let want: Vec<_> = (1..=queued).map(v19_envelope).collect();
+    assert_eq!(got, want);
+    assert_eq!(hub_store::offered_seqs(&c, eid).unwrap(), [0]);
+    let held = hub_store::load_held(&c, eid, &[[100; 32]], usize::MAX, 2).unwrap();
+    assert_eq!(held[0].envelope, v19_envelope(100));
+    let ds: Vec<u8> = (1..=queued).collect();
+    commit_digests(&mut c, eid, 0, &ds);
+    commit_digests(&mut c, eid, 1, &[100]);
+    let (entry, served) = hub_store::batch(&c, eid, 1).unwrap().unwrap();
+    assert_eq!(served, [v19_envelope(100)]);
+    let wire = hub_store::batch_packages_wire(&c, eid, 1).unwrap().unwrap();
+    let public = wardens_protocol::package::BallotEnvelope {
+        validity_proof: None,
+        ..v19_envelope(100)
+    };
+    let want = wardens_protocol::wire::BatchPackagesResponse {
+        entry,
+        envelopes: vec![public],
+    };
+    assert_eq!(wire, wardens_protocol::wire::encode(&want).unwrap());
+    assert_eq!(
+        hub_store::body_violations(&c).unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+/// AC5 (F2, F6): a schema 19 hub with a live election, a queue (one row offered) and an inline
+/// held package upgrades: every envelope moves into a body, the queue counters are kept, the
+/// held package is re-admitted from its body, and `/batches/{n}` serves it as it was.
+#[test]
+fn a_live_schema_19_queue_and_held_package_move_into_bodies() {
+    let path = v16_copy("bodies_upgrade").join("hub.db");
+    let eid = v19_with_queue(&path, 3);
+    let counters = queue_counters(&Connection::open(&path).unwrap(), &eid);
+    assert_eq!(counters.0, 3);
+    upgraded_intact(&path, &eid, 3, counters);
+}
+
+/// AC5 (F6): an upgrade cut between two chunks keeps the rows it has not moved in
+/// `ingest_queue_v19`, and the next start finishes it.
+#[test]
+fn an_upgrade_cut_between_chunks_finishes_at_the_next_start() {
+    let path = v16_copy("bodies_resume").join("hub.db");
+    let eid = v19_with_queue(&path, 3);
+    let counters = queue_counters(&Connection::open(&path).unwrap(), &eid);
+    drop(hub_store::open_upgrading(&path, 1, Some(1)).unwrap());
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(version(&path), 20);
+    let left: i64 = c
+        .query_row("SELECT count(*) FROM ingest_queue_v19", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 2, "one row per 1-byte chunk");
+    drop(c);
+    upgraded_intact(&path, &eid, 3, counters);
+}
+
+/// AC5 (F6): a schema 20 file goes back to 19 only once no live election holds a ballot; its
+/// log bodies come back inline (key, signature and proof in their tables) and read the same,
+/// and 18 and 17 refuse a version 20 file.
+#[test]
+fn bodies_go_back_inline_only_once_the_elections_ended() {
+    let path = v16_copy("bodies_downgrade").join("hub.db");
+    let eid = v19_with_queue(&path, 2);
+    let mut c = hub_store::open(&path).unwrap();
+    commit_digests(&mut c, &eid, 0, &[1, 2]);
+    commit_digests(&mut c, &eid, 1, &[100]);
+    let before: Vec<_> = (0..2)
+        .map(|n| hub_store::batch(&c, &eid, n).unwrap().unwrap())
+        .collect();
+    drop(c);
+    for e in [
+        hub_store::downgrade_to_18(&path),
+        hub_store::downgrade_to_17(&path),
+        hub_store::downgrade_to_19(&path, 1),
+    ] {
+        assert!(matches!(e, Err(HubStoreError::Schema(_))), "{e:?}");
+    }
+    assert_eq!(version(&path), 20);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
+            [eid.as_slice()],
+        )
+        .unwrap();
+    hub_store::downgrade_to_19(&path, 1).unwrap();
+    assert_eq!(version(&path), 19);
+    let c = Connection::open(&path).unwrap();
+    assert!(!has_table(&c, "ballot_bodies"));
+    let (voters, proofs): (i64, i64) = c
+        .query_row(
+            "SELECT (SELECT count(*) FROM log_voters), (SELECT count(*) FROM log_proofs)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((voters, proofs), (3, 3));
+    drop(c);
+    let c = hub_store::open(&path).unwrap();
+    for (n, b) in before.iter().enumerate() {
+        assert_eq!(&hub_store::batch(&c, &eid, n as u32).unwrap().unwrap(), b);
+    }
 }

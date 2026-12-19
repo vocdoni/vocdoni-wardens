@@ -1,0 +1,775 @@
+//! Ballot bodies (SPEC.md "Ingest queue", Storage): each admitted envelope's public form and
+//! ballot proof are written once, at enqueue, into `ballot_bodies`; the queue, log and
+//! quarantine rows reference them and a commit moves a reference, never the bytes. Rows logged
+//! or held before schema 20 keep their bytes inline; every reader takes both forms.
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use wardens_protocol::package::{BallotEnvelope, CD_LEN, ENVELOPE_VERSION, HEADER_LEN};
+use wardens_protocol::wire::{decode, encode};
+use wardens_protocol::{Digest, ElectionId};
+
+use super::HubStoreError;
+
+/// What schema 20 adds to 19, the queue aside ([`QUEUE_20`]): the bodies, their counters, the
+/// reference columns of the log and the quarantine, and the triggers that free a body with its
+/// last reference. A new file and a migrated one both run it; `downgrade_to_19` undoes it.
+pub const HUB_SCHEMA_20: &str = r#"
+-- One admitted envelope: the public form (`validity_proof` None) and, verified, its proof.
+CREATE TABLE IF NOT EXISTS ballot_bodies (
+    id          INTEGER PRIMARY KEY,
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    len         INTEGER NOT NULL CHECK (len > 0),  -- length(envelope) + length(proof)
+    envelope    BLOB NOT NULL,                     -- postcard BallotEnvelope, as admitted
+    proof       BLOB
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS ballot_bodies_written_once BEFORE UPDATE ON ballot_bodies
+BEGIN SELECT RAISE(ABORT, 'a ballot body is written once'); END;
+
+-- Per election: the bodies stored and their `len`, kept by the triggers below.
+ALTER TABLE elections ADD COLUMN body_rows INTEGER NOT NULL DEFAULT 0 CHECK (body_rows >= 0);
+ALTER TABLE elections ADD COLUMN body_bytes INTEGER NOT NULL DEFAULT 0 CHECK (body_bytes >= 0);
+CREATE TRIGGER IF NOT EXISTS ballot_bodies_counted AFTER INSERT ON ballot_bodies
+BEGIN
+    UPDATE elections SET body_rows = body_rows + 1, body_bytes = body_bytes + NEW.len
+    WHERE election_id = NEW.election_id;
+END;
+CREATE TRIGGER IF NOT EXISTS ballot_bodies_uncounted AFTER DELETE ON ballot_bodies
+BEGIN
+    UPDATE elections SET body_rows = body_rows - 1, body_bytes = body_bytes - OLD.len
+    WHERE election_id = OLD.election_id;
+END;
+
+-- A row in a body has `bytes`/`package` X'', its `head` (header || cd_1..cd_nu) and `pkg_len`.
+ALTER TABLE log_packages ADD COLUMN body_id INTEGER REFERENCES ballot_bodies(id);
+ALTER TABLE log_packages ADD COLUMN head BLOB;
+ALTER TABLE log_packages ADD COLUMN pkg_len INTEGER;
+CREATE INDEX IF NOT EXISTS log_packages_by_body ON log_packages(body_id) WHERE body_id IS NOT NULL;
+ALTER TABLE quarantine ADD COLUMN body_id INTEGER REFERENCES ballot_bodies(id);
+ALTER TABLE quarantine ADD COLUMN head BLOB;
+ALTER TABLE quarantine ADD COLUMN pkg_len INTEGER;
+CREATE INDEX IF NOT EXISTS quarantine_by_body ON quarantine(body_id) WHERE body_id IS NOT NULL;
+
+-- A logged package, and a held one, is inline or in a body, never both or neither.
+CREATE TRIGGER IF NOT EXISTS log_packages_one_form BEFORE INSERT ON log_packages
+WHEN (NEW.body_id IS NULL) = (length(NEW.bytes) = 0)
+    OR (NEW.body_id IS NOT NULL AND (NEW.head IS NULL OR NEW.pkg_len IS NULL))
+BEGIN SELECT RAISE(ABORT, 'a logged package is inline or in a body'); END;
+CREATE TRIGGER IF NOT EXISTS quarantine_one_form BEFORE INSERT ON quarantine
+WHEN NEW.state = 'held' AND ((NEW.body_id IS NULL) = (length(NEW.package) = 0)
+    OR (NEW.body_id IS NOT NULL AND (NEW.head IS NULL OR NEW.pkg_len IS NULL)))
+BEGIN SELECT RAISE(ABORT, 'a held package is inline or in a body'); END;
+
+-- A body goes with its last reference: a refused, dropped or re-admitted row, the terminal
+-- state's queue deletion and the purge free it in their own transaction.
+CREATE TRIGGER IF NOT EXISTS quarantine_body_freed AFTER DELETE ON quarantine
+WHEN OLD.body_id IS NOT NULL
+BEGIN
+    DELETE FROM ballot_bodies WHERE id = OLD.body_id
+        AND NOT EXISTS (SELECT 1 FROM ingest_queue WHERE body_id = OLD.body_id)
+        AND NOT EXISTS (SELECT 1 FROM log_packages WHERE body_id = OLD.body_id)
+        AND NOT EXISTS (SELECT 1 FROM quarantine WHERE body_id = OLD.body_id);
+END;
+CREATE TRIGGER IF NOT EXISTS quarantine_body_dropped AFTER UPDATE OF body_id ON quarantine
+WHEN OLD.body_id IS NOT NULL AND NEW.body_id IS NOT OLD.body_id
+BEGIN
+    DELETE FROM ballot_bodies WHERE id = OLD.body_id
+        AND NOT EXISTS (SELECT 1 FROM ingest_queue WHERE body_id = OLD.body_id)
+        AND NOT EXISTS (SELECT 1 FROM log_packages WHERE body_id = OLD.body_id)
+        AND NOT EXISTS (SELECT 1 FROM quarantine WHERE body_id = OLD.body_id);
+END;
+"#;
+
+/// A logged row's storage never changes (the downgrade lifts it while it inlines bodies).
+const LOG_FORM_FIXED: &str = r#"
+CREATE TRIGGER IF NOT EXISTS log_packages_form_fixed BEFORE UPDATE OF bytes, body_id, head,
+    pkg_len ON log_packages
+BEGIN SELECT RAISE(ABORT, 'a logged package keeps its storage'); END;
+"#;
+
+/// A held row's storage never changes; a rejected one keeps its body until the purge (the
+/// upgrade and the downgrade lift it while they move a held row's bytes).
+const QUARANTINE_FINAL_20: &str = r#"
+CREATE TRIGGER IF NOT EXISTS quarantine_final BEFORE UPDATE ON quarantine
+WHEN OLD.state != 'held' OR NEW.offered < OLD.offered
+    OR (NEW.state = 'held' AND (NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof
+        OR NEW.voter_pk IS NOT OLD.voter_pk OR NEW.voter_sig IS NOT OLD.voter_sig
+        OR NEW.csp_sig IS NOT OLD.csp_sig OR NEW.body_id IS NOT OLD.body_id))
+    OR (NEW.state = 'rejected' AND (NEW.package IS NOT OLD.package
+        OR NEW.body_id IS NOT OLD.body_id))
+BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
+"#;
+
+/// The schema 20 queue: no envelope bytes, a body reference, `head` and `pkg_len`; `bytes`
+/// stays the `envelope_bytes` the caps count. Its triggers are those of schema 18 plus one.
+pub const QUEUE_20: &str = r#"
+CREATE TABLE IF NOT EXISTS ingest_queue (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    seq         INTEGER NOT NULL CHECK (seq >= 0),
+    pkg_digest  BLOB NOT NULL CHECK (length(pkg_digest) = 32),
+    voter_id    BLOB NOT NULL,
+    nonce       BLOB NOT NULL,
+    cast_at     INTEGER NOT NULL,                 -- the header's voter-signed cast_at
+    received_at INTEGER NOT NULL,                 -- unix ms
+    bytes       INTEGER NOT NULL CHECK (bytes > 0), -- envelope_bytes of the public form
+    state       TEXT NOT NULL CHECK (state IN ('queued', 'offered')),
+    batch_pos   INTEGER CHECK ((state = 'queued') = (batch_pos IS NULL)),
+    body_id     INTEGER NOT NULL REFERENCES ballot_bodies(id),
+    head        BLOB NOT NULL,
+    pkg_len     INTEGER NOT NULL CHECK (pkg_len > 0),
+    PRIMARY KEY (election_id, seq),
+    UNIQUE (election_id, pkg_digest),
+    UNIQUE (election_id, voter_id, nonce)
+) STRICT;
+CREATE INDEX IF NOT EXISTS ingest_queue_by_state ON ingest_queue(election_id, state, seq);
+CREATE INDEX IF NOT EXISTS ingest_queue_by_voter ON ingest_queue(election_id, voter_id, cast_at);
+CREATE INDEX IF NOT EXISTS ingest_queue_by_body ON ingest_queue(body_id);
+
+CREATE TRIGGER IF NOT EXISTS ingest_queue_open_only BEFORE INSERT ON ingest_queue
+WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
+    AND state = 'ready' AND close_requested_at IS NULL)
+BEGIN SELECT RAISE(ABORT, 'the election takes no ballot'); END;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_gone_when_terminal AFTER UPDATE OF state ON elections
+WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+BEGIN DELETE FROM ingest_queue WHERE election_id = NEW.election_id; END;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_written_once BEFORE UPDATE OF election_id, seq,
+    pkg_digest, voter_id, nonce, cast_at, received_at, bytes, body_id, head, pkg_len ON ingest_queue
+BEGIN SELECT RAISE(ABORT, 'a queued envelope is written once'); END;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_counted AFTER INSERT ON ingest_queue
+BEGIN
+    UPDATE elections SET queued_rows = queued_rows + 1, queued_bytes = queued_bytes + NEW.bytes,
+        next_seq = max(next_seq, NEW.seq + 1)
+    WHERE election_id = NEW.election_id;
+END;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_uncounted AFTER DELETE ON ingest_queue
+BEGIN
+    UPDATE elections SET queued_rows = queued_rows - 1, queued_bytes = queued_bytes - OLD.bytes,
+        queue_head = coalesce((SELECT min(seq) FROM ingest_queue
+            WHERE election_id = OLD.election_id), next_seq)
+    WHERE election_id = OLD.election_id;
+END;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_body_freed AFTER DELETE ON ingest_queue
+BEGIN
+    DELETE FROM ballot_bodies WHERE id = OLD.body_id
+        AND NOT EXISTS (SELECT 1 FROM ingest_queue WHERE body_id = OLD.body_id)
+        AND NOT EXISTS (SELECT 1 FROM log_packages WHERE body_id = OLD.body_id)
+        AND NOT EXISTS (SELECT 1 FROM quarantine WHERE body_id = OLD.body_id);
+END;
+"#;
+
+/// The schema 18 queue's triggers and indexes, which the rename in [`migrate_19_to_20`] would
+/// otherwise carry to `ingest_queue_v19`.
+const QUEUE_19_OBJECTS: &str = r#"
+DROP TRIGGER ingest_queue_open_only;
+DROP TRIGGER ingest_queue_gone_when_terminal;
+DROP TRIGGER ingest_queue_written_once;
+DROP TRIGGER ingest_queue_counted;
+DROP TRIGGER ingest_queue_uncounted;
+DROP INDEX ingest_queue_by_state;
+DROP INDEX ingest_queue_by_voter;
+"#;
+
+/// Bodies read where a decode is needed and found damaged, since start-up (metrics route).
+pub static BODY_CORRUPT: AtomicU64 = AtomicU64::new(0);
+
+/// Counts and logs a damaged body.
+pub(super) fn corrupt(body_id: i64, why: &'static str) -> HubStoreError {
+    BODY_CORRUPT.fetch_add(1, Ordering::Relaxed);
+    tracing::error!(body_id, why, "damaged ballot body");
+    HubStoreError::Corrupt("ballot body")
+}
+
+/// Bytes one migration or downgrade transaction moves at most.
+pub const MOVE_CHUNK_BYTES: u64 = 64 << 20;
+
+/// `header || cd_1 .. cd_nu` of a public-form package: what the explorer reads of a logged one.
+/// A package of no layout of `nu` slots (never admitted) gives what it has of the header.
+pub fn head_of(package: &[u8], nu: usize) -> Vec<u8> {
+    use wardens_protocol::package::PackageLayout;
+    let body = package.len().checked_sub(HEADER_LEN);
+    let slot = body.filter(|b| nu > 0 && b % nu == 0).map(|b| b / nu);
+    let fixed = CD_LEN + wardens_crypto::lattice::T0_BYTES;
+    let nf = slot
+        .and_then(|s| s.checked_sub(fixed))
+        .filter(|r| r % 8 == 0);
+    let mut head = package
+        .get(..HEADER_LEN.min(package.len()))
+        .unwrap_or_default()
+        .to_vec();
+    if let Some(nf) = nf {
+        let layout = PackageLayout { nu, nf: nf / 8 };
+        for i in (1..=nu).filter_map(|i| u8::try_from(i).ok()) {
+            if let Some(cd) = layout.cd_range(i).and_then(|r| package.get(r)) {
+                head.extend_from_slice(cd);
+            }
+        }
+    }
+    head
+}
+
+/// The `package` field of a stored envelope, without copying it.
+pub(super) fn envelope_package(envelope: &[u8]) -> Option<&[u8]> {
+    let ((_version, package), _): ((u8, &[u8]), _) = postcard::take_from_bytes(envelope).ok()?;
+    Some(package)
+}
+
+/// A stored envelope decoded, its proof set from the `proof` column.
+pub(super) fn decode_body(
+    id: i64,
+    envelope: &[u8],
+    proof: Option<Vec<u8>>,
+) -> Result<BallotEnvelope, HubStoreError> {
+    let mut env: BallotEnvelope = decode(envelope).map_err(|_| corrupt(id, "envelope"))?;
+    if env.validity_proof.is_some() {
+        return Err(corrupt(id, "proof inside the envelope"));
+    }
+    env.validity_proof = proof;
+    Ok(env)
+}
+
+/// Stores `env` as a new body of `eid` in the caller's transaction; returns its id.
+pub(super) fn insert_body(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &[u8],
+    env: &BallotEnvelope,
+) -> Result<i64, HubStoreError> {
+    let public = BallotEnvelope {
+        version: env.version,
+        package: env.package.clone(),
+        voter_pk: env.voter_pk.clone(),
+        voter_sig: env.voter_sig.clone(),
+        validity_proof: None,
+        csp_sig: env.csp_sig.clone(),
+    };
+    let bytes = encode(&public)?;
+    let proof = env.validity_proof.as_deref();
+    let len = bytes.len().saturating_add(proof.map_or(0, <[u8]>::len));
+    tx.prepare_cached(
+        "INSERT INTO ballot_bodies (election_id, len, envelope, proof) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![
+        eid,
+        i64::try_from(len).unwrap_or(i64::MAX),
+        bytes,
+        proof
+    ])?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// Where a package to log or hold takes its body from: `(body_id, head, pkg_len)`.
+pub type BodyRef = (i64, Vec<u8>, i64);
+
+/// The body reference of `digest`'s queue row, if it is queued.
+pub(super) fn queued_ref(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<BodyRef>, HubStoreError> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT body_id, head, pkg_len FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?)
+}
+
+/// The body reference of `digest`'s held quarantine row, if it is held in a body.
+pub(super) fn held_ref(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<BodyRef>, HubStoreError> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT body_id, head, pkg_len FROM quarantine WHERE election_id = ?1
+             AND pkg_digest = ?2 AND state = 'held' AND body_id IS NOT NULL",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?)
+}
+
+/// Bodies referenced by other than exactly one queue, log or quarantine row, and references
+/// to no body: empty on a sound store (SPEC.md "Ingest queue", Storage).
+pub fn body_violations(conn: &Connection) -> Result<Vec<String>, HubStoreError> {
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT b.id, (SELECT count(*) FROM ingest_queue WHERE body_id = b.id)
+             + (SELECT count(*) FROM log_packages WHERE body_id = b.id)
+             + (SELECT count(*) FROM quarantine WHERE body_id = b.id) AS refs
+         FROM ballot_bodies b WHERE refs != 1",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+    for r in rows {
+        let (id, refs) = r?;
+        out.push(format!("body {id}: {refs} references"));
+    }
+    for table in ["ingest_queue", "log_packages", "quarantine"] {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT t.body_id FROM {table} t LEFT JOIN ballot_bodies b ON b.id = t.body_id
+             WHERE t.body_id IS NOT NULL AND b.id IS NULL"
+        ))?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        for r in rows {
+            out.push(format!("{table}: body {} missing", r?));
+        }
+    }
+    Ok(out)
+}
+
+/// Schema 19 to 20, step 1, inside `open`'s transaction: the old queue becomes
+/// `ingest_queue_v19` (its counts are rebuilt as its rows move) and the new objects are created.
+pub(super) fn migrate_19_to_20(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
+    tx.execute_batch(QUEUE_19_OBJECTS)?;
+    tx.execute_batch(
+        "ALTER TABLE ingest_queue RENAME TO ingest_queue_v19;
+         UPDATE elections SET queued_rows = 0, queued_bytes = 0;",
+    )?;
+    tx.execute_batch(HUB_SCHEMA_20)?;
+    tx.execute_batch(LOG_FORM_FIXED)?;
+    tx.execute_batch("DROP TRIGGER quarantine_final")?;
+    tx.execute_batch(QUARANTINE_FINAL_20)?;
+    tx.execute_batch(QUEUE_20)?;
+    Ok(())
+}
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
+        .exists([name])?)
+}
+
+/// What step 2 of the upgrade still has to move: `(queue rows, held rows, bytes)`.
+pub fn pending_moves(conn: &Connection) -> Result<(u64, u64, u64), HubStoreError> {
+    let u = |v: i64| u64::try_from(v).unwrap_or(0);
+    let queue: (i64, i64) = if has_table(conn, "ingest_queue_v19")? {
+        conn.query_row(
+            "SELECT count(*), coalesce(sum(length(package) + length(voter_pk) + length(voter_sig)
+                 + coalesce(length(csp_sig), 0) + coalesce(length(proof), 0)), 0)
+             FROM ingest_queue_v19",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+    } else {
+        (0, 0)
+    };
+    let held: (i64, i64) = conn.query_row(
+        &format!(
+            "SELECT count(*), coalesce(sum({HELD_LEN}), 0) FROM quarantine WHERE {HELD_INLINE}"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((u(queue.0), u(held.0), u(queue.1).saturating_add(u(held.1))))
+}
+
+const HELD_INLINE: &str = "state = 'held' AND body_id IS NULL AND length(package) > 0";
+const HELD_LEN: &str = "length(package) + length(voter_pk) + length(voter_sig)
+    + coalesce(length(csp_sig), 0) + length(proof)";
+
+/// ν of a stored package: its ciphertext rows.
+fn nu_of(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &[u8],
+    digest: &[u8],
+) -> Result<usize, HubStoreError> {
+    let n: i64 = tx
+        .prepare_cached("SELECT count(*) FROM cts WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .query_row(params![eid, digest], |r| r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Step 2 of the upgrade to 20, resumable: old queue rows, then inline held packages, move into
+/// bodies `chunk` bytes a transaction, a WAL checkpoint after each, at most `max_chunks`
+/// transactions. Returns whether nothing is left to move.
+pub fn move_into_bodies(
+    conn: &mut Connection,
+    chunk: u64,
+    max_chunks: Option<usize>,
+) -> Result<bool, HubStoreError> {
+    let mut done_chunks = 0usize;
+    loop {
+        let (queue, held, bytes) = pending_moves(conn)?;
+        if queue == 0 && held == 0 {
+            if has_table(conn, "ingest_queue_v19")? {
+                conn.execute_batch("DROP TABLE ingest_queue_v19")?;
+            }
+            return Ok(true);
+        }
+        if max_chunks.is_some_and(|m| done_chunks >= m) {
+            return Ok(false);
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let moved = if queue > 0 {
+            move_queue_chunk(&tx, chunk)?
+        } else {
+            move_held_chunk(&tx, chunk)?
+        };
+        tx.commit()?;
+        done_chunks += 1;
+        tracing::info!(
+            moved,
+            queue_rows = queue,
+            held_rows = held,
+            bytes,
+            "schema 20: envelopes moved into ballot bodies (rows and bytes before this step)"
+        );
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+}
+
+/// Moves the oldest rows of `ingest_queue_v19`, up to `chunk` bytes (at least one row).
+fn move_queue_chunk(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u64, HubStoreError> {
+    type Old = (
+        Vec<u8>,
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        i64,
+        i64,
+        i64,
+        String,
+        Option<i64>,
+    );
+    let mut stmt = tx.prepare(
+        "SELECT election_id, seq, pkg_digest, voter_id, nonce, cast_at, received_at, bytes, state,
+             batch_pos, package, voter_pk, voter_sig, csp_sig, proof
+         FROM ingest_queue_v19 ORDER BY election_id, seq LIMIT 4096",
+    )?;
+    let mut rows = stmt.query([])?;
+    let (mut moved, mut total) = (0u64, 0u64);
+    while let Some(r) = rows.next()? {
+        let old: Old = (
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+        );
+        let env = BallotEnvelope {
+            version: ENVELOPE_VERSION,
+            package: r.get(10)?,
+            voter_pk: r.get(11)?,
+            voter_sig: r.get(12)?,
+            csp_sig: r.get(13)?,
+            validity_proof: r.get(14)?,
+        };
+        let size = wardens_protocol::wire::envelope_bytes(&env) as u64
+            + env.validity_proof.as_ref().map_or(0, |p| p.len() as u64);
+        if moved > 0 && total.saturating_add(size) > chunk {
+            break;
+        }
+        total = total.saturating_add(size);
+        let (eid, seq, digest) = (&old.0, old.1, &old.2);
+        let head = head_of(&env.package, nu_of(tx, eid, digest)?);
+        let body = insert_body(tx, eid, &env)?;
+        tx.prepare_cached(
+            "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+                 received_at, bytes, state, batch_pos, body_id, head, pkg_len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?
+        .execute(params![
+            eid,
+            seq,
+            digest,
+            old.3,
+            old.4,
+            old.5,
+            old.6,
+            old.7,
+            old.8,
+            old.9,
+            body,
+            head,
+            env.package.len() as i64
+        ])?;
+        tx.prepare_cached("DELETE FROM ingest_queue_v19 WHERE election_id = ?1 AND seq = ?2")?
+            .execute(params![eid, seq])?;
+        moved += 1;
+    }
+    Ok(moved)
+}
+
+/// Moves inline held packages into bodies, up to `chunk` bytes (at least one row). The
+/// `quarantine_final` trigger, which forbids any change of a held row's storage, is lifted for
+/// this transaction only.
+fn move_held_chunk(tx: &rusqlite::Transaction<'_>, chunk: u64) -> Result<u64, HubStoreError> {
+    tx.execute_batch("DROP TRIGGER quarantine_final")?;
+    let mut stmt = tx.prepare(&format!(
+        "SELECT election_id, pkg_digest, package, voter_pk, voter_sig, csp_sig, proof
+         FROM quarantine WHERE {HELD_INLINE} LIMIT 4096"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let (mut moved, mut total) = (0u64, 0u64);
+    while let Some(r) = rows.next()? {
+        let (eid, digest): (Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?);
+        let env = BallotEnvelope {
+            version: ENVELOPE_VERSION,
+            package: r.get(2)?,
+            voter_pk: r.get(3)?,
+            voter_sig: r.get(4)?,
+            csp_sig: r.get(5)?,
+            validity_proof: Some(r.get(6)?),
+        };
+        let size = wardens_protocol::wire::envelope_bytes(&env) as u64;
+        if moved > 0 && total.saturating_add(size) > chunk {
+            break;
+        }
+        total = total.saturating_add(size);
+        let head = head_of(&env.package, nu_of(tx, &eid, &digest)?);
+        let body = insert_body(tx, &eid, &env)?;
+        tx.prepare_cached(
+            "UPDATE quarantine SET body_id = ?3, head = ?4, pkg_len = ?5, package = X'',
+                 proof = X'', voter_pk = X'', voter_sig = X'', csp_sig = NULL
+             WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .execute(params![eid, digest, body, head, env.package.len() as i64])?;
+        moved += 1;
+    }
+    drop(rows);
+    drop(stmt);
+    tx.execute_batch(QUARANTINE_FINAL_20)?;
+    Ok(moved)
+}
+
+/// The schema 19 queue, recreated by [`downgrade_to_19`] exactly as schema 18 created it.
+const QUEUE_19: &str = r#"
+CREATE TABLE IF NOT EXISTS ingest_queue (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    seq         INTEGER NOT NULL CHECK (seq >= 0),
+    pkg_digest  BLOB NOT NULL CHECK (length(pkg_digest) = 32),
+    voter_id    BLOB NOT NULL,
+    nonce       BLOB NOT NULL,
+    cast_at     INTEGER NOT NULL,                 -- the header's voter-signed cast_at
+    received_at INTEGER NOT NULL,                 -- unix ms
+    bytes       INTEGER NOT NULL CHECK (bytes > 0), -- envelope_bytes of the public form
+    state       TEXT NOT NULL CHECK (state IN ('queued', 'offered')),
+    batch_pos   INTEGER CHECK ((state = 'queued') = (batch_pos IS NULL)),
+    package     BLOB NOT NULL,
+    voter_pk    BLOB NOT NULL,
+    voter_sig   BLOB NOT NULL,
+    csp_sig     BLOB,
+    proof       BLOB,
+    PRIMARY KEY (election_id, seq),
+    UNIQUE (election_id, pkg_digest),
+    UNIQUE (election_id, voter_id, nonce)
+) STRICT;
+CREATE INDEX IF NOT EXISTS ingest_queue_by_state ON ingest_queue(election_id, state, seq);
+CREATE INDEX IF NOT EXISTS ingest_queue_by_voter ON ingest_queue(election_id, voter_id, cast_at);
+
+-- Only an election that takes ballots queues one; its terminal state empties the queue.
+CREATE TRIGGER IF NOT EXISTS ingest_queue_open_only BEFORE INSERT ON ingest_queue
+WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
+    AND state = 'ready' AND close_requested_at IS NULL)
+BEGIN SELECT RAISE(ABORT, 'the election takes no ballot'); END;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_gone_when_terminal AFTER UPDATE OF state ON elections
+WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+BEGIN DELETE FROM ingest_queue WHERE election_id = NEW.election_id; END;
+-- A row only changes state and position; everything else is written once.
+CREATE TRIGGER IF NOT EXISTS ingest_queue_written_once BEFORE UPDATE OF election_id, seq,
+    pkg_digest, voter_id, nonce, cast_at, received_at, bytes, package, voter_pk, voter_sig,
+    csp_sig, proof ON ingest_queue
+BEGIN SELECT RAISE(ABORT, 'a queued envelope is written once'); END;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_counted AFTER INSERT ON ingest_queue
+BEGIN
+    UPDATE elections SET queued_rows = queued_rows + 1, queued_bytes = queued_bytes + NEW.bytes,
+        next_seq = max(next_seq, NEW.seq + 1)
+    WHERE election_id = NEW.election_id;
+END;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_uncounted AFTER DELETE ON ingest_queue
+BEGIN
+    UPDATE elections SET queued_rows = queued_rows - 1, queued_bytes = queued_bytes - OLD.bytes,
+        queue_head = coalesce((SELECT min(seq) FROM ingest_queue
+            WHERE election_id = OLD.election_id), next_seq)
+    WHERE election_id = OLD.election_id;
+END;
+"#;
+
+/// The `quarantine_final` trigger of schemas 16 to 19.
+const QUARANTINE_FINAL_19: &str = r#"
+CREATE TRIGGER IF NOT EXISTS quarantine_final BEFORE UPDATE ON quarantine
+WHEN OLD.state != 'held' OR NEW.offered < OLD.offered
+    OR (NEW.state = 'held' AND (NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof
+        OR NEW.voter_pk IS NOT OLD.voter_pk OR NEW.voter_sig IS NOT OLD.voter_sig
+        OR NEW.csp_sig IS NOT OLD.csp_sig))
+    OR (NEW.state = 'rejected' AND NEW.package IS NOT OLD.package)
+BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
+"#;
+
+/// Elections that are not terminal and hold a queued, held or logged ballot: a downgrade
+/// would need their queue back in the old form, so it waits for them (SPEC.md "Secrets and
+/// backups": roll forward).
+fn downgrade_blockers(conn: &Connection) -> Result<i64, HubStoreError> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM elections e WHERE state NOT IN ('finished',
+             'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+         AND (EXISTS (SELECT 1 FROM ingest_queue q WHERE q.election_id = e.election_id)
+             OR EXISTS (SELECT 1 FROM quarantine h WHERE h.election_id = e.election_id)
+             OR EXISTS (SELECT 1 FROM log_packages p WHERE p.election_id = e.election_id))",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// `wardens-hub --downgrade-schema 19`: refused while a live election holds a ballot or a row
+/// is queued; else every body goes back inline, `chunk` bytes a transaction (resumable), and the
+/// last transaction drops the schema 20 objects and recreates the old queue.
+pub fn downgrade_to_19(path: &std::path::Path, chunk: u64) -> Result<(), HubStoreError> {
+    let _lock = super::lock_data_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    let mut conn = Connection::open(path)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != 20 {
+        return Err(HubStoreError::Schema(format!(
+            "version {version}: only a version 20 file goes back to 19"
+        )));
+    }
+    if has_table(&conn, "ingest_queue_v19")? {
+        return Err(HubStoreError::Schema(
+            "the upgrade to 20 has not finished: start this build once first".into(),
+        ));
+    }
+    let live = downgrade_blockers(&conn)?;
+    let queued: i64 = conn.query_row("SELECT count(*) FROM ingest_queue", [], |r| r.get(0))?;
+    if live > 0 || queued > 0 {
+        return Err(HubStoreError::Schema(format!(
+            "{live} live elections hold ballots and {queued} envelopes are queued: \
+             schema 20 cannot go back until they end (roll forward instead)"
+        )));
+    }
+    while inline_chunk(&mut conn, chunk)? > 0 {
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "DROP TRIGGER ingest_queue_body_freed;
+         DROP TRIGGER ingest_queue_open_only;
+         DROP TRIGGER ingest_queue_gone_when_terminal;
+         DROP TRIGGER ingest_queue_written_once;
+         DROP TRIGGER ingest_queue_counted;
+         DROP TRIGGER ingest_queue_uncounted;
+         DROP TABLE ingest_queue;
+         DROP TRIGGER quarantine_body_freed;
+         DROP TRIGGER quarantine_body_dropped;
+         DROP TRIGGER quarantine_one_form;
+         DROP TRIGGER quarantine_final;
+         DROP TRIGGER log_packages_one_form;
+         DROP TRIGGER log_packages_form_fixed;
+         DROP INDEX log_packages_by_body;
+         DROP INDEX quarantine_by_body;
+         ALTER TABLE log_packages DROP COLUMN body_id;
+         ALTER TABLE log_packages DROP COLUMN head;
+         ALTER TABLE log_packages DROP COLUMN pkg_len;
+         ALTER TABLE quarantine DROP COLUMN body_id;
+         ALTER TABLE quarantine DROP COLUMN head;
+         ALTER TABLE quarantine DROP COLUMN pkg_len;
+         DROP TRIGGER ballot_bodies_counted;
+         DROP TRIGGER ballot_bodies_uncounted;
+         DROP TRIGGER ballot_bodies_written_once;
+         DROP TABLE ballot_bodies;
+         ALTER TABLE elections DROP COLUMN body_rows;
+         ALTER TABLE elections DROP COLUMN body_bytes;",
+    )?;
+    tx.execute_batch(QUEUE_19)?;
+    tx.execute_batch(QUARANTINE_FINAL_19)?;
+    tx.pragma_update(None, "user_version", 19)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// One downgrade transaction: logged and quarantined packages of up to `chunk` bytes of bodies
+/// go back inline (log: `bytes`, `log_voters`, `log_proofs`). Returns how many moved.
+fn inline_chunk(conn: &mut Connection, chunk: u64) -> Result<u64, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch("DROP TRIGGER log_packages_form_fixed; DROP TRIGGER quarantine_final;")?;
+    let (mut moved, mut total) = (0u64, 0u64);
+    {
+        let mut stmt = tx.prepare(
+            "SELECT p.election_id, p.batch_no, p.position, b.id, b.len, b.envelope, b.proof
+             FROM log_packages p JOIN ballot_bodies b ON b.id = p.body_id LIMIT 4096",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let len: i64 = r.get(4)?;
+            if moved > 0 && total.saturating_add(len as u64) > chunk {
+                break;
+            }
+            total = total.saturating_add(len as u64);
+            let (eid, n, pos, id): (Vec<u8>, i64, i64, i64) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            let env = decode_body(id, &r.get::<_, Vec<u8>>(5)?, r.get(6)?)?;
+            tx.prepare_cached(
+                "UPDATE log_packages SET bytes = ?4, body_id = NULL, head = NULL, pkg_len = NULL
+                 WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+            )?
+            .execute(params![eid, n, pos, env.package])?;
+            tx.prepare_cached(
+                "INSERT INTO log_voters (election_id, batch_no, position, voter_pk, voter_sig,
+                     csp_sig) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                eid,
+                n,
+                pos,
+                env.voter_pk,
+                env.voter_sig,
+                env.csp_sig
+            ])?;
+            if let Some(p) = &env.validity_proof {
+                tx.prepare_cached(
+                    "INSERT INTO log_proofs (election_id, batch_no, position, proof)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![eid, n, pos, p])?;
+            }
+            tx.prepare_cached("DELETE FROM ballot_bodies WHERE id = ?1")?
+                .execute([id])?;
+            moved += 1;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "SELECT h.election_id, h.pkg_digest, b.id, b.len, b.envelope, b.proof
+             FROM quarantine h JOIN ballot_bodies b ON b.id = h.body_id LIMIT 4096",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let len: i64 = r.get(3)?;
+            if moved > 0 && total.saturating_add(len as u64) > chunk {
+                break;
+            }
+            total = total.saturating_add(len as u64);
+            let (eid, d, id): (Vec<u8>, Vec<u8>, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let env = decode_body(id, &r.get::<_, Vec<u8>>(4)?, r.get(5)?)?;
+            tx.prepare_cached(
+                "UPDATE quarantine SET package = ?3, voter_pk = ?4, voter_sig = ?5, csp_sig = ?6,
+                     proof = CASE state WHEN 'rejected' THEN X'' ELSE ?7 END,
+                     body_id = NULL, head = NULL, pkg_len = NULL
+                 WHERE election_id = ?1 AND pkg_digest = ?2",
+            )?
+            .execute(params![
+                eid,
+                d,
+                env.package,
+                env.voter_pk,
+                env.voter_sig,
+                env.csp_sig,
+                env.validity_proof.unwrap_or_default()
+            ])?;
+            moved += 1;
+        }
+    }
+    tx.execute_batch(LOG_FORM_FIXED)?;
+    tx.execute_batch(QUARANTINE_FINAL_20)?;
+    tx.commit()?;
+    Ok(moved)
+}

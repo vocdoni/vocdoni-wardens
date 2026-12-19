@@ -21,6 +21,42 @@ pub enum HubCrashPoint {
     AfterQueueSweep,
 }
 
+/// A store transaction that a test makes fail at a point, as a crash there would end it:
+/// nothing of the transaction is committed. Armed per thread, for the next call that passes.
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreFault {
+    /// Enqueue: the body is written, its queue row not yet.
+    EnqueueAfterBody,
+    /// Commit: the log rows reference the bodies, the queue rows are not deleted yet.
+    CommitAfterLog,
+    /// Hold: the quarantine row references the body, the queue row is not deleted yet.
+    HoldAfterRow,
+    /// Re-admission: the log row references the held body, the held row still does too.
+    ReadmitAfterLog,
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static STORE_FAULT: std::cell::Cell<Option<StoreFault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arms `fault` for the next store call of this thread that passes it.
+#[cfg(feature = "test-hooks")]
+pub fn arm_store_fault(fault: Option<StoreFault>) {
+    STORE_FAULT.with(|f| f.set(fault));
+}
+
+/// Fails, once, if `at` is armed on this thread.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn store_fault(at: StoreFault) -> Result<(), crate::store::HubStoreError> {
+    if STORE_FAULT.with(|f| f.get()) == Some(at) {
+        STORE_FAULT.with(|f| f.set(None));
+        return Err(crate::store::HubStoreError::Corrupt("injected store fault"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct HubHooks {
     pub crash_at: Option<HubCrashPoint>,

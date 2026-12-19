@@ -549,12 +549,13 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
-| `HUB_SCHEMA_VERSION` | 19 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only |
+| `HUB_SCHEMA_VERSION` | 20 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference |
 | `NODE_SCHEMA_VERSION` | 15 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`) |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
-a version 16 or 17 file to 18 and the warden a version 14 file to 15, each in the transaction that
-reads the version ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)). A
+a version 16 to 19 file to 20 and the warden a version 14 file to 15, each in the transaction that
+reads the version, the hub then moving its queued and held envelopes into bodies ([Signals,
+timeouts and versions](#132-signals-timeouts-and-versions)). A
 warden's database MUST NOT be replaced while it holds a live election: at start-up a seed without
 an election row is destroyed.
 
@@ -967,9 +968,9 @@ same way from the log: the hub, every warden and every verifier.
 
 The hub keeps every ballot it accepted and has not logged yet in a durable queue, in its own
 database: table `ingest_queue`, one row per envelope, in arrival order per election (`seq`, from
-`elections.next_seq`). A row holds the public form of the package, the voter key and signature,
-the CSP signature and the ballot proof; its ciphertexts go to `cts` in the same transaction, like
-a logged or held package's, and no other table holds one ([Custody](#25-custody)). A row leaves the
+`elections.next_seq`). A row references the envelope's body (below) and keeps its `head`, the
+package's length and `bytes`; its ciphertexts go to `cts` in the same transaction, like a logged or
+held package's, and no other table holds one ([Custody](#25-custody)). A row leaves the
 queue in the transaction that logs it (`commit_batch`), holds it in quarantine, or refuses it; a
 refused row's ciphertexts go with it and `ingest_refused` records why (an `AdmissionError`), for
 the status route. The triggers keep the invariants: a row is inserted only while its election is
@@ -977,6 +978,28 @@ the status route. The triggers keep the invariants: a row is inserted only while
 `Finished` or any `Failed` state deletes the election's rows, and `elections.queued_rows`,
 `queued_bytes` and `queue_head` (the lowest `seq` still queued, `next_seq` when none) follow every
 insert and delete.
+
+**Storage.** Each envelope is written once, by the enqueue transaction that admits it, after
+every check of that transaction passed: table `ballot_bodies` holds its public form as admitted
+(`postcard(BallotEnvelope)` with `validity_proof` None, so it keeps its version byte) and, in a
+verified election, its ballot proof apart, with `len`, their total length. A queue row, then the
+log row (`log_packages.body_id`) or the quarantine row that takes the package over, references
+the body, and each keeps `head` (the header and `cd_1..cd_ν`, what the explorer reads) and
+`pkg_len`; `commit_batch` takes each package's reference from its queue row, or for a re-admitted
+package from its held row, fails (`Corrupt`) without one or without the package's ν ciphertexts
+in `cts`, and writes no body byte. A body has exactly one referencing row, enforced by triggers: a
+body goes in the transaction that deletes or clears its last reference (a refusal, the close
+drain, the terminal state's queue deletion, a hold dropped on arrival, a held package dropped,
+re-admitted after its log row took the body, or deleted by the purge), and bytes are never
+updated. A held package keeps its body when rejected, ballot proof included, until the purge
+([Retention](#137-retention)). `elections.body_rows` and `body_bytes` follow every insert and
+delete. Packages logged or held before schema 20 keep their bytes inline (`log_packages.bytes`,
+`log_voters`, `log_proofs`; `quarantine` columns), and every reader takes both forms: `GET
+/batches/{n}/packages` copies each stored envelope into `postcard(entry) || varint(k) ||
+envelopes` without decoding it, and `GET /batches/{n}` decodes each and adds its proof, so both
+answer the bytes they answered before. Reads do not hash a body; one that does not decode fails
+the read that decodes it, and a queued or held one is refused like a package with damaged
+ciphertexts.
 
 **Submission.** `POST /v1/elections/{id}/batches` carries a `SubmitBatch` of 1 to `max_batch`
 envelopes and the header `wardens-protocol: 11`; without it, or with another value, it is refused
@@ -1126,8 +1149,12 @@ The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the l
 ballot take more on disk, and the 2 GiB floor is the disk guard: below it every submission is
 `Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
 
-**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 18` takes a version 19 file back
-to 18 ([Retention](#137-retention)); then `--downgrade-schema 17` refuses while any row is queued,
+**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 19` takes a version 20 file back to
+19 once no election that is not terminal holds a queued, held or logged ballot: every body goes
+back inline, 64 MiB a transaction (resumable), and the last transaction drops what schema 20
+added and recreates the old queue. While a live election holds a ballot it is refused: roll
+forward instead. `--downgrade-schema 18` then takes a version 19 file back to 18
+([Retention](#137-retention)); then `--downgrade-schema 17` refuses while any row is queued,
 drops what schema 18 added and sets version 17, for a hub of protocol 10 with wardens of
 protocol 10 ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
 
@@ -2416,7 +2443,7 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 19 for the hub, 15 for a warden),
+Both databases carry a schema version (`PRAGMA user_version`: 20 for the hub, 15 for a warden),
 and a binary refuses any other version and leaves the file as it is. Both warden binaries migrate
 a version 14 file on open, in the transaction that reads the version, by adding the `elections`
 column `purged` (version 15); a warden's database is never replaced by a new one while it serves a
@@ -2425,7 +2452,7 @@ live election. To go back, stop the warden and run `warden downgrade-schema --da
 release opens; a purged election is purged again, at once, after the next upgrade. A running hub or warden
 holds an exclusive lock on `<data-dir>/lock`; `--vacuum`, `--downgrade-schema`, `warden vacuum`
 and `warden downgrade-schema` refuse while it is held, and so does a second process on the same
-directory. The hub's versions 16 to 18 are migrated by both hub binaries on open, in the
+directory. The hub's versions 16 to 19 are migrated by both hub binaries on open, in the
 transaction that reads the version. From 16 they add the tables `election_metadata`,
 `election_events`, `election_wardens` and `warden_seen` and the index `log_packages(election_id,
 cast_at)` and fill `election_wardens` from each stored election's params (version 17); from 17
@@ -2433,11 +2460,20 @@ they add the tables `ingest_queue` and `ingest_refused` with their indexes and t
 `elections` columns `next_seq`, `queue_head`, `queued_rows` and `queued_bytes` (version 18); from
 18 they add the `elections` column `purged_at` and replace the `no_delete` triggers of
 `quarantine`, `complaints`, `readys`, `ready_entries` and `rejected_partials` with ones that allow
-deleting the rows of a terminal election, except a complaint a frozen Ready lists (version 19). No
-other table changes, and a failure leaves the file as it was. An older binary refuses a newer file;
-`wardens-hub --data-dir <dir> --downgrade-schema 18` takes a version 19 file back to 18 (what a
-purge deleted stays deleted), and `--downgrade-schema 17` an 18 file to 17, each in one
-transaction, the latter refused while any envelope is queued ([Ingest queue](#65-ingest-queue)). No backup is
+deleting the rows of a terminal election, except a complaint a frozen Ready lists (version 19);
+from 19 they add `ballot_bodies` with its triggers, the `elections` columns `body_rows` and
+`body_bytes`, the columns `body_id`, `head` and `pkg_len` of `log_packages` and `quarantine` with
+an index on each `body_id`, recreate `quarantine_final`, and rename the queue
+`ingest_queue_v19` and create the new `ingest_queue` (version 20). Then, before `open` returns,
+the old queue's rows and the inline held packages move into bodies, at most 64 MiB a
+transaction with a WAL checkpoint and a progress line after each; a cut upgrade goes on at the
+next start, and an upgrade with envelopes to move is refused, the file unchanged, with less than
+2 GiB plus 64 MiB free. Logged packages stay inline. No other table changes, and a failure leaves
+the file as it was. An older binary refuses a newer file; `wardens-hub --data-dir <dir>
+--downgrade-schema 19` takes a version 20 file back to 19 ([Ingest queue](#65-ingest-queue)),
+`--downgrade-schema 18` a version 19 file to 18 (what a purge deleted stays deleted), and
+`--downgrade-schema 17` an 18 file to 17, each refusing any other version, the last refused while
+any envelope is queued. No backup is
 restored for it ([Secrets and backups](#154-secrets-and-backups)). A new hub database uses 16 KiB
 pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (11), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
@@ -2769,8 +2805,9 @@ writes go in between, it deletes the election's `ingest_refused` rows, every `qu
 `complaints` no frozen Ready lists, the `ready_entries` of Readys not frozen, and `running_sums`;
 for a `Finished` election also the Readys and exclusion reports not frozen, the `rejected_partials`
 and the `warden_flags`. A `Failed` election keeps those, which show which warden was missing.
-Kept: `elections`, `election_keys`, `census`, `log_entries`, `log_packages`, `log_voters`,
-`log_proofs` (ballot proofs), `manifests`, `exclusion_sets`, frozen exclusion reports and Readys
+Deleting a `quarantine` row deletes its body; the queue's bodies went with the terminal
+transaction. Kept: `elections`, `election_keys`, `census`, `log_entries`, `log_packages` with
+the `ballot_bodies` they reference, `log_voters`, `log_proofs` (ballot proofs), `manifests`, `exclusion_sets`, frozen exclusion reports and Readys
 with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze_acks`,
 `partials`, `abstains`, `results`, `election_metadata`, `election_events` and `election_wardens`;
 `wardens` and `warden_seen` are not per election. The last transaction sets

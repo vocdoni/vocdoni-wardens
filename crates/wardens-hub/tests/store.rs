@@ -174,6 +174,133 @@ fn inflight(
     }
 }
 
+/// Leaves each package of `inf` as an enqueue would (a body and a queue row), unless it is
+/// queued or held already or the election takes no ballot: a commit logs them from there.
+/// Returns the digests it queued.
+fn stage(conn: &rusqlite::Connection, eid: [u8; 32], inf: &InFlight) -> Vec<[u8; 32]> {
+    let open: bool = conn
+        .query_row(
+            "SELECT state = 'ready' AND close_requested_at IS NULL FROM elections
+             WHERE election_id = ?1",
+            [eid.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let b = &inf.batch;
+    let mut staged = Vec::new();
+    for (((env, d), v), n) in b
+        .envelopes
+        .iter()
+        .zip(&b.digests)
+        .zip(&b.voter_ids)
+        .zip(&b.nonces)
+    {
+        let known: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2)
+                     OR EXISTS (SELECT 1 FROM quarantine WHERE election_id = ?1
+                         AND pkg_digest = ?2 AND state = 'held')",
+                params![eid.as_slice(), d.as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if known || !open {
+            continue;
+        }
+        let public = BallotEnvelope {
+            validity_proof: None,
+            ..env.clone()
+        };
+        let bytes = wardens_protocol::wire::encode(&public).unwrap();
+        conn.execute(
+            "INSERT INTO ballot_bodies (election_id, len, envelope, proof) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                eid.as_slice(),
+                bytes.len() as i64,
+                bytes,
+                env.validity_proof
+            ],
+        )
+        .unwrap();
+        let body = conn.last_insert_rowid();
+        let cast_at = wardens_protocol::package::header_cast_at(&env.package).unwrap_or(0) as i64;
+        conn.execute(
+            "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+                 received_at, bytes, state, body_id, head, pkg_len)
+             SELECT ?1, next_seq, ?2, ?3, ?4, ?5, 0, ?6, 'queued', ?7, ?8, ?9
+             FROM elections WHERE election_id = ?1",
+            params![
+                eid.as_slice(),
+                d.as_slice(),
+                v.as_slice(),
+                n.as_slice(),
+                cast_at,
+                wardens_protocol::wire::envelope_bytes(env) as i64,
+                body,
+                hub_store::head_of(&env.package, 0),
+                env.package.len() as i64
+            ],
+        )
+        .unwrap();
+        staged.push(*d);
+    }
+    staged
+}
+
+/// `inf` with each package's ciphertexts as the store holds them, as a batch loaded from the
+/// queue or the quarantine carries them.
+fn with_stored_cts(conn: &rusqlite::Connection, eid: [u8; 32], inf: &InFlight) -> InFlight {
+    let mut batch = (*inf.batch).clone();
+    batch.cts = (batch.digests.iter())
+        .map(|d| {
+            conn.prepare(
+                "SELECT ct FROM cts WHERE election_id = ?1 AND pkg_digest = ?2 ORDER BY idx",
+            )
+            .unwrap()
+            .query_map(params![eid.as_slice(), d.as_slice()], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        })
+        .collect();
+    InFlight {
+        batch: Arc::new(batch),
+        ..inflight(inf.batch_no, inf.prev_head, &[])
+    }
+}
+
+/// [`hub_store::commit_batch`] of a batch [`stage`]d first, as the worker commits one: its
+/// ciphertexts as stored. A refused commit leaves the queue as it found it.
+#[allow(clippy::too_many_arguments)]
+fn commit_batch(
+    conn: &mut rusqlite::Connection,
+    eid: &[u8; 32],
+    inf: &InFlight,
+    cert: &CustodyCertificate,
+    head: &[u8; 32],
+    now: i64,
+    cap: u32,
+    sums: &[u8],
+) -> Result<Vec<[u8; 32]>, HubStoreError> {
+    let staged = stage(conn, *eid, inf);
+    let inf = InFlight {
+        d_b: inf.d_b,
+        k: inf.k,
+        ..with_stored_cts(conn, *eid, inf)
+    };
+    let r = hub_store::commit_batch(conn, eid, &inf, cert, head, now, cap, sums);
+    if r.is_err() {
+        for d in staged {
+            conn.execute(
+                "DELETE FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2",
+                params![eid.as_slice(), d.as_slice()],
+            )
+            .unwrap();
+        }
+    }
+    r
+}
+
 fn cert(inf: &InFlight, eid: [u8; 32]) -> CustodyCertificate {
     CustodyCertificate {
         election_id: eid,
@@ -205,7 +332,7 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
             ([11; 32], [21; 32], [31; 32]),
         ],
     );
-    hub_store::commit_batch(
+    commit_batch(
         &mut conn,
         &eid,
         &b0,
@@ -232,7 +359,7 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
         ],
     );
     assert!(
-        hub_store::commit_batch(
+        commit_batch(
             &mut conn,
             &eid,
             &dup_digest,
@@ -246,7 +373,7 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
     );
     let dup_nonce = inflight(1, [50; 32], &[([13; 32], [20; 32], [30; 32])]);
     assert!(
-        hub_store::commit_batch(
+        commit_batch(
             &mut conn,
             &eid,
             &dup_nonce,
@@ -292,7 +419,7 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
     // A batch at the wrong position is refused.
     let skip = inflight(2, [50; 32], &[([15; 32], [25; 32], [35; 32])]);
     assert!(matches!(
-        hub_store::commit_batch(
+        commit_batch(
             &mut conn,
             &eid,
             &skip,
@@ -310,7 +437,7 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
     assert_eq!((m.batch_count, m.manifest_head), (1, [50; 32]));
     let late = inflight(1, [50; 32], &[([16; 32], [26; 32], [36; 32])]);
     assert!(matches!(
-        hub_store::commit_batch(
+        commit_batch(
             &mut conn,
             &eid,
             &late,
@@ -340,7 +467,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
             ([11; 32], [21; 32], [31; 32]),
         ],
     );
-    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 3, &[]).unwrap();
+    commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 3, &[]).unwrap();
     let refusals = |conn: &rusqlite::Connection, voters: &[[u8; 32]], cap| {
         hub_store::cap_refusals(conn, &eid, voters, cap).unwrap()
     };
@@ -363,7 +490,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
         ],
     );
     assert!(matches!(
-        hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 3, &[]),
+        commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 3, &[]),
         Err(HubStoreError::VoterCap(d)) if d == [13; 32]
     ));
     assert_eq!(
@@ -375,7 +502,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
         .unwrap();
     assert_eq!(n_pkgs, 2);
     assert_eq!(hub_store::voter_slots(&conn, &eid).unwrap(), 2);
-    hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 4, &[]).unwrap();
+    commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 4, &[]).unwrap();
     assert_eq!(hub_store::voter_slots(&conn, &eid).unwrap(), 4);
 }
 
@@ -398,9 +525,9 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
         Some(ElectionState::Ready)
     );
     drop(conn);
-    // 16 to 18, the versions migrated, are `tests/migration.rs`'s.
+    // 16 to 19, the versions migrated, are `tests/migration.rs`'s.
     for (name, v) in [
-        ("older", hub_store::HUB_SCHEMA_VERSION - 4),
+        ("older", hub_store::HUB_SCHEMA_VERSION - 5),
         ("newer", hub_store::HUB_SCHEMA_VERSION + 1),
     ] {
         let p = dir.join(format!("{name}.db"));
@@ -430,8 +557,8 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 #[test]
 fn schema_8_to_15_are_refused() {
     // Versions of earlier hub schemas: none opens, and the file is left as it was. 16 logs the
-    // public form of each package and keeps its ciphertexts apart (`cts`); 17 to 19 migrate it.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 19);
+    // public form of each package and keeps its ciphertexts apart (`cts`); 17 to 20 migrate it.
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 20);
     let dir = tmpdir("schema_8_to_15");
     for v in [8i64, 9, 10, 11, 12, 13, 14, 15] {
         let p = dir.join(format!("v{v}.db"));
@@ -545,7 +672,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         [4; 32],
         &[([2; 32], [1; 32], [2; 32]), ([8; 32], [3; 32], [8; 32])],
     );
-    let dropped = hub_store::commit_batch(
+    let dropped = commit_batch(
         &mut conn,
         &eid,
         &b0,
@@ -884,7 +1011,7 @@ fn replays_and_quarantined_nonces_are_found_before_admission() {
     let eid = [9u8; 32];
     ready_election(&conn, eid, [1; 32]);
     let b0 = inflight(0, [1; 32], &[([10; 32], [20; 32], [30; 32])]);
-    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 99, &[]).unwrap();
+    commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 99, &[]).unwrap();
     // Package 11 of voter 21, nonce 31, is held; a rejected or dropped row keeps the same.
     let env = BallotEnvelope {
         version: wardens_protocol::package::ENVELOPE_VERSION,
@@ -1088,8 +1215,7 @@ fn counted_sums_from_the_running_sums_equal_the_sums_from_scratch() {
         let inf = package_batch(n as u32, head, &packages);
         let next = [n as u8 + 60; 32];
         let sums = running.encode();
-        hub_store::commit_batch(&mut conn, &eid, &inf, &cert(&inf, eid), &next, 1, 99, &sums)
-            .unwrap();
+        commit_batch(&mut conn, &eid, &inf, &cert(&inf, eid), &next, 1, 99, &sums).unwrap();
         head = next;
     }
     let logged = hub_store::logged_packages(&conn, &eid).unwrap();
@@ -1208,7 +1334,7 @@ fn a_voter_keeps_at_most_one_held_package() {
     let mut b0 = inflight(0, [4; 32], &[([6; 32], [2; 32], [6; 32])]);
     let batch = Arc::get_mut(&mut b0.batch).unwrap();
     batch.envelopes[0] = envelope_cast_at(6, 2, 250);
-    let dropped = hub_store::commit_batch(
+    let dropped = commit_batch(
         &mut conn,
         &eid,
         &b0,
@@ -1228,7 +1354,7 @@ fn a_voter_keeps_at_most_one_held_package() {
     let mut b1 = inflight(1, [50; 32], &[([7; 32], [2; 32], [7; 32])]);
     let batch = Arc::get_mut(&mut b1.batch).unwrap();
     batch.envelopes[0] = envelope_cast_at(7, 2, 300);
-    let dropped = hub_store::commit_batch(
+    let dropped = commit_batch(
         &mut conn,
         &eid,
         &b1,
@@ -1257,7 +1383,7 @@ fn a_package_cast_before_its_voters_logged_or_held_one_is_refused() {
     // Voter 1 has package 1 logged at 200; voter 2 has package 2 held at 300.
     let mut b0 = inflight(0, [4; 32], &[([1; 32], [1; 32], [1; 32])]);
     Arc::get_mut(&mut b0.batch).unwrap().envelopes[0] = envelope_cast_at(1, 1, 200);
-    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 9, &[]).unwrap();
+    commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 9, &[]).unwrap();
     let e = envelope_cast_at(2, 2, 300);
     let q = QuarantineIn {
         digest: [2; 32],
@@ -1297,17 +1423,21 @@ fn a_package_cast_before_its_voters_logged_or_held_one_is_refused() {
     // The commit refuses a package its voter's logged one outranks, and logs nothing.
     let mut b1 = inflight(1, [50; 32], &[([3; 32], [1; 32], [3; 32])]);
     Arc::get_mut(&mut b1.batch).unwrap().envelopes[0] = envelope_cast_at(3, 1, 150);
-    let r = hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 9, &[]);
+    let r = commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 9, &[]);
     assert!(
         matches!(r, Err(HubStoreError::CastAtBehind { digest, min: 200 }) if digest == [3; 32]),
         "{r:?}"
     );
     assert_eq!(hub_store::logged_packages(&conn, &eid).unwrap().len(), 1);
-    // What the quarantine retains: one held package and its stored bytes.
+    // What the quarantine retains: one held package and its stored bytes, its body's.
     let (n, bytes) = hub_store::held_retained(&conn, &eid).unwrap();
     assert_eq!(n, 1);
     let e = envelope_cast_at(2, 2, 300);
-    let size = e.package.len() + 5 + e.voter_pk.len() + e.voter_sig.len();
+    let public = BallotEnvelope {
+        validity_proof: None,
+        ..e
+    };
+    let size = wardens_protocol::wire::encode(&public).unwrap().len() + b"proof".len();
     assert_eq!(bytes, size as u64);
 }
 
@@ -1414,7 +1544,7 @@ fn ciphertexts_go_with_the_terminal_state_and_never_come_back() {
     assert_eq!(cts_of(&conn, &failed), 4, "1 rejected, 2 dropped by 4");
     // Re-admitted and logged: kept.
     let inf = inflight(0, [4; 32], &[([3; 32], [3; 32], [3; 32])]);
-    hub_store::commit_batch(
+    commit_batch(
         &mut conn,
         &failed,
         &inf,

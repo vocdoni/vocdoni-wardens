@@ -109,7 +109,7 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let info = ex.ok("/info", "/info").await;
     assert_eq!(info["protocolVersion"], 11);
     assert_eq!(info["envelopeVersion"], 2);
-    assert_eq!(info["hubSchemaVersion"], 19);
+    assert_eq!(info["hubSchemaVersion"], 20);
     assert_eq!(info["verified"], false);
     assert_eq!(
         (info["wardens"].clone(), info["wardensConnected"].clone()),
@@ -873,10 +873,15 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, cast_at, bytes)
-         SELECT election_id, 2, 0, ?2, voter_id, ?3, cast_at - 100, bytes FROM log_packages
-         WHERE election_id = ?1 AND batch_no = 1 AND position = 0",
-        rusqlite::params![eid.as_slice(), [0x77u8; 32].as_slice(), [0x78u8; 32].as_slice()],
+        "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce,
+             cast_at, bytes, body_id, head, pkg_len)
+         SELECT election_id, 2, 0, ?2, voter_id, ?3, cast_at - 100, bytes, body_id, head, pkg_len
+         FROM log_packages WHERE election_id = ?1 AND batch_no = 1 AND position = 0",
+        rusqlite::params![
+            eid.as_slice(),
+            [0x77u8; 32].as_slice(),
+            [0x78u8; 32].as_slice()
+        ],
     )
     .unwrap();
     assert_eq!(cast_at(&b1[0]), start + 1);

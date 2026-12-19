@@ -21,14 +21,14 @@ use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, full_pkg_digest
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    self, AdmissionError, ApiError, BUSY_RETRY_AFTER_SECS, BatchDigestsResponse,
-    BatchPackagesResponse, BatchResponse, CensusResponse, CloseElection, CloseResponse,
-    ComplaintResponse, CountedProofResponse, CreateElection, CreateElectionResponse, ElectionInfo,
-    ErrorCode, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline, FreezeResponse,
-    HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES, ManifestResponse, PROTOCOL_HEADER,
-    PROTOCOL_VERSION, PackageStatus, QueueStatus, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus,
-    ResultResponse, SubmitBatch, SubmitOutcome, SubmitResponse, SumsResponse, WardenInfo,
-    WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
+    self, AdmissionError, ApiError, BUSY_RETRY_AFTER_SECS, BatchDigestsResponse, BatchResponse,
+    CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse,
+    CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
+    ExtendResponse, ExtendTallyDeadline, FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES,
+    MAX_BODY_BYTES, ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus,
+    QueueStatus, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch,
+    SubmitOutcome, SubmitResponse, SumsResponse, WardenInfo, WardensResponse, batch_bytes,
+    parse_hex32, peek_envelope_count, routes,
 };
 use wardens_protocol::{ElectionId, VoterId};
 
@@ -349,6 +349,11 @@ const HEAVY_FRAME: usize = 64 * 1024;
 /// until `heavy_write_timeout` plus its size at `heavy_write_rate` (SPEC.md "Sizing under load").
 fn ok_heavy<T: Serialize>(app: &AppState, v: &T, seat: OwnedSemaphorePermit) -> ApiResult {
     let body = wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    ok_heavy_bytes(app, body, seat)
+}
+
+/// [`ok_heavy`] of a value already encoded.
+fn ok_heavy_bytes(app: &AppState, body: Vec<u8>, seat: OwnedSemaphorePermit) -> ApiResult {
     let len = body.len();
     let rate = app.config.heavy_write_rate.max(1);
     let secs = u64::try_from(len).unwrap_or(u64::MAX) / rate;
@@ -1191,12 +1196,13 @@ async fn get_batch_packages(
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
     let seat = heavy_read(&app, &headers).await?;
-    let (entry, envelopes) = app
+    // Encoded by the store: a stored envelope goes out as stored (SPEC.md "Ingest queue").
+    let body = app
         .db
-        .query(move |c| store::batch_packages(c, &eid, n))
+        .query(move |c| store::batch_packages_wire(c, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok_heavy(&app, &BatchPackagesResponse { entry, envelopes }, seat)
+    ok_heavy_bytes(&app, body, seat)
 }
 
 /// A logged batch's entry and package digests: enough to check that a ballot is in it

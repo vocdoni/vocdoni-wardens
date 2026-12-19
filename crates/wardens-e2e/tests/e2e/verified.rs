@@ -232,9 +232,10 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     // A dishonest hub serves batch 0 with one proof replaced.
     let hub_db = rusqlite::Connection::open(c.hub_db_path()).unwrap();
     hub_db.busy_timeout(sc(Duration::from_secs(10))).unwrap();
+    let body = "(SELECT body_id FROM log_packages WHERE batch_no = 0 AND position = 1)";
     let original: Vec<u8> = hub_db
         .query_row(
-            "SELECT proof FROM log_proofs WHERE batch_no = 0 AND position = 1",
+            &format!("SELECT proof FROM ballot_bodies WHERE id = {body}"),
             [],
             |r| r.get(0),
         )
@@ -242,14 +243,14 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     let set_proof = |p: &[u8]| {
         hub_db
             .execute(
-                "UPDATE log_proofs SET proof = ?1 WHERE batch_no = 0 AND position = 1",
+                &format!("UPDATE ballot_bodies SET proof = ?1 WHERE id = {body}"),
                 [p],
             )
             .unwrap();
     };
     // A dishonest hub owns its database: the write-once trigger does not stop it.
     hub_db
-        .execute_batch("DROP TRIGGER log_proofs_immutable")
+        .execute_batch("DROP TRIGGER ballot_bodies_written_once")
         .unwrap();
     set_proof(&[0u8; 32]);
     c.restart_warden(3).await;

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use wardens_protocol::batch::CustodyCertificate;
-use wardens_protocol::package::{CLOCK_SKEW, HEADER_LEN, PackageLayout};
+use wardens_protocol::package::{CD_LEN, CLOCK_SKEW, HEADER_LEN, PackageLayout};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::Consistency;
@@ -580,7 +580,8 @@ pub fn ballots(
     let from = page.offset();
     let to = from + u64::from(page.limit);
     let mut stmt = c.prepare_cached(&format!(
-        "SELECT p.position, p.pkg_digest, p.voter_id, p.cast_at, length(p.bytes), {SUPERSEDED}
+        "SELECT p.position, p.pkg_digest, p.voter_id, p.cast_at,
+                coalesce(p.pkg_len, length(p.bytes)), {SUPERSEDED}
          FROM log_packages p
          WHERE p.election_id = ?1 AND p.batch_no = ?2 AND p.position >= ?3 AND p.position < ?4
          ORDER BY p.position"
@@ -617,8 +618,9 @@ pub fn ballots(
     })
 }
 
-/// What became of package `d`: logged (header, `cd_i` and flags, read with `substr`, never the
-/// package whole), held, rejected (by whom, the proof's digest) or unknown.
+/// What became of package `d`: logged (header, `cd_i` and flags, read with `substr` of the
+/// inline package or of the row's `head`, never a package whole), held, rejected (by whom, the
+/// proof's digest) or unknown.
 pub fn ballot(c: &Connection, eid: &ElectionId, d: &Digest) -> Result<BallotStatus, ExplorerError> {
     let e = election(c, eid)?;
     let layout = PackageLayout::new(&e.params);
@@ -627,12 +629,19 @@ pub fn ballot(c: &Connection, eid: &ElectionId, d: &Digest) -> Result<BallotStat
             let r = layout
                 .cd_range(i)
                 .ok_or_else(|| ExplorerError::internal("cd range"))?;
-            Ok(format!(", substr(p.bytes, {}, 32)", r.start + 1))
+            let at = HEADER_LEN + CD_LEN * usize::from(i - 1);
+            Ok(format!(
+                ", CASE WHEN p.body_id IS NULL THEN substr(p.bytes, {}, {CD_LEN})
+                   ELSE substr(p.head, {}, {CD_LEN}) END",
+                r.start + 1,
+                at + 1
+            ))
         })
         .collect::<Result<String, ExplorerError>>()?;
     let sql = format!(
-        "SELECT p.batch_no, p.position, p.voter_id, p.cast_at, length(p.bytes), {SUPERSEDED},
-                substr(p.bytes, 1, {HEADER_LEN}){cds}
+        "SELECT p.batch_no, p.position, p.voter_id, p.cast_at,
+                coalesce(p.pkg_len, length(p.bytes)), {SUPERSEDED},
+                substr(coalesce(p.head, p.bytes), 1, {HEADER_LEN}){cds}
          FROM log_packages p WHERE p.election_id = ?1 AND p.pkg_digest = ?2"
     );
     let nu = usize::from(e.params.nu);
