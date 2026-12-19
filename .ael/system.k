@@ -52,8 +52,8 @@ ael.Invariant("private_ciphertexts_stay_private") {
 ael.Invariant("hub_keeps_the_audit_core") {
     title = "The hub keeps the audit core"
     category = "security"
-    statement = "After an election's terminal state the hub's purge leaves exactly its audit core: log, voters, ballot proofs, frozen sets, freeze, partials and result, and the complaints a frozen Ready lists."
-    description = "Refusals, the quarantine and unfrozen reports go; a Failed election keeps why it failed. The full audit and both receipt checks pass afterwards."
+    statement = "After an election's terminal state the hub's purge leaves exactly its audit core: log, voters, ballot proofs, the ballot policy, frozen sets, freeze, partials and result, and the complaints a frozen Ready lists."
+    description = "Refusals, the quarantine and unfrozen Readys go; the stored ballot policy stays; a Failed election keeps why it failed. The full audit and both receipt checks pass afterwards."
     scope = [ref.component("hub")]
 }
 
@@ -108,7 +108,7 @@ ael.Invariant("no_test_hooks_shipped") {
     title = "No test hooks shipped"
     category = "security"
     statement = "Release binaries and the shipped WebAssembly module contain no test-hook code or exports."
-    scope = [ref.component("hub"), ref.component("warden"), ref.component("sdk_wasm"), ref.component("verified"), ref.component("tooling")]
+    scope = [ref.component("hub"), ref.component("warden"), ref.component("sdk_wasm"), ref.component("daemons"), ref.component("tooling")]
 }
 
 ael.Constraint("no_cors_on_session") {
@@ -203,10 +203,10 @@ ael.Component("complaint") {
     uses = [ref.component("circuit"), ref.component("ballot"), ref.component("protocol"), ref.component("crypto")]
 }
 
-ael.Component("verified") {
-    title = "Verified binaries"
-    statement = "Wraps the hub and warden with the ballot STARK validator, complaint proofs and policy directories."
-    runtime = "rust_binaries_verified"
+ael.Component("daemons") {
+    title = "Production daemons"
+    statement = "Builds the only hub and warden binaries, injecting the ballot STARK validator and complaint proofs; policies arrive with CreateElection."
+    runtime = "rust_binaries"
     uses = [ref.component("hub"), ref.component("warden"), ref.component("circuit"), ref.component("complaint"), ref.component("ballot"), ref.component("protocol")]
 }
 
@@ -255,7 +255,7 @@ ael.Component("sim") {
 
 ael.Component("test_harness") {
     title = "End-to-end test crates"
-    statement = "Run full elections over real hubs and wardens, in stock and verified modes, as integration tests."
+    statement = "Run full elections over real hubs and wardens, with real ballot proofs, as integration tests."
     runtime = "rust_test_crates"
 }
 
@@ -370,11 +370,12 @@ ael.Decision("user_selected_trust_anchor") {
     rejected_alternatives = {hub_fallback = "First-time visitors would see verified for a hub that invents its wardens."}
 }
 
-ael.Decision("stock_and_verified_hubs") {
-    title = "Stock and verified hubs split"
-    statement = "A hub serves either stock elections or verified STARK elections, never both, chosen by the binary it runs."
-    rationale = "The verified hub needs the STARK validator, complaint proofs and per-election policy files the stock hub does not ship."
-    governs = [ref.component("hub"), ref.component("verified")]
+ael.Decision("verified_only_elections") {
+    title = "Only verified elections exist"
+    statement = "Every election carries a ballot STARK on every ballot, the policy travels with CreateElection and one pair of binaries serves it."
+    rationale = "A mode without proofs lets a modified client move the tally, and policy files copied by hand made verified elections impossible to create from an app."
+    governs = [ref.component("hub"), ref.component("warden"), ref.component("daemons")]
+    rejected_alternatives = {policy_directories = "No app or script can create elections when every hub and warden needs a file installed first.", dropping_the_flag_bit = "Changes every params digest and election id for no gain."}
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -416,7 +417,7 @@ impl.Bind(ref.component("csp")) {owns = [impl.glob("crates/csp/**")]}
 impl.Bind(ref.component("ballot")) {owns = [impl.glob("crates/wardens-ballot/**")]}
 impl.Bind(ref.component("circuit")) {owns = [impl.glob("crates/wardens-circuit/**")]}
 impl.Bind(ref.component("complaint")) {owns = [impl.glob("crates/wardens-complaint/**")]}
-impl.Bind(ref.component("verified")) {owns = [impl.glob("crates/wardens-verified/**")]}
+impl.Bind(ref.component("daemons")) {owns = [impl.glob("crates/wardens-daemons/**")]}
 impl.Bind(ref.component("sdk")) {owns = [impl.glob("crates/wardens-sdk/**")]}
 impl.Bind(ref.component("sdk_wasm")) {owns = [impl.glob("crates/wardens-sdk-wasm/**")]}
 impl.Bind(ref.component("browser_prover")) {owns = [impl.glob("crates/wardens-wasm/**")]}
@@ -481,7 +482,7 @@ impl.Bind(ref.component("sdk_wasm").operation("verify_election")) {
 impl.Bind(ref.invariant("hub_keeps_the_audit_core")) {
     verified_by = [
         impl.symbol("a_finished_election_keeps_exactly_the_audit_core", "crates/wardens-hub/tests/retention.rs", "Every purged table holds only audit-core rows; the triggers refuse a live election's and a listed complaint")
-        impl.symbol("a_failed_election_keeps_why_it_failed", "crates/wardens-hub/tests/retention.rs", "A Failed election keeps its Readys, reports, refused partials and flags")
+        impl.symbol("a_failed_election_keeps_why_it_failed", "crates/wardens-hub/tests/retention.rs", "A Failed election keeps its Readys, refused partials and flags")
         impl.symbol("verified_tally_and_voter_receipts", "crates/wardens-e2e/tests/e2e/verified_tally.rs", "The full audit with ballot proofs and both receipt checks pass on the purged hub")
     ]
 }
@@ -506,7 +507,7 @@ impl.Bind(ref.invariant("wardens_keep_no_ballot_data")) {
         impl.symbol("every_destruction_path_ends_in_a_purge_to_the_minimal_record", "crates/wardens-node/tests/retention.rs", "Finished, Failed, expiry, start-up and reconcile each leave only the minimal record")
         impl.symbol("an_interrupted_purge_keeps_the_seed_destroyed_and_the_next_start_finishes_it", "crates/wardens-node/tests/retention.rs", "The seed goes first; a cut purge resumes")
         impl.symbol("a_destroyed_election_is_purged_and_leaves_no_session_entry", "crates/wardens-node/tests/session.rs", "The purge task runs and the session forgets the election")
-        impl.symbol("a_destroyed_election_binds_no_manifest_and_signs_no_report", "crates/wardens-node/tests/retention.rs", "A purged log never reads as an empty one: no manifest is bound, no report signed")
+        impl.symbol("a_destroyed_election_binds_no_manifest_and_signs_no_report", "crates/wardens-node/tests/retention.rs", "A purged log never reads as an empty one: no manifest is bound, no Ready signed")
     ]
 }
 
