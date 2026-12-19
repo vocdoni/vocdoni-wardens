@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
+# Binds the hub-served ballot policy to the signed params before a description is read.
+wardens-ballot.workspace = true
 # The hub's HTTP client and the description and invitation rules; the gate reaches the hub over
 # HTTP only.
 wardens-sdk.workspace = true

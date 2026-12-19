@@ -2705,7 +2705,9 @@ is open to the `--cors-origin` origins only.
   order: body size, solution, `1 ≤ n ≤ 50`, the election as above with a census of at most 50
   (`census_too_large` before any census fetch), the organizer's signature over the invitations
   ([Election params and organizer requests](#44-election-params-and-organizer-requests)), a
-  description that validates against the params with `access: email`, addresses (one `@`, at most
+  description that validates against the hub-served ballot policy, bound to the signed params
+  (a policy that is missing or not the params' answers `hub_unavailable`), with
+  `access: email`, addresses (one `@`, at most
   254 bytes, no control or whitespace character, ASCII-trimmed and lowercased) all distinct, and
   every seed's voter id in the census the hub serves, checked against the census root. Then each
   invitation, in request order: the per-election (50), per-address (2 per election), per-day (100,

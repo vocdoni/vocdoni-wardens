@@ -15,18 +15,21 @@ use axum::routing::{get, post};
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
 use serde_json::{Value, json};
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::packing::wardens_shape;
+use wardens_ballot::params::{StarkElectionParams, ballot_rules};
 use wardens_crypto::UserSigningKey;
 use wardens_gate::challenge::{self, Challenge};
 use wardens_gate::{GateConfig, GateHandle, Limits, MailConfig};
 use wardens_protocol::credential::{Credential, CspPublicKey};
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, Eligibility, PARAMS_VERSION, census_root, compute_election_id,
-    voter_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, census_root,
+    compute_election_id, voter_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{ApiError, CensusResponse, ElectionInfo, ErrorCode, encode};
 use wardens_sdk::gate::{Invitation, sign_invitations};
-use wardens_sdk::metadata::{MetadataDraft, build_metadata};
+use wardens_sdk::metadata::{MetadataDraft, build_metadata, mode_of, parse_layout_spec};
 use zeroize::Zeroizing;
 
 // ------------------------------------------------------------------ fake hub
@@ -35,6 +38,7 @@ use zeroize::Zeroizing;
 struct Election {
     info: Vec<u8>,
     census: Vec<u8>,
+    policy: Option<Vec<u8>>,
     metadata: Option<Vec<u8>>,
 }
 
@@ -65,6 +69,7 @@ async fn fake_hub() -> (String, Hub) {
             "/v1/elections/{id}/census",
             get(pick(|e| Some(e.census.clone()))),
         )
+        .route("/v1/elections/{id}/policy", get(pick(|e| e.policy.clone())))
         .route(
             "/v1/elections/{id}/metadata",
             get(pick(|e| e.metadata.clone())),
@@ -86,29 +91,39 @@ fn voter(i: u8) -> [u8; 32] {
     voter_id(UserSigningKey::from_seed(&seed(i)).public_key().as_bytes())
 }
 
-/// Params of `eligibility` with `nonce`, num_fields 2 and max_value 1.
-fn params(nonce: [u8; 32], eligibility: Eligibility) -> ElectionParams {
+/// The ballot mode of the two-option `single` layout every test election has.
+fn two_options() -> BallotMode {
+    mode_of(&parse_layout_spec("single:2").unwrap())
+}
+
+/// The policy of `eligibility` with `nonce` and `mode`, unweighted: verified params whose shape
+/// and `ballot_rules` are the mode's.
+fn params(nonce: [u8; 32], eligibility: Eligibility, mode: BallotMode) -> StarkElectionParams {
     let pk = UserSigningKey::from_seed(&ORGANIZER)
         .public_key()
         .as_bytes()
         .to_vec();
-    ElectionParams {
+    let mut p = ElectionParams {
         version: PARAMS_VERSION,
         election_id: compute_election_id(&pk, &nonce),
         organizer_nonce: nonce,
         nu: 3,
         theta: 2,
         quorum_q: 2,
-        num_fields: 2,
-        max_value: 1,
+        num_fields: 0,
+        max_value: 0,
         start: 1,
         end: 1_900_000_000,
-        flags: 0,
+        flags: FLAG_VERIFIED,
         organizer_pk: pk,
         eligibility,
         ballot_rules: [0; 32],
         committee: vec![[1; 32], [2; 32], [3; 32]],
-    }
+    };
+    let cap = p.voter_cap();
+    (p.num_fields, p.max_value) = wardens_shape(&mode, 1, cap).unwrap();
+    p.ballot_rules = ballot_rules(&mode, 1, cap).unwrap();
+    StarkElectionParams::new(p, mode, 1).unwrap()
 }
 
 /// The organizer's creation signature over `p`.
@@ -119,11 +134,12 @@ fn organizer_sig(p: &ElectionParams) -> Vec<u8> {
 
 fn publish(
     hub: &Hub,
-    p: &ElectionParams,
+    policy: &StarkElectionParams,
     state: ElectionState,
     census: Vec<CensusEntry>,
     doc: Option<Vec<u8>>,
 ) {
+    let p = &policy.wardens;
     let info = ElectionInfo {
         params: p.clone(),
         organizer_sig: organizer_sig(p),
@@ -138,6 +154,7 @@ fn publish(
         Election {
             info: encode(&info).unwrap(),
             census: encode(&CensusResponse { census }).unwrap(),
+            policy: Some(policy.encode()),
             metadata: doc,
         },
     );
@@ -145,10 +162,22 @@ fn publish(
 
 /// A mailed election of voters `0..n`, titled `title`, with `access`.
 fn mailed(hub: &Hub, n: u8, title: &str, access: &str, seed_rng: u64) -> ElectionParams {
+    mailed_with_mode(hub, n, title, access, seed_rng, None)
+}
+
+/// [`mailed`] whose policy has `mode` in place of its layout's.
+fn mailed_with_mode(
+    hub: &Hub,
+    n: u8,
+    title: &str,
+    access: &str,
+    seed_rng: u64,
+    mode: Option<BallotMode>,
+) -> ElectionParams {
     let draft: MetadataDraft = serde_json::from_value(json!({
         "title": title, "description": "",
-        "questions": [{"title": "Q", "description": "", "type": "single",
-            "options": [{"title": "A", "description": ""}, {"title": "B", "description": ""}]}],
+        "layout": {"type": "single",
+            "options": [{"title": "A", "description": ""}, {"title": "B", "description": ""}]},
         "access": access,
     }))
     .unwrap();
@@ -161,9 +190,10 @@ fn mailed(hub: &Hub, n: u8, title: &str, access: &str, seed_rng: u64) -> Electio
             root: census_root(&census).unwrap(),
             size: u32::from(n),
         },
+        mode.unwrap_or(built.mode),
     );
     publish(hub, &p, ElectionState::Ready, census, Some(built.bytes));
-    p
+    p.wardens
 }
 
 fn open(
@@ -179,9 +209,10 @@ fn open(
             csp_pk: csp.clone(),
             max_voters,
         },
+        two_options(),
     );
     publish(hub, &p, state, Vec::new(), None);
-    p
+    p.wardens
 }
 
 // ------------------------------------------------------------------ gate
@@ -573,6 +604,41 @@ async fn invitations_are_refused_without_the_organizer_or_outside_the_census() {
     quiet.h.shutdown().await;
 }
 
+/// The description is read only against the hub-served policy bound to the signed params, and its
+/// layout must be the policy's mode.
+#[tokio::test]
+async fn invitations_need_the_signed_policy_of_the_layout() {
+    let (url, hub) = fake_hub().await;
+    let g = gate("mail_policy", &url, |_| {}).await;
+    let p = mailed(&hub, 2, "T", "email", 1);
+    let other = mailed(&hub, 2, "T", "email", 2);
+    let yesno = mode_of(&parse_layout_spec("yesno:2").unwrap());
+    let wrong_mode = mailed_with_mode(&hub, 2, "T", "email", 3, Some(yesno));
+    let set_policy = |policy: Option<Vec<u8>>| {
+        let mut h = hub.lock().unwrap();
+        h.get_mut(&hex::encode(p.election_id)).unwrap().policy = policy;
+    };
+    let foreign = hub.lock().unwrap()[&hex::encode(other.election_id)]
+        .policy
+        .clone();
+    set_policy(foreign);
+    assert_eq!(
+        code(&g.invite(&p, &[("a@x.org", 0)], ORGANIZER).await),
+        (503, "hub_unavailable")
+    );
+    set_policy(None);
+    assert_eq!(
+        code(&g.invite(&p, &[("a@x.org", 0)], ORGANIZER).await),
+        (503, "hub_unavailable")
+    );
+    assert_eq!(
+        code(&g.invite(&wrong_mode, &[("a@x.org", 0)], ORGANIZER).await),
+        (400, "not_email_access")
+    );
+    assert!(g.mails().is_empty());
+    g.h.shutdown().await;
+}
+
 #[tokio::test]
 async fn every_mail_cap_holds_and_a_spent_count_is_not_given_back() {
     let (url, hub) = fake_hub().await;
@@ -768,6 +834,12 @@ fn set_info(hub: &Hub, p: &ElectionParams, end: u64, state: ElectionState) {
     info.organizer_sig = organizer_sig(&info.params);
     info.state = state;
     e.info = encode(&info).unwrap();
+    // The served policy carries the signed params, so it follows the new `end`.
+    if let Some(b) = e.policy.as_mut() {
+        let mut policy = StarkElectionParams::decode(b).unwrap();
+        policy.wardens = info.params.clone();
+        *b = policy.encode();
+    }
 }
 
 /// SPEC.md "Retention": after `end` an election's bindings and counters go once the hub reports

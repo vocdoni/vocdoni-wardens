@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use csp::{Condition, Denied, Grant, Identity, IssueError, Issuer};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
+use wardens_ballot::validator::policy_of;
 use wardens_protocol::crypto::UserSigningKey;
 use wardens_protocol::params::{
     ElectionParams, Eligibility, compute_election_id, voter_id as voter_id_of,
@@ -391,7 +392,15 @@ async fn invitations(
         }
         Err(e) => return Err(GateError::hub(e)),
     };
-    let (meta, _) = validate_metadata(&doc, p)
+    // The layout is read against the hub-served policy only once it is bound to the signed params.
+    let policy = match s.hub.policy(&eid).await {
+        Ok(Some(b)) => {
+            policy_of(p, &b).map_err(|_| GateError::hub("the served policy is not the params'"))?
+        }
+        Ok(None) => return Err(GateError::hub("the hub serves no ballot policy")),
+        Err(e) => return Err(GateError::hub(e)),
+    };
+    let (meta, _) = validate_metadata(&doc, &policy)
         .map_err(|e| GateError::bad("not_email_access", format!("description: {e}")))?;
     if meta.access != Access::Email {
         return Err(GateError::bad(
