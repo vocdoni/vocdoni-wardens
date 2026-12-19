@@ -797,6 +797,25 @@ fn sixteen_fields_sixteen_wardens() {
 struct FirstT1Byte;
 
 impl wardens_protocol::validator::BallotValidator for FirstT1Byte {
+    fn serves(
+        &self,
+        _: &wardens_protocol::params::ElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+
+    fn max_weight(&self, _: &wardens_protocol::params::ElectionParams) -> Option<u64> {
+        None
+    }
+
+    fn check_census(
+        &self,
+        _: &wardens_protocol::params::ElectionParams,
+        _: &[wardens_protocol::params::CensusEntry],
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+
     fn check(
         &self,
         _params: &wardens_protocol::params::ElectionParams,
@@ -814,10 +833,9 @@ impl wardens_protocol::validator::BallotValidator for FirstT1Byte {
 #[test]
 fn verified_batch_check_fails_closed() {
     use wardens_protocol::admission::{BatchCheckError, check_batch};
-    use wardens_protocol::params::{Census, FLAG_VERIFIED};
+    use wardens_protocol::params::Census;
     let mut f = fixture(3, 2, 2, 1, 2, 77);
-    let mut params = f.params.clone();
-    params.flags |= FLAG_VERIFIED;
+    let params = f.params.clone();
     let census = Census::new(unit_census(&f.census));
     let vid = voter_id(f.voters[0].public_key().as_bytes());
     let t1 = PackageLayout::new(&params).t1_range(1).unwrap().start;
@@ -843,8 +861,11 @@ fn verified_batch_check_fails_closed() {
     let check =
         |e: &[BallotEnvelope], v| check_batch(&params, Some(&census), v, e, PackageForm::Full);
     check(&envs, Some(v)).unwrap();
-    // No validator, a missing proof, a wrong proof, an altered t1, a repeated package.
-    assert!(check(&envs, None).is_err());
+    // A missing proof, a wrong proof, an altered t1, a repeated package. No validator skips
+    // the proofs only (an auditor's choice): a missing one passes, a repeat still fails.
+    let mut missing = envs.clone();
+    missing[1].validity_proof = None;
+    check(&missing, None).unwrap();
     let mut missing = envs.clone();
     missing[1].validity_proof = None;
     assert!(check(&missing, Some(v)).is_err());
@@ -878,4 +899,5 @@ fn verified_batch_check_fails_closed() {
     );
     let twice = vec![envs[0].clone(), envs[0].clone()];
     assert!(check(&twice, Some(v)).is_err());
+    assert!(check(&twice, None).is_err());
 }

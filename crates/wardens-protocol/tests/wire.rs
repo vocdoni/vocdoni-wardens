@@ -162,12 +162,32 @@ fn largest_package() -> usize {
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 11 queues submitted ballots (SPEC.md "Ingest queue"); 1 to 10 were used before.
-    assert_eq!(PROTOCOL_VERSION, 11);
+    // version 12 is verified-only (no exclusion report or set, the policy in `CreateElection`);
+    // 1 to 11 were used before.
+    assert_eq!(PROTOCOL_VERSION, 12);
     assert_eq!(wardens_protocol::wire::PROTOCOL_HEADER, "wardens-protocol");
-    for old in 1..=10u16 {
+    for old in 1..=11u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
+}
+
+/// The handshake keeps variant index 0 on both sides, so a protocol 11 peer still decodes the
+/// first frame and is refused `ProtocolVersion` instead of failing on a renumbered variant.
+#[test]
+fn the_handshake_variants_keep_index_0() {
+    let challenge = encode(&HubToWarden::Challenge {
+        challenge: [7; 32],
+        protocol: PROTOCOL_VERSION,
+    })
+    .unwrap();
+    assert_eq!(challenge[0], 0);
+    let auth = encode(&WardenToHub::SessionAuth {
+        slh_pk: vec![1],
+        sig: vec![2],
+        protocol: PROTOCOL_VERSION,
+    })
+    .unwrap();
+    assert_eq!(auth[0], 0);
 }
 
 /// A full batch of real-size envelopes, filled with proofs up to `MAX_BATCH_BYTES` as
@@ -246,12 +266,12 @@ fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
     assert!(response.len() < MAX_BODY_BYTES);
 }
 
-/// The largest unverified batch of the largest packages (ν = 16, 64 fields, no proofs, CSP
-/// signatures) under
-/// `MAX_BATCH_BYTES`: its submission and its catch-up response, with a certificate of
-/// 16 acks, fit the 64 MiB body limit, and one envelope more is over the cap.
+/// The batch with the most of the largest packages (ν = 16, 64 fields, a 1-byte proof standing
+/// for any proof, CSP signatures) under `MAX_BATCH_BYTES`: its submission and its catch-up
+/// response, with a certificate of 16 acks, fit the 64 MiB body limit, and one envelope more
+/// is over the cap.
 #[test]
-fn the_largest_unverified_batch_and_its_response_fit_the_body_limit() {
+fn the_largest_batch_by_count_and_its_response_fit_the_body_limit() {
     use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
     use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
     let env = BallotEnvelope {
@@ -259,7 +279,7 @@ fn the_largest_unverified_batch_and_its_response_fit_the_body_limit() {
         package: vec![1u8; largest_package()],
         voter_pk: vec![2; USER_PK_LEN],
         voter_sig: vec![3; USER_SIG_LEN],
-        validity_proof: None,
+        validity_proof: Some(vec![7]),
         csp_sig: Some(vec![6; USER_SIG_LEN]),
     };
     let k = (MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&env);

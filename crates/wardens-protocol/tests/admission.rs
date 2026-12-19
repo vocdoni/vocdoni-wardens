@@ -1,5 +1,5 @@
-//! The shared per-envelope check: each eligibility failure alone, in both modes, and the census
-//! weight handed to the validator.
+//! The shared per-envelope check: each eligibility failure alone, and the census weight handed
+//! to the validator.
 mod common;
 
 use common::*;
@@ -7,9 +7,9 @@ use wardens_crypto::UserSigningKey;
 use wardens_protocol::admission::{BatchCheckError, check_batch, check_cast_at, check_envelope};
 use wardens_protocol::package::{BallotEnvelope, CLOCK_SKEW, Package, PackageForm, build_package};
 use wardens_protocol::params::{
-    Census, ElectionParams, Eligibility, FLAG_VERIFIED, census_root, voter_id,
+    Census, CensusEntry, ElectionParams, Eligibility, census_root, voter_id,
 };
-use wardens_protocol::validator::{BallotValidator, NoProofValidator, ValidityError};
+use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::AdmissionError;
 
 /// Accepts a proof iff it is the weight it is checked for, as LE bytes.
@@ -27,6 +27,18 @@ impl BallotValidator for WeightProof {
             .then_some(())
             .ok_or(ValidityError::Invalid("weight".into()))
     }
+
+    fn serves(&self, _: &ElectionParams) -> Result<(), ValidityError> {
+        Ok(())
+    }
+
+    fn max_weight(&self, _: &ElectionParams) -> Option<u64> {
+        None
+    }
+
+    fn check_census(&self, _: &ElectionParams, _: &[CensusEntry]) -> Result<(), ValidityError> {
+        Ok(())
+    }
 }
 
 struct Case {
@@ -35,27 +47,24 @@ struct Case {
     /// One honest envelope per voter, in `voters` order.
     envs: Vec<BallotEnvelope>,
     outsider: UserSigningKey,
-    /// The hub's validator: `WeightProof` when verified, the default `NoProofValidator` else.
+    /// The hub's validator, `WeightProof`.
     validator: &'static dyn BallotValidator,
     f: Fixture,
 }
 
-/// Three voters; in a verified election the second one weighs 3 and each proof is its weight.
-fn case(verified: bool) -> Case {
+/// Three voters; the second one weighs 3 and each proof is its weight.
+fn case() -> Case {
     let mut f = fixture(3, 2, 2, 1, 3, 91);
     let mut entries = unit_census(&f.census);
     let mut params = f.params.clone();
     let heavy = voter_id(f.voters[1].public_key().as_bytes());
-    if verified {
-        params.flags |= FLAG_VERIFIED;
-        for e in entries.iter_mut().filter(|e| e.voter_id == heavy) {
-            e.weight = 3;
-        }
-        params.eligibility = Eligibility::Census {
-            root: census_root(&entries).unwrap(),
-            size: 3,
-        };
+    for e in entries.iter_mut().filter(|e| e.voter_id == heavy) {
+        e.weight = 3;
     }
+    params.eligibility = Eligibility::Census {
+        root: census_root(&entries).unwrap(),
+        size: 3,
+    };
     params.check_census(&entries).unwrap();
     let census = Census::new(entries.iter().copied());
     let envs = f
@@ -75,9 +84,7 @@ fn case(verified: bool) -> Case {
             )
             .unwrap();
             let mut env = BallotEnvelope::sign(&f.params, pkg, v, &mut f.rng).unwrap();
-            if verified {
-                env.validity_proof = Some(census.weight(&vid).unwrap().to_le_bytes().to_vec());
-            }
+            env.validity_proof = Some(census.weight(&vid).unwrap().to_le_bytes().to_vec());
             env
         })
         .collect();
@@ -87,11 +94,7 @@ fn case(verified: bool) -> Case {
         census,
         envs,
         outsider,
-        validator: if verified {
-            &WeightProof
-        } else {
-            &NoProofValidator
-        },
+        validator: &WeightProof,
         f,
     }
 }
@@ -124,8 +127,9 @@ fn refusal(c: &Case, env: &BallotEnvelope) -> AdmissionError {
     one
 }
 
-fn each_refusal_alone(verified: bool) {
-    let mut c = case(verified);
+#[test]
+fn each_eligibility_failure_is_refused() {
+    let mut c = case();
     for env in &c.envs {
         check_envelope(
             &c.params,
@@ -218,7 +222,7 @@ fn cast_at(c: &mut Case, at: u64, honest: &BallotEnvelope) -> BallotEnvelope {
 /// `cast_at` at either edge of the window is eligible; the clock bound is a separate check.
 #[test]
 fn cast_at_window_edges_and_the_clock_bound() {
-    let mut c = case(true);
+    let mut c = case();
     let honest = c.envs[1].clone();
     let (start, end) = (c.params.start, c.params.end);
     for at in [start, end, end + CLOCK_SKEW] {
@@ -242,18 +246,8 @@ fn cast_at_window_edges_and_the_clock_bound() {
 }
 
 #[test]
-fn each_eligibility_failure_is_refused_in_a_verified_election() {
-    each_refusal_alone(true);
-}
-
-#[test]
-fn each_eligibility_failure_is_refused_in_an_unverified_election() {
-    each_refusal_alone(false);
-}
-
-#[test]
 fn the_validator_gets_the_census_weight() {
-    let c = case(true);
+    let c = case();
     // The heavy voter's ballot proven for weight 1 fails against its census weight 3.
     let mut light = c.envs[1].clone();
     light.validity_proof = Some(1u64.to_le_bytes().to_vec());
@@ -267,45 +261,17 @@ fn the_validator_gets_the_census_weight() {
     )
     .unwrap();
     assert_eq!(eligible.package.weight, 3);
-    // A warden without a validator refuses a verified batch, never skips the proofs.
-    assert_eq!(
-        check_batch(&c.params, Some(&c.census), None, &c.envs, PackageForm::Full),
-        Err(BatchCheckError::NoValidator)
-    );
-}
-
-#[test]
-fn a_warden_checks_no_proof_in_an_unverified_batch() {
-    let c = case(false);
-    // `WeightProof` would refuse a missing proof: an unverified batch is checked without it.
-    check_batch(
-        &c.params,
-        Some(&c.census),
-        Some(&WeightProof),
-        &c.envs,
-        PackageForm::Full,
-    )
-    .unwrap();
-    check_batch(&c.params, Some(&c.census), None, &c.envs, PackageForm::Full).unwrap();
-    // A hub whose injected validator wants proofs there may forward one; it is not checked.
+    // Without a validator (an auditor that skips proofs) the light ballot passes eligibility.
     let mut batch = c.envs.clone();
-    batch[2].validity_proof = Some(vec![0xEE]);
-    check_batch(
-        &c.params,
-        Some(&c.census),
-        Some(&NoProofValidator),
-        &batch,
-        PackageForm::Full,
-    )
-    .unwrap();
-    assert_eq!(c.census.weight(&voter_id(&c.envs[0].voter_pk)), Some(1));
+    batch[1] = light;
+    check_batch(&c.params, Some(&c.census), None, &batch, PackageForm::Full).unwrap();
 }
 
 /// The header and census checks come before the body parse: an outsider with a malformed body is
 /// `NotInCensus`, and a member's malformed body is still `Malformed`.
 #[test]
 fn header_checks_precede_the_body_parse() {
-    let mut c = case(false);
+    let mut c = case();
     // A t1 word of all ones is not a canonical field element, so the body parse refuses it.
     let at = wardens_protocol::package::HEADER_LEN + 1088 + 10_240;
     let mut member = c.envs[1].clone();
@@ -361,7 +327,7 @@ fn junk_envelope(proof_len: usize) -> BallotEnvelope {
 #[test]
 fn a_batch_over_the_byte_limit_is_refused() {
     use wardens_protocol::wire::{MAX_BATCH_BYTES, batch_bytes};
-    let c = case(false);
+    let c = case();
     let base = batch_bytes(&[junk_envelope(0)]);
     let at_limit = junk_envelope(MAX_BATCH_BYTES - base);
     assert_eq!(
@@ -391,7 +357,7 @@ fn a_batch_over_the_byte_limit_is_refused() {
 fn check_batch_digests_returns_the_package_digests_in_order() {
     use wardens_protocol::admission::check_batch_digests;
     use wardens_protocol::package::full_pkg_digest;
-    let c = case(false);
+    let c = case();
     let d =
         check_batch_digests(&c.params, Some(&c.census), None, &c.envs, PackageForm::Full).unwrap();
     let want: Vec<_> = (c.envs.iter())

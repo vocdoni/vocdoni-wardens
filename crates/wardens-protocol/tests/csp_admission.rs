@@ -7,9 +7,9 @@ use wardens_crypto::UserSigningKey;
 use wardens_protocol::admission::{BatchCheckError, check_batch, check_envelope};
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{BallotEnvelope, Package, PackageForm, build_package};
-use wardens_protocol::params::{Census, ElectionParams, Eligibility, FLAG_VERIFIED, voter_id};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, Eligibility, voter_id};
 use wardens_protocol::tags::sig as st;
-use wardens_protocol::validator::{BallotValidator, NoProofValidator, ValidityError};
+use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::AdmissionError;
 
 /// Accepts a proof iff it is the weight it is checked for, as LE bytes.
@@ -27,6 +27,18 @@ impl BallotValidator for WeightProof {
             .then_some(())
             .ok_or(ValidityError::Invalid("weight".into()))
     }
+
+    fn serves(&self, _: &ElectionParams) -> Result<(), ValidityError> {
+        Ok(())
+    }
+
+    fn max_weight(&self, _: &ElectionParams) -> Option<u64> {
+        None
+    }
+
+    fn check_census(&self, _: &ElectionParams, _: &[CensusEntry]) -> Result<(), ValidityError> {
+        Ok(())
+    }
 }
 
 struct Csp {
@@ -36,7 +48,7 @@ struct Csp {
     validator: &'static dyn BallotValidator,
 }
 
-fn csp(verified: bool) -> Csp {
+fn csp() -> Csp {
     let f = fixture(3, 2, 2, 1, 3, 93);
     let csp = UserSigningKey::from_seed(&[0x0C; 32]);
     let mut params = f.params.clone();
@@ -44,19 +56,12 @@ fn csp(verified: bool) -> Csp {
         csp_pk: CspPublicKey::from_user_key(&csp.public_key()),
         max_voters: 10,
     };
-    if verified {
-        params.flags |= FLAG_VERIFIED;
-    }
     params.validate(&f.trusted, None).unwrap();
     Csp {
         f,
         params,
         csp,
-        validator: if verified {
-            &WeightProof
-        } else {
-            &NoProofValidator
-        },
+        validator: &WeightProof,
     }
 }
 
@@ -85,9 +90,7 @@ impl Csp {
         .unwrap();
         let mut env = BallotEnvelope::sign(&self.params, pkg, sk, &mut self.f.rng).unwrap();
         env.csp_sig = csp_sig;
-        if self.params.verified() {
-            env.validity_proof = Some(weight.to_le_bytes().to_vec());
-        }
+        env.validity_proof = Some(weight.to_le_bytes().to_vec());
         env
     }
 
@@ -117,10 +120,10 @@ impl Csp {
     }
 }
 
-/// Unverified CSP mode: a credential of weight 1 admits, and each failure is refused alone.
+/// A credential of weight 1 admits, and each failure is refused alone.
 #[test]
-fn each_csp_failure_is_refused_in_an_unverified_election() {
-    let mut c = csp(false);
+fn each_csp_failure_is_refused() {
+    let mut c = csp();
     let eid = c.params.election_id;
     let honest = c.honest(0, 1);
     let e = check_envelope(&c.params, None, c.validator, &honest, PackageForm::Full).unwrap();
@@ -188,9 +191,6 @@ fn each_csp_failure_is_refused_in_an_unverified_election() {
         },
         AdmissionError::BadCredential
     );
-    // A valid credential of weight 7 in an unverified election, which binds no weight.
-    let seven = c.honest(0, 7);
-    assert_eq!(c.refusal(&seven), AdmissionError::WeightMismatch);
     // Another envelope version: the retired 1, or a later one.
     for version in [1, 3] {
         let mut other = honest.clone();
@@ -199,10 +199,10 @@ fn each_csp_failure_is_refused_in_an_unverified_election() {
     }
 }
 
-/// Verified CSP mode: the validator gets the credential weight, which the package binds.
+/// The validator gets the credential weight, which the package binds.
 #[test]
 fn the_validator_gets_the_credential_weight() {
-    let mut c = csp(true);
+    let mut c = csp();
     let heavy = c.honest(1, 5);
     let e = check_envelope(&c.params, None, c.validator, &heavy, PackageForm::Full).unwrap();
     assert_eq!(e.package.weight, 5);
@@ -253,16 +253,17 @@ fn census_mode_refuses_a_credential_and_another_weight() {
     )
     .unwrap();
     let mut env = BallotEnvelope::sign(&f.params, pkg, &f.voters[0], &mut f.rng).unwrap();
+    env.validity_proof = Some(1u64.to_le_bytes().to_vec());
     check_envelope(
         &f.params,
         Some(&census),
-        &NoProofValidator,
+        &WeightProof,
         &env,
         PackageForm::Full,
     )
     .unwrap();
     assert_eq!(
-        check_envelope(&f.params, None, &NoProofValidator, &env, PackageForm::Full),
+        check_envelope(&f.params, None, &WeightProof, &env, PackageForm::Full),
         Err(AdmissionError::NotInCensus)
     );
     env.csp_sig = Some(vec![0; wardens_crypto::USER_SIG_LEN]);
@@ -270,7 +271,7 @@ fn census_mode_refuses_a_credential_and_another_weight() {
         check_envelope(
             &f.params,
             Some(&census),
-            &NoProofValidator,
+            &WeightProof,
             &env,
             PackageForm::Full
         ),
@@ -286,12 +287,13 @@ fn census_mode_refuses_a_credential_and_another_weight() {
         &mut f.rng,
     )
     .unwrap();
-    let two = BallotEnvelope::sign(&f.params, pkg, &f.voters[0], &mut f.rng).unwrap();
+    let mut two = BallotEnvelope::sign(&f.params, pkg, &f.voters[0], &mut f.rng).unwrap();
+    two.validity_proof = Some(2u64.to_le_bytes().to_vec());
     assert_eq!(
         check_envelope(
             &f.params,
             Some(&census),
-            &NoProofValidator,
+            &WeightProof,
             &two,
             PackageForm::Full
         ),
@@ -303,7 +305,7 @@ fn census_mode_refuses_a_credential_and_another_weight() {
 /// both wrong reports `BadCredential`.
 #[test]
 fn the_credential_is_checked_before_the_voter_signature() {
-    let mut c = csp(false);
+    let mut c = csp();
     let mut env = c.honest(0, 1);
     env.voter_sig[0] ^= 1;
     assert_eq!(c.refusal(&env), AdmissionError::BadVoterSignature);

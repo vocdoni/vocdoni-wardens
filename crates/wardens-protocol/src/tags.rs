@@ -71,6 +71,7 @@ pub mod sig {
     pub const SESSION: &str = "session";
     pub const KEY_CEREMONY: &str = "key-ceremony";
     pub const ACK: &str = "ack";
+    /// Retired: the unverified tally's exclusion report. Kept so the string is never reused.
     pub const EXCLUSION_REPORT: &str = "exclusion-report";
     pub const ABSTAIN: &str = "abstain";
     pub const PARTIAL: &str = "partial-aggregate";

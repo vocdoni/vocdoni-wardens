@@ -62,7 +62,7 @@ fn generate() -> String {
         max_value: 10,
         start: 1_000,
         end: 2_000,
-        flags: 0,
+        flags: FLAG_VERIFIED,
         organizer_pk,
         eligibility: Eligibility::Census {
             root: census_root(&census).unwrap(),
@@ -104,8 +104,7 @@ fn generate() -> String {
     let ack = CustodyAck::create(eid, 0, vks.genesis, d_b, 1, 1, &wardens[0], &mut rng).unwrap();
     let challenge = [0x5A; 32];
     let (_, session_sig) = answer_challenge(&challenge, &wardens[0], &mut rng).unwrap();
-    let report = ExclusionReport::create(eid, 2, head0, vec![pd], &wardens[1], &mut rng).unwrap();
-    let set = ExclusionSet::from_reports(eid, head0, std::slice::from_ref(&report));
+    let set = ExclusionSet::from_digests(eid, head0, [pd]);
     let abstain =
         Abstain::create(eid, 2, head0, set.exclusion_digest, &wardens[1], &mut rng).unwrap();
     let dk1 = KemDecapsKey::from_seed(&seeds[0]);
@@ -189,11 +188,6 @@ fn generate() -> String {
     );
     o.sig("ack", &ack_body(&eid, 0, &vks.genesis, &d_b, 1), &ack.sig);
     o.sig(
-        "exclusion-report",
-        &exclusion_report_body(&eid, 2, &head0, &report.bad),
-        &report.sig,
-    );
-    o.sig(
         "abstain",
         &abstain_body(&eid, 2, &head0, &set.exclusion_digest),
         &abstain.sig,
@@ -250,7 +244,6 @@ fn generate() -> String {
     )
     .unwrap();
     ack.verify(&params, &trusted).unwrap();
-    report.verify(&params, &trusted).unwrap();
     abstain.verify(&params, &trusted).unwrap();
     partial.verify(&params, &trusted).unwrap();
     freeze_ack.verify(&params, &trusted).unwrap();

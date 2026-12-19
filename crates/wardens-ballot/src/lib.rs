@@ -9,4 +9,5 @@ pub mod public;
 pub mod rq_ref;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod validator;
 pub mod witness;

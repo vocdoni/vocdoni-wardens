@@ -15,17 +15,16 @@ use crate::group::SignedGroupObject;
 use crate::package::BallotEnvelope;
 use crate::params::{CensusEntry, ElectionParams, SignedClose};
 use crate::state::{ElectionState, FailReason};
-use crate::tally::{
-    Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, PartialResult,
-};
+use crate::tally::{Abstain, ElectionResult, ExclusionSet, FinalManifest, PartialResult};
 use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election. Clients send it
 /// with every ballot submission in [`PROTOCOL_HEADER`].
-pub const PROTOCOL_VERSION: u16 = 11;
-/// HTTP header of `POST /v1/elections/{id}/batches` holding [`PROTOCOL_VERSION`] in decimal: a
-/// request without it, or with another value, is refused before its body is read.
+pub const PROTOCOL_VERSION: u16 = 12;
+/// HTTP header of `POST /v1/elections` and `POST /v1/elections/{id}/batches` holding
+/// [`PROTOCOL_VERSION`] in decimal: a request without it, or with another value, is refused
+/// before its body is read.
 pub const PROTOCOL_HEADER: &str = "wardens-protocol";
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -90,7 +89,8 @@ pub mod routes {
     pub const READY_STATUS: &str = "/v1/elections/{id}/readys/{index}/status";
     pub const PACKAGE: &str = "/v1/elections/{id}/packages/{digest}";
     pub const EXTEND: &str = "/v1/elections/{id}/extend";
-    /// A verified hub's registered ballot policy (raw encoding, untrusted until bound).
+    /// The ballot policy the election was created with (raw encoding, untrusted until checked
+    /// against the signed params).
     pub const POLICY: &str = "/v1/elections/{id}/policy";
     /// The election's description document (SPEC.md "Election metadata"), raw JSON bytes.
     pub const METADATA: &str = "/v1/elections/{id}/metadata";
@@ -377,8 +377,7 @@ pub enum AdmissionError {
     /// The voter cap is reached: this voter id is new and `N` distinct voter ids are logged or
     /// held already.
     VoterCapReached,
-    /// The package weight is not the census or credential weight, or not 1 in an unverified
-    /// election.
+    /// The package weight is not the census or credential weight.
     WeightMismatch,
     /// The package `cast_at` is before `start`, after `end + CLOCK_SKEW`, or more than
     /// `CLOCK_SKEW` ahead of the checker's clock (SPEC.md "Ballot order").
@@ -467,9 +466,6 @@ pub enum HubToWarden {
         /// a close without it only from `params.end` on.
         close_sig: Option<SignedClose>,
     },
-    ExclusionSet {
-        set: ExclusionSet,
-    },
     Finished {
         election_id: ElectionId,
     },
@@ -483,7 +479,7 @@ pub enum HubToWarden {
         code: ErrorCode,
         detail: String,
     },
-    /// Verified elections, instead of `ExclusionSet`: every warden checks it and acks once.
+    /// Every warden checks it and acks once.
     FreezeRequest {
         request: FreezeRequest,
     },
@@ -521,7 +517,6 @@ pub enum WardenToHub {
     },
     ElectionKey(WardenElectionKey),
     CustodyAck(CustodyAck),
-    ExclusionReport(ExclusionReport),
     PartialResult(PartialResult),
     Abstain(Abstain),
     /// Positive response to a hub push that needs no payload (e.g. `BatchCommitted`).
@@ -532,8 +527,7 @@ pub enum WardenToHub {
         detail: String,
     },
     FreezeAck(FreezeAck),
-    /// Verified elections, instead of `ExclusionReport`: the warden's signed list alone; each
-    /// complaint proof travels as its own `Complaint`.
+    /// The warden's signed list alone; each complaint proof travels as its own `Complaint`.
     Ready(Ready),
     Chunk(Chunk),
     /// Verified elections: one complaint blob (claim and proof) of warden `index` against
@@ -560,12 +554,15 @@ pub enum WardenToHub {
 
 // ---------------------------------------------------------------- HTTP
 
-/// `POST /v1/elections`.
+/// `POST /v1/elections`. `policy` is last: the hub reads the params off the front of the body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateElection {
     pub params: ElectionParams,
     pub census: Vec<CensusEntry>,
     pub organizer_sig: Vec<u8>,
+    /// `StarkElectionParams::encode` of the election's ballot policy, at most `MAX_POLICY_LEN`
+    /// (8,192) bytes; `ballot_rules` in the signed params binds it, so it carries no signature.
+    pub policy: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -786,10 +783,6 @@ pub struct ManifestResponse {
 /// `GET /v1/elections/{id}/exclusions`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExclusionsResponse {
-    /// Reports stored at the freeze; `X` is exactly their union.
-    pub frozen_reports: Vec<ExclusionReport>,
-    /// Reports that arrived after the freeze (diagnosis only, never change `X`).
-    pub late_reports: Vec<ExclusionReport>,
     pub set: Option<ExclusionSet>,
 }
 

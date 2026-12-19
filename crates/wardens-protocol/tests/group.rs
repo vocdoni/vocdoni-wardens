@@ -8,7 +8,8 @@ use wardens_crypto::UserSigningKey;
 use wardens_protocol::error::DecodeError;
 use wardens_protocol::group::*;
 use wardens_protocol::params::{
-    ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, compute_election_id,
+    ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
+    compute_election_id,
 };
 use wardens_protocol::state::{ElectionState, FailReason};
 
@@ -27,9 +28,9 @@ fn common() -> GroupCommon {
         quorum_q: 2,
         num_fields: 2,
         max_value: 1,
-        flags: 0,
+        flags: FLAG_VERIFIED,
         committee: vec![[0xa1; 32], [0xa2; 32], [0xa3; 32]],
-        policy: Vec::new(),
+        policy: vec![0x50; 8],
     }
 }
 
@@ -310,6 +311,30 @@ fn amendment_round_trips_and_is_bound_to_its_manifest() {
     );
 }
 
+/// Groups are verified-only: a common part without `FLAG_VERIFIED` or with an empty policy is
+/// refused by the decoder; the byte encoding is unchanged.
+#[test]
+fn common_decoder_refuses_a_stock_group() {
+    let c = common();
+    assert_eq!(GroupCommon::decode(&c.encode()), Ok(c.clone()));
+    let stock = GroupCommon {
+        flags: 0,
+        ..c.clone()
+    };
+    assert_eq!(
+        GroupCommon::decode(&stock.encode()),
+        Err(DecodeError::InvalidValue("flags"))
+    );
+    let empty = GroupCommon {
+        policy: Vec::new(),
+        ..c
+    };
+    assert_eq!(
+        GroupCommon::decode(&empty.encode()),
+        Err(DecodeError::InvalidValue("policy"))
+    );
+}
+
 #[test]
 fn amendment_decoder_refuses_attempt_0_and_a_cause_that_does_not_fit() {
     let m = manifest();
@@ -441,7 +466,7 @@ fn shard_params_are_checked_against_the_manifest_entry_and_common() {
         max_value: c.max_value,
         start: 1_000,
         end: 2_000,
-        flags: 0,
+        flags: FLAG_VERIFIED,
         organizer_pk: org,
         eligibility: Eligibility::Census {
             root: [1; 32],
@@ -485,10 +510,10 @@ fn shard_params_are_checked_against_the_manifest_entry_and_common() {
         Err(ShardParamsFault::Common)
     );
     assert_eq!(
-        fault(&|p| p.flags = FLAG_VERIFIED, true),
+        fault(&|p| p.flags |= FLAG_ALLOW_THETA_ONE, true),
         Err(ShardParamsFault::Common)
     );
-    // A rerun has its own window and may add the verified flag, nothing else.
+    // A rerun has its own window, nothing else: not even another flag.
     assert_eq!(
         fault(
             &|p| {
@@ -499,7 +524,10 @@ fn shard_params_are_checked_against_the_manifest_entry_and_common() {
         ),
         Ok(())
     );
-    assert_eq!(fault(&|p| p.flags = FLAG_VERIFIED, false), Ok(()));
+    assert_eq!(
+        fault(&|p| p.flags |= FLAG_ALLOW_THETA_ONE, false),
+        Err(ShardParamsFault::Common)
+    );
     assert_eq!(
         fault(&|p| p.max_value = 2, false),
         Err(ShardParamsFault::Common)
@@ -567,22 +595,22 @@ fn group_vectors_are_pinned() {
     assert_eq!(hex(&t), VECTOR_TRANSCRIPT);
 }
 
-const VECTOR_COMMON: &str = "0585e358322ed78515a8bbb1116c05d823c54d578c50b2246424c233f220a07d";
-const VECTOR_ROLL: &str = "d52d2ae67072ec5db26edaa90352b51185efaf5b84b17269f1237ab6c127ecd4";
-const VECTOR_GROUP_ID: &str = "d4d98e784fa7febee4b1823a7837ec41ebd98ae41496a349c29a9dc5985ad833";
+const VECTOR_COMMON: &str = "d0570bc61533e5a2b058452024de2f6368546f2290af6d10b21ff63cb5b22d05";
+const VECTOR_ROLL: &str = "d26e11f0dcd3b2852dd996323509733e076e8997fa0010068de2f3ae08546507";
+const VECTOR_GROUP_ID: &str = "73fdbd30b0a8847f2b04cd4bd8438b60cf6fc367c877ed7436df9629aa4a88f6";
 const VECTOR_MANIFEST_DIGEST: &str =
-    "32e50ff1b48198a82182349700b2992b1f6990906497df09de93f2fe7d37e6a7";
+    "14817f318d9de8ed99abff0cd8990c9d0ffaaa18a73a86bf8beb545d9433f7c3";
 const VECTOR_SHARDS: [u16; 8] = [1, 0, 1, 0, 1, 1, 1, 1];
 const VECTOR_AMEND: &str = concat!(
-    "01d4d98e784fa7febee4b1823a7837ec41ebd98ae41496a349c29a9dc5985ad8",
-    "3332e50ff1b48198a82182349700b2992b1f6990906497df09de93f2fe7d37e6",
-    "a701000100121212121212121212121212121212121212121212121212121212",
+    "0173fdbd30b0a8847f2b04cd4bd8438b60cf6fc367c877ed7436df9629aa4a88",
+    "f614817f318d9de8ed99abff0cd8990c9d0ffaaa18a73a86bf8beb545d9433f7",
+    "c301000100121212121212121212121212121212121212121212121212121212",
     "1212121212070142424242424242424242424242424242424242424242424242",
     "4242424242424243434343434343434343434343434343434343434343434343",
     "43434343434343011500000068747470733a2f2f6875622d332e6578616d706c",
     "65",
 );
-const VECTOR_TRANSCRIPT: &str = "4880f084fc2dea3eca1f645cba0d45b82dbd5dde24f4222d18e2951975fe0caf";
+const VECTOR_TRANSCRIPT: &str = "a36cc1d99e306839069b040fd42e32a5886c489e61a75a2f40f83dbe8b65b586";
 
 /// R17 (gate G1): a shard is rerun at most `MAX_RERUNS` times, and only on a hub the manifest
 /// lists.

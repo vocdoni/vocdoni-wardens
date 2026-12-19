@@ -78,6 +78,8 @@ pub enum PolicyError {
     CostUnsatisfiable,
     #[error("a census weight is below the cost of every ballot (cost_from_weight)")]
     CensusBelowCost,
+    #[error("the policy's wardens params are not the election's signed params")]
+    SignedParams,
 }
 
 /// The election policy: wardens params, ballot mode and weight bound. `packing` is derived by
@@ -603,7 +605,7 @@ mod tests {
     }
 
     /// A census weight above `max_weight` is refused before the election exists, as
-    /// is a census the params do not commit to and a weight above 1 in an unverified election.
+    /// is a census the params do not commit to.
     #[test]
     fn check_census_refuses_weights_above_max_weight() {
         let at_max = census(100);
@@ -614,13 +616,6 @@ mod tests {
         assert_eq!(q.check_census(&above), Err(PolicyError::CensusWeight));
         assert_eq!(p.check_census(&census(99)), Err(PolicyError::Census));
         assert_eq!(p.check_census(&at_max[..2]), Err(PolicyError::Census));
-        let unverified = census_policy(&census(3), 0);
-        assert_eq!(
-            unverified.check_census(&census(3)),
-            Err(PolicyError::Census)
-        );
-        let unit = census(1);
-        assert_eq!(census_policy(&unit, 0).check_census(&unit), Ok(()));
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.

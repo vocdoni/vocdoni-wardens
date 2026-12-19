@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use wardens_protocol::admission::{BatchCheckError, check_batch, check_batch_on};
 use wardens_protocol::package::{BallotEnvelope, Package, PackageForm, build_package};
-use wardens_protocol::params::{Census, ElectionParams, FLAG_VERIFIED, voter_id};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, voter_id};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
 /// Sleeps per proof; refuses a proof that starts with 0xFF.
@@ -27,14 +27,24 @@ impl BallotValidator for Slow {
             _ => Ok(()),
         }
     }
+
+    fn serves(&self, _: &ElectionParams) -> Result<(), ValidityError> {
+        Ok(())
+    }
+
+    fn max_weight(&self, _: &ElectionParams) -> Option<u64> {
+        None
+    }
+
+    fn check_census(&self, _: &ElectionParams, _: &[CensusEntry]) -> Result<(), ValidityError> {
+        Ok(())
+    }
 }
 
-/// A verified election's batch of `n` signed envelopes, one per voter, proof `[1]` each.
+/// A batch of `n` signed envelopes, one per voter, proof `[1]` each.
 fn batch(n: usize) -> (ElectionParams, Census, Vec<BallotEnvelope>) {
     let mut f = fixture(3, 2, 2, 1, n, 77);
-    // Same election id and layout: the packages parse under the verified params too.
-    let mut params = f.params.clone();
-    params.flags |= FLAG_VERIFIED;
+    let params = f.params.clone();
     let envelopes = f
         .voters
         .iter()

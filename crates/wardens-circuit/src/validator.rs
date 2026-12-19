@@ -1,13 +1,13 @@
-//! `StarkValidator`: the hub's `BallotValidator`. One instance serves every election
-//! of the hub; the operator registers each election's policy before the election is created
-//! and again after a restart. An unregistered election fails closed.
+//! `StarkValidator`: the daemons' `PolicyValidator`. One instance serves every election of a hub
+//! or warden, which registers each election's policy before creating or keying it and again
+//! after a restart. An unregistered election fails closed.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
 
-use wardens_ballot::packing::Packing;
 use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::validator::{PolicyValidator, matches_policy};
 use wardens_protocol::ElectionId;
 use wardens_protocol::package::Package;
 use wardens_protocol::params::{CensusEntry, ElectionParams};
@@ -27,7 +27,8 @@ impl StarkValidator {
     }
 
     /// Validates `policy` and builds its circuit and setup once. Registering the same policy
-    /// again is a no-op; another policy for a registered election is refused.
+    /// again is a no-op; another policy for a registered election is refused. Inherent, so it
+    /// names the `CircuitError`; [`PolicyValidator::register`] wraps it.
     pub fn register(&self, policy: StarkElectionParams) -> Result<(), CircuitError> {
         let eid = policy.wardens.election_id;
         if let Some(c) = self.get(&eid) {
@@ -42,6 +43,18 @@ impl StarkValidator {
                 Ok(())
             }
         }
+    }
+
+    /// Registered elections.
+    pub fn len(&self) -> usize {
+        self.elections
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The registered circuit of `eid`.
@@ -59,27 +72,6 @@ fn same(c: &ElectionCircuit, policy: &StarkElectionParams) -> Result<(), Circuit
 
 fn invalid(why: &str) -> ValidityError {
     ValidityError::Invalid(why.into())
-}
-
-/// `params` are the registered policy's: its `ballot_rules`, its wardens params and its packing.
-fn matches_policy(
-    policy: &StarkElectionParams,
-    params: &ElectionParams,
-) -> Result<(), ValidityError> {
-    if params.ballot_rules != policy.rules_digest() {
-        return Err(invalid(
-            "election ballot_rules are not the registered policy's rules",
-        ));
-    }
-    if *params != policy.wardens {
-        return Err(invalid("election params differ from the registered policy"));
-    }
-    let packing = policy.packing();
-    let lane_max = packing.lane_max(Packing::slot_max(&policy.mode, policy.max_weight));
-    if params.num_fields != packing.lanes || params.max_value != lane_max {
-        return Err(invalid("election params do not match the policy packing"));
-    }
-    Ok(())
 }
 
 impl BallotValidator for StarkValidator {
@@ -109,15 +101,12 @@ impl BallotValidator for StarkValidator {
         }
     }
 
-    /// Only a verified election whose policy is registered and whose params are that policy's,
-    /// so the hub creates and a warden keys no election it would refuse ballots of.
+    /// Only an election whose policy is registered and whose params are that policy's, so the
+    /// hub creates and a warden keys no election it would refuse ballots of.
     fn serves(&self, params: &ElectionParams) -> Result<(), ValidityError> {
         let c = self
             .get(&params.election_id)
             .ok_or_else(|| invalid("election not registered"))?;
-        if !params.verified() {
-            return Err(invalid("election not verified"));
-        }
         matches_policy(c.params(), params)
     }
 
@@ -145,5 +134,17 @@ impl BallotValidator for StarkValidator {
         c.params()
             .check_census(census)
             .map_err(|e| ValidityError::Invalid(format!("census: {e}")))
+    }
+}
+
+impl PolicyValidator for StarkValidator {
+    fn register(&self, policy: &StarkElectionParams) -> Result<(), ValidityError> {
+        StarkValidator::register(self, policy.clone())
+            .map_err(|e| ValidityError::Invalid(format!("policy: {e}")))
+    }
+
+    fn unregister(&self, election_id: &ElectionId) {
+        let mut map = self.elections.write().unwrap_or_else(|p| p.into_inner());
+        map.remove(election_id);
     }
 }

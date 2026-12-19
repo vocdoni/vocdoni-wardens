@@ -68,6 +68,7 @@ fn params_bounds_are_enforced() {
     check(&|p| p.num_fields = 0, ParamsError::NumFields);
     check(&|p| p.num_fields = MAX_FIELDS + 1, ParamsError::NumFields);
     check(&|p| p.flags = 0x04, ParamsError::Flags);
+    check(&|p| p.flags &= !FLAG_VERIFIED, ParamsError::NotVerified);
     check(&|p| p.max_value = 0, ParamsError::MaxValue);
     check(
         &|p| {
@@ -118,7 +119,7 @@ fn params_bounds_are_enforced() {
     let mut p = f.params.clone();
     p.theta = 1;
     p.quorum_q = 1;
-    p.flags = FLAG_ALLOW_THETA_ONE;
+    p.flags = FLAG_VERIFIED | FLAG_ALLOW_THETA_ONE;
     p.validate(t, None).unwrap();
 }
 
@@ -198,7 +199,6 @@ fn census_weights_are_bound_by_the_root() {
     );
     let f = fixture(3, 2, 2, 1, 3, 5);
     let mut verified = f.params.clone();
-    verified.flags |= FLAG_VERIFIED;
     let mut census = unit_census(&f.census);
     census[1].weight = 3;
     verified.eligibility = Eligibility::Census {
@@ -216,13 +216,6 @@ fn census_weights_are_bound_by_the_root() {
     changed[1].weight = 0;
     assert_eq!(
         verified.check_census(&changed),
-        Err(ParamsError::CensusWeight)
-    );
-    // An unverified election cannot bind a weight: anything but 1 is refused.
-    let mut unverified = verified.clone();
-    unverified.flags &= !FLAG_VERIFIED;
-    assert_eq!(
-        unverified.check_census(&census),
         Err(ParamsError::CensusWeight)
     );
     // At creation the weights are also bound by what the ballot proofs carry.
@@ -440,16 +433,19 @@ fn warden_list_parses_and_rejects_bad_lines() {
     assert!(t.contains(&warden_id(&pk)));
 }
 
+/// AC1: every election is verified; params without `FLAG_VERIFIED` are refused, and the flag
+/// stays part of the signed params.
 #[test]
-fn verified_flag_is_known_and_signed() {
+fn params_without_the_verified_flag_are_refused() {
     let f = fixture(5, 3, 4, 1, 2, 4);
-    assert!(!f.params.verified());
-    let mut v = f.params.clone();
-    v.flags |= wardens_protocol::params::FLAG_VERIFIED;
-    v.validate(&f.trusted, None).unwrap();
-    assert!(v.verified());
-    // The flag is part of the signed params, so it changes the params digest.
-    assert_ne!(v.digest(), f.params.digest());
+    f.params.validate(&f.trusted, None).unwrap();
+    let mut stock = f.params.clone();
+    stock.flags &= !wardens_protocol::params::FLAG_VERIFIED;
+    assert_eq!(
+        stock.validate(&f.trusted, None),
+        Err(ParamsError::NotVerified)
+    );
+    assert_ne!(stock.digest(), f.params.digest());
 }
 
 #[test]

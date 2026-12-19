@@ -135,8 +135,8 @@ fn host_of(authority: &str) -> Option<&str> {
     (port_ok && !host.is_empty()).then_some(host)
 }
 
-/// What every original shard shares (owner ruling: one committee): its wardens params and,
-/// in a verified group, its ballot mode and weight bound (`policy`, empty in a stock group).
+/// What every original shard shares (owner ruling: one committee): its wardens params and its
+/// ballot mode and weight bound (`policy`, never empty).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupCommon {
     pub nu: u8,
@@ -191,11 +191,17 @@ impl GroupCommon {
         let (theta, quorum_q, num_fields) = (r.u8()?, r.u8()?, r.u8()?);
         let max_value = r.u64()?;
         let flags = r.u8()?;
+        if flags & FLAG_VERIFIED == 0 {
+            return Err(DecodeError::InvalidValue("flags"));
+        }
         let mut committee = Vec::with_capacity(usize::from(nu));
         for _ in 0..nu {
             committee.push(r.array()?);
         }
         let policy = r.var_bytes(MAX_POLICY_RULES)?.to_vec();
+        if policy.is_empty() {
+            return Err(DecodeError::InvalidValue("policy"));
+        }
         r.finish()?;
         Ok(GroupCommon {
             nu,
@@ -214,21 +220,16 @@ impl GroupCommon {
         h(ht::GROUP_COMMON, &[&self.encode()])
     }
 
-    /// `params` carry these wardens params (the policy is the caller's to compare). A rerun may
-    /// add the verified flag, so `with_flags = false` leaves that bit out.
-    pub fn matches_params(&self, params: &ElectionParams, with_flags: bool) -> bool {
-        let flags_ok = if with_flags {
-            params.flags == self.flags
-        } else {
-            params.flags & !FLAG_VERIFIED == self.flags & !FLAG_VERIFIED
-        };
+    /// `params` carry these wardens params, flags included (the policy is the caller's to
+    /// compare).
+    pub fn matches_params(&self, params: &ElectionParams) -> bool {
         params.nu == self.nu
             && params.theta == self.theta
             && params.quorum_q == self.quorum_q
             && params.num_fields == self.num_fields
             && params.max_value == self.max_value
             && params.committee == self.committee
-            && flags_ok
+            && params.flags == self.flags
     }
 }
 
@@ -851,7 +852,7 @@ pub enum ShardParamsFault {
 
 /// Checks the params of the election at `index` against the manifest and `params_digest` (the
 /// listed one for an original attempt, the amendment's for a rerun); the policy part of the
-/// common params is the caller's. A rerun has its own window and may add the verified flag.
+/// common params is the caller's. A rerun has its own window.
 pub fn check_shard_params(
     m: &GroupManifest,
     index: u16,
@@ -873,7 +874,7 @@ pub fn check_shard_params(
     if original && (params.start != m.start || params.end != m.end) {
         return Err(ShardParamsFault::Window);
     }
-    if !m.common.matches_params(params, original) {
+    if !m.common.matches_params(params) {
         return Err(ShardParamsFault::Common);
     }
     Ok(())

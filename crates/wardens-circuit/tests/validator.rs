@@ -6,7 +6,7 @@ use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::testing::fixture;
 use wardens_circuit::validator::StarkValidator;
-use wardens_protocol::params::{ElectionParams, Eligibility, FLAG_VERIFIED};
+use wardens_protocol::params::{ElectionParams, Eligibility};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
 fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
@@ -78,21 +78,22 @@ fn unregistered_election_is_rejected() {
     }
 }
 
-/// `serves` admits only a registered, verified election with the policy's params, so the hub
-/// creates and a warden keys nothing else.
+/// `serves` admits only a registered election with the policy's params, so the hub creates and
+/// a warden keys nothing else; `unregister` (an election that ended) withdraws it.
 #[test]
-fn serves_only_registered_verified_elections_with_the_policys_params() {
+fn serves_only_registered_elections_with_the_policys_params() {
+    use wardens_ballot::validator::PolicyValidator;
     let f = fixture(3, 2, mode(2, false, false), 100, 4, 8);
     let refused = |v: &StarkValidator, p: &ElectionParams, why: &str| match v.serves(p) {
         Err(ValidityError::Invalid(e)) => assert!(e.contains(why), "{e}"),
         other => panic!("{why}: {other:?}"),
     };
-    let mut w = f.policy.wardens.clone();
-    w.flags |= FLAG_VERIFIED;
-    let verified = StarkElectionParams::new(w, f.policy.mode, f.policy.max_weight).unwrap();
+    let verified = f.policy.clone();
     let v = StarkValidator::new();
     refused(&v, &verified.wardens, "not registered");
-    v.register(verified.clone()).unwrap();
+    PolicyValidator::register(&v, &verified).unwrap();
+    PolicyValidator::register(&v, &verified).unwrap();
+    assert_eq!(v.len(), 1);
     assert_eq!(v.serves(&verified.wardens), Ok(()));
     let mut other = verified.wardens.clone();
     other.ballot_rules[0] ^= 1;
@@ -100,10 +101,9 @@ fn serves_only_registered_verified_elections_with_the_policys_params() {
     let mut other = verified.wardens.clone();
     other.end += 1;
     refused(&v, &other, "differ");
-    // The unverified policy registers (the library allows it) but is not served.
-    let u = StarkValidator::new();
-    u.register(f.policy.clone()).unwrap();
-    refused(&u, &f.policy.wardens, "not verified");
+    v.unregister(&verified.wardens.election_id);
+    assert!(v.is_empty());
+    refused(&v, &verified.wardens, "not registered");
 }
 
 /// The policy's census check (`StarkElectionParams::check_census`) runs through the validator,
@@ -140,7 +140,6 @@ fn the_validator_checks_the_census_against_the_policy() {
     for (w, ok) in [(1, false), (2, true), (100, true), (101, false)] {
         let c = census(w);
         let mut wardens = f.policy.wardens.clone();
-        wardens.flags |= FLAG_VERIFIED;
         wardens.eligibility = Eligibility::Census {
             root: census_root(&c).unwrap(),
             size: c.len() as u32,

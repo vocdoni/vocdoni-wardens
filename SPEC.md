@@ -547,7 +547,7 @@ does not re-encode to the same bytes, such as a padded varint.
 
 | Constant | Value | Where | What it versions |
 |---|---|---|---|
-| `PROTOCOL_VERSION` | 11 | `wardens_protocol::wire` | Hub and warden sessions and wire types, and the `wardens-protocol` header of every ballot submission; 11 queues submitted ballots ([Ingest queue](#65-ingest-queue)) |
+| `PROTOCOL_VERSION` | 12 | `wardens_protocol::wire` | Hub and warden sessions and wire types, and the `wardens-protocol` header of every election creation and ballot submission; 12 removes the unverified tally's messages and carries the ballot policy in `CreateElection` |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
 | `PACKAGE_VERSION` | 8 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at`, in its full and its public form |
 | `ENVELOPE_VERSION` | 2 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`); `package` is the full form when submitted |
@@ -633,8 +633,7 @@ first does (`check_share`, the complaint check). Which form a party parses comes
 and the trusted params, never from trying both. Each decoder is strict (exact length, canonical
 field elements, no trailing bytes) and refuses the other form. A warden and the hub MUST reject
 any other package version, envelope version (2), protocol version or params version (5) outright. The 40 profile bytes (profile id, `d`, rows, rank,
-bound, σ and a digest of the table) are part of `ballot_rules` in a verified election; in an
-unverified one params version 5 implies the profile.
+bound, σ and a digest of the table) are part of `ballot_rules`.
 
 The other encodings are specified with their component: the ballot rules digest under
 [Ballot rules](#86-ballot-rules), the complaint blob under [Complaint proving](#722-complaint-proving),
@@ -665,7 +664,8 @@ These encodings are little endian; `var(x)` is a u32 length followed by `x`.
   (`wardens_sdk::gate`).
 
 `ElectionParams::validate` refuses: a version other than 5; ν outside `1..=16`; θ outside `1..=ν`,
-or θ = 1 without `FLAG_ALLOW_THETA_ONE`; q outside `θ..=ν`; `nf` outside `1..=64`; unknown flags;
+or θ = 1 without `FLAG_ALLOW_THETA_ONE`; q outside `θ..=ν`; `nf` outside `1..=64`; unknown flags,
+or flags without `FLAG_VERIFIED` (every election is verified, [Verified mode](#7-verified-mode));
 `max_value = 0`; a voter cap outside `1..=10^6`; `max_value · N ≥ p`; `start ≥ end`; `end − start`
 above `MAX_ELECTION_DURATION` (366 days) or `end` above `2^63 − 1`; an organizer key that is not
 1,952 bytes; an `election_id` that does not recompute; a committee whose size is not ν, with a
@@ -757,8 +757,6 @@ The organizer-signed params fix who may vote, in one of two modes (`ElectionPara
   runs. There is no list to inspect before voting, but every logged ballot carries its credential,
   so the set used is public afterwards. There is no census: `GET /census` answers 404.
 
-In an election without the verified flag nothing can bind a weight, so every weight there MUST be 1.
-
 ### 5.2 Eligibility check
 
 A ballot is eligible when its package names a voter id, the envelope carries that voter's key,
@@ -768,8 +766,8 @@ the election id, voter id and weight read from the package. One function checks 
 (`wardens_protocol::admission::check_eligibility`): the hub at admission, every warden before it
 acks a batch or stores one during catch-up, and `verify_election` and `verify_verified_election`
 for every logged package. So the hub can neither add a ballot nor alter one, nor swap a credential
-for one of another weight, and eligibility does not rest on trusting it. In a verified election the
-ballot proof is checked against that weight, so a ballot proven for another weight is refused.
+for one of another weight, and eligibility does not rest on trusting it. The ballot proof is
+checked against that weight, so a ballot proven for another weight is refused.
 
 The checks run cheapest refusal first, and the first failure decides the error
 (`AdmissionError`):
@@ -781,16 +779,14 @@ The checks run cheapest refusal first, and the first failure decides the error
 4. `H("voter-id", voter_pk)` equals the header's voter id (`VoterIdMismatch`);
 5. census membership (`NotInCensus`; a `csp_sig` in a census election is `Malformed`), or in CSP
    mode a `csp_sig` present (`NoCredential`) and 3,309 bytes long (`BadCredential`);
-6. the header weight equals the census or credential weight, and is 1 in an unverified election
-   (`WeightMismatch`);
+6. the header weight equals the census or credential weight (`WeightMismatch`);
 7. `cast_at` in `[start, end + CLOCK_SKEW]` (`CastAtOutOfWindow`, [Ballot order](#64-ballot-order));
 8. in CSP mode, the credential signature (`BadCredential`);
 9. the strict parse of the package body (`Malformed`);
 10. the voter's signature over the package digest (`BadVoterSignature`).
 
 So `NotInCensus` and `NoCredential` come before `Malformed` for a bad body, and `BadCredential`
-before `BadVoterSignature`. In a verified election the ballot proof is checked after all of
-them.
+before `BadVoterSignature`. The ballot proof is checked after all of them.
 
 ### 5.3 Voter cap
 
@@ -848,9 +844,10 @@ manifest_digest = H("group-manifest", manifest)
 ```
 
 - `common` is what every original shard shares: its wardens params, the committee in params order,
-  and `policy`, empty in a stock group and in a verified one the ballot mode and weight bound
-  (`postcard(BallotMode) || u64(max_weight)`), at most 512 bytes. `ballot_rules` differs per shard,
-  since it depends on the voter cap.
+  and `policy`, the ballot mode and weight bound (`postcard(BallotMode) || u64(max_weight)`), 1 to
+  512 bytes. `ballot_rules` differs per shard, since it depends on the voter cap. Groups are
+  verified-only: `GroupCommon::decode` refuses flags without `FLAG_VERIFIED` and an empty
+  `policy`; the encoding is unchanged.
 - `rule` `0x01` (hash): shard `i` holds exactly the voters with `shard_of = i`. `rule` `0x02`
   (district): any disjoint partition. `roll_size = Σ size` for both. `shard_of` is keyed by the
   nonce, not by `group_id`, which depends on the partition. The organizer MUST draw `group_nonce`
@@ -890,8 +887,8 @@ result = group_id || manifest_digest || transcript
   a rerun runs on a hub of the group.
 - A shard that finished with its manifest is never replaced, whatever the cause (ruling R17):
   its tally is the group's.
-- The rerun election has the census root and size of the shard and the common wardens params; it
-  has its own window and MAY add the verified flag and its `ballot_rules`.
+- The rerun election has the census root and size of the shard and the common wardens params,
+  flags included; it has its own window.
 - `result`, signed under `organizer-request/group-result`, states a transcript the organizer
   computed ([Transcript](#transcript)); only a complete outcome has one.
 
@@ -914,7 +911,7 @@ kept through every purge, and the group a stored v2 description claims in `group
   URLs is refused unless the hub runs with `group_loopback_http` (tests).
 - An **amendment** is accepted by the hub of the rerun election (`id = election_id`) when that
   election's params have the amendment's params digest, the shard's census root and size and the
-  common wardens params (the verified flag may be added), its description is v2 with this group,
+  common wardens params, its description is v2 with this group,
   index, `S` and the amendment's attempt, `now` is at least `group_amend_lead` (default 24 h)
   before its `start`, and its `end` is not before the manifest's; under the hash rule the census
   is checked as above. The hub stores the manifest and the amendment under it. The hub of the

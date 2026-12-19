@@ -29,8 +29,6 @@ pub struct Eligible {
 /// Why a warden refuses an offered or caught-up batch.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BatchCheckError {
-    #[error("verified election and no ballot validator configured")]
-    NoValidator,
     #[error("batch of {bytes} bytes, over MAX_BATCH_BYTES")]
     TooLarge { bytes: usize },
     #[error("package {position}: {error:?}")]
@@ -97,7 +95,7 @@ pub fn check_eligibility(
             (header.weight, Some((csp_pk, sig)))
         }
     };
-    if header.weight != weight || (!params.verified() && weight != 1) {
+    if header.weight != weight {
         return Err(AdmissionError::WeightMismatch);
     }
     if header.cast_at < params.start || header.cast_at > params.end.saturating_add(CLOCK_SKEW) {
@@ -141,15 +139,15 @@ pub fn check_cast_at(cast_at: u64, now: u64) -> Result<(), AdmissionError> {
     Ok(())
 }
 
-/// The validity proof of an eligible envelope, checked with the weight its package binds. A
-/// verified election needs a proof of at most `MAX_PROOF_BYTES`.
+/// The validity proof of an eligible envelope, checked with the weight its package binds: a
+/// proof of at most `MAX_PROOF_BYTES` is required.
 pub fn check_proof(
     params: &ElectionParams,
     validator: &dyn BallotValidator,
     eligible: &Eligible,
     proof: Option<&[u8]>,
 ) -> Result<(), ValidityError> {
-    if params.verified() && proof.is_none_or(|p| p.len() > MAX_PROOF_BYTES) {
+    if proof.is_none_or(|p| p.len() > MAX_PROOF_BYTES) {
         return Err(ValidityError::Invalid(
             "missing proof, or over MAX_PROOF_BYTES".into(),
         ));
@@ -172,9 +170,8 @@ pub fn check_envelope(
 }
 
 /// Warden check of a batch: at most `MAX_BATCH_BYTES`, every envelope eligible, no repeat, and
-/// in a verified election every proof valid; the lowest failing position is reported.
-/// Unverified proofs are skipped, so a warden never refuses what a hub with a stricter injected
-/// validator admitted.
+/// every proof valid; the lowest failing position is reported. `validator = None` skips the
+/// proofs, for an auditor that chose not to check them; a warden always passes one.
 pub fn check_batch(
     params: &ElectionParams,
     census: Option<&Census>,
@@ -225,11 +222,6 @@ pub fn check_batch_known(
     if bytes > MAX_BATCH_BYTES {
         return Err(BatchCheckError::TooLarge { bytes });
     }
-    let validator = match validator {
-        Some(v) if params.verified() => Some(v),
-        None if params.verified() => return Err(BatchCheckError::NoValidator),
-        _ => None,
-    };
     let known = |i: usize| known.len() == envelopes.len() && known.get(i) == Some(&true);
     let positions: Vec<usize> = (0..envelopes.len()).collect();
     let threads = crate::parallel::threads(MAX_PROOF_THREADS);
@@ -284,11 +276,6 @@ pub fn check_batch_digests_on(
     if bytes > MAX_BATCH_BYTES {
         return Err(BatchCheckError::TooLarge { bytes });
     }
-    let validator = match validator {
-        Some(v) if params.verified() => Some(v),
-        None if params.verified() => return Err(BatchCheckError::NoValidator),
-        _ => None,
-    };
     let checked = crate::parallel::map(envelopes, threads, |env| {
         let e = check_eligibility(params, census, env, form).map_err(Fail::Refused)?;
         if let Some(v) = validator {

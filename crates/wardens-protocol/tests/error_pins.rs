@@ -1,5 +1,5 @@
 //! Each refusal of the ceremony, custody, partial, params and decode paths, pinned to its exact
-//! error. `UnexpectedProof` and `NonCanonicalField` are reachable from the public API only here.
+//! error. `NonCanonicalField` is reachable from the public API only here.
 mod common;
 
 use common::*;
@@ -12,7 +12,6 @@ use wardens_protocol::error::{
 use wardens_protocol::package::{PackageLayout, build_package, parse_full_package, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, voter_id};
 use wardens_protocol::tally::PartialResult;
-use wardens_protocol::validator::{BallotValidator, NoProofValidator, ValidityError};
 use wardens_protocol::wire::{decode, encode};
 
 /// The trusted set without warden 0.
@@ -128,28 +127,6 @@ fn organizer_key_of_the_wrong_length_is_refused() {
     p.organizer_pk.push(0);
     p.organizer_pk.push(0);
     assert_eq!(p.validate(&f.trusted, None), Err(ParamsError::OrganizerKey));
-}
-
-#[test]
-fn the_default_validator_refuses_any_proof() {
-    let mut f = fixture(3, 2, 2, 1, 1, 65);
-    let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(
-        &f.verified,
-        &f.matrix,
-        &vid,
-        1,
-        f.verified.params.start,
-        &[1],
-        &mut f.rng,
-    )
-    .unwrap();
-    let pkg = parse_full_package(&f.params, &bytes).unwrap();
-    assert_eq!(NoProofValidator.check(&f.params, &pkg, 1, None), Ok(()));
-    assert_eq!(
-        NoProofValidator.check(&f.params, &pkg, 1, Some(&[])),
-        Err(ValidityError::UnexpectedProof)
-    );
 }
 
 #[test]
