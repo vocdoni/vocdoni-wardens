@@ -926,41 +926,48 @@ the group size the 100k testnet run saw, then committed as one batch): bytes sen
 ballot (`/proc/self/io` `write_bytes` less `cancelled_write_bytes`), and how long each enqueue
 and commit transaction held the writer. A last round runs alone with the WAL truncated before
 each step, for the WAL of its enqueues and of its commit. One run per row, on an Intel Core
-i9-14900K with one NVMe SSD (ext4 on LVM), release build, schema 19 at the S0 branch tip and
-schema 20 at this change.
+i9-14900K with one NVMe SSD (ext4 on LVM), release build, the checkpoint task on (as the hub runs)
+unless the row says otherwise.
 
 ```sh
 STORE_ONCE_COST_ROWS=1000000 STORE_ONCE_COST_CHECKPOINT=task \
   cargo test --release -p wardens-hub --test store_once_cost -- --ignored --nocapture
 ```
 
-| Logged | Schema, checkpoint | Written per ballot | WAL of a 512 commit | Enqueue hold p95 / p99 / max (64 rows) | Commit hold p50 / p95 / max | `hub.db` |
+| Logged | Storage | Written per ballot | WAL of a 512 commit | Enqueue hold p95 / p99 / max (64 rows) | Commit hold p50 / p95 / max | `hub.db` |
 |---|---|---|---|---|---|---|
-| 10^5 | 19, SQLite's (1,000 pages) | 537 KB | 45.4 MB | 30 / 33 / 36 ms | 77 / 84 / 84 ms | 8.2 GB |
-| 10^5 | 20, SQLite's | 428 KB | 15.6 MB | 186 / 242 / 321 ms | 56 / 207 / 226 ms | 9.2 GB |
-| 10^5 | 20, checkpoint task | 380 KB | 15.6 MB | 95 / 262 / 877 ms | 41 / 115 / 676 ms | 9.2 GB |
-| 10^5 | 20, task, 256 MiB page cache | 374 KB | 15.6 MB | 42 / 99 / 143 ms | 29 / 57 / 134 ms | 9.2 GB |
-| 10^6 | 19, SQLite's | 617 KB | 50.7 MB | 571 / 738 / 829 ms | 103 / 1,770 / 1,933 ms | 66.9 GB |
-| 10^6 | 20, SQLite's | 505 KB | 20.9 MB | 182 / 250 / 307 ms | 89 / 351 / 438 ms | 75.2 GB |
-| 10^6 | 20, checkpoint task | 459 KB | 20.9 MB | 176 / 666 / 1,389 ms | 77 / 218 / 324 ms | 75.2 GB |
+| 10^5 | schema 19, SQLite's checkpoint | 537 KB | 45.4 MB | 30 / 33 / 36 ms | 77 / 84 / 84 ms | 8.2 GB |
+| 10^5 | bodies, SQLite's checkpoint | 428 KB | 15.6 MB | 186 / 242 / 321 ms | 56 / 207 / 226 ms | 9.2 GB |
+| 10^5 | bodies | 380 KB | 15.6 MB | 95 / 262 / 877 ms | 41 / 115 / 676 ms | 9.2 GB |
+| 10^5 | + ciphertexts appended | 210 KB | 15.7 MB | 13 / 47 / 94 ms | 36 / 47 / 101 ms | 9.2 GB |
+| 10^5 | + bodies in parts | 204 KB | 15.7 MB | 80 / 85 / 88 ms | 31 / 84 / 86 ms | 8.6 GB |
+| 10^5 | + task RESTART at 256 MiB | 207 KB | 15.7 MB | 11 / 17 / 23 ms | 29 / 31 / 35 ms | 8.6 GB |
+| 10^6 | schema 19, SQLite's checkpoint | 617 KB | 50.7 MB | 571 / 738 / 829 ms | 103 / 1,770 / 1,933 ms | 66.9 GB |
+| 10^6 | bodies, SQLite's checkpoint | 505 KB | 20.9 MB | 182 / 250 / 307 ms | 89 / 351 / 438 ms | 75.2 GB |
+| 10^6 | bodies | 459 KB | 20.9 MB | 176 / 666 / 1,389 ms | 77 / 218 / 324 ms | 75.2 GB |
+| 10^6 | + ciphertexts appended | 255 KB | 20.9 MB | 85 / 102 / 1,465 ms | 46 / 103 / 208 ms | 74.8 GB |
+| 10^6 | + bodies in parts | 243 KB | 20.9 MB | 92 / 116 / 673 ms | 37 / 104 / 327 ms | 70.7 GB |
+| 10^6 | + task RESTART at 256 MiB | 244 KB | 20.9 MB | 91 / 152 / 369 ms | 36 / 99 / 242 ms | 70.7 GB |
+| 10^6 | same, 256 MiB page cache | 243 KB | 20.9 MB | 81 / 97 / 228 ms | 27 / 116 / 149 ms | 70.7 GB |
 
-Where the bytes go at 10^5 logged, schema 20 (one round alone, per ballot): the enqueue writes
-190 KB of WAL and its checkpoint 148 KB more, the commit 30.5 KB and 30.5 KB. Of the enqueue's
-WAL, 104 KB is `cts` (five 1.1 KB rows per ballot into random leaves of a WITHOUT ROWID tree,
-about five 16 KiB pages rebalanced per ballot, growing with the table: 84 KB at 2 × 10^4
-logged), 67 KB the body (one 16 KiB leaf per body, since a 57 KB record keeps 8 KB in its leaf,
-plus three overflow pages) and 24 KB the queue row and its six indexes. A larger page cache
-changes the bytes little and the holds much.
+Each "+" row adds one change to the row above. With the RESTART from the checkpoint task the
+writer forced no RESTART (311 and 292 before it at 10^6); the task's RESTARTs, writer jobs
+between two transactions, took at most 50 ms at 10^5 and 492 ms at 10^6.
 
-- The commit no longer copies a ballot: its WAL fell from 45-51 MB to 16-21 MB, and at 10^6 its
-  p95 hold from 1.8 s to 0.35 s, the enqueue's from 0.57 s to 0.18 s.
-- The bytes per ballot fell by about a fifth, not by the half the spec estimated: the private
-  ciphertext table, not the envelope, is now the largest writer, then the body's half-empty leaf.
-  Both are outside S1a (re-keying `cts` to an append-ordered table is the spec's next lever).
-- The checkpoint task keeps SQLite's 16 MB checkpoints out of the writer, but under sustained
-  writes its PASSIVE checkpoints never let the WAL start over, so the writer still forces a
-  RESTART about every 512 MiB (56 times over the 10^5 run, 630 over the 10^6 run): the maximum
-  holds above. The p99 stays under 1 s, the bound of AC9.
+Where the bytes go at 10^6 logged, all changes in (one round alone, per ballot): the enqueue
+writes 95 KB of WAL (by table, estimated from the round 1 breakdown at 10^5: the body about
+65 KB, the queue row and its six indexes about 24 KB, the ciphertexts about 6 KB) and its
+checkpoint 73 KB more; the commit writes 41 KB of WAL and 41 KB
+at its checkpoint, almost all of it for the two random-key unique indexes of `log_packages`
+(digest, and voter and nonce), whose leaves a 512-batch touches nearly one each. Before the
+ciphertexts were appended, `cts` took 104 KB of WAL per ballot (five 1.1 KB rows into random
+leaves of a WITHOUT ROWID tree, about five pages rebalanced per ballot).
+
+- The commit no longer copies a ballot: at 10^6 its WAL fell from 51 MB to 21 MB and its p95
+  hold from 1.8 s to 0.1 s; bytes written per ballot fell from 617 KB to 244 KB.
+- What is left is index pages: the log's two unique indexes and the queue's three random ones
+  set the commit's WAL (16-21 MB) and about 40 % of the bytes. A larger page cache changes
+  neither.
 
 ## Conclusions
 
