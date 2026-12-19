@@ -3,6 +3,7 @@
 //! already logs `STORE_ONCE_COST_ROWS` ballots. Ignored: run it in release on a roomy disk.
 //! `STORE_ONCE_COST_CHECKPOINT=task` checkpoints as the hub does (the writer's WAL hook and a
 //! checkpoint thread); by default SQLite's automatic checkpoint runs in the writer.
+//! `STORE_ONCE_COST_CACHE_KIB` sets the writer's page cache (SQLite's default is 2,000 KiB).
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -177,6 +178,8 @@ fn bytes_written_per_ballot_and_writer_hold() {
     let path = dir.join("hub.db");
     let mut conn = hub_store::open(&path).unwrap();
     let task = std::env::var("STORE_ONCE_COST_CHECKPOINT").is_ok_and(|m| m == "task");
+    let cache: i64 = env_or("STORE_ONCE_COST_CACHE_KIB", 2_000);
+    conn.pragma_update(None, "cache_size", -cache).unwrap();
     let watch = Arc::new(hub_store::WalWatch::default());
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let checkpointer = task.then(|| {
@@ -257,16 +260,32 @@ fn bytes_written_per_ballot_and_writer_hold() {
         (after.0 - before.0) / ballots,
         (after.1 - before.1) / ballots,
     );
-    // One 512-batch commit with the WAL truncated before it and no checkpoint during it.
+    // One round alone, no checkpoint in it: the WAL of its enqueues, then of its commit, then
+    // what one checkpoint of both writes (the floor any checkpoint policy can reach).
     conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-    let fresh = add(BATCH, &mut queued);
-    enqueue(&mut conn, fresh);
-    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-        .unwrap();
+    let truncate = |c: &Connection| {
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap()
+    };
+    truncate(&conn);
+    let at_round = io();
+    for _ in 0..BATCH / GROUP {
+        let fresh = add(GROUP, &mut queued);
+        enqueue(&mut conn, fresh);
+    }
+    let enqueue_wal = wal_len(&path);
     let batch: Vec<QueueIn> = queued.drain(..BATCH).collect();
     let round = (preload + MEASURED_ROUNDS) as u32;
+    let mid = io();
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    let enqueue_ckpt = io().1 - mid.1;
     commit(&mut conn, round, &batch, &sums);
     let commit_wal = wal_len(&path);
+    let before_ckpt = io();
+    truncate(&conn);
+    let commit_ckpt = io().1 - before_ckpt.1;
+    let probe = (io().1 - at_round.1) / BATCH as u64;
     let logged: i64 = conn
         .query_row("SELECT count(*) FROM log_packages", [], |r| r.get(0))
         .unwrap();
@@ -281,6 +300,7 @@ fn bytes_written_per_ballot_and_writer_hold() {
         "rows {logged} | page {page} | bytes/ballot write() {wchar} storage {written} | \
          enqueue({GROUP}) ms p50 {:.1} p95 {:.1} p99 {:.1} max {:.1} | \
          commit({BATCH}) ms p50 {:.0} p95 {:.0} p99 {:.0} max {:.0} | commit WAL {commit_wal} | \
+         one round per ballot: enqueue WAL {} ckpt {} commit WAL {} ckpt {} written {probe} | \
          db {db_len} | {:?}",
         pct(&mut enq_ms, 50),
         pct(&mut enq_ms, 95),
@@ -290,10 +310,14 @@ fn bytes_written_per_ballot_and_writer_hold() {
         pct(&mut commit_ms, 95),
         pct(&mut commit_ms, 99),
         pct(&mut commit_ms, 100),
+        enqueue_wal / BATCH as u64,
+        enqueue_ckpt / BATCH as u64,
+        commit_wal / BATCH as u64,
+        commit_ckpt / BATCH as u64,
         started.elapsed(),
     );
     let line = format!(
-        "{line} | checkpoints {} | passive {} forced {}",
+        "{line} | checkpoints {} | cache {cache} KiB | passive {} forced {}",
         if task { "task" } else { "auto" },
         watch.passive.load(std::sync::atomic::Ordering::Relaxed),
         watch.forced.load(std::sync::atomic::Ordering::Relaxed)

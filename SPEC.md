@@ -2907,6 +2907,10 @@ the package. On disk (SQLite, after the close, ν = 5, 8 fields) an unverified e
 63.8 GB at each warden, and each database wrote about 2.3 times its final size (WAL, then
 checkpoint). Those figures were measured with version 7 packages, which logged every ciphertext;
 version 8 stores about 5 KB less per ballot at each party after the deletion.
+At schema 20 the hub writes each envelope once: with 10^6 ballots logged a 512-ballot commit
+writes 21 MB of WAL instead of 51 MB, and the hub writes about 460 KB per ballot instead of
+617 KB, most of it for the ciphertexts (`cts`) and the body at enqueue (BENCHMARK.md "Hub storage
+per ballot").
 
 ### 14.2 Lattice code
 
