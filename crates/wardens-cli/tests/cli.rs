@@ -1,5 +1,5 @@
-//! The binary against a local hub: the stock election in memory, and the verified election
-//! recorded from a real hub (`wardens-sdk-wasm/tests/fixtures`), served route by route.
+//! The binary against a local hub: the election recorded from a real hub and wardens
+//! (`wardens-sdk-wasm/tests/fixtures`, without its ballot proofs), served route by route.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-use common::{election, election_routes, serve, static_routes, warden_sk};
+use common::{serve, static_routes, warden_sk};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::wire::{ElectionInfo, decode, encode, routes};
 use wardens_sdk::Transcript;
@@ -89,50 +89,69 @@ async fn verified_with(edit: impl FnOnce(&mut Transcript, String)) -> Fixture {
     }
 }
 
-#[tokio::test]
-async fn a_stock_election_verifies_with_exit_zero() {
-    let e = election();
-    let hub = serve(static_routes(election_routes(&e.data, None))).await;
-    let dir = tempdir("stock");
-    let list: String = (0..5)
-        .map(|i| format!("{} w{i}\n", hex(warden_sk(i).public_key().as_bytes())))
-        .collect();
-    let trusted = write(&dir, "trusted.txt", &list);
-    let id = hex(&e.params.election_id);
-    let (code, r) = cli(vec![
+fn verify_election_args(f: &Fixture, trusted: &str, extra: &[&str]) -> Vec<String> {
+    let mut a = vec![
         s("verify"),
         s("election"),
         s("--hub"),
-        hub.clone(),
+        f.hub.clone(),
         s("--trusted"),
-        trusted.clone(),
+        s(trusted),
         s("--election"),
-        id.clone(),
-    ])
-    .await;
-    assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
-    assert_eq!(r["state"], "finished");
-    assert_eq!(r["trustSource"], "user");
-    let want: Vec<String> = e.expected_tally.iter().map(u64::to_string).collect();
-    assert_eq!(r["tally"], serde_json::json!(want));
+        f.id.clone(),
+    ];
+    a.extend(extra.iter().map(|x| s(x)));
+    a
+}
 
-    // Too few trusted wardens for the committee: not verified.
+/// AC7: ballot proofs are checked by default; `--no-proofs` skips them and the report says so,
+/// as it does when the hub serves no policy (an election finished before policies were stored).
+#[tokio::test]
+async fn verify_election_checks_the_ballot_proofs_unless_told_not_to() {
+    let f = verified().await;
+    let dir = tempdir("proofs");
+    let trusted = write(&dir, "trusted.txt", &f.trusted);
+    let (code, r) = cli(verify_election_args(&f, &trusted, &[])).await;
+    assert_eq!(r["checkKind"], "fullWithProofs", "{r}");
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (2, Some("incomplete")),
+        "{r}"
+    );
+    assert_eq!(r["ballotProofsChecked"], false);
+
+    let (code, r) = cli(verify_election_args(&f, &trusted, &["--no-proofs"])).await;
+    assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
+    assert_eq!(
+        (r["checkKind"].as_str(), r["ballotProofsChecked"].as_bool()),
+        (Some("full"), Some(false))
+    );
+    assert_eq!(
+        r["warnings"],
+        serde_json::json!(["ballot proofs not checked"])
+    );
+
+    let id: [u8; 32] = unhex(&f.id).try_into().unwrap();
+    let bare = verified_with(|t, _| drop(t.responses.remove(&routes::policy(&id)))).await;
+    let (code, r) = cli(verify_election_args(&bare, &trusted, &[])).await;
+    assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
+    assert_eq!(r["ballotProofsChecked"], false);
+    let warning = r["warnings"][0].as_str().unwrap();
+    assert!(warning.starts_with("ballot proofs not checked"), "{r}");
+    assert!(warning.contains("no ballot policy"), "{r}");
+}
+
+/// A trusted list without the committee does not verify the election.
+#[tokio::test]
+async fn a_list_without_the_committee_does_not_verify() {
+    let f = verified().await;
+    let dir = tempdir("committee");
     let other = write(
         &dir,
         "other.txt",
         &format!("{} x\n", hex(warden_sk(4).public_key().as_bytes())),
     );
-    let (code, r) = cli(vec![
-        s("verify"),
-        s("election"),
-        s("--hub"),
-        hub,
-        s("--trusted"),
-        other,
-        s("--election"),
-        id,
-    ])
-    .await;
+    let (code, r) = cli(verify_election_args(&f, &other, &["--no-proofs"])).await;
     assert_ne!(code, 0, "{r}");
     assert_ne!(r["verdict"], "verified");
 }
@@ -142,19 +161,11 @@ async fn a_verified_election_and_its_receipt_verify() {
     let f = verified().await;
     let dir = tempdir("verified");
     let trusted = write(&dir, "trusted.txt", &f.trusted);
-    let (code, r) = cli(vec![
-        s("verify"),
-        s("election"),
-        s("--hub"),
-        f.hub.clone(),
-        s("--trusted"),
-        trusted.clone(),
-        s("--election"),
-        f.id.clone(),
-    ])
-    .await;
+    let (code, r) = cli(verify_election_args(&f, &trusted, &["--no-proofs"])).await;
     assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
     assert_eq!(r["tally"], serde_json::json!(f.tally));
+    assert_eq!(r["state"], "finished");
+    assert_eq!(r["trustSource"], "user");
 
     let receipt = serde_json::json!({
         "electionId": f.id, "pkgDigest": f.counted, "paramsHex": f.params_hex,
@@ -343,9 +354,9 @@ async fn unreachable_group() -> (String, String, String) {
             quorum_q: 2,
             num_fields: 1,
             max_value: 1,
-            flags: 0,
+            flags: wardens_protocol::params::FLAG_VERIFIED,
             committee: vec![[1; 32], [2; 32], [3; 32]],
-            policy: Vec::new(),
+            policy: vec![1],
         },
         shards: (0..2u8)
             .map(|i| ShardEntry {
@@ -410,6 +421,19 @@ async fn verify_group_reports_unreachable_shards_and_refuses_a_wrong_pin() {
         (code, r["verdict"].as_str()),
         (1, Some("incomplete")),
         "{r}"
+    );
+    assert_eq!(r["warnings"], serde_json::json!([]));
+    let mut skip = args(&digest, true);
+    skip.push(s("--no-proofs"));
+    let (code, r) = cli(skip).await;
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (1, Some("incomplete")),
+        "{r}"
+    );
+    assert_eq!(
+        r["warnings"],
+        serde_json::json!(["ballot proofs not checked"])
     );
     let gaps = r["outcome"]["status"]["notCovered"].as_array().unwrap();
     assert_eq!(gaps.len(), 2);

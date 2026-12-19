@@ -1,4 +1,4 @@
-//! Election descriptions, ballots by question and verification codes (SPEC.md "Election
+//! Election descriptions, ballots by layout and verification codes (SPEC.md "Election
 //! metadata", "Verification code"): the `wardens_sdk::{metadata, receipt_code, gate}` functions
 //! for the TypeScript SDK. Bytes cross as hex inside JSON, u64 values as decimal strings.
 #[cfg(target_arch = "wasm32")]
@@ -6,13 +6,15 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
+use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
+use wardens_ballot::validator::policy_of;
 use wardens_protocol::crypto::os_rng;
 use wardens_protocol::params::{ElectionParams, compute_election_id};
 use wardens_protocol::wire::{ElectionInfo, decode};
 use wardens_sdk::ReceiptCode;
 use wardens_sdk::gate::{Invitation, MAX_INVITATIONS, invitations_signing};
 use wardens_sdk::metadata::{
-    Layout, MetadataDraft, MetadataError, QuestionTally, build_metadata, decode_tally,
+    Layout, LayoutKind, LayoutTally, MetadataDraft, MetadataError, build_metadata, decode_tally,
     encode_answers, metadata_nonce, parse_metadata, validate_metadata,
 };
 
@@ -23,23 +25,27 @@ use crate::verify::parse_hex32;
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &str = r#"
-/** `JSON.parse(metadata_build(...))`: the document's bytes, its nonce and its layout. */
-export interface BuiltMetadataJson { bytes: string; nonce: string; layout: LayoutJson }
-export interface QuestionLayoutJson {
-  kind: "single" | "multiple" | "ranked";
-  first: number;
-  fields: number;
+/** `JSON.parse(metadata_build(...))`: the document's bytes, its nonce, its layout and the
+ * ballot mode the election must take (`ballot.mode` of `election_prepare`). */
+export interface BuiltMetadataJson { bytes: string; nonce: string; layout: LayoutJson; mode: BallotModeJson }
+export type LayoutKind = "single" | "multiple" | "ranked" | "yesno";
+export interface LayoutJson {
+  kind: LayoutKind;
+  /** Options, or statements of a yesno layout. */
+  choices: number;
   blank: boolean;
   min: number;
   max: number;
+  /** Choices plus the blank option. */
+  numFields: number;
+  groupSize: number | null;
 }
-export interface LayoutJson { numFields: number; maxValue: number; questions: QuestionLayoutJson[] }
-/** `JSON.parse(metadata_open(...))`: a document bound to the election id, and its layout. */
+/** `JSON.parse(metadata_open(...))`: a document bound to the election and its policy. */
 export interface OpenMetadataJson { metadata: unknown; layout: LayoutJson }
-/** `JSON.parse(tally_decode(...))`, one entry per question. */
-export interface QuestionTallyJson {
-  kind: "single" | "multiple" | "ranked";
-  options: { value: string; share: number | null }[];
+/** `JSON.parse(tally_decode(...))`: one entry per field, the blank option last. */
+export interface LayoutTallyJson {
+  kind: LayoutKind;
+  options: { value: string; share: number | null; notApproved: string | null }[];
   blank: boolean;
   consistent: boolean;
 }
@@ -57,12 +63,27 @@ fn params_of(bytes: &[u8]) -> Result<ElectionParams, Error> {
     ElectionParams::decode_canonical(bytes).map_err(|e| Error::invalid("params", e.to_string()))
 }
 
+/// Canonical `params` and the policy `bytes` bound to them, as a reader checks before reading
+/// a description: a policy of other params cannot change what the document means.
+fn policy_for(params: &[u8], bytes: &[u8]) -> Result<StarkElectionParams, Error> {
+    let p = params_of(params)?;
+    if bytes.len() > MAX_POLICY_LEN {
+        return Err(Error::new(
+            Kind::Verification,
+            "policy",
+            "over MAX_POLICY_LEN bytes",
+        ));
+    }
+    policy_of(&p, bytes).map_err(|e| Error::new(Kind::Verification, "policy", e.to_string()))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BuiltJson<'a> {
     bytes: String,
     nonce: String,
     layout: &'a Layout,
+    mode: crate::voter::ModeJson,
 }
 
 /// The document of `draft_json` (`MetadataDraft`: no `v`, no `salt`) with a fresh salt from the
@@ -84,6 +105,7 @@ pub fn metadata_build_with<R: CryptoRng + ?Sized>(
         bytes: hex::encode(&built.bytes),
         nonce: hex::encode(built.nonce),
         layout: &built.layout,
+        mode: crate::voter::mode_json(&built.mode),
     })
 }
 
@@ -93,14 +115,20 @@ struct OpenJson<'a> {
     layout: &'a Layout,
 }
 
-/// `doc` as the description of election `election_id_hex` with canonical `params` as served: their
-/// id derives from the organizer key and nonce, so `doc` is the one document the id names; then
+/// `doc` as the description of election `election_id_hex` under canonical `params`, whose id
+/// derives from the organizer key and nonce, and the `policy` that binds them; then
 /// `validate_metadata`. Any failure means the election has no description to show.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub fn metadata_open(doc: &[u8], params: &[u8], election_id_hex: &str) -> Result<String, Error> {
+pub fn metadata_open(
+    doc: &[u8],
+    params: &[u8],
+    policy: &[u8],
+    election_id_hex: &str,
+) -> Result<String, Error> {
     let id = parse_hex32(election_id_hex)
         .ok_or_else(|| Error::invalid("election_id", "32-byte hex expected"))?;
-    let p = params_of(params)?;
+    let s = policy_for(params, policy)?;
+    let p = &s.wardens;
     if p.election_id != id || compute_election_id(&p.organizer_pk, &p.organizer_nonce) != id {
         return Err(Error::new(
             Kind::Verification,
@@ -108,7 +136,7 @@ pub fn metadata_open(doc: &[u8], params: &[u8], election_id_hex: &str) -> Result
             "the params are not those of this election id",
         ));
     }
-    let (_, layout) = validate_metadata(doc, &p)
+    let (_, layout) = validate_metadata(doc, &s)
         .map_err(|e| Error::new(Kind::Verification, "metadata_mismatch", e.to_string()))?;
     let metadata = serde_json::from_slice(doc).map_err(|e| Error::decode(e.to_string()))?;
     json(&OpenJson {
@@ -130,14 +158,15 @@ pub fn metadata_nonce_hex(doc: &[u8]) -> String {
     hex::encode(metadata_nonce(doc))
 }
 
-/// The field values of `answers_json` (one list of option indices per question) under `doc`'s
-/// rules; `ballotRule` names the question and rule a refused answer breaks.
+/// The field values of `answer_json` (the chosen option or statement indices, ranked in order,
+/// the blank option at index `choices`) under `doc`'s layout; `ballotRule` names the rule a
+/// refused answer breaks.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub fn ballot_encode(doc: &[u8], answers_json: &str) -> Result<Vec<u64>, Error> {
+pub fn ballot_encode(doc: &[u8], answer_json: &str) -> Result<Vec<u64>, Error> {
     let (_, layout) = parse_metadata(doc).map_err(meta_err)?;
-    let answers: Vec<Vec<u32>> =
-        serde_json::from_str(answers_json).map_err(|e| Error::invalid("answers", e.to_string()))?;
-    encode_answers(&layout, &answers)
+    let answer: Vec<u32> =
+        serde_json::from_str(answer_json).map_err(|e| Error::invalid("answers", e.to_string()))?;
+    encode_answers(&layout, &answer)
         .map_err(|e| Error::new(Kind::BallotRule, "answers", e.to_string()))
 }
 
@@ -146,47 +175,51 @@ pub fn ballot_encode(doc: &[u8], answers_json: &str) -> Result<Vec<u64>, Error> 
 struct OptionJson {
     value: String,
     share: Option<f64>,
+    not_approved: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct QuestionJson {
-    kind: wardens_sdk::metadata::QuestionType,
+struct LayoutTallyJson {
+    kind: LayoutKind,
     options: Vec<OptionJson>,
     blank: bool,
     consistent: bool,
 }
 
-impl From<QuestionTally> for QuestionJson {
-    fn from(q: QuestionTally) -> Self {
-        QuestionJson {
-            kind: q.kind,
-            options: (q.options.into_iter())
+impl From<LayoutTally> for LayoutTallyJson {
+    fn from(t: LayoutTally) -> Self {
+        LayoutTallyJson {
+            kind: t.kind,
+            options: (t.options.into_iter())
                 .map(|o| OptionJson {
                     value: o.value.to_string(),
                     share: o.share,
+                    not_approved: o.not_approved.map(|n| n.to_string()),
                 })
                 .collect(),
-            blank: q.blank,
-            consistent: q.consistent,
+            blank: t.blank,
+            consistent: t.consistent,
         }
     }
 }
 
-/// The stock tally of `params` read by question for `counted` ballots, once `doc` validates
-/// against `params` (SPEC.md "Election metadata": shares and sum checks).
+/// The lane tally of `params`' election read per field for `counted` ballots, once `policy`
+/// binds `params` and `doc` validates against it (SPEC.md "Election metadata": shares, sum
+/// checks and a yesno layout's "did not approve").
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn tally_decode(
     doc: &[u8],
     params: &[u8],
+    policy: &[u8],
     tally: Vec<u64>,
     counted: u64,
 ) -> Result<String, Error> {
-    let p = params_of(params)?;
-    let (_, layout) = validate_metadata(doc, &p)
+    let s = policy_for(params, policy)?;
+    let (_, layout) = validate_metadata(doc, &s)
         .map_err(|e| Error::new(Kind::Verification, "metadata_mismatch", e.to_string()))?;
-    let read = decode_tally(&layout, &p, &tally, counted).map_err(meta_err)?;
-    json(&read.into_iter().map(QuestionJson::from).collect::<Vec<_>>())
+    let read = decode_tally(&layout, &s, &tally, counted).map_err(meta_err)?;
+    json(&LayoutTallyJson::from(read))
 }
 
 /// `H("params", canonical(params))`, lowercase hex, of canonical params.

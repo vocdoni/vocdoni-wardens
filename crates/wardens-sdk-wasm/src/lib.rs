@@ -55,9 +55,9 @@ pub use csp::{credential_assemble, credential_signing, credential_verify};
 #[cfg(feature = "test-hooks")]
 pub use voter::envelope_ciphertexts;
 pub use voter::{
-    KeySet, PendingBallot, Policy, ballot_prepare, ballot_prepare_verified, ballot_prepare_with,
-    batch_certified, cast_at, cast_at_behind, census_weight, credential_open, envelope_describe,
-    keyset_open, policy_open, policy_view, submit_request, verify_rejection,
+    KeySet, PendingBallot, Policy, ballot_prepare, ballot_prepare_with, batch_certified, cast_at,
+    cast_at_behind, census_weight, credential_open, envelope_describe, keyset_open, policy_open,
+    policy_view, submit_request, verify_rejection,
 };
 
 // Election descriptions, ballots by question, verification codes and gate invitations.
@@ -71,7 +71,7 @@ pub use metadata::{
 // Election groups: a group as served, the shard rule, the vectors' checks and `verify_group`.
 pub mod group;
 pub use group::{
-    GroupReport, StarkPolicy, group_amend_decode, group_manifest_check, group_open, group_shard_of,
+    GroupReport, group_amend_decode, group_manifest_check, group_open, group_shard_of,
     group_transcript_hex,
 };
 
@@ -81,9 +81,10 @@ mod js;
 pub mod report;
 pub mod verify;
 pub use report::{
-    CheckKind, Consistency, RECEIPT_NOT_OF_ELECTION, ReceiptReport, Report, ReportCode,
-    TrustSource, Verdict,
+    BALLOT_PROOFS_NOT_CHECKED, CheckKind, Consistency, RECEIPT_NOT_OF_ELECTION, ReceiptReport,
+    Report, ReportCode, TrustSource, Verdict,
 };
 pub use verify::{
-    check_receipt, check_receipt_bytes, check_receipt_code, verify_election, verify_election_bytes,
+    Checkers, check_receipt, check_receipt_bytes, check_receipt_code, verify_election,
+    verify_election_bytes, verify_election_bytes_with,
 };

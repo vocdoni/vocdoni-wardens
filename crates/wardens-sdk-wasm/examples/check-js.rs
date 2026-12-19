@@ -3,9 +3,9 @@
 //! or empty one fails, so a skipped suite cannot pass. Formats, each a JSON array:
 //! - `keys.json`: `{ pkHex, seedHex?, tag, bodyHex, signatureHex }`
 //! - `prepared.json`: `{ shape, organizerPkHex, now, trustedList, paramsHex, censusHex,
-//!   policyHex|null, describe? }`
-//! - `envelopes.json`: `{ shape, infoHex, trustedList, censusHex|null, policyHex|null,
-//!   envelopeHex, pkgDigestHex }`
+//!   policyHex, describe? }`
+//! - `envelopes.json`: `{ shape, infoHex, trustedList, censusHex|null, policyHex, envelopeHex,
+//!   pkgDigestHex }`
 //! - `requests.json`: `{ electionId, envelopeHex, requestHex }`, the request the SDK built for
 //!   that envelope.
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_circuit::validator::StarkValidator;
-use wardens_protocol::admission::{check_eligibility, check_envelope};
+use wardens_protocol::admission::check_envelope;
 use wardens_protocol::package::{BallotEnvelope, PackageForm, full_pkg_digest};
 use wardens_protocol::params::{Census, CensusEntry};
 use wardens_protocol::tags::sig as st;
@@ -72,7 +72,7 @@ fn check_prepared(v: &Value) -> Res<()> {
     prepared_check(
         &bytes(v, "paramsHex")?,
         &bytes(v, "censusHex")?,
-        opt_bytes(v, "policyHex")?,
+        &bytes(v, "policyHex")?,
         &bytes(v, "organizerPkHex")?,
         &trusted,
         now,
@@ -105,20 +105,14 @@ fn check_envelopes(v: &Value) -> Res<()> {
         .map(|b| decode::<Vec<CensusEntry>>(&b).map(Census::new))
         .transpose()
         .map_err(|e| e.to_string())?;
-    match opt_bytes(v, "policyHex")? {
-        None => check_eligibility(params, census.as_ref(), &env, PackageForm::Full)
-            .map(|_| ())
-            .map_err(|e| format!("{e:?}")),
-        Some(policy) => {
-            let validator = StarkValidator::new();
-            validator
-                .register(StarkElectionParams::decode(&policy).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-            check_envelope(params, census.as_ref(), &validator, &env, PackageForm::Full)
-                .map(|_| ())
-                .map_err(|e| format!("{e:?}"))
-        }
-    }
+    let policy = bytes(v, "policyHex")?;
+    let validator = StarkValidator::new();
+    validator
+        .register(StarkElectionParams::decode(&policy).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    check_envelope(params, census.as_ref(), &validator, &env, PackageForm::Full)
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// The request's proof is random, so both sides are compared with validity_proof removed; the

@@ -51,7 +51,7 @@ const checks = [
   full.verdict === 'verified',
   JSON.stringify(full.tally) === JSON.stringify(meta.tally),
   full.receipt?.counted === true && full.receipt?.pinned === true,
-  full.verifiedElection === true && typeof full.trustListSha256 === 'string',
+  JSON.stringify(full.warnings) === JSON.stringify(['ballot proofs not checked']) && typeof full.trustListSha256 === 'string',
   proofs.verdict === 'incomplete' && proofs.checkKind === 'fullWithProofs',
   (proofs.error ?? '').includes('not in transcript'),
   noList.verdict === 'incomplete',
@@ -66,7 +66,7 @@ const checks = [
   notExtractable?.reason === 'not_extractable',
   versions.errorCodes.includes('ProtocolVersion') && versions.admissionErrors.at(-1) === 'VoterQueueFull',
   // The shipped build has the voter exports and no test hook (AC2).
-  typeof sdk.ballot_prepare_verified === 'function' && !('envelope_ciphertexts' in sdk),
+  typeof sdk.ballot_prepare === 'function' && !('ballot_prepare_verified' in sdk) && !('envelope_ciphertexts' in sdk),
   credReq.purpose === 'csp-credential' && credReq.body.length === 144,
   zeroWeight?.kind === 'invalidInput' && zeroWeight?.reason === 'weight',
 ];

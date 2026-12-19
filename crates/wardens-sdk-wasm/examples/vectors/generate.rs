@@ -15,8 +15,9 @@ use wardens_protocol::batch::{
 };
 use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
 use wardens_protocol::credential::CspPublicKey;
+use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::crypto::signing_message;
-use wardens_protocol::package::{BallotEnvelope, full_pkg_digest, pkg_digest, public_form};
+use wardens_protocol::package::{build_package, pkg_digest, public_form};
 use wardens_protocol::params::{ElectionParams, voter_id, warden_id};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tags::sig as st;
@@ -24,16 +25,16 @@ use wardens_protocol::tally::{Consistency, ElectionResult};
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BatchDigestsResponse, CloseResponse, CreateElectionResponse,
     ElectionInfo, ErrorCode, ExtendResponse, PackageStatus, QueueBlock, ResultResponse,
-    SubmitOutcome, SubmitResponse, WardenInfo, WardensResponse, decode, encode,
+    SubmitOutcome, SubmitResponse, WardenInfo, WardensResponse, encode,
 };
 use wardens_sdk::flow::{self, Signing};
 use wardens_sdk_wasm::{
-    TrustedSet, ballot_prepare_with, batch_certified, cast_at, close_request, close_response,
-    close_signing, credential_assemble, credential_signing, decode_api_error,
-    decode_election_state, decode_package_status, decode_result, decode_submit_response,
-    decode_wardens, election_create_request, election_create_response, election_create_signing,
-    election_draft, extend_request, extend_response, extend_signing, keyset_open, receipt_check,
-    submit_request, trusted_parse, versions,
+    TrustedSet, batch_certified, cast_at, close_request, close_response, close_signing,
+    credential_assemble, credential_signing, decode_api_error, decode_election_state,
+    decode_package_status, decode_result, decode_submit_response, decode_wardens,
+    election_create_request, election_create_response, election_create_signing, election_draft,
+    extend_request, extend_response, extend_signing, keyset_open, receipt_check, trusted_parse,
+    versions,
 };
 
 const SEED: &str = "wardens-sdk-vectors-v1";
@@ -70,29 +71,16 @@ fn user_key(tag: u8) -> UserSigningKey {
 #[derive(Clone, Copy)]
 struct Shape {
     name: &'static str,
-    verified: bool,
     csp: bool,
 }
 
-const SHAPES: [Shape; 4] = [
-    Shape {
-        name: "stock-census",
-        verified: false,
-        csp: false,
-    },
-    Shape {
-        name: "stock-csp",
-        verified: false,
-        csp: true,
-    },
+const SHAPES: [Shape; 2] = [
     Shape {
         name: "verified-census",
-        verified: true,
         csp: false,
     },
     Shape {
         name: "verified-csp",
-        verified: true,
         csp: true,
     },
 ];
@@ -127,8 +115,8 @@ impl Ctx {
     }
 }
 
-fn weight(s: Shape, i: usize) -> u64 {
-    if s.verified { 1 + i as u64 } else { 1 }
+fn weight(i: usize) -> u64 {
+    1 + i as u64
 }
 
 /// The `ElectionConfigJson` of a shape: voters 0..4 in reverse order, half by id, half by key.
@@ -137,7 +125,7 @@ fn config(c: &Ctx, s: Shape) -> Value {
         .rev()
         .map(|i| {
             let pk = user_key(0x10 + i as u8).public_key();
-            let w = weight(s, i).to_string();
+            let w = weight(i).to_string();
             if i % 2 == 0 {
                 json!({ "voterId": hex(voter_id(pk.as_bytes())), "weight": w })
             } else {
@@ -154,15 +142,11 @@ fn config(c: &Ctx, s: Shape) -> Value {
         } else {
             json!({ "type": "census", "voters": voters })
         },
-        "ballot": if s.verified {
-            json!({ "type": "verified", "mode": {
-                "numFields": 3, "minValue": "0", "maxValue": "5", "uniqueValues": false,
-                "costExponent": 1, "maxValueSum": "15", "minValueSum": "0",
-                "costFromWeight": false, "weighted": true
-            }, "maxWeight": MAX_WEIGHT.to_string() })
-        } else {
-            json!({ "type": "stock", "numFields": 2, "maxValue": "10" })
-        },
+        "ballot": { "mode": {
+            "numFields": 3, "minValue": "0", "maxValue": "5", "uniqueValues": false,
+            "costExponent": 1, "maxValueSum": "15", "minValueSum": "0",
+            "costFromWeight": false, "weighted": true
+        }, "maxWeight": MAX_WEIGHT.to_string() },
         "committee": (0..3).map(|i| hex(warden_id(&c.wardens[i].public_key()))).collect::<Vec<_>>(),
     })
 }
@@ -220,7 +204,7 @@ fn election(c: &Ctx, s: Shape) -> Res<Value> {
     let pk = c.organizer.public_key().as_bytes().to_vec();
     let cfg = config(c, s);
     let draft = election_draft(&cfg.to_string(), &pk, None, NOW).map_err(d)?;
-    let params = flow::prepare(
+    let policy = flow::prepare(
         draft.spec.clone(),
         draft.wardens.as_ref(),
         draft.eligibility.clone(),
@@ -230,12 +214,12 @@ fn election(c: &Ctx, s: Shape) -> Res<Value> {
         &mut stream(&format!("prepare-{n}")),
     )
     .map_err(d)?;
-    let out = draft
-        .finish(params.clone(), &pk, &c.trusted, NOW)
-        .map_err(d)?;
+    let params = policy.wardens.clone();
+    let out = draft.finish(policy, &pk, &c.trusted, NOW).map_err(d)?;
     let (id, id_hex) = (params.election_id, hex(params.election_id));
     let params_bytes = out.params();
     let census = out.census().map_err(d)?;
+    let policy_bytes = out.policy();
 
     // The key ceremony and the organizer's signature: the election as the hub serves it Ready.
     let create = flow::create_signing(&params);
@@ -283,19 +267,19 @@ fn election(c: &Ctx, s: Shape) -> Res<Value> {
     .map_err(d)?;
 
     let mut v = json!({
-        "shape": n, "verified": s.verified, "csp": s.csp, "now": NOW,
+        "shape": n, "csp": s.csp, "now": NOW,
         "config": cfg,
         "electionId": id_hex,
         "paramsHex": hex(&params_bytes),
         "censusHex": hex(&census),
-        "policyHex": out.policy().map(hex),
+        "policyHex": hex(&policy_bytes),
         "prepared": parse(&out.describe().map_err(d)?)?,
         "infoHex": hex(&info_bytes),
         "createdHex": hex(&created),
         "created": parse(&election_create_response(&created, &params_bytes).map_err(d)?)?,
         "createSigning": parse(&election_create_signing(&params_bytes).map_err(d)?)?,
         "createSignatureHex": hex(&create_sig),
-        "createRequestHex": hex(election_create_request(&params_bytes, &census, &create_sig, &c.trusted, NOW).map_err(d)?),
+        "createRequestHex": hex(election_create_request(&params_bytes, &census, &policy_bytes, &create_sig, &c.trusted, NOW).map_err(d)?),
         "issuedAt": issued_at,
         "closeSigning": parse(&close_signing(&id_hex, issued_at).map_err(d)?)?,
         "closeSignatureHex": hex(&close_sig),
@@ -319,7 +303,7 @@ fn election(c: &Ctx, s: Shape) -> Res<Value> {
             .map(|i| {
                 let pk = user_key(0x10 + i as u8).public_key();
                 let vid = hex(voter_id(pk.as_bytes()));
-                let w = weight(s, i);
+                let w = weight(i);
                 let sg = flow::credential_signing(&id, &voter_id(pk.as_bytes()), w);
                 let sig = signed(&format!("credential-{n}-{i}"), &sg, &c.csp)?;
                 let csp_pk = c.csp.public_key();
@@ -335,76 +319,50 @@ fn election(c: &Ctx, s: Shape) -> Res<Value> {
         v["credentials"] = json!(creds);
     }
 
-    // One stock ballot of voter 1 under two streams (build, then sign), its request body and a
-    // certified answer. A verified ballot's proof is random, so none is recorded.
-    if !s.verified {
-        let ks =
-            keyset_open(&info_bytes, &id_hex, &c.trusted, true, false, None, None).map_err(d)?;
-        let vsk = user_key(0x11);
-        let vpk = vsk.public_key().as_bytes().to_vec();
-        let at = cast_at(&ks, NOW + 7, None).map_err(d)?;
-        let cred = v["credentials"][1]["credentialHex"]
-            .as_str()
-            .map(|h| hex::decode(h).map_err(d))
-            .transpose()?;
-        let votes = vec![3u64, 4];
-        let pending = ballot_prepare_with(
-            &ks,
-            None,
-            &vpk,
-            votes.clone(),
-            1,
-            at,
-            cred.as_deref(),
-            &mut stream(&format!("ballot-build-{n}")),
-        )
-        .map_err(d)?;
-        let signing = parse(&pending.signing().map_err(d)?)?;
-        let body = hex::decode(signing["body"].as_str().unwrap_or_default()).map_err(d)?;
-        let sig = vsk
-            .sign(st::BALLOT, &body, &mut stream(&format!("ballot-sign-{n}")))
-            .map_err(d)?;
-        let env = pending.finish(&sig).map_err(d)?;
-        let parsed: BallotEnvelope = decode(&env).map_err(d)?;
-        let public = public_form(&params, &parsed.package).map_err(d)?;
-        let digest = full_pkg_digest(&params, &parsed.package).map_err(d)?;
-        let entry = certify(
-            c,
-            &format!("certify-{n}"),
-            &params,
-            ks.key_set().genesis,
-            &public,
-            &[1, 2],
-        )?;
-        let queued = encode(&SubmitResponse {
-            outcomes: vec![SubmitOutcome::Queued { seq: 0 }],
-        })
-        .map_err(d)?;
-        let status = encode(&PackageStatus::Logged {
-            batch_no: 0,
-            position: 0,
-        })
-        .map_err(d)?;
-        let digests = encode(&BatchDigestsResponse {
-            entry: entry.clone(),
-            digests: vec![digest],
-        })
-        .map_err(d)?;
-        v["ballot"] = json!({
-            "voter": 1, "votes": votes.iter().map(u64::to_string).collect::<Vec<_>>(),
-            "castAt": at.to_string(), "weight": "1",
-            "signing": signing, "signatureHex": hex(&sig), "envelopeHex": hex(&env),
-            "pkgDigestHex": hex(digest), "publicPackageHex": hex(&public),
-            "requestHex": hex(submit_request(&id_hex, &env).map_err(d)?),
-            "queuedHex": hex(&queued),
-            "submitted": parse(&decode_submit_response(&queued).map_err(d)?)?,
-            "statusHex": hex(&status),
-            "digestsHex": hex(&digests),
-            "certified": parse(
-                &batch_certified(&ks, &digests, &hex(digest), &c.trusted).map_err(d)?
-            )?,
-        });
-    }
+    // Voter 1's package as logged and the hub's answers about it, its certificate checked
+    // against the trusted list. Its envelope would carry a random proof, so none is recorded.
+    let ks = keyset_open(&info_bytes, &id_hex, &c.trusted, true, false, None, None).map_err(d)?;
+    let vid = voter_id(user_key(0x11).public_key().as_bytes());
+    let at = cast_at(&ks, NOW + 7, None).map_err(d)?;
+    let matrix = Matrix::for_election(&id).map_err(d)?;
+    let lanes = vec![1u64; usize::from(params.num_fields)];
+    let mut r = stream(&format!("package-{n}"));
+    let full =
+        build_package(ks.key_set(), &matrix, &vid, weight(1), at, &lanes, &mut r).map_err(d)?;
+    let public = public_form(&params, &full).map_err(d)?;
+    let digest = pkg_digest(&public);
+    let genesis = ks.key_set().genesis;
+    let entry = certify(
+        c,
+        &format!("certify-{n}"),
+        &params,
+        genesis,
+        &public,
+        &[1, 2],
+    )?;
+    let queued = encode(&SubmitResponse {
+        outcomes: vec![SubmitOutcome::Queued { seq: 0 }],
+    })
+    .map_err(d)?;
+    let status = encode(&PackageStatus::Logged {
+        batch_no: 0,
+        position: 0,
+    })
+    .map_err(d)?;
+    let digests = encode(&BatchDigestsResponse {
+        entry,
+        digests: vec![digest],
+    })
+    .map_err(d)?;
+    v["logged"] = json!({
+        "voter": 1, "castAt": at.to_string(), "weight": weight(1).to_string(),
+        "pkgDigestHex": hex(digest), "publicPackageHex": hex(&public),
+        "queuedHex": hex(&queued),
+        "submitted": parse(&decode_submit_response(&queued).map_err(d)?)?,
+        "statusHex": hex(&status),
+        "digestsHex": hex(&digests),
+        "certified": parse(&batch_certified(&ks, &digests, &hex(digest), &c.trusted).map_err(d)?)?,
+    });
     Ok(v)
 }
 

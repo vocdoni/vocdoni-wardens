@@ -16,7 +16,8 @@ use wardens_protocol::WardenId;
 use wardens_protocol::credential::CspPublicKey;
 use wardens_protocol::crypto::{UserSigningKey, signing_message};
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, Eligibility, close_body, extend_body, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, close_body, extend_body, voter_id,
+    warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags::sig as st;
@@ -102,30 +103,19 @@ fn mode_json() -> Value {
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
-    StockCensus,
-    StockCsp,
-    VerifiedCensus,
-    VerifiedCsp,
+    Census,
+    Csp,
 }
 
-const SHAPES: [Shape; 4] = [
-    Shape::StockCensus,
-    Shape::StockCsp,
-    Shape::VerifiedCensus,
-    Shape::VerifiedCsp,
-];
+const SHAPES: [Shape; 2] = [Shape::Census, Shape::Csp];
 
 impl Shape {
-    fn verified(self) -> bool {
-        matches!(self, Shape::VerifiedCensus | Shape::VerifiedCsp)
-    }
-
     fn csp(self) -> bool {
-        matches!(self, Shape::StockCsp | Shape::VerifiedCsp)
+        matches!(self, Shape::Csp)
     }
 
     fn weight(self, i: usize) -> u64 {
-        if self.verified() { 1 + i as u64 } else { 1 }
+        1 + i as u64
     }
 
     /// Voters 0..4 in reverse order, half by voter id and half by public key.
@@ -150,11 +140,7 @@ impl Shape {
             } else {
                 json!({ "type": "census", "voters": voters })
             },
-            "ballot": if self.verified() {
-                json!({ "type": "verified", "mode": mode_json(), "maxWeight": MAX_WEIGHT.to_string() })
-            } else {
-                json!({ "type": "stock", "numFields": 2, "maxValue": "10" })
-            },
+            "ballot": { "mode": mode_json(), "maxWeight": MAX_WEIGHT.to_string() },
         });
         if with_committee {
             c["committee"] = json!(committee().iter().map(hex).collect::<Vec<_>>());
@@ -164,14 +150,7 @@ impl Shape {
 
     /// What `Organizer::create_election` / `create_csp_election` compute, with `flow::prepare`
     /// drawing from `seed`.
-    fn native(
-        self,
-        seed: u64,
-    ) -> (
-        ElectionParams,
-        Vec<CensusEntry>,
-        Option<StarkElectionParams>,
-    ) {
+    fn native(self, seed: u64) -> (ElectionParams, Vec<CensusEntry>, StarkElectionParams) {
         let entries = (0..4)
             .map(|i| CensusEntry {
                 voter_id: voter_id(voter_sk(i).public_key().as_bytes()),
@@ -192,27 +171,19 @@ impl Shape {
             (c, e)
         };
         let cap = if self.csp() { 8 } else { 4 };
-        let (num_fields, max_value, rules) = if self.verified() {
-            let (n, m) = wardens_shape(&mode(), MAX_WEIGHT, cap).unwrap();
-            (n, m, ballot_rules(&mode(), MAX_WEIGHT, cap).unwrap())
-        } else {
-            (2, 10, [0; 32])
-        };
         let spec = ElectionSpec {
             nu: 3,
             theta: 2,
             quorum_q: 2,
-            num_fields,
-            max_value,
+            mode: mode(),
+            max_weight: MAX_WEIGHT,
             start: NOW,
             end: NOW + 600,
             allow_theta_one: false,
-            verified: self.verified(),
-            ballot_rules: rules,
             committee: Some(committee()),
             organizer_nonce: None,
         };
-        let params = flow::prepare(
+        let policy = flow::prepare(
             spec,
             None,
             eligibility,
@@ -222,9 +193,16 @@ impl Shape {
             &mut rng(seed),
         )
         .unwrap();
-        let policy = (self.verified())
-            .then(|| StarkElectionParams::new(params.clone(), mode(), MAX_WEIGHT).unwrap());
-        (params, census, policy)
+        // The shape and rules are the mode's at the voter cap, and the flag is always set.
+        let (n, m) = wardens_shape(&mode(), MAX_WEIGHT, cap).unwrap();
+        let p = &policy.wardens;
+        assert_eq!((p.num_fields, p.max_value), (n, m));
+        assert_eq!(
+            p.ballot_rules,
+            ballot_rules(&mode(), MAX_WEIGHT, cap).unwrap()
+        );
+        assert_eq!(p.flags & FLAG_VERIFIED, FLAG_VERIFIED);
+        (policy.wardens.clone(), census, policy)
     }
 
     /// The export's path with `flow::prepare` drawing from `seed` instead of the OS.
@@ -232,7 +210,7 @@ impl Shape {
         let pk = organizer_pk();
         let d = election_draft(&self.config(NOW, true).to_string(), &pk, None, NOW).unwrap();
         let t = trusted();
-        let params = flow::prepare(
+        let policy = flow::prepare(
             d.spec.clone(),
             d.wardens.as_ref(),
             d.eligibility.clone(),
@@ -242,7 +220,7 @@ impl Shape {
             &mut rng(seed),
         )
         .unwrap();
-        d.finish(params, &pk, &t, NOW).unwrap()
+        d.finish(policy, &pk, &t, NOW).unwrap()
     }
 }
 
@@ -250,7 +228,7 @@ fn check(out: &PreparedOut, expected: Option<String>) -> Result<PreparedOut, Err
     prepared_check(
         &out.params(),
         &out.census().unwrap(),
-        out.policy(),
+        &out.policy(),
         &organizer_pk(),
         &trusted(),
         NOW,
@@ -265,11 +243,7 @@ fn a_draft_is_flow_prepare_under_the_same_stream() {
         let (params, census, policy) = shape.native(seed);
         assert_eq!(out.params(), params.canonical(), "{shape:?}");
         assert_eq!(out.census().unwrap(), encode(&census).unwrap(), "{shape:?}");
-        assert_eq!(
-            out.policy(),
-            policy.as_ref().map(|p| p.encode()),
-            "{shape:?}"
-        );
+        assert_eq!(out.policy(), policy.encode(), "{shape:?}");
         // A CSP draft carries the encoded empty census.
         assert_eq!(shape.csp(), out.census().unwrap() == [0]);
 
@@ -278,18 +252,11 @@ fn a_draft_is_flow_prepare_under_the_same_stream() {
         assert_eq!(d["paramsHex"], hex(params.canonical()));
         assert_eq!(d["params"]["end"], (NOW + 600).to_string());
         assert_eq!(d["params"]["committee"][2], hex(committee()[2]));
-        match &policy {
-            None => assert!(d["policy"].is_null()),
-            Some(p) => {
-                let id = hex(params.election_id);
-                assert_eq!(d["policy"]["fileName"], format!("{id}.policy"));
-                assert_eq!(d["policy"]["electionId"], id);
-                assert_eq!(d["policy"]["rulesDigest"], hex(params.ballot_rules));
-                assert_eq!(d["policy"]["policyDigest"], hex(p.digest()));
-                use sha2::{Digest as _, Sha256};
-                assert_eq!(d["policy"]["sha256"], hex(Sha256::digest(p.encode())));
-            }
-        }
+        assert_eq!(d["params"]["flags"], FLAG_VERIFIED);
+        assert_eq!(d["policy"]["rulesDigest"], hex(params.ballot_rules));
+        assert_eq!(d["policy"]["policyDigest"], hex(policy.digest()));
+        use sha2::{Digest as _, Sha256};
+        assert_eq!(d["policy"]["sha256"], hex(Sha256::digest(policy.encode())));
         // The draft passes its own snapshot check.
         let again = check(&out, Some(out.describe().unwrap())).unwrap();
         assert_eq!(again.params(), out.params());
@@ -393,13 +360,17 @@ async fn requests_are_the_native_organizers_bytes() {
         let out = shape.prepared(seed);
         let p = out.election_params();
         let id = hex(p.election_id);
-        org.submit(p, out.census_entries().to_vec()).await.unwrap();
+        org.submit(out.stark_policy(), out.census_entries().to_vec())
+            .await
+            .unwrap();
         let (path, body) = last(&seen);
         assert_eq!(path, routes::ELECTIONS);
         let req: CreateElection = decode(&body).unwrap();
+        assert_eq!(req.policy, out.policy());
         let mine = election_create_request(
             &out.params(),
             &out.census().unwrap(),
+            &out.policy(),
             &req.organizer_sig,
             &t,
             NOW,
@@ -458,7 +429,7 @@ async fn requests_are_the_native_organizers_bytes() {
 
     // Without a committee both pick the hub's connected trusted wardens, ascending, first nu.
     let start = unix_now();
-    let config = Shape::StockCensus.config(start, false).to_string();
+    let config = Shape::Census.config(start, false).to_string();
     let wardens = encode(&wardens_response()).unwrap();
     let out = election_prepare(&config, &pk, Some(wardens), &t, start).unwrap();
     let d = election_draft(&config, &pk, None, start).unwrap();
@@ -471,7 +442,7 @@ async fn requests_are_the_native_organizers_bytes() {
         .to_vec();
     want.sort_unstable();
     assert_eq!(out.election_params().committee, want);
-    assert_eq!(native.committee, want);
+    assert_eq!(native.wardens.committee, want);
 }
 
 #[test]
@@ -495,12 +466,14 @@ fn requests_signed_from_one_stream_or_a_key_handle_are_the_flow_requests() {
         assert_eq!(s["body"], hex(&body));
         assert_eq!(s["message"], hex(signing_message(st::CREATE, &body)));
         let sig = flow::create_signing(p).sign(&sk, &mut rng(seed)).unwrap();
+        let policy = out.stark_policy();
+        let entries = out.census_entries().to_vec();
         let want =
-            encode(&flow::create_request(p, out.census_entries().to_vec(), sig.clone()).unwrap())
-                .unwrap();
+            encode(&flow::create_request(policy, entries.clone(), sig.clone()).unwrap()).unwrap();
         let census = out.census().unwrap();
+        let policy_bytes = out.policy();
         assert_eq!(
-            election_create_request(&out.params(), &census, &sig, &t, NOW).unwrap(),
+            election_create_request(&out.params(), &census, &policy_bytes, &sig, &t, NOW).unwrap(),
             want
         );
         let request = |s: &Value| {
@@ -525,10 +498,11 @@ fn requests_signed_from_one_stream_or_a_key_handle_are_the_flow_requests() {
                 None,
             )
             .unwrap();
-        let built = election_create_request(&out.params(), &census, &sig, &t, NOW).unwrap();
+        let built =
+            election_create_request(&out.params(), &census, &policy_bytes, &sig, &t, NOW).unwrap();
         assert_eq!(
             built,
-            encode(&flow::create_request(p, out.census_entries().to_vec(), sig).unwrap()).unwrap()
+            encode(&flow::create_request(policy, entries, sig).unwrap()).unwrap()
         );
 
         // Close and extend.
@@ -580,17 +554,21 @@ fn requests_signed_from_one_stream_or_a_key_handle_are_the_flow_requests() {
 fn request_builders_refuse_what_the_hub_would() {
     let pk = organizer_pk();
     let t = trusted();
-    let out = Shape::VerifiedCensus.prepared(30);
+    let out = Shape::Census.prepared(30);
     let p = out.election_params();
     let id = hex(p.election_id);
     let census = out.census().unwrap();
+    let policy = out.policy();
     let sig = flow::create_signing(p)
         .sign(&organizer(), &mut rng(1))
         .unwrap();
     let other = UserSigningKey::from_seed(&[3; 32]);
     let foreign = flow::create_signing(p).sign(&other, &mut rng(1)).unwrap();
+    let create = |census: &[u8], policy: &[u8], sig: &[u8], t: &TrustedSet, now| {
+        election_create_request(&out.params(), census, policy, sig, t, now)
+    };
     assert_err(
-        election_create_request(&out.params(), &census, &foreign, &t, NOW),
+        create(&census, &policy, &foreign, &t, NOW),
         Kind::Signer,
         "bad_signature",
     );
@@ -598,26 +576,35 @@ fn request_builders_refuse_what_the_hub_would() {
     let mut entries = out.census_entries().to_vec();
     entries.reverse();
     assert_err(
-        election_create_request(&out.params(), &encode(&entries).unwrap(), &sig, &t, NOW),
+        create(&encode(&entries).unwrap(), &policy, &sig, &t, NOW),
         Kind::InvalidInput,
         "census",
     );
     entries.pop();
     entries.reverse();
     assert_err(
-        election_create_request(&out.params(), &encode(&entries).unwrap(), &sig, &t, NOW),
+        create(&encode(&entries).unwrap(), &policy, &sig, &t, NOW),
         Kind::InvalidInput,
         "census",
     );
+    // No policy, one of other params, one over the cap: the hub would refuse each.
+    let theirs = Shape::Census.prepared(31).policy();
+    for bad in [Vec::new(), theirs, vec![0; 8193]] {
+        assert_err(
+            create(&census, &bad, &sig, &t, NOW),
+            Kind::InvalidInput,
+            "policy",
+        );
+    }
     // Expired, and a committee outside the trusted list.
     assert_err(
-        election_create_request(&out.params(), &census, &sig, &t, NOW + 600),
+        create(&census, &policy, &sig, &t, NOW + 600),
         Kind::InvalidInput,
         "params",
     );
     let few = trusted_parse(&list(1..5)).unwrap();
     assert_err(
-        election_create_request(&out.params(), &census, &sig, &few, NOW),
+        create(&census, &policy, &sig, &few, NOW),
         Kind::InvalidInput,
         "params",
     );
@@ -686,7 +673,7 @@ fn request_builders_refuse_what_the_hub_would() {
 #[test]
 fn open_params_need_the_organizers_signature_and_key() {
     let pk = organizer_pk();
-    let out = Shape::StockCensus.prepared(40);
+    let out = Shape::Census.prepared(40);
     let p = out.election_params().clone();
     let id = hex(p.election_id);
     let sig = flow::create_signing(&p)
@@ -745,8 +732,10 @@ fn open_params_need_the_organizers_signature_and_key() {
         Kind::InvalidInput,
         "not_organizer",
     );
+    // A body cut short does not decode.
+    let body = info(p, sig);
     assert_err(
-        election_open_params(&info(p, sig)[1..], &id, &pk),
+        election_open_params(&body[..body.len() - 1], &id, &pk),
         Kind::HubDecode,
         "decode",
     );
@@ -806,9 +795,8 @@ fn every_redundant_field_of_a_saved_draft_is_checked() {
                 Kind::InvalidInput,
                 "prepared_mismatch",
             );
-            // A value of the right type is named; an unknown eligibility type, or a policy
-            // object in place of null, fails to parse.
-            if !["policy", "params.eligibility.type"].contains(&path.as_str()) {
+            // A value of the right type is named; an unknown eligibility type fails to parse.
+            if path != "params.eligibility.type" {
                 assert_eq!(e.detail.as_deref(), Some(path.as_str()), "{shape:?}");
             }
         }
@@ -829,7 +817,7 @@ fn every_redundant_field_of_a_saved_draft_is_checked() {
             );
         }
         // Another shape's description of the same seed.
-        let other = SHAPES[(shape as usize + 1) % 4].prepared(seed);
+        let other = SHAPES[(shape as usize + 1) % 2].prepared(seed);
         assert_err(
             check(&out, Some(other.describe().unwrap())),
             Kind::InvalidInput,
@@ -846,14 +834,14 @@ fn every_changed_byte_of_a_saved_draft_is_refused() {
         let out = shape.prepared(seed);
         let expected = Some(out.describe().unwrap());
         let (params, census, policy) = (out.params(), out.census().unwrap(), out.policy());
-        let run = |params: &[u8], census: &[u8], policy: Option<Vec<u8>>| {
+        let run = |params: &[u8], census: &[u8], policy: &[u8]| {
             prepared_check(params, census, policy, &pk, &t, NOW, expected.clone())
         };
         for i in 0..params.len() {
             let mut b = params.clone();
             b[i] ^= 0x01;
             assert!(
-                run(&b, &census, policy.clone()).is_err(),
+                run(&b, &census, &policy).is_err(),
                 "{shape:?} params byte {i}"
             );
         }
@@ -861,31 +849,26 @@ fn every_changed_byte_of_a_saved_draft_is_refused() {
             let mut b = census.clone();
             b[i] ^= 0x01;
             assert!(
-                run(&params, &b, policy.clone()).is_err(),
+                run(&params, &b, &policy).is_err(),
                 "{shape:?} census byte {i}"
             );
         }
-        if let Some(policy) = &policy {
-            for i in 0..policy.len() {
-                let mut b = policy.clone();
-                b[i] ^= 0x01;
-                assert!(
-                    run(&params, &census, Some(b)).is_err(),
-                    "{shape:?} policy byte {i}"
-                );
-            }
-            assert_err(run(&params, &census, None), Kind::InvalidInput, "policy");
-            // A valid policy of another election of the same shape.
-            let theirs = shape.prepared(seed + 100).policy();
-            assert_err(
-                prepared_check(&params, &census, theirs, &pk, &t, NOW, None),
-                Kind::InvalidInput,
-                "policy",
+        for i in 0..policy.len() {
+            let mut b = policy.clone();
+            b[i] ^= 0x01;
+            assert!(
+                run(&params, &census, &b).is_err(),
+                "{shape:?} policy byte {i}"
             );
-        } else {
-            let verified = Shape::VerifiedCensus.prepared(seed).policy();
+        }
+        assert_err(run(&params, &census, &[]), Kind::InvalidInput, "policy");
+        // A valid policy of another election, of this shape and of the other.
+        for theirs in [
+            shape.prepared(seed + 100),
+            SHAPES[(shape as usize + 1) % 2].prepared(seed),
+        ] {
             assert_err(
-                run(&params, &census, verified),
+                prepared_check(&params, &census, &theirs.policy(), &pk, &t, NOW, None),
                 Kind::InvalidInput,
                 "policy",
             );
@@ -896,7 +879,7 @@ fn every_changed_byte_of_a_saved_draft_is_refused() {
             prepared_check(
                 &params,
                 &census,
-                policy.clone(),
+                &policy,
                 other.public_key().as_bytes(),
                 &t,
                 NOW,
@@ -906,13 +889,13 @@ fn every_changed_byte_of_a_saved_draft_is_refused() {
             "not_organizer",
         );
         assert_err(
-            prepared_check(&params, &census, policy.clone(), &pk, &t, NOW + 600, None),
+            prepared_check(&params, &census, &policy, &pk, &t, NOW + 600, None),
             Kind::InvalidInput,
             "params",
         );
         let few = trusted_parse(&list(1..5)).unwrap();
         assert_err(
-            prepared_check(&params, &census, policy.clone(), &pk, &few, NOW, None),
+            prepared_check(&params, &census, &policy, &pk, &few, NOW, None),
             Kind::InvalidInput,
             "params",
         );
@@ -924,7 +907,7 @@ fn every_changed_byte_of_a_saved_draft_is_refused() {
             entries.swap(0, 1);
         }
         assert_err(
-            run(&params, &encode(&entries).unwrap(), policy.clone()),
+            run(&params, &encode(&entries).unwrap(), &policy),
             Kind::InvalidInput,
             "census",
         );
@@ -938,14 +921,14 @@ fn a_config_is_parsed_strictly() {
     let prep = |c: &Value, wardens: Option<Vec<u8>>| {
         election_prepare(&c.to_string(), &pk, wardens, &t, NOW)
     };
-    let base = Shape::VerifiedCensus.config(NOW, true);
+    let base = Shape::Census.config(NOW, true);
     prep(&base, None).unwrap();
     // `start` defaults to `now`.
     let mut c = base.clone();
     c.as_object_mut().unwrap().remove("start");
     assert_eq!(prep(&c, None).unwrap().election_params().start, NOW);
 
-    let config_errors: [fn(&mut Value); 8] = [
+    let config_errors: [fn(&mut Value); 11] = [
         |c| c["unknown"] = json!(1),
         |c| c["end"] = json!(NOW + 600),
         |c| c["end"] = json!(format!("0{}", NOW + 600)),
@@ -954,6 +937,10 @@ fn a_config_is_parsed_strictly() {
         |c| c["nu"] = json!(256),
         |c| c["ballot"]["mode"]["extra"] = json!(true),
         |c| c["eligibility"]["type"] = json!("open"),
+        // Every election is verified: no ballot type, no stock ballot, no missing mode.
+        |c| c["ballot"]["type"] = json!("verified"),
+        |c| c["ballot"] = json!({ "type": "stock", "numFields": 2, "maxValue": "10" }),
+        |c| drop(c["ballot"].as_object_mut().unwrap().remove("mode")),
     ];
     for f in config_errors {
         let mut c = base.clone();
@@ -980,12 +967,9 @@ fn a_config_is_parsed_strictly() {
         f(&mut c);
         assert_err(prep(&c, None), Kind::InvalidInput, "census");
     }
-    // A weight above maxWeight, and a stock election with weights.
+    // A weight above maxWeight.
     let mut c = base.clone();
     c["eligibility"]["voters"][0]["weight"] = json!("9");
-    assert_err(prep(&c, None), Kind::InvalidInput, "census");
-    let mut c = Shape::StockCensus.config(NOW, true);
-    c["eligibility"]["voters"][0]["weight"] = json!("2");
     assert_err(prep(&c, None), Kind::InvalidInput, "census");
     // With the cost from the weight, a weight below the cheapest ballot could cast none.
     let mut c = base.clone();
@@ -999,6 +983,17 @@ fn a_config_is_parsed_strictly() {
     let mut c = base.clone();
     c["ballot"]["mode"]["costExponent"] = json!(4);
     assert_err(prep(&c, None), Kind::InvalidInput, "ballot");
+    // A packing over 24 lanes is refused before any nonce is drawn.
+    let mut c = base.clone();
+    c["ballot"]["mode"]["numFields"] = json!(25);
+    c["ballot"]["mode"]["maxValue"] = json!("1");
+    c["ballot"]["mode"]["maxValueSum"] = json!("25");
+    c["ballot"]["maxWeight"] = json!((1u64 << 31).to_string());
+    let e = assert_err(prep(&c, None), Kind::InvalidInput, "ballot");
+    assert!(
+        e.detail.as_deref().unwrap_or_default().contains("24 lanes"),
+        "{e}"
+    );
     let mut c = base.clone();
     c["theta"] = json!(1);
     assert_err(prep(&c, None), Kind::InvalidInput, "params");
@@ -1008,7 +1003,7 @@ fn a_config_is_parsed_strictly() {
         "params",
     );
     // No committee: the hub's list is needed, and must hold nu connected trusted wardens.
-    let bare = Shape::StockCensus.config(NOW, false);
+    let bare = Shape::Census.config(NOW, false);
     assert_err(prep(&bare, None), Kind::InvalidInput, "committee");
     let mut few = wardens_response();
     few.wardens.truncate(3);

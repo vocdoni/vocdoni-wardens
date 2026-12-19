@@ -4,19 +4,18 @@
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use rand_core::CryptoRng;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use wardens_ballot::mode::{BallotError, check_ballot};
+use wardens_ballot::mode::{BallotError, BallotMode, check_ballot};
 use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
 use wardens_circuit::circuit::{ElectionCircuit, ProveError};
 use wardens_circuit::voter::build_unsigned;
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::Credential;
-use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::crypto::{UserPublicKey, os_rng};
 use wardens_protocol::package::{
     BallotEnvelope, CLOCK_SKEW, ENVELOPE_VERSION, FullPackage, full_pkg_digest, parse_full_package,
@@ -46,7 +45,6 @@ export interface KeySetJson {
   electionId: string;
   paramsHex: string;
   params: ParamsJson;
-  verified: boolean;
   csp: boolean;
   keySetDigest: string;
   genesis: string;
@@ -133,8 +131,6 @@ fn public_key(pk: &[u8]) -> Result<UserPublicKey, Error> {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct KeySet {
     keys: VerifiedKeySet,
-    /// Expanded on the first stock ballot; a verified ballot uses its circuit's.
-    matrix: OnceLock<Arc<Matrix>>,
 }
 
 impl std::fmt::Debug for KeySet {
@@ -149,7 +145,6 @@ struct KeySetJson {
     election_id: String,
     params_hex: String,
     params: ParamsJson,
-    verified: bool,
     csp: bool,
     key_set_digest: String,
     genesis: String,
@@ -169,7 +164,6 @@ impl KeySet {
             election_id: hex::encode(p.election_id),
             params_hex: hex::encode(p.canonical()),
             params: ParamsJson::of(p),
-            verified: p.verified(),
             csp: p.csp_key().is_some(),
             key_set_digest: hex::encode(self.keys.key_set_digest),
             genesis: hex::encode(self.keys.genesis),
@@ -180,15 +174,6 @@ impl KeySet {
 impl KeySet {
     pub fn key_set(&self) -> &VerifiedKeySet {
         &self.keys
-    }
-
-    fn matrix(&self) -> Result<Arc<Matrix>, Error> {
-        if let Some(m) = self.matrix.get() {
-            return Ok(m.clone());
-        }
-        let m = Matrix::for_election(&self.keys.params.election_id)
-            .map_err(|e| Error::new(Kind::Internal, "matrix", e.to_string()))?;
-        Ok(self.matrix.get_or_init(|| Arc::new(m)).clone())
     }
 }
 
@@ -245,13 +230,10 @@ pub fn keyset_open(
             "the election is another organizer's",
         ));
     }
-    Ok(KeySet {
-        keys,
-        matrix: OnceLock::new(),
-    })
+    Ok(KeySet { keys })
 }
 
-/// A verified election's policy, bound to its key set's params, with its circuit built.
+/// An election's ballot policy, bound to its key set's params, with its circuit built.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct Policy {
     circuit: Arc<ElectionCircuit>,
@@ -264,9 +246,10 @@ impl std::fmt::Debug for Policy {
     }
 }
 
+/// `BallotModeJson`: what `election_prepare` takes and `metadata_build` derives.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ModeJson {
+pub(crate) struct ModeJson {
     num_fields: u8,
     min_value: String,
     max_value: String,
@@ -306,8 +289,22 @@ struct PolicyViewJson<'a> {
     field_tally: Option<Vec<String>>,
 }
 
+pub(crate) fn mode_json(m: &BallotMode) -> ModeJson {
+    ModeJson {
+        num_fields: m.num_fields,
+        min_value: m.min_value.to_string(),
+        max_value: m.max_value.to_string(),
+        unique_values: m.unique_values,
+        cost_exponent: m.cost_exponent,
+        max_value_sum: m.max_value_sum.to_string(),
+        min_value_sum: m.min_value_sum.to_string(),
+        cost_from_weight: m.cost_from_weight,
+        weighted: m.weighted,
+    }
+}
+
 fn policy_json<'a>(s: &StarkElectionParams, sha256: &'a str) -> PolicyJson<'a> {
-    let (m, k) = (&s.mode, s.packing());
+    let k = s.packing();
     PolicyJson {
         election_id: hex::encode(s.wardens.election_id),
         sha256,
@@ -315,17 +312,7 @@ fn policy_json<'a>(s: &StarkElectionParams, sha256: &'a str) -> PolicyJson<'a> {
         rules_digest: hex::encode(s.rules_digest()),
         params_digest: hex::encode(s.wardens.digest()),
         max_weight: s.max_weight.to_string(),
-        mode: ModeJson {
-            num_fields: m.num_fields,
-            min_value: m.min_value.to_string(),
-            max_value: m.max_value.to_string(),
-            unique_values: m.unique_values,
-            cost_exponent: m.cost_exponent,
-            max_value_sum: m.max_value_sum.to_string(),
-            min_value_sum: m.min_value_sum.to_string(),
-            cost_from_weight: m.cost_from_weight,
-            weighted: m.weighted,
-        },
+        mode: mode_json(&s.mode),
         packing: PackingJson {
             bits: k.bits,
             slots: k.slots,
@@ -360,12 +347,6 @@ pub fn policy_view(bytes: &[u8], lanes: Option<Vec<u64>>) -> Result<String, Erro
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn policy_open(bytes: &[u8], keys: &KeySet) -> Result<Policy, Error> {
     let params = &keys.keys.params;
-    if !params.verified() {
-        return Err(Error::invalid(
-            "not_verified",
-            "an unverified election has no policy",
-        ));
-    }
     if bytes.len() > MAX_POLICY_LEN {
         return Err(verification("policy", "over MAX_POLICY_LEN bytes"));
     }
@@ -424,8 +405,7 @@ pub fn census_weight(
         .ok_or_else(|| Error::invalid("not_in_census", "the voter is not in the census"))
 }
 
-/// The credential's weight for `vid`, signed by the params' CSP key for this election; an
-/// unverified election takes weight 1 only.
+/// The credential's weight for `vid`, signed by the params' CSP key for this election.
 fn open_credential(
     params: &ElectionParams,
     bytes: &[u8],
@@ -439,12 +419,8 @@ fn open_credential(
     }
     let c =
         Credential::from_bytes(bytes).map_err(|e| Error::invalid("credential", e.to_string()))?;
-    let w = if params.verified() {
-        flow::credential_weight(params, &c, vid)
-    } else {
-        flow::stock_csp_weight(params, &c, vid)
-    };
-    let w = w.map_err(|e| Error::invalid("credential", e.to_string()))?;
+    let w = flow::credential_weight(params, &c, vid)
+        .map_err(|e| Error::invalid("credential", e.to_string()))?;
     Ok((w, c))
 }
 
@@ -490,17 +466,6 @@ fn rule_err(e: BallotError) -> Error {
         BallotError::Overflow => "overflow",
     };
     Error::new(Kind::BallotRule, reason, e.to_string())
-}
-
-/// The stock rules `build_package` enforces, named before any randomness is drawn.
-fn stock_rules(params: &ElectionParams, votes: &[u64]) -> Result<(), Error> {
-    if votes.len() != usize::from(params.num_fields) {
-        return Err(rule_err(BallotError::VoteCount));
-    }
-    if votes.iter().any(|&v| v > params.max_value) {
-        return Err(rule_err(BallotError::VoteRange));
-    }
-    Ok(())
 }
 
 fn prove_err(e: ProveError) -> Error {
@@ -561,7 +526,7 @@ struct BallotSigningJson {
 #[allow(clippy::too_many_arguments)]
 pub fn ballot_prepare_with<R: CryptoRng + ?Sized>(
     keys: &KeySet,
-    policy: Option<&Policy>,
+    policy: &Policy,
     voter_pk: &[u8],
     votes: Vec<u64>,
     weight: u64,
@@ -573,22 +538,10 @@ pub fn ballot_prepare_with<R: CryptoRng + ?Sized>(
     let params = &keys.keys.params;
     let pk = public_key(voter_pk)?;
     let vid = voter_id_of(pk.as_bytes());
-    let circuit = match (params.verified(), policy) {
-        (true, Some(p)) if p.policy().wardens != *params => {
-            return Err(Error::invalid("policy", "the policy is of other params"));
-        }
-        (true, Some(p)) => Some(p.circuit.clone()),
-        (true, None) => {
-            return Err(Error::invalid(
-                "policy",
-                "a verified election's ballot needs its policy",
-            ));
-        }
-        (false, Some(_)) => {
-            return Err(Error::invalid("policy", "an unverified election has none"));
-        }
-        (false, None) => None,
-    };
+    if policy.policy().wardens != *params {
+        return Err(Error::invalid("policy", "the policy is of other params"));
+    }
+    let c = policy.circuit.clone();
     let csp_sig = match (params.csp_key().is_some(), credential) {
         (true, Some(c)) => {
             let (w, cred) = open_credential(params, c, &vid)?;
@@ -617,32 +570,15 @@ pub fn ballot_prepare_with<R: CryptoRng + ?Sized>(
             None,
         ));
     }
-    let mut ballot = match circuit {
-        None => {
-            if weight != 1 {
-                return Err(Error::invalid(
-                    "weight",
-                    "an unverified election's ballots weigh 1",
-                ));
-            }
-            stock_rules(params, &votes)?;
-            let m = keys.matrix()?;
-            flow::prepare_ballot(&keys.keys, &m, &vid, &votes, weight, cast_at, rng)
-                .map_err(|e| Error::new(Kind::Internal, "build", e.to_string()))?
-        }
-        Some(c) => {
-            let s = c.params();
-            check_ballot(&s.mode, &votes, weight, s.max_weight).map_err(rule_err)?;
-            let b = build_unsigned(&c, &keys.keys, &vid, &votes, weight, cast_at, rng)
-                .map_err(prove_err)?;
-            flow::PendingBallot {
-                package: b.package,
-                validity_proof: Some(b.proof),
-                csp_sig: None,
-            }
-        }
+    let s = c.params();
+    check_ballot(&s.mode, &votes, weight, s.max_weight).map_err(rule_err)?;
+    let b =
+        build_unsigned(&c, &keys.keys, &vid, &votes, weight, cast_at, rng).map_err(prove_err)?;
+    let ballot = flow::PendingBallot {
+        package: b.package,
+        validity_proof: Some(b.proof),
+        csp_sig,
     };
-    ballot.csp_sig = csp_sig;
     let public = public_form(params, &ballot.package)
         .map_err(|e| Error::new(Kind::Internal, "build", e.to_string()))?;
     Ok(PendingBallot {
@@ -659,37 +595,12 @@ pub fn ballot_prepare_with<R: CryptoRng + ?Sized>(
     })
 }
 
-/// One ballot of voter key `voter_pk` over the key set of an unverified election, cast at
-/// `cast_at`: weight 1, the fields' range and, in CSP mode, `credential` checked and its
-/// signature carried. A broken rule is `ballotRule`, named, never with a value.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub fn ballot_prepare(
-    keys: &KeySet,
-    voter_pk: &[u8],
-    votes: Vec<u64>,
-    weight: u64,
-    cast_at: u64,
-    credential: Option<Vec<u8>>,
-) -> Result<PendingBallot, Error> {
-    let c = credential.as_deref();
-    ballot_prepare_with(
-        keys,
-        None,
-        voter_pk,
-        votes,
-        weight,
-        cast_at,
-        c,
-        &mut os_rng(),
-    )
-}
-
-/// [`ballot_prepare`] for a verified election with its opened `policy`: the mode's rules, then
-/// the proof, verified before returning. A separate export because wasm-bindgen takes no
-/// `Option<&Policy>`, and an owned one would consume the handle.
+/// Voter key `voter_pk`'s ballot under `keys` and the opened `policy`, cast at `cast_at`: the
+/// mode's rules (a broken one is a named `ballotRule`, never with a value), a CSP election's
+/// `credential`, then the proof, verified before returning.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub fn ballot_prepare_verified(
+pub fn ballot_prepare(
     keys: &KeySet,
     policy: &Policy,
     voter_pk: &[u8],
@@ -699,8 +610,16 @@ pub fn ballot_prepare_verified(
     credential: Option<Vec<u8>>,
 ) -> Result<PendingBallot, Error> {
     let c = credential.as_deref();
-    let p = Some(policy);
-    ballot_prepare_with(keys, p, voter_pk, votes, weight, cast_at, c, &mut os_rng())
+    ballot_prepare_with(
+        keys,
+        policy,
+        voter_pk,
+        votes,
+        weight,
+        cast_at,
+        c,
+        &mut os_rng(),
+    )
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -763,8 +682,8 @@ impl PendingBallot {
 }
 
 /// A postcard envelope of `params`' election, checked as admission would short of the census
-/// and the proof: version, strict full-form package, the voter key's id and signature, a proof
-/// exactly in a verified election, a credential of the CSP key exactly in a CSP one.
+/// and the proof's check: version, strict full-form package, the voter key's id and signature, a
+/// proof, a credential of the CSP key exactly in a CSP election.
 fn open_envelope(
     bytes: &[u8],
     params: &ElectionParams,
@@ -780,11 +699,8 @@ fn open_envelope(
     }
     (pk.verify(st::BALLOT, &full.digest(), &env.voter_sig))
         .map_err(|_| envelope_err("bad voter signature"))?;
-    if params.verified() != env.validity_proof.is_some() {
-        return Err(envelope_err("a proof exactly in a verified election"));
-    }
-    if !params.verified() && full.weight != 1 {
-        return Err(envelope_err("an unverified election's ballots weigh 1"));
+    if env.validity_proof.is_none() {
+        return Err(envelope_err("a ballot needs its validity proof"));
     }
     match (params.csp_key(), &env.csp_sig) {
         (Some(k), Some(sig)) => (k.verify(&params.election_id, &full.voter_id, full.weight, sig))

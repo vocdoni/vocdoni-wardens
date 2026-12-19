@@ -1,7 +1,8 @@
 //! `wardens-cli verify election|receipt|group` and `watch group`: the SDK's checks, natively.
 //! The JSON report goes to stdout; the exit code is 0 on `verified` (for a receipt, also
 //! counted; for a group, `complete`), 1 on `refuted` (a group: `incomplete`), 3 on `verified`
-//! with the receipt proven not counted (a group: `complete_unchecked`), 2 on anything else.
+//! with the receipt proven not counted, 2 on anything else. Ballot proofs are checked unless
+//! `--no-proofs`, and a report without them says so in `warnings`.
 #![forbid(unsafe_code)]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -76,11 +77,11 @@ enum Verify {
         /// Election id, 32-byte hex.
         #[arg(long)]
         election: String,
-        /// Also check every ballot proof (verified elections).
+        /// Skip the ballot proofs (about a second each); the report warns they were not checked.
         #[arg(long)]
-        proofs: bool,
+        no_proofs: bool,
     },
-    /// Check one ballot receipt of a verified election, from its file or its verification code.
+    /// Check one ballot receipt of an election, from its file or its verification code.
     Receipt {
         /// Hub base URL.
         #[arg(long)]
@@ -102,9 +103,9 @@ enum Verify {
         /// Trusted warden list file (README format).
         #[arg(long)]
         trusted: PathBuf,
-        /// Also check every ballot proof (verified shards).
+        /// Skip the ballot proofs of every shard; the report warns they were not checked.
         #[arg(long)]
-        proofs: bool,
+        no_proofs: bool,
         /// Shards checked at once.
         #[arg(long, default_value_t = 4)]
         parallel: usize,
@@ -135,14 +136,14 @@ fn main() -> ExitCode {
         Command::Verify(Verify::Group {
             group,
             trusted,
-            proofs,
+            no_proofs,
             parallel,
             observations,
         }) => {
             let r = rt.block_on(group_report(
                 group,
                 &trusted,
-                proofs,
+                !no_proofs,
                 parallel,
                 observations,
             ));
@@ -213,16 +214,16 @@ async fn group_report(
             verdict: "error",
             error: Some(e),
             trusted_list_sha256: None,
+            warnings: Vec::new(),
             outcome: None,
         },
     }
 }
 
-/// 0 complete, 3 complete with unchecked shards, 1 incomplete, 2 an error.
+/// 0 complete, 1 incomplete, 2 an error.
 fn group_exit_code(r: &GroupReport) -> ExitCode {
     match r.verdict {
         "complete" => ExitCode::SUCCESS,
-        "complete_unchecked" => ExitCode::from(3),
         "incomplete" => ExitCode::from(1),
         _ => ExitCode::from(2),
     }
@@ -234,7 +235,7 @@ async fn run(v: Verify) -> Report {
             hub,
             trusted,
             election,
-            proofs,
+            no_proofs,
         } => match read(&trusted) {
             Ok(list) => {
                 verify_election(
@@ -242,7 +243,7 @@ async fn run(v: Verify) -> Report {
                     &election,
                     &list,
                     TRUST_SOURCE,
-                    proofs,
+                    !no_proofs,
                     None,
                     None,
                     None,
@@ -311,7 +312,7 @@ fn input_error(hub: &str, election: &str, list: &str, kind: CheckKind, e: String
     r
 }
 
-/// A verified election with an uncounted receipt is not a success: `&&` must not read it as one.
+/// A verified check with an uncounted receipt is not a success: `&&` must not read it as one.
 fn exit_code(r: &Report) -> ExitCode {
     match r.verdict {
         Verdict::Verified if r.receipt.as_ref().is_some_and(|x| !x.counted) => ExitCode::from(3),

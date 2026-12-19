@@ -139,7 +139,6 @@ export interface Report {
   hubUrl: string | null;
   electionId: string;
   paramsDigest: string | null;
-  verifiedElection: boolean | null;
   manifestHead: string | null;
   state: "finished" | "failed_inconsistent" | null;
   tally: string[] | null;
@@ -148,6 +147,8 @@ export interface Report {
   partials: number | null;
   checkKind: CheckKind;
   ballotProofsChecked: boolean;
+  /** What the verdict does not cover, e.g. "ballot proofs not checked". */
+  warnings: string[];
   receipt: ReceiptReport | null;
   trustSource: TrustSource | null;
   trustListSha256: string | null;

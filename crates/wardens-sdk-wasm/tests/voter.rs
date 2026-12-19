@@ -1,6 +1,7 @@
-//! The voter and CSP exports natively: stock and CSP ballots equal the native voter's bytes under
-//! one seeded ChaCha20 stream, a verified ballot passes admission with the `StarkValidator`, and
-//! every tampered input is refused by the export that opens it, before any ballot is built.
+//! The voter and CSP exports natively: census and CSP ballots equal the native voter's bytes
+//! (but their random proofs) under one seeded ChaCha20 stream, every ballot passes admission with
+//! the `StarkValidator`, and every tampered input is refused by the export that opens it, before
+//! any ballot is built. Where no proof is checked, test ballots carry the fake one.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -12,9 +13,12 @@ use serde_json::{Value, json};
 use wardens_ballot::mode::BallotMode;
 use wardens_ballot::packing::wardens_shape;
 use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams, ballot_rules};
+use wardens_ballot::testing::fake_ballot;
+use wardens_circuit::circuit::ElectionCircuit;
 use wardens_circuit::validator::StarkValidator;
+use wardens_circuit::voter::build_unsigned;
 use wardens_complaint::wardens::WardensComplaintProver;
-use wardens_protocol::admission::{check_eligibility, check_envelope};
+use wardens_protocol::admission::check_envelope;
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next,
 };
@@ -41,11 +45,11 @@ use wardens_protocol::wire::{
 use wardens_sdk::flow;
 use wardens_sdk::{HubClient, Voter};
 use wardens_sdk_wasm::{
-    Error, KeySet, Kind, PendingBallot, Policy, TrustedSet, ballot_prepare,
-    ballot_prepare_verified, ballot_prepare_with, batch_certified, cast_at, cast_at_behind,
-    census_weight, credential_assemble, credential_open, credential_signing, credential_verify,
-    decode_submit_response, envelope_describe, key_from_seed, keyset_open, policy_open,
-    policy_view, submit_request, trusted_parse, verify_rejection,
+    Error, KeySet, Kind, Policy, TrustedSet, ballot_prepare, ballot_prepare_with, batch_certified,
+    cast_at, cast_at_behind, census_weight, credential_assemble, credential_open,
+    credential_signing, credential_verify, decode_submit_response, envelope_describe,
+    key_from_seed, keyset_open, policy_open, policy_view, submit_request, trusted_parse,
+    verify_rejection,
 };
 
 const START: u64 = 1_000;
@@ -97,30 +101,24 @@ fn mode() -> BallotMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
-    StockCensus,
-    StockCsp,
-    VerifiedCensus,
-    VerifiedCsp,
+    Census,
+    Csp,
 }
 
 impl Shape {
-    fn verified(self) -> bool {
-        matches!(self, Shape::VerifiedCensus | Shape::VerifiedCsp)
-    }
-
     fn csp(self) -> bool {
-        matches!(self, Shape::StockCsp | Shape::VerifiedCsp)
+        matches!(self, Shape::Csp)
     }
 }
 
 /// One election per shape: committee wardens 0..3 of the trusted 0..5, voters 0..4 with weight
-/// `1 + i` when verified, a key set from a real ceremony and the organizer's signature.
+/// `1 + i`, a key set from a real ceremony, the organizer's signature and the ballot policy.
 struct Fixture {
     info: ElectionInfo,
     census: Vec<CensusEntry>,
     csp: UserSigningKey,
     seeds: Vec<KemSeed>,
-    policy: Option<Vec<u8>>,
+    policy: Vec<u8>,
 }
 
 impl Fixture {
@@ -157,6 +155,39 @@ impl Fixture {
         self.params().csp_key().is_some()
     }
 
+    fn policy(&self, ks: &KeySet) -> Policy {
+        policy_open(&self.policy, ks).unwrap()
+    }
+
+    /// Voter `i`'s weight: its census entry's, or its credential's in CSP mode.
+    fn weight(&self, i: usize) -> u64 {
+        1 + i as u64
+    }
+
+    /// Voter `i`'s signed ballot of `votes` with the fake proof, for checks that read no proof.
+    fn fake(&self, ks: &KeySet, i: usize, votes: &[u64], seed: u64) -> Vec<u8> {
+        let policy = StarkElectionParams::decode(&self.policy).unwrap();
+        let w = self.weight(i);
+        let lanes = policy.packing().pack(&policy.mode, votes, w).unwrap();
+        let matrix = Matrix::for_election(&self.params().election_id).unwrap();
+        let sk = voter_sk(i);
+        let mut env = fake_ballot(
+            ks.key_set(),
+            &matrix,
+            &sk,
+            &lanes,
+            w,
+            START + 7,
+            &mut rng(seed),
+        )
+        .unwrap();
+        if self.csp_mode() {
+            let c = Credential::from_bytes(&self.credential(i, w)).unwrap();
+            env.csp_sig = Some(c.signature);
+        }
+        encode(&env).unwrap()
+    }
+
     /// A credential of `weight` for voter `i`, signed by this election's CSP key.
     fn credential(&self, i: usize, weight: u64) -> Vec<u8> {
         let vid = voter_id(voter_sk(i).public_key().as_bytes());
@@ -178,7 +209,7 @@ fn build(shape: Shape) -> Fixture {
     let mut census: Vec<CensusEntry> = (0..4)
         .map(|i| CensusEntry {
             voter_id: voter_id(voter_sk(i).public_key().as_bytes()),
-            weight: if shape.verified() { 1 + i as u64 } else { 1 },
+            weight: 1 + i as u64,
         })
         .collect();
     census.sort_unstable();
@@ -190,12 +221,8 @@ fn build(shape: Shape) -> Fixture {
         let root = census_root(&census).unwrap();
         (Eligibility::Census { root, size: 4 }, 4)
     };
-    let (num_fields, max_value, rules) = if shape.verified() {
-        let (n, m) = wardens_shape(&mode(), MAX_WEIGHT, cap).unwrap();
-        (n, m, ballot_rules(&mode(), MAX_WEIGHT, cap).unwrap())
-    } else {
-        (2, 10, [0; 32])
-    };
+    let (num_fields, max_value) = wardens_shape(&mode(), MAX_WEIGHT, cap).unwrap();
+    let rules = ballot_rules(&mode(), MAX_WEIGHT, cap).unwrap();
     let pk = organizer.public_key().as_bytes().to_vec();
     let nonce = [shape as u8 + 1; 32];
     let params = ElectionParams {
@@ -209,7 +236,7 @@ fn build(shape: Shape) -> Fixture {
         max_value,
         start: START,
         end: END,
-        flags: if shape.verified() { FLAG_VERIFIED } else { 0 },
+        flags: FLAG_VERIFIED,
         organizer_pk: pk,
         eligibility,
         ballot_rules: rules,
@@ -224,8 +251,7 @@ fn build(shape: Shape) -> Fixture {
             WardenElectionKey::create(&params, i + 1, seed, &sk, &mut r).unwrap()
         })
         .collect();
-    let policy = (shape.verified())
-        .then(|| StarkElectionParams::new(params.clone(), mode(), MAX_WEIGHT).unwrap());
+    let policy = StarkElectionParams::new(params.clone(), mode(), MAX_WEIGHT).unwrap();
     if !shape.csp() {
         params.check_census(&census).unwrap();
     }
@@ -246,67 +272,43 @@ fn build(shape: Shape) -> Fixture {
         census: if shape.csp() { Vec::new() } else { census },
         csp,
         seeds,
-        policy: policy.map(|p| p.encode()),
+        policy: policy.encode(),
     }
 }
 
 /// Built once per shape: SLH-DSA signing is slow.
 fn fx(shape: Shape) -> &'static Fixture {
-    static F: [OnceLock<Fixture>; 4] = [const { OnceLock::new() }; 4];
+    static F: [OnceLock<Fixture>; 2] = [const { OnceLock::new() }; 2];
     F[shape as usize].get_or_init(|| build(shape))
 }
 
-/// Signs the ballot request with `sk` from `r`, as a native voter continues its stream.
-fn finish_from(p: &PendingBallot, sk: &UserSigningKey, r: &mut rand::rngs::ChaCha20Rng) -> Vec<u8> {
-    let s = parse(&p.signing().unwrap());
-    let sig = sk
-        .sign(s["tag"].as_str().unwrap(), &unhex(&s["body"]), r)
-        .unwrap();
-    p.finish(&sig).unwrap()
-}
-
-/// A seeded stock ballot of voter `i` through the export's path.
-fn stock_ballot(f: &Fixture, ks: &KeySet, i: usize, votes: [u64; 2], seed: u64) -> Vec<u8> {
-    let sk = voter_sk(i);
-    let pk = sk.public_key().as_bytes().to_vec();
-    let cred = f.csp_mode().then(|| f.credential(i, 1));
-    let mut r = rng(seed);
-    let p = ballot_prepare_with(
-        ks,
-        None,
-        &pk,
-        votes.to_vec(),
-        1,
-        START + 7,
-        cred.as_deref(),
-        &mut r,
-    )
-    .unwrap();
-    finish_from(&p, &sk, &mut r)
-}
-
+/// Proven ballots of the export's path are the native voter's under one stream: the package
+/// (`build_unsigned`) and the signature (`Voter::sign_with`); only the proof, whose randomness is
+/// the OS's, differs, and both verify.
 #[test]
-fn stock_ballots_are_the_native_voters_bytes_under_one_stream() {
-    for shape in [Shape::StockCensus, Shape::StockCsp] {
+fn ballots_are_the_native_voters_bytes_under_one_stream() {
+    for shape in [Shape::Census, Shape::Csp] {
         let f = fx(shape);
         let ks = f.open();
+        let policy = f.policy(&ks);
         let (params, keys) = (f.params(), ks.key_set());
         let id = params.election_id;
         let sk = voter_sk(1);
         let pk = sk.public_key().as_bytes().to_vec();
         let vid = voter_id(&pk);
-        let cred = shape.csp().then(|| f.credential(1, 1));
+        let weight = f.weight(1);
+        let cred = shape.csp().then(|| f.credential(1, weight));
         let at = cast_at(&ks, START + 7, None).unwrap();
         assert_eq!(at, flow::cast_at(params, START + 7));
-        let votes = [3u64, 4];
+        let votes = [3u64, 4, 0];
 
         let mut r = rng(5);
         let p = ballot_prepare_with(
             &ks,
-            None,
+            &policy,
             &pk,
             votes.to_vec(),
-            1,
+            weight,
             at,
             cred.as_deref(),
             &mut r,
@@ -315,35 +317,45 @@ fn stock_ballots_are_the_native_voters_bytes_under_one_stream() {
         let s = parse(&p.signing().unwrap());
         let sig = sk.sign(st::BALLOT, &unhex(&s["body"]), &mut r).unwrap();
         let got = p.finish(&sig).unwrap();
+        let mine: BallotEnvelope = decode(&got).unwrap();
 
-        // `Voter::sign_ballot` (and `build_csp_ballot`) on the same stream.
+        // `build_unsigned` and `Voter::sign_with` on the same stream.
         let mut r = rng(5);
-        let matrix = Matrix::for_election(&id).unwrap();
-        let credential = cred.as_deref().map(|c| Credential::from_bytes(c).unwrap());
-        let weight = match &credential {
-            Some(c) => flow::stock_csp_weight(params, c, &vid).unwrap(),
-            None => 1,
+        let circuit = ElectionCircuit::new(policy.policy().clone()).unwrap();
+        let b = build_unsigned(&circuit, keys, &vid, &votes, weight, at, &mut r).unwrap();
+        let pending = flow::PendingBallot {
+            package: b.package,
+            validity_proof: Some(b.proof),
+            csp_sig: cred
+                .as_deref()
+                .map(|c| Credential::from_bytes(c).unwrap().signature),
         };
-        let native = flow::prepare_ballot(keys, &matrix, &vid, &votes, weight, at, &mut r).unwrap();
-        let nsig = native.signing(params).unwrap().sign(&sk, &mut r).unwrap();
-        let mut env = native.finish(params, pk.clone(), nsig).unwrap();
-        env.csp_sig = credential.map(|c| c.signature);
-        assert_eq!(got, encode(&env).unwrap(), "{shape:?}");
+        let env = Voter::new(voter_sk(1))
+            .sign_with(params, pending, &mut r)
+            .unwrap();
+        let strip = |e: &BallotEnvelope| BallotEnvelope {
+            validity_proof: None,
+            ..e.clone()
+        };
+        assert_eq!(strip(&mine), strip(&env), "{shape:?}");
 
         // The protocol's own calls give the same package and signature.
         let mut r = rng(5);
-        let package = build_package(keys, &matrix, &vid, 1, at, &votes, &mut r).unwrap();
+        let s2 = policy.policy();
+        let lanes = s2.packing().pack(&s2.mode, &votes, weight).unwrap();
+        let matrix = Matrix::for_election(&id).unwrap();
+        let package = build_package(keys, &matrix, &vid, weight, at, &lanes, &mut r).unwrap();
         let signed = BallotEnvelope::sign(params, package, &sk, &mut r).unwrap();
         assert_eq!(
             (&env.package, &env.voter_sig),
             (&signed.package, &signed.voter_sig)
         );
 
-        // The request body, the receipt, the description and admission.
+        // The request body, the receipt, the description and admission with both proofs.
         let body = submit_request(&hex(id), &got).unwrap();
         assert_eq!(
             body,
-            encode(&flow::batch_request(id, vec![env.clone()])).unwrap()
+            encode(&flow::batch_request(id, vec![mine.clone()])).unwrap()
         );
         let digest = wardens_sdk::receipt(params, &env).unwrap();
         assert_eq!(p.pkg_digest().unwrap(), hex(digest));
@@ -356,33 +368,37 @@ fn stock_ballots_are_the_native_voters_bytes_under_one_stream() {
         assert_eq!(s["message"], hex(signing_message(st::BALLOT, &digest)));
         assert_eq!(
             (s["castAt"].as_str(), s["weight"].as_str()),
-            (Some("1007"), Some("1"))
+            (Some("1007"), Some("2"))
         );
+        let proof_bytes = mine.validity_proof.as_ref().unwrap().len();
         let d = parse(&envelope_describe(&got, &ks).unwrap());
         assert_eq!(
             d,
             json!({
                 "electionId": hex(id), "paramsHex": hex(params.canonical()),
-                "pkgDigest": hex(digest), "voterId": hex(vid), "castAt": "1007", "weight": "1",
-                "proofBytes": 0, "credential": shape.csp()
+                "pkgDigest": hex(digest), "voterId": hex(vid), "castAt": "1007", "weight": "2",
+                "proofBytes": proof_bytes, "credential": shape.csp()
             })
         );
-        check_eligibility(params, f.census().as_ref(), &env, PackageForm::Full).unwrap();
-
-        // The native Voter's own envelope passes the same description.
-        let v = Voter::new(UserSigningKey::from_seed(&[0x11; 32]));
-        let native = match &cred {
-            Some(c) => v.build_csp_ballot(keys, &votes, &Credential::from_bytes(c).unwrap()),
-            None => v.build_ballot_at(keys, &votes, at),
-        };
-        let d = parse(&envelope_describe(&encode(&native.unwrap()).unwrap(), &ks).unwrap());
-        assert_eq!(d["voterId"], hex(vid));
+        let validator = StarkValidator::new();
+        validator.register(s2.clone()).unwrap();
+        for e in [&mine, &env] {
+            check_envelope(
+                params,
+                f.census().as_ref(),
+                &validator,
+                e,
+                PackageForm::Full,
+            )
+            .unwrap();
+        }
     }
 }
 
+/// `cast_ballot` posts exactly what `submit_request` builds of the envelope.
 #[tokio::test]
 async fn the_request_body_is_what_the_native_voter_posts() {
-    let f = fx(Shape::StockCensus);
+    let f = fx(Shape::Census);
     let ks = f.open();
     let id = f.params().election_id;
     let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
@@ -401,8 +417,9 @@ async fn the_request_body_is_what_the_native_voter_posts() {
     });
     let url = serve(handler).await;
     let client = HubClient::new(&url, Duration::from_secs(5)).unwrap();
-    let voter = Voter::new(voter_sk(2));
-    assert!(voter.cast(&client, ks.key_set(), &[1, 2]).await.is_err());
+    let env: BallotEnvelope = decode(&f.fake(&ks, 2, &[1, 2, 0], 31)).unwrap();
+    let cast = wardens_sdk::cast_ballot(&client, ks.key_set(), |_| Ok(env.clone())).await;
+    assert!(cast.is_err());
     let posted = seen.lock().unwrap().clone();
     assert_eq!(posted.len(), 1);
     let req: SubmitBatch = decode(&posted[0]).unwrap();
@@ -412,12 +429,12 @@ async fn the_request_body_is_what_the_native_voter_posts() {
 }
 
 #[test]
-fn verified_ballots_pass_admission_with_the_stark_validator() {
-    for shape in [Shape::VerifiedCensus, Shape::VerifiedCsp] {
+fn ballots_pass_admission_with_the_stark_validator() {
+    for shape in [Shape::Census, Shape::Csp] {
         let f = fx(shape);
         let ks = f.open();
         let params = f.params();
-        let policy = policy_open(f.policy.as_deref().unwrap(), &ks).unwrap();
+        let policy = f.policy(&ks);
         let sk = voter_sk(2);
         let pk = sk.public_key().as_bytes().to_vec();
         let vid = voter_id(&pk);
@@ -433,8 +450,7 @@ fn verified_ballots_pass_admission_with_the_stark_validator() {
         };
         assert_eq!(weight, 3);
         let at = cast_at(&ks, START + 10, None).unwrap();
-        let p =
-            ballot_prepare_verified(&ks, &policy, &pk, vec![1, 2, 3], weight, at, cred).unwrap();
+        let p = ballot_prepare(&ks, &policy, &pk, vec![1, 2, 3], weight, at, cred).unwrap();
 
         // A key handle signs it: the signer contract checks the public package and params.
         let s = parse(&p.signing().unwrap());
@@ -454,7 +470,7 @@ fn verified_ballots_pass_admission_with_the_stark_validator() {
         assert_eq!(s["proofBytes"], proof_len);
 
         let validator = StarkValidator::new();
-        let registered = StarkElectionParams::decode(f.policy.as_deref().unwrap()).unwrap();
+        let registered = StarkElectionParams::decode(&f.policy).unwrap();
         validator.register(registered).unwrap();
         validator.serves(params).unwrap();
         let census = f.census();
@@ -476,7 +492,7 @@ fn verified_ballots_pass_admission_with_the_stark_validator() {
             (Some("3"), Some(proof_len as u64))
         );
         assert_eq!(d["credential"], shape.csp());
-        // A verified envelope without its proof is not this election's ballot.
+        // An envelope without its proof is not this election's ballot.
         let mut bare = env.clone();
         bare.validity_proof = None;
         assert_err(
@@ -492,8 +508,8 @@ fn verified_ballots_pass_admission_with_the_stark_validator() {
 
 #[test]
 fn a_policy_is_described_and_decodes_a_lane_tally_without_a_key_set() {
-    let f = fx(Shape::VerifiedCensus);
-    let bytes = f.policy.clone().unwrap();
+    let f = fx(Shape::Census);
+    let bytes = f.policy.clone();
     let stark = StarkElectionParams::decode(&bytes).unwrap();
     let opened = policy_open(&bytes, &f.open()).unwrap();
     let d = parse(&policy_view(&bytes, None).unwrap());
@@ -525,7 +541,7 @@ fn a_policy_is_described_and_decodes_a_lane_tally_without_a_key_set() {
 
 #[test]
 fn a_tampered_key_set_or_organizer_signature_is_refused() {
-    let f = fx(Shape::StockCensus);
+    let f = fx(Shape::Census);
     let t = trusted();
     let open = |info: &ElectionInfo, t: &TrustedSet| {
         keyset_open(&encode(info).unwrap(), &f.id(), t, true, false, None, None)
@@ -552,7 +568,7 @@ fn a_tampered_key_set_or_organizer_signature_is_refused() {
         Kind::HubDecode,
         "decode",
     );
-    let other = fx(Shape::StockCsp);
+    let other = fx(Shape::Csp);
     assert_err(
         keyset_open(&f.info(), &other.id(), &t, true, false, None, None),
         Kind::Verification,
@@ -602,9 +618,9 @@ fn a_tampered_key_set_or_organizer_signature_is_refused() {
 
 #[test]
 fn a_tampered_policy_census_or_credential_is_refused() {
-    let vc = fx(Shape::VerifiedCensus);
+    let vc = fx(Shape::Census);
     let ks = vc.open();
-    let bytes = vc.policy.clone().unwrap();
+    let bytes = vc.policy.clone();
     // A policy that does not decode strictly, or is another election's, binds nothing.
     for at in [0, 1, bytes.len() / 2, bytes.len() - 1] {
         let mut b = bytes.clone();
@@ -620,16 +636,11 @@ fn a_tampered_policy_census_or_credential_is_refused() {
         Kind::Verification,
         "policy",
     );
-    let vcsp = fx(Shape::VerifiedCsp);
+    let vcsp = fx(Shape::Csp);
     assert_err(
-        policy_open(vcsp.policy.as_deref().unwrap(), &ks),
+        policy_open(&vcsp.policy, &ks),
         Kind::Verification,
         "policy_mismatch",
-    );
-    assert_err(
-        policy_open(&bytes, &fx(Shape::StockCensus).open()),
-        Kind::InvalidInput,
-        "not_verified",
     );
 
     // The census must match the signed root and size.
@@ -695,9 +706,19 @@ fn a_tampered_policy_census_or_credential_is_refused() {
         Kind::InvalidInput,
         "credential",
     );
-    let stock = fx(Shape::StockCsp);
+    // The same CSP key's credential for another election.
+    let vid1 = voter_id(&pk(1));
+    let elsewhere = Credential {
+        eid: [7; 32],
+        voter_id: vid1,
+        weight: 2,
+        signature: flow::credential_signing(&[7; 32], &vid1, 2)
+            .sign(&vcsp.csp, &mut rng(41))
+            .unwrap(),
+    }
+    .to_bytes();
     assert_err(
-        credential_open(&stock.credential(1, 1), &ksc, &pk(1)),
+        credential_open(&elsewhere, &ksc, &pk(1)),
         Kind::InvalidInput,
         "credential",
     );
@@ -706,24 +727,18 @@ fn a_tampered_policy_census_or_credential_is_refused() {
         Kind::InvalidInput,
         "credential",
     );
-    // An unverified election takes weight 1 only.
-    let kss = stock.open();
+    // Any weight the CSP signed is the voter's; a census election takes no credential.
     assert_eq!(
-        credential_open(&stock.credential(1, 1), &kss, &pk(1)).unwrap(),
+        credential_open(&vcsp.credential(1, 1), &ksc, &pk(1)).unwrap(),
         1
     );
     assert_err(
-        credential_open(&stock.credential(1, 2), &kss, &pk(1)),
-        Kind::InvalidInput,
-        "credential",
-    );
-    assert_err(
-        credential_open(&stock.credential(1, 1), &ks, &pk(1)),
+        credential_open(&vcsp.credential(1, 2), &ks, &pk(1)),
         Kind::InvalidInput,
         "not_csp",
     );
     assert_err(
-        credential_open(&stock.credential(1, 1), &kss, &[1; 3]),
+        credential_open(&vcsp.credential(1, 2), &ksc, &[1; 3]),
         Kind::Signer,
         "bad_public_key",
     );
@@ -732,122 +747,92 @@ fn a_tampered_policy_census_or_credential_is_refused() {
 #[test]
 fn ballot_inputs_are_refused_before_anything_is_built() {
     let pk = voter_sk(1).public_key().as_bytes().to_vec();
-    let sc = fx(Shape::StockCensus).open();
-    let prep = |ks: &KeySet, votes: Vec<u64>, w: u64, at: u64, c: Option<Vec<u8>>| {
-        ballot_prepare(ks, &pk, votes, w, at, c)
-    };
-    prep(&sc, vec![0, 10], 1, START, None).unwrap();
-    assert_err(
-        prep(&sc, vec![1], 1, START, None),
-        Kind::BallotRule,
-        "vote_count",
-    );
-    assert_err(
-        prep(&sc, vec![1, 11], 1, START, None),
-        Kind::BallotRule,
-        "vote_range",
-    );
-    assert_err(
-        prep(&sc, vec![1, 2], 2, START, None),
-        Kind::InvalidInput,
-        "weight",
-    );
-    assert_err(
-        prep(&sc, vec![1, 2], 1, START - 1, None),
-        Kind::Ballot,
-        "cast_at_bound",
-    );
-    assert_err(
-        prep(&sc, vec![1, 2], 1, END + SKEW + 1, None),
-        Kind::Ballot,
-        "cast_at_bound",
-    );
-    prep(&sc, vec![1, 2], 1, END + SKEW, None).unwrap();
-    let stock_csp = fx(Shape::StockCsp);
-    let c = stock_csp.credential(1, 1);
-    assert_err(
-        prep(&sc, vec![1, 2], 1, START, Some(c.clone())),
-        Kind::InvalidInput,
-        "credential",
-    );
-    let ssc = stock_csp.open();
-    assert_err(
-        prep(&ssc, vec![1, 2], 1, START, None),
-        Kind::InvalidInput,
-        "credential",
-    );
-    assert_err(
-        prep(&ssc, vec![1, 2], 1, START, Some(stock_csp.credential(0, 1))),
-        Kind::InvalidInput,
-        "credential",
-    );
-    prep(&ssc, vec![1, 2], 1, START, Some(c)).unwrap();
-    assert_err(
-        ballot_prepare(&sc, &[1; 3], vec![1, 2], 1, START, None),
-        Kind::Signer,
-        "bad_public_key",
-    );
-
-    let vc = fx(Shape::VerifiedCensus);
+    let vc = fx(Shape::Census);
     let kv = vc.open();
-    let policy = policy_open(vc.policy.as_deref().unwrap(), &kv).unwrap();
-    assert_err(
-        prep(&kv, vec![1, 2, 3], 3, START, None),
-        Kind::InvalidInput,
-        "policy",
-    );
-    let pv = |ks: &KeySet, p: &Policy, votes: Vec<u64>, w: u64, c: Option<Vec<u8>>| {
-        ballot_prepare_verified(ks, p, &pk, votes, w, START, c)
+    let policy = vc.policy(&kv);
+    let vcsp = fx(Shape::Csp);
+    let kvc = vcsp.open();
+    let pc = vcsp.policy(&kvc);
+    let pv = |ks: &KeySet, p: &Policy, votes: Vec<u64>, w: u64, at: u64, c: Option<Vec<u8>>| {
+        ballot_prepare(ks, p, &pk, votes, w, at, c)
     };
+    let ok = vec![1, 2, 3];
     assert_err(
-        pv(&sc, &policy, vec![1, 2], 1, None),
-        Kind::InvalidInput,
-        "policy",
-    );
-    assert_err(
-        pv(&kv, &policy, vec![1, 2], 3, None),
+        pv(&kv, &policy, vec![1, 2], 3, START, None),
         Kind::BallotRule,
         "vote_count",
     );
     assert_err(
-        pv(&kv, &policy, vec![1, 2, 6], 3, None),
+        pv(&kv, &policy, vec![1, 2, 6], 3, START, None),
         Kind::BallotRule,
         "vote_range",
     );
     assert_err(
-        pv(&kv, &policy, vec![5, 5, 5], 3, None),
+        pv(&kv, &policy, vec![5, 5, 5], 3, START, None),
         Kind::BallotRule,
         "cost_above_limit",
     );
     assert_err(
-        pv(&kv, &policy, vec![1, 2, 3], 5, None),
+        pv(&kv, &policy, ok.clone(), 5, START, None),
         Kind::BallotRule,
         "weight",
     );
     assert_err(
-        pv(&kv, &policy, vec![1, 2, 3], 0, None),
+        pv(&kv, &policy, ok.clone(), 0, START, None),
         Kind::BallotRule,
         "weight",
     );
-    let vcsp = fx(Shape::VerifiedCsp);
-    let kvc = vcsp.open();
-    let pc = policy_open(vcsp.policy.as_deref().unwrap(), &kvc).unwrap();
     assert_err(
-        pv(&kvc, &policy, vec![1, 2, 3], 3, None),
+        pv(&kv, &policy, ok.clone(), 2, START - 1, None),
+        Kind::Ballot,
+        "cast_at_bound",
+    );
+    assert_err(
+        pv(&kv, &policy, ok.clone(), 2, END + SKEW + 1, None),
+        Kind::Ballot,
+        "cast_at_bound",
+    );
+    pv(&kv, &policy, ok.clone(), 2, END + SKEW, None).unwrap();
+    // Another election's policy, a credential in a census election, none or another voter's in
+    // a CSP one, and a weight other than the credential's.
+    assert_err(
+        pv(&kvc, &policy, ok.clone(), 3, START, None),
         Kind::InvalidInput,
         "policy",
     );
+    let c = vcsp.credential(1, 2);
     assert_err(
-        pv(&kvc, &pc, vec![1, 2, 3], 3, Some(vcsp.credential(1, 2))),
+        pv(&kv, &policy, ok.clone(), 2, START, Some(c.clone())),
+        Kind::InvalidInput,
+        "credential",
+    );
+    assert_err(
+        pv(&kvc, &pc, ok.clone(), 2, START, None),
+        Kind::InvalidInput,
+        "credential",
+    );
+    assert_err(
+        pv(&kvc, &pc, ok.clone(), 2, START, Some(vcsp.credential(0, 2))),
+        Kind::InvalidInput,
+        "credential",
+    );
+    assert_err(
+        pv(&kvc, &pc, ok.clone(), 3, START, Some(c.clone())),
         Kind::InvalidInput,
         "weight",
+    );
+    pv(&kvc, &pc, ok.clone(), 2, START, Some(c)).unwrap();
+    assert_err(
+        ballot_prepare(&kv, &policy, &[1; 3], ok, 2, START, None),
+        Kind::Signer,
+        "bad_public_key",
     );
 }
 
 #[test]
 fn a_recast_is_bounded_by_the_end_and_the_clock() {
-    let ks = fx(Shape::StockCensus).open();
-    let params = fx(Shape::StockCensus).params();
+    let ks = fx(Shape::Census).open();
+    let params = fx(Shape::Census).params();
     for (now, want) in [(0, START), (START + 5, START + 5), (END + 9, END)] {
         assert_eq!(cast_at(&ks, now, None).unwrap(), want);
     }
@@ -954,13 +939,13 @@ fn certify(
 
 #[test]
 fn submit_outcomes_decode_and_batch_digests_are_certified_against_the_trusted_list() {
-    let f = fx(Shape::StockCensus);
+    let f = fx(Shape::Census);
     let ks = f.open();
     let params = f.params();
     let t = trusted();
     let genesis = ks.key_set().genesis;
-    let a = stock_ballot(f, &ks, 0, [1, 2], 11);
-    let b = stock_ballot(f, &ks, 1, [3, 4], 12);
+    let a = f.fake(&ks, 0, &[1, 2, 0], 11);
+    let b = f.fake(&ks, 1, &[3, 4, 0], 12);
     let pkg = |e: &[u8]| decode::<BallotEnvelope>(e).unwrap().package;
     let public = |e: &[u8]| public_form(params, &pkg(e)).unwrap();
     let digest = |e: &[u8]| full_pkg_digest(params, &pkg(e)).unwrap();
@@ -1020,7 +1005,7 @@ fn submit_outcomes_decode_and_batch_digests_are_certified_against_the_trusted_li
     );
     let certified =
         |bytes: &[u8], d: [u8; 32], t: &TrustedSet| batch_certified(&ks, bytes, &hex(d), t);
-    let c = stock_ballot(f, &ks, 2, [5, 6], 13);
+    let c = f.fake(&ks, 2, &[5, 6, 0], 13);
     assert_err(
         certified(&served(&entry, [&a, &b]), digest(&c), &t),
         Kind::Verification,
@@ -1072,7 +1057,7 @@ fn submit_outcomes_decode_and_batch_digests_are_certified_against_the_trusted_li
         Kind::Verification,
         "certificate",
     );
-    let other = fx(Shape::StockCsp).open();
+    let other = fx(Shape::Csp).open();
     assert_err(
         batch_certified(&other, &served(&entry, [&a, &b]), &hex(digest(&a)), &t),
         Kind::Verification,
@@ -1087,13 +1072,14 @@ fn submit_outcomes_decode_and_batch_digests_are_certified_against_the_trusted_li
 
 #[test]
 fn a_rejection_is_its_wardens_complaint() {
-    let f = fx(Shape::StockCensus);
+    let f = fx(Shape::Census);
     let ks = f.open();
     let (params, keys) = (f.params(), ks.key_set());
     let matrix = Matrix::for_election(&params.election_id).unwrap();
     let vid = voter_id(voter_sk(3).public_key().as_bytes());
     let mut r = rng(21);
-    let mut package = build_package(keys, &matrix, &vid, 1, START, &[1, 1], &mut r).unwrap();
+    let lanes = vec![1; usize::from(params.num_fields)];
+    let mut package = build_package(keys, &matrix, &vid, 1, START, &lanes, &mut r).unwrap();
     let ct = PackageLayout::new(params).ct_range(3).unwrap();
     package[ct.start] ^= 1;
     let env = BallotEnvelope::sign(params, package, &voter_sk(3), &mut r).unwrap();
@@ -1121,7 +1107,7 @@ fn a_rejection_is_its_wardens_complaint() {
         Kind::Verification,
         "rejection",
     );
-    let honest = stock_ballot(f, &ks, 0, [1, 2], 22);
+    let honest = f.fake(&ks, 0, &[1, 2, 0], 22);
     assert_err(
         verify_rejection(&ks, &honest, 3, &proof),
         Kind::Verification,
@@ -1136,7 +1122,7 @@ fn a_rejection_is_its_wardens_complaint() {
 
 #[test]
 fn credentials_are_the_csp_keys_bytes() {
-    let f = fx(Shape::StockCsp);
+    let f = fx(Shape::Csp);
     let (eid, csp) = (f.params().election_id, &f.csp);
     let csp_pk = csp.public_key().as_bytes().to_vec();
     let vid = voter_id(voter_sk(1).public_key().as_bytes());
@@ -1222,10 +1208,11 @@ fn credentials_are_the_csp_keys_bytes() {
 
 #[test]
 fn a_pending_ballot_is_freed_explicitly_and_needs_its_voters_signature() {
-    let f = fx(Shape::StockCensus);
+    let f = fx(Shape::Census);
     let ks = f.open();
     let pk = voter_sk(1).public_key().as_bytes().to_vec();
-    let mut p = ballot_prepare(&ks, &pk, vec![1, 2], 1, START, None).unwrap();
+    let policy = f.policy(&ks);
+    let mut p = ballot_prepare(&ks, &policy, &pk, vec![1, 2, 0], 2, START, None).unwrap();
     let s = parse(&p.signing().unwrap());
     let body = unhex(&s["body"]);
     let other = voter_sk(0).sign(st::BALLOT, &body, &mut rng(1)).unwrap();
@@ -1246,9 +1233,9 @@ fn a_pending_ballot_is_freed_explicitly_and_needs_its_voters_signature() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn the_hook_lists_every_delivery_ciphertext() {
-    let f = fx(Shape::StockCensus);
+    let f = fx(Shape::Census);
     let ks = f.open();
-    let env = stock_ballot(f, &ks, 0, [1, 2], 31);
+    let env = f.fake(&ks, 0, &[1, 2, 0], 31);
     let got = wardens_sdk_wasm::envelope_ciphertexts(&env, &ks).unwrap();
     let full =
         parse_full_package(f.params(), &decode::<BallotEnvelope>(&env).unwrap().package).unwrap();
@@ -1324,7 +1311,7 @@ fn only_the_test_hooks_build_exports_the_ciphertext_hook() {
     let shipped = exports(&[]);
     // Before wasm-bindgen runs, an export's name carries a hash suffix.
     let has = |names: &[String], f: &str| names.iter().any(|n| n.starts_with(&format!("{f}_")));
-    assert!(has(&shipped, "ballot_prepare_verified"), "{shipped:?}");
+    assert!(has(&shipped, "ballot_prepare"), "{shipped:?}");
     assert!(!shipped.iter().any(|n| n.contains("envelope_ciphertexts")));
     let hooked = exports(&["--features", "test-hooks"]);
     assert!(has(&hooked, "envelope_ciphertexts"), "{hooked:?}");
