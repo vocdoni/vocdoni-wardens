@@ -844,6 +844,11 @@ fn jitter(d: Duration) -> Duration {
     d.mul_f64(0.8 + 0.4 * r)
 }
 
+/// The reconnect delay after `cur`: doubled, at most `max`.
+fn next_backoff(cur: Duration, max: Duration) -> Duration {
+    cur.saturating_mul(2).min(max)
+}
+
 async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     let mut backoff = sh.timeouts.backoff_min;
     while !sh.is_halted() {
@@ -872,7 +877,7 @@ async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
             _ = tokio::time::sleep(jitter(backoff)) => {}
             _ = sh.halted() => break,
         }
-        backoff = (backoff * 2).min(sh.timeouts.backoff_max);
+        backoff = next_backoff(backoff, sh.timeouts.backoff_max);
     }
     sh.set_outbound(None);
 }
@@ -1202,6 +1207,20 @@ mod tests {
         assert!(reserve(&b, 40, 100));
         assert!(!reserve(&b, 1, 100));
         assert_eq!(b.load(Ordering::Acquire), 100);
+    }
+
+    #[test]
+    fn reconnect_delays_double_up_to_the_cap_of_5_s() {
+        let t = NodeTimeouts::default();
+        assert_eq!(t.backoff_max, Duration::from_secs(5));
+        let mut d = t.backoff_min;
+        // However long the hub is away, a warden tries again at least every 6 s.
+        for _ in 0..1000 {
+            assert!(jitter(d) <= t.backoff_max.mul_f64(1.2));
+            d = next_backoff(d, t.backoff_max);
+        }
+        assert_eq!(d, t.backoff_max);
+        assert_eq!(next_backoff(Duration::MAX, t.backoff_max), t.backoff_max);
     }
 
     #[test]
