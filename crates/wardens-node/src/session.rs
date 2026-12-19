@@ -1223,7 +1223,7 @@ mod tests {
         let t = NodeTimeouts::default();
         assert_eq!(t.backoff_max, Duration::from_secs(5));
         let mut d = t.backoff_min;
-        // However long the hub is away, a warden tries again at least every 6 s.
+        // However long the hub is away, a warden sleeps at most about 6 s between attempts.
         for _ in 0..1000 {
             assert!(jitter(d) <= t.backoff_max.mul_f64(1.2));
             d = next_backoff(d, t.backoff_max);
