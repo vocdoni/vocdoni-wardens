@@ -69,6 +69,8 @@ async fn ac_e01_happy_path_nu3_theta2_50_voters() {
     assert_eq!(r.state, ElectionState::Finished);
     assert_eq!(r.result.as_ref().unwrap().tally, expected);
     assert_eq!(expected, vec![17]);
+    // SPEC.md "Retention": the audit reads the purged hub.
+    c.wait_purged(&e.id).await;
     c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }

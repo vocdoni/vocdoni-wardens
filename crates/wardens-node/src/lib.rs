@@ -515,6 +515,10 @@ impl Core {
         &self,
         go: &dyn Fn() -> bool,
     ) -> Result<Vec<ElectionId>, NodeError> {
+        #[cfg(feature = "test-hooks")]
+        if self.hooks.hold_purge {
+            return Ok(Vec::new());
+        }
         let _one = match self.purge_lock.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),

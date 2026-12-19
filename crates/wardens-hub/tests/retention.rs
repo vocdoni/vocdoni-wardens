@@ -1,0 +1,284 @@
+//! Retention at the hub (SPEC.md "Retention"): after the terminal state a purge leaves exactly
+//! the audit core, in bounded transactions, only for terminal elections; a Failed election keeps
+//! why it failed; the explorer says an election is pruned; `--vacuum` switches an old file to
+//! incremental auto-vacuum and a later purge gives space back.
+mod common;
+
+use std::path::Path;
+use std::time::Duration;
+
+use common::explorer::Explorer;
+use common::*;
+use rusqlite::{Connection, params};
+use wardens_hub::store::{self as hub_store, AUTO_VACUUM_INCREMENTAL, HubStoreError};
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::{CloseResponse, routes};
+
+const EID: [u8; 32] = [0x77; 32];
+/// Listed by the frozen Ready of warden 1: its complaint stays.
+const KEPT: [u8; 32] = [0x11; 32];
+/// Listed only by the Ready of warden 2, not frozen: its complaint goes.
+const GONE: [u8; 32] = [0x22; 32];
+
+/// One election in `Tallying` with a row in every table the purge looks at.
+fn seeded(name: &str) -> (std::path::PathBuf, Connection) {
+    let path = tmpdir(name).join("hub.db");
+    let conn = hub_store::open(&path).unwrap();
+    let e = EID.as_slice();
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
+         VALUES (?1, x'00', x'00', 'tallying', 0)",
+        [e],
+    )
+    .unwrap();
+    for (idx, d) in [(1, KEPT), (2, GONE)] {
+        conn.execute(
+            "INSERT INTO complaints VALUES (?1, ?2, ?3, zeroblob(32), zeroblob(1024))",
+            params![e, idx, d.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO readys VALUES (?1, ?2, x'00', ?3, 0, 1, 0)",
+            params![e, idx, i64::from(idx == 1)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ready_entries VALUES (?1, ?2, ?3, zeroblob(32))",
+            params![e, idx, d.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exclusion_reports VALUES (?1, ?2, x'00', ?3, 0)",
+            params![e, idx, i64::from(idx == 1)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO partials VALUES (?1, ?2, x'00', 0)",
+            params![e, idx],
+        )
+        .unwrap();
+    }
+    for sql in [
+        "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, cast_at, package,
+             proof, nacked_by, state, held_at, voter_pk, voter_sig)
+         VALUES (?1, zeroblob(32), x'01', x'01', 0, zeroblob(4096), x'00', 1, 'held', 0,
+             x'00', x'00')",
+        "INSERT INTO ingest_refused VALUES (?1, zeroblob(32), x'00', 0)",
+        "INSERT INTO rejected_partials VALUES (?1, 3, x'00', 'test', 0)",
+        "INSERT INTO warden_flags (election_id, idx) VALUES (?1, 3)",
+        "INSERT INTO running_sums VALUES (?1, x'00')",
+    ] {
+        conn.execute(sql, [e]).unwrap();
+    }
+    (path, conn)
+}
+
+fn count(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Rows left per purged table: `(table, rows)`.
+fn left(c: &Connection) -> Vec<(&'static str, i64)> {
+    [
+        "ingest_refused",
+        "quarantine",
+        "complaints",
+        "ready_entries",
+        "readys",
+        "exclusion_reports",
+        "rejected_partials",
+        "warden_flags",
+        "running_sums",
+        "partials",
+    ]
+    .into_iter()
+    .map(|t| (t, count(c, &format!("SELECT count(*) FROM {t}"))))
+    .collect()
+}
+
+fn purge(path: &Path) -> u32 {
+    let mut c = hub_store::open(path).unwrap();
+    let mut steps = 1;
+    while !hub_store::purge_step(&mut c, &EID, 5).unwrap() {
+        steps += 1;
+    }
+    steps
+}
+
+#[test]
+fn a_finished_election_keeps_exactly_the_audit_core() {
+    let (path, conn) = seeded("purge_finished");
+    // Live: nothing may be purged, by the job or by hand.
+    let mut c = hub_store::open(&path).unwrap();
+    assert!(matches!(
+        hub_store::purge_step(&mut c, &EID, 5),
+        Err(HubStoreError::InvalidState(_))
+    ));
+    assert!(conn.execute("DELETE FROM quarantine", []).is_err());
+    assert!(conn.execute("DELETE FROM complaints", []).is_err());
+    conn.execute("UPDATE elections SET state = 'finished'", [])
+        .unwrap();
+    // The complaint a frozen Ready lists stays, even by hand.
+    let kept = "DELETE FROM complaints WHERE pkg_digest = ?1";
+    assert!(conn.execute(kept, [KEPT.as_slice()]).is_err());
+    assert_eq!(hub_store::unpurged(&c).unwrap(), vec![EID]);
+    // One transaction per non-empty table, then the flag.
+    assert_eq!(purge(&path), 10);
+    assert_eq!(
+        left(&conn),
+        [
+            ("ingest_refused", 0),
+            ("quarantine", 0),
+            ("complaints", 1),
+            ("ready_entries", 1),
+            ("readys", 1),
+            ("exclusion_reports", 1),
+            ("rejected_partials", 0),
+            ("warden_flags", 0),
+            ("running_sums", 0),
+            ("partials", 2),
+        ]
+    );
+    let kept: Vec<u8> = conn
+        .query_row("SELECT pkg_digest FROM complaints", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, KEPT);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM readys WHERE frozen = 1"),
+        1
+    );
+    assert_eq!(count(&conn, "SELECT purged_at FROM elections"), 5);
+    assert!(hub_store::unpurged(&c).unwrap().is_empty());
+    assert!(
+        hub_store::purge_step(&mut c, &EID, 6).unwrap(),
+        "idempotent"
+    );
+}
+
+#[test]
+fn a_failed_election_keeps_why_it_failed() {
+    let (path, conn) = seeded("purge_failed");
+    conn.execute("UPDATE elections SET state = 'failed_tally_timeout'", [])
+        .unwrap();
+    purge(&path);
+    assert_eq!(
+        left(&conn),
+        [
+            ("ingest_refused", 0),
+            ("quarantine", 0),
+            ("complaints", 1),
+            ("ready_entries", 1),
+            ("readys", 2),
+            ("exclusion_reports", 2),
+            ("rejected_partials", 1),
+            ("warden_flags", 1),
+            ("running_sums", 0),
+            ("partials", 2),
+        ]
+    );
+}
+
+/// The page size and the auto-vacuum mode both take effect only before the first table: a new
+/// file gets both.
+#[test]
+fn a_new_hub_file_has_16_kib_pages_and_incremental_auto_vacuum() {
+    let c = hub_store::open(&tmpdir("hub_new_pragmas").join("hub.db")).unwrap();
+    assert_eq!(count(&c, "PRAGMA page_size"), 16384);
+    assert_eq!(count(&c, "PRAGMA auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+    assert_eq!(count(&c, "PRAGMA journal_size_limit"), 256 * 1024 * 1024);
+}
+
+#[test]
+fn vacuum_switches_an_old_file_and_a_later_purge_gives_space_back() {
+    let dir = tmpdir("hub_vacuum");
+    let path = dir.join("hub.db");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub-v16.db");
+    std::fs::copy(fixture, &path).unwrap();
+    let c = hub_store::open(&path).unwrap();
+    assert_eq!(
+        count(&c, "PRAGMA auto_vacuum"),
+        0,
+        "an older file stays as it was"
+    );
+    drop(c);
+    match hub_store::vacuum(&path) {
+        Err(HubStoreError::Schema(m)) => assert!(m.contains("not finished"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let c = Connection::open(&path).unwrap();
+    c.execute(
+        "UPDATE elections SET state = 'finished' WHERE state IN
+         ('key_ceremony', 'ready', 'closing', 'tallying')",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    // No page is free in the fixture: the rewrite only switches the mode (its pointer-map
+    // pages may add a little); the purge below shows the space coming back.
+    let v = hub_store::vacuum(&path).unwrap();
+    assert!(v.before > 0 && v.after > 0, "{v:?}");
+    let mut c = hub_store::open(&path).unwrap();
+    assert_eq!(count(&c, "PRAGMA auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+    c.execute_batch("CREATE TABLE filler (b BLOB)").unwrap();
+    for _ in 0..64 {
+        c.execute("INSERT INTO filler VALUES (zeroblob(65536))", [])
+            .unwrap();
+    }
+    hub_store::truncate_wal(&mut c).unwrap();
+    let full = std::fs::metadata(&path).unwrap().len();
+    c.execute("DELETE FROM filler", []).unwrap();
+    while hub_store::vacuum_step(&mut c).unwrap() > 0 {}
+    assert!(hub_store::truncate_wal(&mut c).unwrap());
+    assert!(std::fs::metadata(&path).unwrap().len() < full / 2);
+}
+
+/// A finished election is purged by the hub's own task; the explorer then marks it pruned, a
+/// package it never logged reads `unknown`, and the log is served as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_election_is_purged_and_the_explorer_says_so() {
+    let c = Cluster::start("retention_explorer", 3, |_| {}).await;
+    let mut org = Org::new(401, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let ballot = org.ballot(&vks, 0, &[1]);
+    let logged = org.digest(&ballot);
+    c.http
+        .submit_logged(&org.params, &org.batch(vec![ballot]))
+        .await;
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    let info = c
+        .http
+        .wait_state(&org.eid(), Duration::from_secs(60), |s| s.is_terminal())
+        .await;
+    assert_eq!(info.state, ElectionState::Finished);
+    let db = c.dir.join("hub.db");
+    let purged = wait_for(Duration::from_secs(20), || {
+        let db = db.clone();
+        async move {
+            let c = Connection::open(db).unwrap();
+            (count(
+                &c,
+                "SELECT count(*) FROM elections WHERE purged_at IS NOT NULL",
+            ) == 1)
+                .then_some(())
+        }
+    })
+    .await;
+    assert!(purged.is_some(), "purged by the hub's task");
+    let ex = Explorer::new(c.addr()).await;
+    let e = format!("/elections/{}", wardens_protocol::wire::hex32(&org.eid()));
+    assert_eq!(ex.ok("/elections/{electionId}", &e).await["pruned"], true);
+    let route = "/elections/{electionId}/ballots/{pkgDigest}";
+    let unknown = format!("{e}/ballots/{}", "ab".repeat(32));
+    assert_eq!(ex.ok(route, &unknown).await["status"], "unknown");
+    let mine = format!("{e}/ballots/{}", wardens_protocol::wire::hex32(&logged));
+    assert_eq!(ex.ok(route, &mine).await["status"], "logged");
+    assert_eq!(
+        ex.ok("/elections/{electionId}/result", &format!("{e}/result"))
+            .await["state"],
+        "finished"
+    );
+    c.kill().await;
+}

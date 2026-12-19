@@ -531,6 +531,8 @@ fn rejected(dir: &std::path::Path) -> Vec<(u8, String)> {
 struct Outcome {
     result: ResultResponse,
     state: ElectionState,
+    /// Read with the purge held: a finished election's refused partials are purged.
+    #[cfg(feature = "test-hooks")]
     rejected: Vec<(u8, String)>,
     #[cfg(feature = "test-hooks")]
     sums_built: u64,
@@ -546,6 +548,10 @@ async fn tally_scenario(
 ) -> Outcome {
     let mut c = Cluster::start(name, 3, |cfg| {
         cfg.timeouts.partial_grace = Duration::from_secs(10);
+        #[cfg(feature = "test-hooks")]
+        {
+            cfg.hold_purge = true;
+        }
     })
     .await;
     let mut org = Org::new(seed, &ElectionSpec::new(3, 2, 2, 2, 3));
@@ -599,11 +605,13 @@ async fn tally_scenario(
     let result = result(&c, &org).await;
     #[cfg(feature = "test-hooks")]
     let sums_built = c.hub.as_ref().unwrap().sums_built();
+    #[cfg(feature = "test-hooks")]
     let rejected = rejected(&c.dir);
     c.kill().await;
     Outcome {
         result,
         state: info.state,
+        #[cfg(feature = "test-hooks")]
         rejected,
         #[cfg(feature = "test-hooks")]
         sums_built,
@@ -658,8 +666,11 @@ async fn unverified_invalid_aggregate_is_rejected() {
         (vec![6, 4], Consistency::NoCrossCheck)
     );
     assert_eq!(indices(&o.result), vec![1, 2]);
+    #[cfg(feature = "test-hooks")]
     assert_eq!(o.rejected.len(), 1);
+    #[cfg(feature = "test-hooks")]
     assert_eq!(o.rejected[0].0, 3);
+    #[cfg(feature = "test-hooks")]
     assert!(
         o.rejected[0].1.contains("aggregate of index 3"),
         "{:?}",
@@ -675,6 +686,7 @@ async fn unverified_keeps_partial_grace_and_the_cross_check() {
     assert_eq!(o.state, ElectionState::Failed(FailReason::Inconsistent));
     assert!(o.result.result.is_none());
     assert_eq!(indices(&o.result), vec![1, 2, 3]);
+    #[cfg(feature = "test-hooks")]
     assert!(o.rejected.is_empty());
 }
 
@@ -689,8 +701,11 @@ async fn partial_over_another_counted_set_is_refused() {
     .await;
     assert_eq!(o.state, ElectionState::Finished);
     assert_eq!(indices(&o.result), vec![1, 2]);
+    #[cfg(feature = "test-hooks")]
     assert_eq!(o.rejected.len(), 1);
+    #[cfg(feature = "test-hooks")]
     assert_eq!(o.rejected[0].0, 3);
+    #[cfg(feature = "test-hooks")]
     assert!(o.rejected[0].1.contains("counted set"), "{:?}", o.rejected);
 }
 

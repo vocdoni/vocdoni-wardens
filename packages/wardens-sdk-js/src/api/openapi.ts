@@ -495,6 +495,12 @@ export interface components {
       /** @description The canonical params bytes the organizer signed. */
       paramsHex: components['schemas']['HexBytes'];
       /**
+       * @description The election ended and its purge ran: refusals, the quarantine and the complaints not
+       *     behind an exclusion are not kept, so their counts read 0 and a package the log does not
+       *     hold reads `unknown` (SPEC.md "Retention").
+       */
+      pruned: boolean;
+      /**
        * Format: int64
        * @description Packages held in quarantine now (verified elections).
        */

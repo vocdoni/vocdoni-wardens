@@ -3371,6 +3371,7 @@ impl Worker {
         }
         match crate::tally::compute_result(&self.params, &partials) {
             Ok(result) => {
+                let started = Instant::now();
                 let r = self
                     .app
                     .db
@@ -3378,7 +3379,9 @@ impl Worker {
                     .await;
                 match r {
                     Ok(()) => {
-                        tracing::info!(election = %self.eid_hex(), partials = partials.len(), "Finished");
+                        let ms = crate::metrics::ms(started.elapsed());
+                        tracing::info!(election = %self.eid_hex(), partials = partials.len(), terminal_ms = ms, "Finished");
+                        self.app.purge_wake.notify_one();
                         self.state = ElectionState::Finished;
                         self.push_committee(&HubToWarden::Finished {
                             election_id: self.eid,
@@ -3449,6 +3452,7 @@ impl Worker {
             tally: vec![0; usize::from(self.params.num_fields)],
             consistency: Consistency::Consistent,
         };
+        let started = Instant::now();
         match self
             .app
             .db
@@ -3456,7 +3460,9 @@ impl Worker {
             .await
         {
             Ok(()) => {
-                tracing::info!(election = %self.eid_hex(), "Finished: empty counted set");
+                let ms = crate::metrics::ms(started.elapsed());
+                tracing::info!(election = %self.eid_hex(), terminal_ms = ms, "Finished: empty counted set");
+                self.app.purge_wake.notify_one();
                 self.state = ElectionState::Finished;
                 self.push_committee(&HubToWarden::Finished {
                     election_id: self.eid,
@@ -3469,6 +3475,7 @@ impl Worker {
 
     async fn fail(&mut self, reason: FailReason) -> Step {
         let eid = self.eid;
+        let started = Instant::now();
         match self
             .app
             .db
@@ -3476,7 +3483,9 @@ impl Worker {
             .await
         {
             Ok(state) => {
-                tracing::warn!(election = %self.eid_hex(), ?state, "election failed");
+                let ms = crate::metrics::ms(started.elapsed());
+                tracing::warn!(election = %self.eid_hex(), ?state, terminal_ms = ms, "election failed");
+                self.app.purge_wake.notify_one();
                 self.state = state;
                 if let ElectionState::Failed(reason) = state {
                     self.push_committee(&HubToWarden::ElectionFailed {

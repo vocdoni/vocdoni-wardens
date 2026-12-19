@@ -24,7 +24,8 @@ export type ApiErrorBody = Schemas['ErrorBody'];
 
 /** `title` is the hub's reading of the description, unchecked: show it as such. */
 export type ElectionSummary = Since17<Schemas['ElectionSummary'], 'title'>;
-export type ElectionDetail = Since17<Schemas['ElectionDetail'], 'title' | 'timeline'>;
+/** `pruned` comes from hubs of schema 19 on; an older hub keeps every record and sends none. */
+export type ElectionDetail = Since17<Schemas['ElectionDetail'], 'title' | 'timeline' | 'pruned'>;
 /** A step of an election's life as the hub's clock saw it (unix ms), unsigned. */
 export type TimelineStep = Schemas['TimelineStep'];
 /** Logged packages per bucket by their voter-signed cast time, revotes included. */

@@ -234,7 +234,7 @@ skills with `ael skill install`.
   `wardens-hub-verified` and `warden-verified` and fails if `strings` finds any of
   `AfterCustodyOffer`, `AfterPackagesStored`, `tamper_partial`, `ignore_ceremony`, `capture_seed`,
   `skip_admission`, `open_delay`, `reopen_chunk_read`, `AfterFreezeReadys`, `AfterQueueSweep`,
-  `alter_offered_ct`, `alter_offered_cd`, `tamper_catch_up_cts` or `skip_ct_check`. Add a new hook's name to that check.
+  `alter_offered_ct`, `alter_offered_cd`, `tamper_catch_up_cts`, `skip_ct_check`, `hold_purge` or `hold_partial_grace`. Add a new hook's name to that check.
 - The trusted warden list is local configuration, never taken from the hub. Keep it that way in
   any new client code.
 - A hub creates elections only for the organizer keys of its allowlist (`--organizers`, or

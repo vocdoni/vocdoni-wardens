@@ -246,6 +246,7 @@ async fn election(
                 excluded_count: sql::excluded(c, &eid)?.map(|x| x.len() as u64),
                 complaint_count: sql::complaint_count(c, &eid)?,
                 timeline,
+                pruned: e.purged,
             })
         })
         .await?;

@@ -149,6 +149,8 @@ pub struct ElectionRow {
     pub title: Option<String>,
     /// `created`, `closing` and `tallying` from the row; unix ms.
     pub times: [Option<i64>; 3],
+    /// The purge ended: refusal and quarantine records are not kept (SPEC.md "Retention").
+    pub purged: bool,
 }
 
 fn digest(v: Vec<u8>) -> Result<Digest, ExplorerError> {
@@ -165,7 +167,7 @@ pub fn election(c: &Connection, eid: &ElectionId) -> Result<ElectionRow, Explore
         .prepare_cached(
             "SELECT params, state, voter_count, key_set_digest, genesis,
                (SELECT title FROM election_metadata m WHERE m.election_id = e.election_id),
-               created_at, closing_at, tallying_at
+               created_at, closing_at, tallying_at, purged_at IS NOT NULL
              FROM elections e WHERE election_id = ?1",
         )?
         .query_row(params![eid.as_slice()], |r| {
@@ -179,11 +181,12 @@ pub fn election(c: &Connection, eid: &ElectionId) -> Result<ElectionRow, Explore
                     r.get::<_, Option<String>>(5)?,
                 ),
                 [r.get(6)?, r.get(7)?, r.get(8)?],
+                r.get::<_, bool>(9)?,
             ))
         })
         .optional()?
         .ok_or_else(ExplorerError::election_not_found)?;
-    let ((params_bytes, s, voters, key_set_digest, genesis, title), times) = row;
+    let ((params_bytes, s, voters, key_set_digest, genesis, title), times, purged) = row;
     Ok(ElectionRow {
         params: ElectionParams::decode_canonical(&params_bytes)?,
         params_bytes,
@@ -193,6 +196,7 @@ pub fn election(c: &Connection, eid: &ElectionId) -> Result<ElectionRow, Explore
         genesis: opt_digest(genesis)?,
         title,
         times,
+        purged,
     })
 }
 

@@ -88,7 +88,7 @@ jobs:
             packages: >-
               -p wardens-hub --lib --bins --test admission --test api --test complaints --test cors
               --test data_dir --test explorer --test metadata --test migration --test sessions
-              --test store --test verified_ready --test voter_cap --test queue_store
+              --test store --test verified_ready --test voter_cap --test queue_store --test retention
           - name: other crates
             id: crates
             packages: >-

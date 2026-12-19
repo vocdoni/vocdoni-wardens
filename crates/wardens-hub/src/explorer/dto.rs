@@ -459,6 +459,10 @@ pub struct ElectionDetail {
     /// The steps the hub recorded, in order; `ready` and the end are missing for changes made
     /// before this hub kept them.
     pub timeline: Vec<TimelineStep>,
+    /// The election ended and its purge ran: refusals, the quarantine and the complaints not
+    /// behind an exclusion are not kept, so their counts read 0 and a package the log does not
+    /// hold reads `unknown` (SPEC.md "Retention").
+    pub pruned: bool,
 }
 
 /// A registered warden; informational, never a trust anchor.

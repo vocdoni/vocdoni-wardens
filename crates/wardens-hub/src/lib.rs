@@ -22,6 +22,7 @@ pub mod hooks;
 pub mod ingest;
 pub mod metrics;
 pub mod registry;
+pub mod retention;
 pub mod scheduler;
 pub mod sessions;
 pub mod store;
@@ -150,6 +151,8 @@ pub struct AppInner {
     pub gauge: ingest::QueueGauge,
     /// Batch phases and per-member offer pushes (SPEC.md "Sizing under load").
     pub metrics: metrics::Metrics,
+    /// Woken after each terminal transaction: the purge starts at once (SPEC.md "Retention").
+    pub purge_wake: tokio::sync::Notify,
     /// The explorer API's own read-only connections and admission.
     pub explorer: explorer::reader::Readers,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -374,6 +377,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         ingest: Default::default(),
         gauge: Default::default(),
         metrics: Default::default(),
+        purge_wake: tokio::sync::Notify::new(),
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),
@@ -427,6 +431,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         }
     });
     let scheduler = tokio::spawn(scheduler::run(app.clone()));
+    // After the server: a start-up purge never delays serving.
+    app.track(tokio::spawn(retention::run(app.clone())));
     tracing::info!(%addr, "hub listening");
     Ok(HubHandle {
         addr,

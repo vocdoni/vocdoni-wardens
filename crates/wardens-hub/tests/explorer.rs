@@ -109,7 +109,7 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let info = ex.ok("/info", "/info").await;
     assert_eq!(info["protocolVersion"], 11);
     assert_eq!(info["envelopeVersion"], 2);
-    assert_eq!(info["hubSchemaVersion"], 18);
+    assert_eq!(info["hubSchemaVersion"], 19);
     assert_eq!(info["verified"], false);
     assert_eq!(
         (info["wardens"].clone(), info["wardensConnected"].clone()),
@@ -747,6 +747,13 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
     let cds: Vec<String> = pkg.cds.iter().map(hex32).collect();
     assert_eq!(b["cds"], serde_json::json!(cds));
     assert_eq!(flags(&b), (true, Some(false), Some(false)));
+    // After the hub's purge too (SPEC.md "Retention"), a package never logged reads `unknown`.
+    let pruned = wait_for(Duration::from_secs(20), || {
+        let (ex, e) = (&ex, &e);
+        async move { (ex.ok(ROUTES[2], e).await["pruned"] == true).then_some(()) }
+    })
+    .await;
+    assert!(pruned.is_some(), "the finished election is purged");
     let unknown = ex
         .ok(ROUTES[6], &format!("{e}/ballots/{}", "12".repeat(32)))
         .await;

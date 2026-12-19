@@ -1839,7 +1839,8 @@
               "oldestQueuedAgeMs",
               "excludedCount",
               "complaintCount",
-              "timeline"
+              "timeline",
+              "pruned"
             ],
             "properties": {
               "committee": {
@@ -1921,6 +1922,10 @@
               "paramsHex": {
                 "$ref": "#/components/schemas/HexBytes",
                 "description": "The canonical params bytes the organizer signed."
+              },
+              "pruned": {
+                "type": "boolean",
+                "description": "The election ended and its purge ran: refusals, the quarantine and the complaints not\nbehind an exclusion are not kept, so their counts read 0 and a package the log does not\nhold reads `unknown` (SPEC.md \"Retention\")."
               },
               "quarantinedCount": {
                 "type": "integer",

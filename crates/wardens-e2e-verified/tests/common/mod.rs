@@ -128,6 +128,8 @@ pub struct Setup {
     pub timeouts: Option<HubTimeouts>,
     /// Where the hub stops as if it crashed (test hook).
     pub hub_crash_at: Option<HubCrashPoint>,
+    /// No purge at the hub, so a test reads what a finished election recorded (test hook).
+    pub hold_purge: bool,
 }
 
 pub struct Cluster {
@@ -220,6 +222,7 @@ impl Cluster {
         cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
         cfg.alter_offered_cd = setup.alter_offered_cd;
         cfg.replay_logged = setup.replay_logged;
+        cfg.hold_purge = setup.hold_purge;
         cfg.hooks = HubHooks {
             crash_at: setup.hub_crash_at,
         };

@@ -41,6 +41,8 @@ async fn unverified_lying_warden_partial_is_refused() {
         "e21",
         ClusterConfig {
             node_hooks: hooks,
+            // The refused partial is read after Finished (SPEC.md "Retention").
+            hold_purge: true,
             ..ClusterConfig::new(3, timeouts())
         },
     )

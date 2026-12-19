@@ -1,4 +1,4 @@
-//! Schemas 17 and 18 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
+//! Schemas 17 to 19 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
 //! one election per state, written by the schema 16 store) migrates in one transaction with every
 //! committee backfilled; 17 migrates to 18 and an empty queue goes back to 17; other versions are
 //! refused untouched; the new tables keep their rules.
@@ -51,7 +51,8 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
     let path = v16_copy("migrate_v16").join("hub.db");
     assert_eq!(version(&path), 16);
     let conn = hub_store::open(&path).unwrap();
-    assert_eq!(version(&path), 18);
+    // And on to 19 (`a_schema_18_file_gains_the_purge_column_and_goes_back`).
+    assert_eq!(version(&path), 19);
     let rows: Vec<(Vec<u8>, String)> = conn
         .prepare("SELECT params, state FROM elections ORDER BY created_at")
         .unwrap()
@@ -89,9 +90,9 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
         .unwrap();
     assert_eq!(events, 0, "no step is invented for changes made before 17");
     drop(conn);
-    // Reopening an 18 file changes nothing.
+    // Reopening a 19 file changes nothing.
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 18);
+    assert_eq!(version(&path), 19);
 }
 
 /// The columns of `elections`, by name.
@@ -136,6 +137,7 @@ fn an_empty_queue_goes_back_to_17_and_migrates_again() {
     )
     .unwrap();
     drop(conn);
+    hub_store::downgrade_to_18(&path).unwrap();
     let e = hub_store::downgrade_to_17(&path).expect_err("a queued row");
     assert!(matches!(e, HubStoreError::Schema(_)), "{e}");
     assert_eq!(version(&path), 18);
@@ -161,7 +163,7 @@ fn an_empty_queue_goes_back_to_17_and_migrates_again() {
         Err(HubStoreError::Schema(_))
     ));
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 18);
+    assert_eq!(version(&path), 19);
     assert!(has_table(&Connection::open(&path).unwrap(), "ingest_queue"));
 }
 
@@ -185,8 +187,8 @@ fn a_failed_migration_leaves_the_file_at_16() {
 }
 
 #[test]
-fn versions_15_and_19_are_refused_untouched() {
-    for v in [15i64, 19] {
+fn versions_15_and_20_are_refused_untouched() {
+    for v in [15i64, 20] {
         let path = v16_copy(&format!("migrate_v{v}")).join("hub.db");
         Connection::open(&path)
             .unwrap()
@@ -330,4 +332,48 @@ fn state_changes_record_ready_and_the_end_once() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(steps, ["failed".to_string(), "ready".to_string()].into());
+}
+
+/// Schema 19 (SPEC.md "Retention"): an 18 file gains `elections.purged_at` and the relaxed
+/// `no_delete` triggers; `--downgrade-schema 18` gives back exactly the schema 18 objects and
+/// columns, and the next open migrates again.
+#[test]
+fn a_schema_18_file_gains_the_purge_column_and_goes_back() {
+    let path = v16_copy("migrate_v18").join("hub.db");
+    drop(hub_store::open(&path).unwrap());
+    hub_store::downgrade_to_18(&path).unwrap();
+    assert_eq!(version(&path), 18);
+    let fresh = Connection::open_in_memory().unwrap();
+    for s in [
+        hub_store::HUB_SCHEMA,
+        hub_store::HUB_SCHEMA_17,
+        hub_store::HUB_SCHEMA_18,
+    ] {
+        fresh.execute_batch(s).unwrap();
+    }
+    let trigger_sql = |c: &Connection| -> Vec<String> {
+        c.prepare("SELECT sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(election_columns(&c), election_columns(&fresh));
+    assert_eq!(objects(&c), objects(&fresh));
+    assert_eq!(trigger_sql(&c), trigger_sql(&fresh));
+    drop(c);
+    assert!(matches!(
+        hub_store::downgrade_to_18(&path),
+        Err(HubStoreError::Schema(_))
+    ));
+    drop(hub_store::open(&path).unwrap());
+    assert_eq!(version(&path), 19);
+    let c = Connection::open(&path).unwrap();
+    assert!(election_columns(&c).contains(&"purged_at".to_string()));
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 8);
 }

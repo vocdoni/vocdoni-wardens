@@ -21,12 +21,16 @@ struct Args {
     #[arg(long)]
     data_dir: PathBuf,
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
-    #[arg(long, required_unless_present = "downgrade_schema")]
+    #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum"])]
     registry: Option<PathBuf>,
-    /// Takes the database in `--data-dir` back to this schema version and exits: 17, from 18,
-    /// with an empty ingest queue only (SPEC.md "Signals, timeouts and versions").
+    /// Takes the database in `--data-dir` back to this schema version and exits: 18 from 19,
+    /// or 17 from 18 with an empty ingest queue only (SPEC.md "Signals, timeouts and versions").
     #[arg(long, value_name = "VERSION")]
     downgrade_schema: Option<i64>,
+    /// Offline, hub stopped: switches hub.db to incremental auto-vacuum, rewrites it and exits;
+    /// refused while an election is not finished or failed (SPEC.md "Retention").
+    #[arg(long, conflicts_with = "downgrade_schema")]
+    vacuum: bool,
     /// Organizer allowlist: one hex ML-DSA-65 public key per line, `#` comments. Without it
     /// (and without --allow-any-organizer) the hub creates no election.
     #[arg(long, conflicts_with = "allow_any_organizer")]
@@ -155,13 +159,21 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     if let Some(v) = args.downgrade_schema {
-        if v != 17 {
-            return Err(anyhow!("only --downgrade-schema 17 is supported"));
-        }
         let db = args.data_dir.join("hub.db");
-        wardens_hub::store::downgrade_to_17(&db)
-            .with_context(|| format!("downgrading {}", db.display()))?;
-        tracing::info!(db = %db.display(), "hub database is at schema 17");
+        match v {
+            18 => wardens_hub::store::downgrade_to_18(&db),
+            17 => wardens_hub::store::downgrade_to_17(&db),
+            _ => return Err(anyhow!("only --downgrade-schema 18 or 17 is supported")),
+        }
+        .with_context(|| format!("downgrading {}", db.display()))?;
+        tracing::info!(db = %db.display(), version = v, "hub database downgraded");
+        return Ok(());
+    }
+    if args.vacuum {
+        let db = args.data_dir.join("hub.db");
+        let v = wardens_hub::store::vacuum(&db)
+            .with_context(|| format!("vacuuming {}", db.display()))?;
+        println!("hub.db: {} -> {} bytes", v.before, v.after);
         return Ok(());
     }
     let registry = args

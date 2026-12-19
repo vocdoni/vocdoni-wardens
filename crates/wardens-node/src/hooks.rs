@@ -48,4 +48,6 @@ pub struct NodeHooks {
     /// offer or a catch-up reply carries, and opens, or acks a freeze over, a stored one as if
     /// it were bound.
     pub skip_ct_check: bool,
+    /// No purge runs, so a test reads what a destroyed election held (SPEC.md "Retention").
+    pub hold_purge: bool,
 }

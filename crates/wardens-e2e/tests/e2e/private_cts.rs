@@ -196,7 +196,12 @@ async fn private_ciphertexts_stay_off_public_routes_and_foreign_wardens() {
 /// copy, and nowhere else; the election stays auditable after the hub deletes its ciphertexts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn complaint_blobs_are_the_only_public_ciphertexts() {
-    let c = Cluster::start("pc-complaint", verified_cluster(3, Duration::from_secs(20))).await;
+    // The complaint blobs are read again after Finished (SPEC.md "Retention").
+    let cfg = ClusterConfig {
+        hold_purge: true,
+        ..verified_cluster(3, Duration::from_secs(20))
+    };
+    let c = Cluster::start("pc-complaint", cfg).await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
     let honest: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
     let mut ballots = with_proofs(build_ballots(&e.keys, &honest).await);

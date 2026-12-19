@@ -264,6 +264,10 @@ pub struct HubConfig {
     /// which callers build as a struct literal.
     #[cfg(feature = "test-hooks")]
     pub recovery_delay: Option<Duration>,
+    /// Test hook: no purge runs, so a test reads what a terminal election recorded before it
+    /// (SPEC.md "Retention"). Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub hold_purge: bool,
     /// Test hook: a dishonest hub that flips one bit of the first package's own ciphertext in
     /// every member's custody offer, the public form left alone. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
@@ -359,6 +363,7 @@ impl fmt::Debug for HubConfig {
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
             .field("recovery_delay", &self.recovery_delay)
+            .field("hold_purge", &self.hold_purge)
             .field("alter_offered_ct", &self.alter_offered_ct)
             .field("alter_offered_cd", &self.alter_offered_cd)
             .field("tamper_catch_up_cts", &self.tamper_catch_up_cts)
@@ -422,6 +427,8 @@ impl HubConfig {
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]
             recovery_delay: None,
+            #[cfg(feature = "test-hooks")]
+            hold_purge: false,
             #[cfg(feature = "test-hooks")]
             alter_offered_ct: false,
             #[cfg(feature = "test-hooks")]

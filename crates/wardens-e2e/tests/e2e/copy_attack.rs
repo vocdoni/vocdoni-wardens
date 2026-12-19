@@ -20,27 +20,31 @@ const VOTER_ID_AT: usize = 1 + 32;
 async fn ac_e22_copy_attack() {
     let c = Cluster::start(
         "e22",
-        ClusterConfig::new(
-            3,
-            HubTimeouts {
-                ack_timeout: Duration::from_secs(20),
-                ceremony_timeout: Duration::from_secs(30),
-                report_timeout: Duration::from_secs(10),
-                tally_deadline: Duration::from_secs(120),
-                partial_grace: Duration::from_millis(300),
-                tick: Duration::from_millis(200),
-                auth_timeout: Duration::from_secs(60),
-                ready_deadline: Duration::from_secs(60),
-                transfer_idle: Duration::from_secs(60),
-                transfer_deadline: Duration::from_secs(900),
-                quarantine_timeout: Duration::from_secs(120),
-                nack_grace: Duration::from_millis(300),
-                reconnect_grace: Duration::from_secs(2),
-                progress_stall: Duration::from_secs(60),
-                offer_backoff: Duration::from_millis(500),
-                offer_backoff_max: Duration::from_secs(5),
-            },
-        ),
+        ClusterConfig {
+            // The wardens' package statuses are read after Finished (SPEC.md "Retention").
+            hold_purge: true,
+            ..ClusterConfig::new(
+                3,
+                HubTimeouts {
+                    ack_timeout: Duration::from_secs(20),
+                    ceremony_timeout: Duration::from_secs(30),
+                    report_timeout: Duration::from_secs(10),
+                    tally_deadline: Duration::from_secs(120),
+                    partial_grace: Duration::from_millis(300),
+                    tick: Duration::from_millis(200),
+                    auth_timeout: Duration::from_secs(60),
+                    ready_deadline: Duration::from_secs(60),
+                    transfer_idle: Duration::from_secs(60),
+                    transfer_deadline: Duration::from_secs(900),
+                    quarantine_timeout: Duration::from_secs(120),
+                    nack_grace: Duration::from_millis(300),
+                    reconnect_grace: Duration::from_secs(2),
+                    progress_stall: Duration::from_secs(60),
+                    offer_backoff: Duration::from_millis(500),
+                    offer_backoff_max: Duration::from_secs(5),
+                },
+            )
+        },
     )
     .await;
     // Voter 0 is the victim (votes 1), voter 9 the attacker (a census member who copies it).

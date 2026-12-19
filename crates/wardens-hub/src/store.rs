@@ -26,6 +26,8 @@ use crate::error::HubError;
 
 mod queue;
 pub use queue::*;
+mod retention;
+pub use retention::*;
 
 pub const HUB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS wardens (
@@ -504,18 +506,20 @@ pub fn package_cts(
     Ok(out)
 }
 
-/// Schema version kept in `PRAGMA user_version`. Versions 16 and 17 are migrated on open; any
+/// Schema version kept in `PRAGMA user_version`. Versions 16 to 18 are migrated on open; any
 /// other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 18;
+pub const HUB_SCHEMA_VERSION: i64 = 19;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
-/// [`HUB_SCHEMA`], [`HUB_SCHEMA_17`] and [`HUB_SCHEMA_18`]; a version 16 or 17 file is migrated
-/// in the same transaction that reads its version, so a failure leaves it as it was; any other
-/// version is refused.
+/// [`HUB_SCHEMA`] and [`HUB_SCHEMA_17`] to [`HUB_SCHEMA_19`]; a version 16 to 18 file is
+/// migrated in the same transaction that reads its version, so a failure leaves it as it was;
+/// any other version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let mut conn = Connection::open(path)?;
-    // Takes effect only on a new file, before WAL: 16 KiB pages suit the large package rows.
+    // Both take effect only on a new file, before WAL: 16 KiB pages suit the large package
+    // rows, and `--vacuum` switches an older file to incremental auto-vacuum.
     conn.pragma_update(None, "page_size", 16384)?;
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     // Zeroing freed pages costs writes; the deletion of an election's ciphertexts turns it on
@@ -533,15 +537,22 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
             tx.execute_batch(HUB_SCHEMA)?;
             tx.execute_batch(HUB_SCHEMA_17)?;
             tx.execute_batch(HUB_SCHEMA_18)?;
+            tx.execute_batch(HUB_SCHEMA_19)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         16 => {
             migrate_16_to_17(&tx)?;
             migrate_17_to_18(&tx)?;
+            migrate_18_to_19(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         17 => {
             migrate_17_to_18(&tx)?;
+            migrate_18_to_19(&tx)?;
+            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+        }
+        18 => {
+            migrate_18_to_19(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -554,6 +565,13 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     // No session survives a restart.
     tx.execute("UPDATE warden_seen SET connected_since = NULL", [])?;
     tx.commit()?;
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    if mode != AUTO_VACUUM_INCREMENTAL {
+        tracing::warn!(
+            auto_vacuum = mode,
+            "hub.db does not give purged space back; run `wardens-hub --vacuum` once, offline"
+        );
+    }
     // Before anything is served: the ciphertexts of elections already terminal are deleted,
     // whatever stopped an earlier run before it did (idempotent).
     erasing(&mut conn, |tx| {

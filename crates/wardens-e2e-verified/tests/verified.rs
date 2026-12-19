@@ -542,9 +542,11 @@ fn rejected_partials(c: &Cluster) -> Vec<(u8, String)> {
 /// `count·127` fails the auditor's check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_lying_wardens_are_rejected() {
+    // The refused partials are read after Finished (SPEC.md "Retention").
     let setup = Setup {
         tamper_partial: vec![1],
         tamper_partial_r: vec![2],
+        hold_purge: true,
         ..verified(None)
     };
     let mut c = Cluster::start_with("verified-lying", NU, setup).await;
