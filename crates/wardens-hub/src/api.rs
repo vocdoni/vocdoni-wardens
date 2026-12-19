@@ -1,7 +1,7 @@
 //! HTTP API (D9): axum 0.8, routes from `wire::routes`, postcard bodies, `ApiError` errors.
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -966,12 +966,30 @@ async fn get_census(
     ok_heavy(&app, &CensusResponse { census }, seat)
 }
 
+/// `from` of `GET /log?from=k`: none is 0; anything but one decimal `from` is refused.
+fn log_from(query: Option<&str>) -> Result<u32, ApiErr> {
+    match query.filter(|q| !q.is_empty()) {
+        None => Ok(0),
+        Some(q) => q
+            .strip_prefix("from=")
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::BadRequest,
+                    "the only parameter is from=<batch number>",
+                )
+            }),
+    }
+}
+
 async fn get_log(
     State(app): State<AppState>,
     Path(id): Path<String>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> ApiResult {
     let eid = parse_id(&id)?;
+    let from = log_from(query.as_deref())?;
     let seat = heavy_read(&app, &headers).await?;
     let entries = app
         .db
@@ -979,7 +997,7 @@ async fn get_log(
             if store::election_state(c, &eid)?.is_none() {
                 return Ok(None);
             }
-            Ok(Some(store::log_entries(c, &eid)?))
+            Ok(Some(store::log_entries_from(c, &eid, from)?))
         })
         .await?
         .ok_or_else(not_found)?;

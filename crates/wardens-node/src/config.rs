@@ -27,6 +27,9 @@ pub struct NodeTimeouts {
     pub progress_interval: Duration,
     /// First retry delay of a failed complaint proof, doubled per failure up to 5 min (5 s).
     pub complaint_retry: Duration,
+    /// Longest wait for the `BatchCommitted` push of a batch held pending here before the log
+    /// entry is fetched (60 s: twice the hub's default `ack_timeout`).
+    pub commit_wait: Duration,
 }
 
 impl Default for NodeTimeouts {
@@ -38,6 +41,7 @@ impl Default for NodeTimeouts {
             http_timeout: Duration::from_secs(30),
             progress_interval: Duration::from_secs(10),
             complaint_retry: Duration::from_secs(5),
+            commit_wait: Duration::from_secs(60),
         }
     }
 }

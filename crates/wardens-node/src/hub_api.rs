@@ -38,7 +38,13 @@ pub trait HubApi: Send + Sync {
         &self,
         id: &ElectionId,
     ) -> impl Future<Output = Result<Vec<CensusEntry>, NodeError>> + Send;
-    fn log(&self, id: &ElectionId) -> impl Future<Output = Result<LogResponse, NodeError>> + Send;
+    /// The log entries from batch `from` (`GET /log?from=`); a hub that ignores the parameter
+    /// answers the whole log, which the caller accepts.
+    fn log(
+        &self,
+        id: &ElectionId,
+        from: u32,
+    ) -> impl Future<Output = Result<LogResponse, NodeError>> + Send;
     fn batch(
         &self,
         id: &ElectionId,
@@ -180,10 +186,9 @@ impl HubApi for HttpHubApi {
         Ok(decode::<CensusResponse>(&self.get(&routes::census(id)).await?)?.census)
     }
 
-    async fn log(&self, id: &ElectionId) -> Result<LogResponse, NodeError> {
-        Ok(decode(
-            &self.get_limited(&routes::log(id), MAX_LOG_BYTES).await?,
-        )?)
+    async fn log(&self, id: &ElectionId, from: u32) -> Result<LogResponse, NodeError> {
+        let path = format!("{}?from={from}", routes::log(id));
+        Ok(decode(&self.get_limited(&path, MAX_LOG_BYTES).await?)?)
     }
 
     async fn batch(&self, id: &ElectionId, n: u32) -> Result<BatchResponse, NodeError> {

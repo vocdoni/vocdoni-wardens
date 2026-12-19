@@ -104,43 +104,81 @@ impl<A: HubApi> Node<A> {
             return Ok(Some((count, local_head)));
         }
 
-        let entries = self.api.log(&eid).await?.entries;
-        let len = u32::try_from(entries.len()).map_err(|_| verify_err("log too long"))?;
-        let local: Vec<(Digest, Digest)> = entries.iter().map(|e| (e.d_b, e.log_head)).collect();
-        let (count, local_head) = self
-            .core
-            .db(move |c| {
-                let (count, head) = store::committed_count_and_head(c, &eid, &genesis)?;
-                if count > len {
-                    return Ok(Err("hub log is shorter than the local log"));
-                }
-                let stored = store::committed_entries(c, &eid)?;
-                if stored.len() != count as usize || local.get(..stored.len()) != Some(&stored[..])
-                {
-                    return Ok(Err("hub log diverges from the local log"));
-                }
-                Ok(Ok((count, head)))
-            })
-            .await?
-            .map_err(verify_err)?;
-        // The hub's prefix is the local, already verified log: verify only the new entries,
-        // chained from the local head (positions, head links and every certificate, once).
+        if info.batch_count < count {
+            return Err(verify_err("hub log is shorter than the local log"));
+        }
+        // Only the entries after the local log are asked for. A hub that ignores `from` sends
+        // the whole log: its prefix must then be the local log as stored.
+        let mut entries = self.api.log(&eid, count).await?.entries;
+        let (count, local_head) = if entries.first().is_some_and(|e| e.batch_no < count) {
+            let len = u32::try_from(entries.len()).map_err(|_| verify_err("log too long"))?;
+            let local: Vec<(Digest, Digest)> =
+                entries.iter().map(|e| (e.d_b, e.log_head)).collect();
+            let at = self
+                .core
+                .db(move |c| {
+                    let (count, head) = store::committed_count_and_head(c, &eid, &genesis)?;
+                    if count > len {
+                        return Ok(Err("hub log is shorter than the local log"));
+                    }
+                    let stored = store::committed_entries(c, &eid)?;
+                    if stored.len() != count as usize
+                        || local.get(..stored.len()) != Some(&stored[..])
+                    {
+                        return Ok(Err("hub log diverges from the local log"));
+                    }
+                    Ok(Ok((count, head)))
+                })
+                .await?
+                .map_err(verify_err)?;
+            entries.drain(..at.0 as usize);
+            at
+        } else {
+            (count, local_head)
+        };
+        // Only the new entries are verified, chained from the local head (positions, head links
+        // and every certificate, once): a suffix that does not start there is refused.
         let core = self.core.clone();
         let params = row.params.clone();
         let (entries, head) = blocking(move || {
-            let new = entries.get(count as usize..).unwrap_or_default();
-            let head = verify_log_from(&params, &core.trusted, count, &local_head, new)
+            let head = verify_log_from(&params, &core.trusted, count, &local_head, &entries)
                 .map_err(|e| verify_err(format!("log: {e}")))?;
             Ok((entries, head))
         })
         .await?;
+        let len = u32::try_from(entries.len())
+            .ok()
+            .and_then(|k| count.checked_add(k))
+            .ok_or_else(|| verify_err("log too long"))?;
+        let mut entries = entries.into_iter().peekable();
+        // A batch held pending here with the logged `D_b` is committed from the local bytes,
+        // under the entry verified above: no `GET /batches/{n}` (SPEC.md "Custody").
+        let mut count = count;
+        if let Some(first) = entries.peek() {
+            let (n, d_b, log_head) = (count, first.d_b, first.log_head);
+            let mine = self
+                .core
+                .db(move |c| {
+                    if store::pending(c, &eid, n)? != Some((local_head, d_b)) {
+                        return Ok(false);
+                    }
+                    store::mark_committed(c, &eid, n, &d_b, &log_head)
+                })
+                .await?;
+            if mine {
+                crate::locked(&self.core.checked_offers).remove(&eid);
+                entries.next();
+                count += 1;
+                tracing::info!(election = %hex32(&eid), batch = n, "pending batch committed from the log");
+            }
+        }
 
         // Batch n + 1 is fetched while batch n is checked; at most two are held.
         let mut next = match count < len {
             true => Some(self.api.batch(&eid, count).await),
             false => None,
         };
-        for (n, entry) in (count..len).zip(entries.into_iter().skip(count as usize)) {
+        for (n, entry) in (count..len).zip(entries) {
             let b = next
                 .take()
                 .ok_or_else(|| verify_err(format!("batch {n} not fetched")))??;

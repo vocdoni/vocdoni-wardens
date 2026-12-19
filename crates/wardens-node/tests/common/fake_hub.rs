@@ -28,6 +28,10 @@ pub struct State {
     pub set: Option<ExclusionSet>,
     pub unreachable: bool,
     pub log_calls: usize,
+    /// The `from` of each `GET /log`, in order.
+    pub log_from: Vec<u32>,
+    /// Answers the whole log whatever `from` asks (a hub older than the parameter).
+    pub ignore_from: bool,
     /// Batch numbers requested with `GET /batches/{n}`, in order.
     pub batch_calls: Vec<u32>,
     pub freeze_request: Option<FreezeRequest>,
@@ -96,12 +100,14 @@ impl HubApi for FakeHub {
         })
     }
 
-    async fn log(&self, id: &ElectionId) -> Result<LogResponse, NodeError> {
+    async fn log(&self, id: &ElectionId, from: u32) -> Result<LogResponse, NodeError> {
         self.check(id)?;
         self.with(|s| {
             s.log_calls += 1;
+            s.log_from.push(from);
+            let from = if s.ignore_from { 0 } else { from as usize };
             Ok(LogResponse {
-                entries: s.log.clone(),
+                entries: s.log.get(from..).unwrap_or_default().to_vec(),
             })
         })
     }

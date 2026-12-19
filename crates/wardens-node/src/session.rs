@@ -577,6 +577,17 @@ async fn worker<A: HubApi + 'static>(
                         CatchUpOutcome::DeferredBusy => {}
                     }
                 }
+                if outcome == CatchUpOutcome::DeferredLag {
+                    // The push may be lost: the log entry is fetched `commit_wait` from now at
+                    // the latest (SPEC.md "Custody").
+                    let s = sh.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = tokio::time::sleep(s.timeouts.commit_wait) => s.queue_reconcile(eid),
+                            _ = s.halted() => {}
+                        }
+                    });
+                }
                 for msg in msgs {
                     sh.send_initiated(msg);
                 }

@@ -2496,10 +2496,20 @@ pub fn log_entries(
     conn: &Connection,
     eid: &ElectionId,
 ) -> Result<Vec<LogEntryInfo>, HubStoreError> {
+    log_entries_from(conn, eid, 0)
+}
+
+/// The log entries with `batch_no >= from` (`GET /log?from=`), in order.
+pub fn log_entries_from(
+    conn: &Connection,
+    eid: &ElectionId,
+    from: u32,
+) -> Result<Vec<LogEntryInfo>, HubStoreError> {
     let mut stmt = conn.prepare(
-        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no",
+        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries
+         WHERE election_id = ?1 AND batch_no >= ?2 ORDER BY batch_no",
     )?;
-    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+    let rows = stmt.query_map(params![eid.as_slice(), from], |r| {
         Ok((
             r.get::<_, u32>(0)?,
             r.get::<_, Vec<u8>>(1)?,

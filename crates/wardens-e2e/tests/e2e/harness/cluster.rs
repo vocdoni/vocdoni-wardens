@@ -133,6 +133,7 @@ pub fn node_timeouts() -> NodeTimeouts {
         http_timeout: super::util::sc(Duration::from_secs(20)),
         progress_interval: Duration::from_millis(500),
         complaint_retry: Duration::from_millis(200),
+        commit_wait: Duration::from_secs(2),
     }
 }
 

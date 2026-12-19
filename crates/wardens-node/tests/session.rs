@@ -652,6 +652,9 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
                 batch_errors: vec![],
             };
             (404, encode(&e).unwrap())
+        } else if path == format!("{base}/log?from=3") {
+            let log = wardens_protocol::wire::LogResponse { entries: vec![] };
+            (200, encode(&log).unwrap())
         } else if path == format!("{base}/exclusions") {
             let e = ApiError {
                 code: ErrorCode::InvalidState,
@@ -674,5 +677,6 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
             ..
         })
     ));
-    assert!(matches!(api.log(&eid()).await, Err(NodeError::Http(_))));
+    assert!(api.log(&eid(), 3).await.unwrap().entries.is_empty());
+    assert!(matches!(api.log(&eid(), 0).await, Err(NodeError::Http(_))));
 }

@@ -841,9 +841,16 @@ What a warden does when it comes back:
   A poll that cannot reach the hub is logged at `debug` for the first five in a row of an
   election, then at `warn` on the sixth and every 20th after; an election whose seed is
   destroyed is never polled.
-- During voting it catches up. It downloads the log and the batches it missed from the hub (the
-  public form), and before storing anything it checks the key set, the chain of log heads, every
-  certificate and the bytes of every batch against `D_b`. Its own ciphertext of each package comes
+- During voting it catches up. It asks for the log entries after its own
+  (`GET /v1/elections/{id}/log?from=<local count>`) and downloads the batches it missed from the
+  hub (the public form), and before storing anything it checks the key set, the chain of log heads
+  from its own head, every certificate and the bytes of every batch against `D_b`. A batch it holds
+  pending whose `D_b` and previous head match the verified entry is committed from its own bytes,
+  with no download. A hub that ignores `from` answers the whole log, which the warden accepts once
+  its prefix equals the local log; a suffix that does not start at the local count and head is
+  refused. A warden already synced on its session that is a few batches behind (at most 3) waits
+  once for the `BatchCommitted` push, at most `commit_wait` (60 s, twice the default
+  `ack_timeout`), then fetches the entries; a fresh session fetches at once. Its own ciphertext of each package comes
   over its authenticated session and must hash to the package's `cd_i`; a missing or wrong one
   stores nothing of that batch, blames no voter, and the next poll asks again
   ([Custody](#25-custody)). It sends no ack for batches that are already in the log, and it acks
@@ -3257,8 +3264,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   10^6 ballots); wardens check it and do not store it. The packages alone take
   about 57 GB at ν = 5 and 183 GB at ν = 16 for 10^6 single-ballot voters, at the hub and at each
   warden.
-- Catch-up fetches the whole batch log in one response: about 32 KB per batch at q = 4 and 128 KB
-  at q = 16. A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
+- A full `GET /log` returns the whole batch log in one response: about 32 KB per batch at q = 4
+  and 128 KB at q = 16; a warden's catch-up asks only for the entries after its own
+  (`?from=`). A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
   q = 16. The SDK's `GET /log` has the same 1 GiB cap, so beyond those counts no one can run the
   full verification; the [light receipt check](#light-receipt-check) reads no log and stays
   available, under its own trust assumption. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.

@@ -1774,3 +1774,38 @@ async fn live_elections_are_capped_per_organizer_and_per_hub() {
     }
     c.kill().await;
 }
+
+/// SPEC.md "Custody": `GET /log?from=k` serves the entries from batch k on; any other query is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_is_served_from_a_batch_number() {
+    let c = Cluster::start("api_log_from", 3, |_| {}).await;
+    let mut org = Org::new(46, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let eid = org.eid();
+    for v in 0..3 {
+        let e = org.ballot(&vks, v, &[1]);
+        let d = org.digest(&e);
+        let out = c.http.submit(&org.batch(vec![e])).await;
+        assert!(matches!(out[..], [SubmitOutcome::Queued { .. }]), "{out:?}");
+        c.http.settle(&eid, &[d], sc(Duration::from_secs(60))).await;
+    }
+    let path = routes::log(&eid);
+    let full: wardens_protocol::wire::LogResponse = c.http.get_ok(&path).await;
+    assert_eq!(full.entries.len(), 3);
+    for from in 0..=4usize {
+        let got: wardens_protocol::wire::LogResponse =
+            c.http.get_ok(&format!("{path}?from={from}")).await;
+        assert_eq!(
+            got.entries,
+            full.entries.get(from..).unwrap_or_default(),
+            "{from}"
+        );
+    }
+    for q in ["from=x", "from=1&from=2", "start=1", "from=-1", "from="] {
+        let (s, b) = c.http.get(&format!("{path}?{q}")).await;
+        let code = decode::<ApiError>(&b).unwrap().code;
+        assert_eq!((s, code), (400, ErrorCode::BadRequest), "{q}");
+    }
+    c.kill().await;
+}
