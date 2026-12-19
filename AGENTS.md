@@ -22,8 +22,8 @@ runs without TLS and must not be used for a real election.
 |---|---|
 | `crates/wardens-crypto` | Goldilocks field, Shamir, ML-KEM-768, SLH-DSA, ML-DSA, hashing (`hash.rs`), the lattice commitment (`lattice/`: sampler, CDT table, NTT, matrix, commit, known answers). No IO |
 | `crates/wardens-protocol` | The protocol core, no IO: params and eligibility (`params.rs`), packages and envelopes (`package.rs`), admission and eligibility checks (`admission.rs`), batches and custody (`batch.rs`), ceremony, tally and counted set (`tally.rs`), freeze (`freeze.rs`), complaints (`complaint.rs`), credentials (`credential.rs`), wire types and error codes (`wire.rs`), chunked transfer, hash and signing tags (`tags.rs`) |
-| `crates/wardens-hub` | The hub: HTTP API (`api.rs`), warden sessions, election worker (`worker.rs`), sqlite store, scheduler, config. Binary `wardens-hub` |
-| `crates/wardens-node` | The warden: session, custody (`custody.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. Binary `warden` |
+| `crates/wardens-hub` | The hub: HTTP API (`api.rs`), warden sessions, election worker (`worker.rs`), sqlite store, scheduler, config. A library: the binary `wardens-hub` is built by `wardens-daemons` |
+| `crates/wardens-node` | The warden: session, custody (`custody.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. A library: the binary `warden` is built by `wardens-daemons` |
 | `crates/wardens-sdk` | Organizer, voter, sequencer and verifier clients |
 | `crates/csp` | The credential service provider library (conditions, issuer, store) |
 | `crates/wardens-gate` | The voting app's mail and CSP service: invitations, ALTCHA challenges, credentials, limits. Binary `wardens-gate` |
@@ -31,12 +31,12 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
 | `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
-| `crates/wardens-verified` | Binaries `wardens-hub-verified` and `warden-verified`, policy files |
+| `crates/wardens-daemons` | The only hub and warden binaries, `wardens-hub` and `warden`, with the `StarkValidator` and the complaint proofs always injected; the ballot policy comes with `CreateElection`, there are no policy directories |
 | `crates/wardens-sdk-wasm` | The SDK's wasm-bindgen exports (keys, organizer, voter, verifier); the TypeScript SDK loads it |
-| `crates/wardens-cli` | Binary `wardens-cli`: `verify election` and `verify receipt` |
+| `crates/wardens-cli` | Binary `wardens-cli`: `verify election` (proofs checked unless `--no-proofs`) and `verify receipt` |
 | `crates/wardens-sim` | Simulator and load tester. Binary `wardens-sim` |
 | `crates/wardens-e2e`, `crates/wardens-e2e-verified` | End-to-end tests on real hubs and wardens |
-| `packages/wardens-sdk-js`, `packages/wardens-ui`, `apps/explorer`, `apps/votingapp` | The TypeScript SDK (README, `guides/`, `llms.txt`, `pnpm docs:check`), the UI code both apps share (theme, components, hub and trust handling, the lint and TypeScript base config), the web explorer and the demo voting app (creates stock elections and casts ballots on a test network), a pnpm workspace. The explorer API is [SPEC.md §13.5](SPEC.md#135-explorer-api) |
+| `packages/wardens-sdk-js`, `packages/wardens-ui`, `apps/explorer`, `apps/votingapp` | The TypeScript SDK (README, `guides/`, `llms.txt`, `pnpm docs:check`), the UI code both apps share (theme, components, hub and trust handling, the lint and TypeScript base config), the web explorer and the demo voting app (creates verified elections and casts proven ballots on a test network), a pnpm workspace. The explorer API is [SPEC.md §13.5](SPEC.md#135-explorer-api) |
 | `docker/` | Images and compose files of the test network |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 minus its Poseidon files (`UPSTREAM.md`) |
 | `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, `upstream-src.diff`) |
@@ -66,11 +66,10 @@ scripts/check-vendor.sh                         # each vendored crate equals ups
 
 Gotchas:
 
-- `default-members` in `Cargo.toml` lists the nine fast crates (`csp`, `wardens-crypto`,
-  `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-gate`, `wardens-e2e`,
-  `wardens-sim`).
-  A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`, `-complaint`,
-  `-verified`, `-e2e-verified` and `-wasm`. Use `--workspace` or `-p` for them.
+- `default-members` in `Cargo.toml` lists the eight fast crates (`csp`, `wardens-crypto`,
+  `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-gate`,
+  `wardens-e2e`). A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`,
+  `-complaint`, `-daemons`, `-sim`, `-e2e-verified` and `-wasm`. Use `--workspace` or `-p` for them.
 - Proving tests need `--release`: debug builds prove slowly, and Plonky3's debug constraint checks
   panic instead of returning an error.
 - The e2e and SLH-DSA-heavy tests measure real time. Debug builds, or a loaded machine, can make
@@ -81,15 +80,15 @@ Gotchas:
 
   ```sh
   cargo test --release --all-features --locked -p csp -p wardens-crypto -p wardens-protocol \
-    -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-gate -p wardens-sim -- --test-threads=1
+    -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-gate -- --test-threads=1
   cargo test --release -p wardens-e2e --locked -- --test-threads=1
   cargo test --release --locked -p wardens-ballot -p wardens-circuit -p wardens-complaint \
-    -p wardens-verified -p wardens-e2e-verified -p wardens-wasm -- --test-threads=2
+    -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm -- --test-threads=2
   ```
 
 - `scripts/wasm-kat.sh` builds the wasm library, wraps it with `wasm-bindgen` and runs
   `crates/wardens-wasm/kat.mjs`; it fails early if the CLI version differs from `Cargo.lock`.
-- Release binaries for deployment: `cargo build --release --locked -p wardens-verified --features
+- Release binaries for deployment: `cargo build --release --locked -p wardens-daemons --features
   parallel`, built on its own so the e2e crates' `test-hooks` feature is not unified in.
 
 ## Lint, exactly as CI runs it
@@ -230,11 +229,14 @@ skills with `ael skill install`.
 - Test-only hooks sit behind features that default builds never enable: `test-hooks` in
   `wardens-hub`, `wardens-node` and `wardens-sdk` (crash points, seed capture, tampering, skipped
   admission) and `test-complaints` in `wardens-protocol`. Keep every new hook behind them.
-- Release binaries carry no test hooks. CI builds `wardens-hub`, `warden`, `wardens-sim`,
-  `wardens-hub-verified` and `warden-verified` and fails if `strings` finds any of
+- Release binaries carry no test hooks and no test proof checker. CI builds `wardens-hub`, `warden`,
+  `wardens-sim`, `wardens-cli` and `wardens-gate` and fails if `strings` finds any of
   `AfterCustodyOffer`, `AfterPackagesStored`, `tamper_partial`, `ignore_ceremony`, `capture_seed`,
   `skip_admission`, `open_delay`, `reopen_chunk_read`, `AfterFreezeReadys`, `AfterQueueSweep`,
-  `alter_offered_ct`, `alter_offered_cd`, `tamper_catch_up_cts`, `skip_ct_check`, `hold_purge` or `hold_partial_grace`. Add a new hook's name to that check.
+  `alter_offered_ct`, `alter_offered_cd`, `tamper_catch_up_cts`, `skip_ct_check`, `hold_purge` or the test proof checker's domain string
+  `wardens-test-proof-not-for-release` (`wardens_ballot::testing::DigestBoundProof`, behind the
+  `testing` feature, enabled only from dev-dependencies). Add a new hook's name to that check;
+  `scripts/no-test-hooks.sh --self-test` proves the check still fails on a build with the hooks on.
 - The trusted warden list is local configuration, never taken from the hub. Keep it that way in
   any new client code.
 - A hub creates elections only for the organizer keys of its allowlist (`--organizers`, or
