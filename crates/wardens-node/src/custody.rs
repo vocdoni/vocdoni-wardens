@@ -16,8 +16,9 @@ use wardens_protocol::package::{
 use wardens_protocol::params::{ElectionParams, Eligibility};
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{
-    BATCH_FRAMING_BYTES, ErrorCode, HubToWarden, MAX_BATCH_BYTES, MAX_BATCH_PACKAGES,
-    OFFER_FETCH_WAIT, WardenToHub, batch_public_bytes, hex32, public_envelope_bytes,
+    AdmissionError, BATCH_FRAMING_BYTES, ErrorCode, HubToWarden, MAX_BATCH_BYTES,
+    MAX_BATCH_PACKAGES, OFFER_FETCH_WAIT, WardenToHub, batch_public_bytes, hex32,
+    public_envelope_bytes,
 };
 use wardens_protocol::{ElectionId, VoterId};
 
@@ -203,7 +204,8 @@ impl CheckedOffer {
 /// pending batch), or `None`; and the first position whose body fails its check here.
 pub(crate) struct Bodies {
     pub(crate) held: Vec<Option<HeldBody>>,
-    pub(crate) rejected: Option<(usize, ErrorCode)>,
+    /// The first body rejected here: its position, code and admission reason.
+    pub(crate) rejected: Option<(usize, ErrorCode, Option<AdmissionError>)>,
 }
 
 /// What the custody open found.
@@ -346,6 +348,15 @@ pub(crate) fn oversized_offer(msg: &HubToWarden) -> Option<NodeError> {
     }
 }
 
+/// The refusal detail of a body rejected here: the admission reason, as `check_batch` names it.
+pub(crate) fn rejected_detail(pos: usize, code: ErrorCode, why: Option<AdmissionError>) -> String {
+    let head = format!("package {pos}: its body fails its check here ({code:?})");
+    match why {
+        Some(why) => format!("{head}: {why:?}"),
+        None => head,
+    }
+}
+
 fn refused(code: ErrorCode, detail: &str) -> NodeError {
     NodeError::refused(code, detail)
 }
@@ -372,12 +383,12 @@ impl<A: HubApi> Node<A> {
             (items.iter().zip(held).enumerate())
                 .filter(|(_, (_, h))| h.is_none())
                 .find_map(|(pos, ((_, body), _))| {
-                    let (code, at) = record::failure(core, eid, body)?;
-                    let fresh = since.is_some_and(|s| at >= s);
+                    let f = record::failure(core, eid, body)?;
+                    let fresh = since.is_some_and(|s| f.at >= s);
                     let rejects =
-                        matches!(code, ErrorCode::BadSignature | ErrorCode::BatchRejected)
-                            || (fresh && code == ErrorCode::InvalidState);
-                    rejects.then_some((pos, code))
+                        matches!(f.code, ErrorCode::BadSignature | ErrorCode::BatchRejected)
+                            || (fresh && f.code == ErrorCode::InvalidState);
+                    rejects.then_some((pos, f.code, f.why))
                 })
         };
         let mut held = lookup(items.clone()).await?;
@@ -431,7 +442,7 @@ impl<A: HubApi> Node<A> {
             }
             // Settled once each missing body failed after it was asked for.
             let open = (missing(&held).into_iter())
-                .any(|(_, b)| record::failure(core, eid, &b).is_none_or(|(_, at)| at < asked));
+                .any(|(_, b)| record::failure(core, eid, &b).is_none_or(|f| f.at < asked));
             if !open {
                 break;
             }
@@ -646,11 +657,11 @@ impl<A: HubApi> Node<A> {
             .zip(body_hashes.iter().copied())
             .collect();
         let Bodies { held, rejected } = self.bodies_of(&row, items, !past, false).await?;
-        if let Some((pos, code)) = rejected {
+        if let Some((pos, code, why)) = rejected {
             self.core.metrics.batch_refused();
             return Err(refused(
                 ErrorCode::BatchRejected,
-                &format!("package {pos}: its body fails its check here ({code:?})"),
+                &rejected_detail(pos, code, why),
             ));
         }
         // Step 3: the own ciphertexts of the packages held; a failure wins over what is missing.

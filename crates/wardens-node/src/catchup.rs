@@ -203,11 +203,10 @@ impl<A: HubApi> Node<A> {
                 .zip(b.body_hashes.iter().copied())
                 .collect();
             let bodies = self.bodies_of(&row, items, true, true).await?;
-            if let Some((pos, code)) = bodies.rejected {
+            if let Some((pos, code, why)) = bodies.rejected {
                 self.core.metrics.batch_refused();
-                return Err(verify_err(format!(
-                    "batch {n}: package {pos}: its body fails its check here ({code:?})"
-                )));
+                let detail = crate::custody::rejected_detail(pos, code, why);
+                return Err(verify_err(format!("batch {n}: {detail}")));
             }
             let mut packages = Vec::with_capacity(bodies.held.len());
             for (held, public) in bodies.held.into_iter().zip(&b.envelopes) {

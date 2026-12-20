@@ -21,7 +21,7 @@ fn signed(h: &mut Harness, v: usize, vote: u64) -> BallotEnvelope {
 }
 
 /// One envelope that fails each eligibility check alone, named by the check and the code its body
-/// is reported with: a rejected body is kept as its code only (SPEC.md "Custody").
+/// is reported with; the refusal names the check too (SPEC.md "Custody").
 fn ineligible(h: &mut Harness) -> Vec<((&'static str, ErrorCode), BallotEnvelope)> {
     let honest = signed(h, 1, 1);
     let mut out = Vec::new();
@@ -73,6 +73,8 @@ async fn each_ineligible_offer_is_refused(mut h: Harness) {
             detail.contains("package 1: ") && detail.contains(&format!("({reported:?})")),
             "{why}: {detail}"
         );
+        // R18: the admission reason reaches the hub, not only the code.
+        assert!(detail.ends_with(&format!(": {why}")), "{why}: {detail}");
         assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0, "{why}");
         assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0, "{why}");
     }
@@ -102,7 +104,10 @@ async fn catch_up_refuses_a_served_batch_with_a_bad_signature() {
     let batch1 = vec![h.ballot(2, &[0])];
     let offer = h.offer(1, h.head, &batch1);
     let (code, detail) = refusal(h.node.handle_push(offer.clone()).await);
-    assert!(detail.contains("(BadSignature)"), "{code:?}: {detail}");
+    assert!(
+        detail.contains("(BadSignature): BadVoterSignature"),
+        "{code:?}: {detail}"
+    );
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
     // Served with its signature, the same batch is caught up and the offer acked.
     h.hub.with(|s| s.batches[0] = honest);
@@ -190,7 +195,7 @@ async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
     assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
     assert!(detail.contains("package 1: "), "{detail}");
     assert!(
-        detail.contains("(BatchRejected)"),
+        detail.contains("(BatchRejected): WeightMismatch"),
         "WeightMismatch: {detail}"
     );
     let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&heavy, 3)]);
@@ -225,17 +230,17 @@ async fn a_warden_refuses_a_cast_at_ahead_of_its_clock() {
     let ahead = now() + CLOCK_SKEW + 120;
     assert!(ahead < h.e.params.end);
     // Ahead of the clock is reported `InvalidState`, before `start` refused by eligibility.
-    for (cast_at, reported) in [
-        (ahead, ErrorCode::InvalidState),
-        (start - 1, ErrorCode::BatchRejected),
+    for (cast_at, reported, why) in [
+        (ahead, ErrorCode::InvalidState, ""),
+        (start - 1, ErrorCode::BatchRejected, ": CastAtOutOfWindow"),
     ] {
         let bad = at(&mut h, cast_at);
         let offer = h.offer_envelopes(0, h.head, vec![good.clone(), bad]);
         let (code, detail) = refusal(h.node.handle_push(offer).await);
         assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
         assert!(
-            detail.contains(&format!(
-                "package 1: its body fails its check here ({reported:?})"
+            detail.ends_with(&format!(
+                "package 1: its body fails its check here ({reported:?}){why}"
             )),
             "{cast_at}: {detail}"
         );

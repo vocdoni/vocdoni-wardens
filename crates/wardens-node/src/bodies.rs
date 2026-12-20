@@ -37,8 +37,8 @@ pub(crate) struct Verified {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failed {
     /// The body hashes right and fails eligibility, signature or proof: `BadSignature` or
-    /// `BatchRejected`, from every source.
-    Rejected(ErrorCode),
+    /// `BatchRejected`, from every source, with the admission reason the refusal names.
+    Rejected(ErrorCode, AdmissionError),
     /// `cast_at` over `CLOCK_SKEW` ahead of this warden's clock (`InvalidState`).
     Ahead,
     /// Not fetched, or not the bytes announced: a delivery fault.
@@ -49,7 +49,7 @@ impl Failed {
     /// The code `EnvelopesChecked` reports.
     pub(crate) fn code(self) -> ErrorCode {
         match self {
-            Failed::Rejected(code) => code,
+            Failed::Rejected(code, _) => code,
             Failed::Ahead => ErrorCode::InvalidState,
             Failed::Unavailable => ErrorCode::Unavailable,
         }
@@ -91,16 +91,22 @@ pub(crate) fn check_body(
     .map_err(|e| match e {
         BatchCheckError::Refused {
             error:
-                AdmissionError::BadVoterSignature
+                why @ (AdmissionError::BadVoterSignature
                 | AdmissionError::VoterIdMismatch
                 | AdmissionError::NoCredential
-                | AdmissionError::BadCredential,
+                | AdmissionError::BadCredential),
             ..
-        } => Failed::Rejected(ErrorCode::BadSignature),
+        } => Failed::Rejected(ErrorCode::BadSignature, why),
         BatchCheckError::TooLarge { .. } => Failed::Unavailable,
-        _ => Failed::Rejected(ErrorCode::BatchRejected),
+        BatchCheckError::Refused { error, .. } => Failed::Rejected(ErrorCode::BatchRejected, error),
+        BatchCheckError::Proof { .. } => {
+            Failed::Rejected(ErrorCode::BatchRejected, AdmissionError::InvalidProof)
+        }
     })?;
-    let cast_at = header_cast_at(&env.package).ok_or(Failed::Rejected(ErrorCode::BatchRejected))?;
+    let cast_at = header_cast_at(&env.package).ok_or(Failed::Rejected(
+        ErrorCode::BatchRejected,
+        AdmissionError::Malformed,
+    ))?;
     check_cast_at(cast_at, now).map_err(|_| Failed::Ahead)?;
     Ok(Verified {
         item: *item,

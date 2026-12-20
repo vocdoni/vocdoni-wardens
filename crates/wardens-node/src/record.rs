@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use rusqlite::TransactionBehavior;
 use wardens_protocol::package::CLOCK_SKEW;
 use wardens_protocol::wire::{
-    ANNOUNCE_WINDOW, ErrorCode, MAX_CHECKED_ITEMS, MAX_PUSHES_PER_SEC, WardenToHub, hex32,
+    ANNOUNCE_WINDOW, AdmissionError, ErrorCode, MAX_CHECKED_ITEMS, MAX_PUSHES_PER_SEC, WardenToHub,
+    hex32,
 };
 use wardens_protocol::{Digest, ElectionId};
 
@@ -27,16 +28,29 @@ const REPORT_GAP: Duration = Duration::from_millis(1000 / MAX_PUSHES_PER_SEC as 
 /// Sends a warden-initiated frame on the live session (`HubApi::notify`).
 pub(crate) type Notify = Arc<dyn Fn(WardenToHub) + Send + Sync>;
 
-/// Failures by body address and when they were seen; the oldest go past `ANNOUNCE_WINDOW`.
+/// One body's last failure: its code, the admission reason of a rejection, and when it was seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub(crate) code: ErrorCode,
+    pub(crate) why: Option<AdmissionError>,
+    pub(crate) at: Instant,
+}
+
+/// Failures by body address; the oldest go past `ANNOUNCE_WINDOW`.
 #[derive(Default)]
 struct Recent {
-    map: HashMap<Digest, (ErrorCode, Instant)>,
+    map: HashMap<Digest, Failure>,
     order: VecDeque<Digest>,
 }
 
 impl Recent {
-    fn insert(&mut self, h: Digest, code: ErrorCode) {
-        if self.map.insert(h, (code, Instant::now())).is_none() {
+    fn insert(&mut self, h: Digest, code: ErrorCode, why: Option<AdmissionError>) {
+        let f = Failure {
+            code,
+            why,
+            at: Instant::now(),
+        };
+        if self.map.insert(h, f).is_none() {
             self.order.push_back(h);
         }
         while self.order.len() as u64 > ANNOUNCE_WINDOW {
@@ -67,8 +81,8 @@ pub(crate) fn changes(core: &Core, eid: ElectionId) -> Arc<tokio::sync::Notify> 
     with_set(core, eid, |s| s.changed.clone())
 }
 
-/// The last failure of `body_hash` in `eid` and when it was seen, a rejection first.
-pub(crate) fn failure(core: &Core, eid: ElectionId, h: &Digest) -> Option<(ErrorCode, Instant)> {
+/// The last failure of `body_hash` in `eid`, a rejection first.
+pub(crate) fn failure(core: &Core, eid: ElectionId, h: &Digest) -> Option<Failure> {
     with_set(core, eid, |s| {
         (s.rejected.map.get(h))
             .or_else(|| s.unavailable.map.get(h))
@@ -76,12 +90,13 @@ pub(crate) fn failure(core: &Core, eid: ElectionId, h: &Digest) -> Option<(Error
     })
 }
 
-fn note_failures(core: &Core, eid: ElectionId, f: &[(Digest, ErrorCode)]) {
+fn note_failures(core: &Core, eid: ElectionId, f: &[(Digest, Failed)]) {
     let changed = with_set(core, eid, |s| {
-        for (h, code) in f {
-            match code {
-                ErrorCode::Unavailable => s.unavailable.insert(*h, *code),
-                _ => s.rejected.insert(*h, *code),
+        for (h, why) in f {
+            match why {
+                Failed::Unavailable => s.unavailable.insert(*h, why.code(), None),
+                Failed::Rejected(code, why) => s.rejected.insert(*h, *code, Some(*why)),
+                Failed::Ahead => s.rejected.insert(*h, why.code(), None),
             }
         }
         s.changed.clone()
@@ -220,9 +235,13 @@ impl RecordSink {
                 match o {
                     Recorded::Held => verified.push((v.item, None)),
                     // A logged package offered again is a replay, from every source.
-                    Recorded::Committed => {
-                        kept_out.push((v.item, Failed::Rejected(ErrorCode::BatchRejected)))
-                    }
+                    Recorded::Committed => kept_out.push((
+                        v.item,
+                        Failed::Rejected(
+                            ErrorCode::BatchRejected,
+                            AdmissionError::DuplicatePackage,
+                        ),
+                    )),
                     Recorded::OverBound | Recorded::Gone => {
                         kept_out.push((v.item, Failed::Unavailable))
                     }
@@ -245,8 +264,7 @@ impl BodySink for RecordSink {
 
     fn failed(&self, eid: ElectionId, f: Vec<(Item, Failed)>) {
         if let Some(core) = self.core.upgrade() {
-            let seen: Vec<(Digest, ErrorCode)> =
-                f.iter().map(|(i, w)| (i.body_hash, w.code())).collect();
+            let seen: Vec<(Digest, Failed)> = f.iter().map(|(i, w)| (i.body_hash, *w)).collect();
             note_failures(&core, eid, &seen);
         }
         self.report(eid, f.into_iter().map(|(i, w)| (i, Some(w.code()))));
