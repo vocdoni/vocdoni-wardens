@@ -351,8 +351,7 @@ jobs:
           port() { python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])'; }
           {
             echo "EXPLORER_PORT=$(port)"
-            echo "STOCK_HUB_PORT=$(port)"
-            echo "VERIFIED_HUB_PORT=$(port)"
+            echo "HUB_PORT=$(port)"
             echo "VOTINGAPP_PORT=$(port)"
             echo "GATE_PORT=$(port)"
             echo "COMPOSE_PROJECT_NAME=wardens-e2e-$RUN"

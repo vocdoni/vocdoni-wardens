@@ -2,7 +2,7 @@
  * Descriptions, the three access modes and verification codes on the docker test network (run by
  * docker/e2e.sh after the explorer suite). Skipped unless WARDENS_E2E=1 and GATE_URL are set.
  *
- *   STOCK_HUB_URL, TRUSTED_DIR   the stock hub and the trusted lists
+ *   HUB_URL, TRUSTED_DIR         the hub and its trusted list (hub.txt)
  *   GATE_URL                     the gate, as this container reaches it
  *   GATE_OUTBOX                  the gate's mail outbox, mounted read-only
  */
@@ -26,13 +26,12 @@ const need = (name: string) => {
 const DIST = new URL('../../dist/index.node.mjs', import.meta.url);
 const HOUR_MS = 3600_000;
 
-const question = (type: 'single' | 'ranked'): Sdk.MetadataQuestion => ({
-  title: type === 'single' ? 'Chair' : 'Order',
-  description: '',
-  type,
+/** One question: a chair among A, B and C, or the blank option (the last field). */
+const CHAIR: Sdk.BallotLayout = {
+  type: 'single',
   options: ['A', 'B', 'C'].map(title => ({ title, description: '' })),
-  ...(type === 'single' ? { blank: true } : {}),
-});
+  blank: true,
+};
 
 describe.skipIf(!E2E)('descriptions, access modes and codes on the docker network', () => {
   let S: typeof Sdk;
@@ -59,13 +58,13 @@ describe.skipIf(!E2E)('descriptions, access modes and codes on the docker networ
   };
   const metadata = (access: Sdk.AccessMode): Sdk.MetadataDraft => ({
     title: `E2E ${access}`,
-    description: 'Two questions.',
-    questions: [question('single'), question('ranked')],
+    description: 'Who chairs?',
+    layout: CHAIR,
     access,
     ...(access === 'open' ? { gate: 'http://localhost:8095' } : {}),
   });
 
-  /** Votes, votes again, closes; the result reads by question and the code verifies. */
+  /** Votes, votes again, closes; the result reads per field and the code verifies. */
   const voteAndCheck = async (
     organizer: Sdk.WardensSDK,
     id: string,
@@ -74,33 +73,26 @@ describe.skipIf(!E2E)('descriptions, access modes and codes on the docker networ
     const doc = await organizer.api.elections.metadata(id);
     if (!doc) throw new Error('the election has no description');
     expect(doc.metadata.title).toMatch(/^E2E /);
-    const cast = async (v: (typeof voters)[number], answers: number[][]) => {
-      const votes = await S.encodeAnswers(doc, answers, { runtime });
+    const cast = async (v: (typeof voters)[number], answer: number[]) => {
+      const votes = await S.encodeAnswers(doc, answer, { runtime });
       const credential = v.credential ? await v.credential() : undefined;
       return v.sdk.castBallot({ electionId: id, votes, credential });
     };
-    const first = await Promise.all(voters.map(v => cast(v, [[0], [0, 1, 2]])));
-    // The first voter changes its vote; the final ballot is the counted one.
-    const revote = await cast(voters[0], [[3], [2, 1, 0]]);
+    const first = await Promise.all(voters.map(v => cast(v, [0])));
+    // The first voter changes its vote to the blank option; the final ballot is the counted one.
+    const revote = await cast(voters[0], [3]);
     expect(revote.status).toBe('queued');
     const logged = await voters[0].sdk.waitForBallotStatus(id, revote.pkgDigest);
     expect(logged).toMatchObject({ status: 'logged', certified: true });
     await organizer.closeElection(id);
     const result = await organizer.waitForResult(id, { timeoutMs: 300_000 });
     expect(result.state).toBe('finished');
-    const detail = await organizer.api.elections.get(id);
     const view = await organizer.api.elections.result(id);
     expect(view.countedCount).toBe(voters.length);
-    const read = await S.decodeTally(
-      doc,
-      detail.paramsHex,
-      view.tally ?? [],
-      view.countedCount ?? 0,
-      { runtime }
-    );
-    expect(read.every(q => q.consistent)).toBe(true);
-    // Chair: everyone but the revoter on A, the revoter blank.
-    expect(read[0].options.map(o => o.value)).toEqual([BigInt(voters.length - 1), 0n, 0n, 1n]);
+    const read = await S.decodeTally(doc, view.tally ?? [], view.countedCount ?? 0, { runtime });
+    expect(read).toMatchObject({ kind: 'single', blank: true, consistent: true });
+    // Everyone but the revoter on A, the revoter blank.
+    expect(read.options.map(o => o.value)).toEqual([BigInt(voters.length - 1), 0n, 0n, 1n]);
     const code = await S.encodeReceiptCode(revote.receipt, { runtime });
     expect(S.isReceiptCode(code)).toBe(true);
     const report = await organizer.verifyElection(id, { receipt: code });
@@ -112,8 +104,8 @@ describe.skipIf(!E2E)('descriptions, access modes and codes on the docker networ
   };
 
   beforeAll(async () => {
-    hubUrl = need('STOCK_HUB_URL');
-    trusted = await readFile(join(need('TRUSTED_DIR'), 'stock.txt'), 'utf8');
+    hubUrl = need('HUB_URL');
+    trusted = await readFile(join(need('TRUSTED_DIR'), 'hub.txt'), 'utf8');
     outbox = need('GATE_OUTBOX');
     S = (await import(DIST.href)) as typeof Sdk;
     runtime = S.createRuntime();
