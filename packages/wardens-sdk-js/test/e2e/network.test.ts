@@ -32,6 +32,8 @@ const DIST = new URL('../../dist/index.node.mjs', import.meta.url);
 const OPENAPI = new URL('../../../../apps/explorer/openapi.json', import.meta.url);
 const HOUR_MS = 3600_000;
 const RESULT_MS = 900_000;
+/** The warning of every run that checked the ballot proofs: the counted set's, no others. */
+const PROOFS_COUNTED_ONLY = 'proofs checked for the counted set only';
 
 /** Weighted census ballots: three fields of 0..5 whose sum is at most 12, times the weight. */
 const MODE: Sdk.BallotMode = {
@@ -378,7 +380,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       verdict: 'verified',
       checkKind: 'fullWithProofs',
       ballotProofsChecked: true,
-      warnings: [],
+      warnings: [PROOFS_COUNTED_ONLY],
       trustSource: 'user',
       error: null,
     });
@@ -412,7 +414,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       verdict: 'verified',
       checkKind: 'fullWithProofs',
       tally: v.tally,
-      warnings: [],
+      warnings: [PROOFS_COUNTED_ONLY],
     });
 
     const superseded = await sdk.verifyElection(v.electionId, { receipt: firstReceipt });
@@ -651,7 +653,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
           verdict: 'verified',
           checkKind: 'fullWithProofs',
           ballotProofsChecked: true,
-          warnings: [],
+          warnings: [PROOFS_COUNTED_ONLY],
         });
         const view = await p.organizer.api.elections.result(p.id);
         expect(view.countedCount, what).toBe(p.voters.length);
@@ -1063,7 +1065,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       expect(native.code).toBe(0);
       expect(comparable(native.report)).toEqual(comparable(wasm));
       expect(native.report.tally).toEqual(r.tally);
-      expect(native.report.warnings).toEqual([]);
+      expect(native.report.warnings).toEqual([PROOFS_COUNTED_ONLY]);
       const light = await runCli(cli, args(r.electionId, '--no-proofs'));
       expect(light.code).toBe(0);
       expect(comparable(light.report)).toEqual(comparable(await sdk.verifyElection(r.electionId)));

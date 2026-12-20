@@ -59,12 +59,12 @@ async fn verified() -> Fixture {
 /// route) before it is served.
 async fn verified_with(edit: impl FnOnce(&mut Transcript, String)) -> Fixture {
     let mut t = Transcript::decode(include_bytes!(
-        "../../wardens-sdk-wasm/tests/fixtures/verified.transcript"
+        "../../wardens-sdk-wasm/tests/fixtures/verified-v12.transcript"
     ))
     .unwrap();
     upgrade_protocol_12(&mut t);
     let meta: serde_json::Value = serde_json::from_str(include_str!(
-        "../../wardens-sdk-wasm/tests/fixtures/verified.json"
+        "../../wardens-sdk-wasm/tests/fixtures/verified-v12.json"
     ))
     .unwrap();
     let get = |k: &str| meta[k].as_str().unwrap().to_string();

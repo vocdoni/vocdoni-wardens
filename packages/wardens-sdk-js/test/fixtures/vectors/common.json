@@ -193,7 +193,7 @@
     ],
     "caps": {
       "credentialLen": 3381,
-      "maxBatchBytes": 50331648,
+      "maxBatchBytes": 62914560,
       "maxBatchPackages": 4096,
       "maxBodyBytes": 67108864,
       "maxCensus": 1000000,
@@ -231,18 +231,20 @@
       "Unauthorized",
       "Internal",
       "Unavailable",
-      "ProtocolVersion"
+      "ProtocolVersion",
+      "BodiesMissing"
     ],
     "packageVersion": 8,
     "paramsVersion": 5,
     "policyVersion": 3,
     "proofSuite": "b5c5",
-    "protocolVersion": 12,
+    "protocolVersion": 13,
     "routes": {
       "batch": "/v1/elections/{id}/batches/{n}",
       "batchDigests": "/v1/elections/{id}/batches/{n}/digests",
       "batchPackages": "/v1/elections/{id}/batches/{n}/packages",
       "batches": "/v1/elections/{id}/batches",
+      "body": "/v1/elections/{id}/bodies/{body_hash}",
       "census": "/v1/elections/{id}/census",
       "close": "/v1/elections/{id}/close",
       "complaint": "/v1/elections/{id}/complaints/{index}/{digest}",

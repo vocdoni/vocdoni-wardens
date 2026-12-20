@@ -1,9 +1,9 @@
 //! AC6: the exports' Rust functions over recorded transcripts. The memory election is the SDK's
 //! in-memory fixture served as a transcript, checked with its test complaints and fake ballot
-//! proofs; the recorded one was recorded from a real protocol 12 hub and wardens
-//! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without its ballot proofs, is served as
-//! the upgraded hub serves it (`common::upgrade_protocol_12`), and is checked with the real
-//! verifiers.
+//! proofs; the recorded ones come from a real hub and wardens
+//! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without their ballot proofs, and are
+//! checked with the real verifiers: `verified-v12.*` from protocol 12, served as the upgraded hub
+//! serves it (`common::upgrade_protocol_12`), and `verified.*` from protocol 13.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -106,9 +106,9 @@ struct Verified {
 fn verified() -> &'static Verified {
     static V: OnceLock<Verified> = OnceLock::new();
     V.get_or_init(|| {
-        let bytes = include_bytes!("fixtures/verified.transcript");
+        let bytes = include_bytes!("fixtures/verified-v12.transcript");
         let meta: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/verified.json")).unwrap();
+            serde_json::from_str(include_str!("fixtures/verified-v12.json")).unwrap();
         let s = |k: &str| meta[k].as_str().unwrap().to_string();
         Verified {
             transcript: {
@@ -319,6 +319,45 @@ async fn a_verified_transcript_verifies_with_the_sdk_tally() {
     assert_eq!(r.bodies_bound_by_freeze, Some(false));
     assert!(r.receipt.unwrap().counted);
     let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.superseded)).await;
+    let got = r.receipt.unwrap();
+    assert_eq!((got.final_for_voter, got.counted), (Some(false), false));
+}
+
+/// The transcript recorded at protocol 13: its freeze binds the counted bodies, so the only
+/// warning is the proofs not checked, and the receipts answer as the legacy one's do.
+#[tokio::test]
+async fn a_protocol_13_transcript_verifies_bound_by_its_freeze() {
+    let meta: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/verified.json")).unwrap();
+    let s = |k: &str| meta[k].as_str().unwrap().to_string();
+    let t = Transcript::decode(include_bytes!("fixtures/verified.transcript")).unwrap();
+    let (id, trusted) = (s("electionId"), s("trusted"));
+    let tally: Vec<String> = (meta["tally"].as_array().unwrap().iter())
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let replay = HubClient::replay(t.clone());
+    let list = wardens_sdk::parse_trusted_wardens(&trusted).unwrap();
+    let sdk = verify_verified_election(
+        &replay,
+        &id_bytes(&id),
+        &list,
+        &WardensComplaintVerifier,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sdk.bodies_bound_by_freeze);
+    assert_eq!(
+        sdk.tally.iter().map(u64::to_string).collect::<Vec<_>>(),
+        tally
+    );
+    let r = run(&t, &id, &trusted, false, Some(&s("counted"))).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    assert_eq!(r.tally, Some(tally));
+    assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
+    assert_eq!(r.bodies_bound_by_freeze, Some(true));
+    assert!(r.receipt.unwrap().counted);
+    let r = run(&t, &id, &trusted, false, Some(&s("superseded"))).await;
     let got = r.receipt.unwrap();
     assert_eq!((got.final_for_voter, got.counted), (Some(false), false));
 }

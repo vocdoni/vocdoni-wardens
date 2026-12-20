@@ -1,5 +1,6 @@
 //! Records the verified-election transcript that `wardens-sdk-wasm`'s fixture tests replay
-//! (`crates/wardens-sdk-wasm/tests/fixtures/verified.*`). Run by hand after a format change:
+//! (`crates/wardens-sdk-wasm/tests/fixtures/verified.*`; `verified-v12.*` is the protocol 12
+//! recording, kept for the legacy path). Run by hand after a format change:
 //! `cargo test --release -p wardens-e2e-verified --test record_fixture -- --ignored`.
 
 #[allow(dead_code)]
