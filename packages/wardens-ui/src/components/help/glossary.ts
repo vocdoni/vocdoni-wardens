@@ -62,7 +62,7 @@ export const GLOSSARY = {
   complaint: {
     term: 'Complaint',
     definition:
-      'A warden saying that it cannot open its share of a ballot. In a verified election the warden must prove this without revealing the ballot.',
+      'A warden saying that it cannot open its share of a ballot. The warden must prove this without revealing the ballot.',
   },
   csp: {
     term: 'CSP (credential service)',
@@ -78,6 +78,12 @@ export const GLOSSARY = {
     definition:
       'Anyone with the link can vote once their device solves a short puzzle that slows down robots. Nothing stops one person from voting several times, so it suits informal polls only.',
   },
+  'ballot-proof': {
+    term: 'Ballot proof',
+    definition:
+      'A mathematical proof, carried by every ballot, that it follows the ballot rules. It shows nothing about the vote itself.',
+  },
+  // `stock` and `verified` stay only until the explorer stops reading them.
   stock: {
     term: 'Stock election',
     definition:
@@ -125,7 +131,7 @@ export const GLOSSARY = {
   'ballot-rules': {
     term: 'Ballot rules',
     definition:
-      'What a valid ballot looks like, such as how many options a voter may pick. In a verified election every ballot proves that it follows them.',
+      'What a valid ballot looks like, such as how many options a voter may pick. Every ballot proves that it follows them.',
   },
 } as const satisfies Record<string, GlossaryEntry>
 

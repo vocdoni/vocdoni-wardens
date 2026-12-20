@@ -95,6 +95,20 @@ describe('ResultBars', () => {
     expect(within(table).getByTestId('result-bars-leader')).toBeTruthy()
     expect(screen.getByTestId('result-bars-toggle-table').getAttribute('aria-pressed')).toBe('true')
   })
+  it('shows a row’s second count in words, in the chart and in the table, and names the rows', () => {
+    const statements = [
+      { id: '0', label: 'Approve the budget', value: 4, detail: '1 did not approve' },
+      { id: '1', label: 'Renew the board', value: 0, detail: '5 did not approve' },
+    ]
+    renderUi(<ResultBars rows={statements} title='Proposals' unit={{ one: 'approved', many: 'approved' }} total={5} rowLabel='Statement' />)
+    expect(screen.getAllByTestId('result-bars-value').map((v) => v.textContent)).toEqual(['4 approved', '0 approved'])
+    expect(screen.getAllByTestId('result-bars-detail').map((v) => v.textContent)).toEqual(['1 did not approve', '5 did not approve'])
+    fireEvent.click(screen.getByTestId('result-bars-toggle-table'))
+    const table = screen.getByTestId('result-bars-table')
+    expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual(['Statement', 'approved', 'Share'])
+    expect(within(table).getAllByTestId('result-bars-value').map((c) => c.textContent)).toEqual(['4', '0'])
+    expect(within(table).getAllByTestId('result-bars-detail').map((c) => c.textContent)).toEqual(['1 did not approve', '5 did not approve'])
+  })
   it('takes shares of the given whole', () => {
     renderUi(<ResultBars rows={rows} title='Pick any' total={200} />)
     expect(screen.getAllByTestId('result-bars-share')[0].textContent).toBe('31%')

@@ -17,7 +17,7 @@ describe('docker/webapp/runtime-config.sh', () => {
   }
 
   it('writes the hub settings as JSON', () => {
-    const hubs = 'Stock hub=http://localhost:8700|http://localhost:8080/trusted-stock.txt,Verified hub=http://localhost:8701'
+    const hubs = 'First hub=http://localhost:8700|http://localhost:8080/trusted/hub.txt,Second hub=http://localhost:8701'
     const { script, config } = run({
       WEBAPP: 'explorer',
       EXPLORER_HUB_URL: 'http://localhost:8700',

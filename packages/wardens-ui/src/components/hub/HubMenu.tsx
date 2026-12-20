@@ -72,7 +72,7 @@ export const HubMenu = () => {
                   </Flex>
                   <Text fontSize='xs' color={info.isError ? 'red.fg' : 'fg.muted'} mt={1}>
                     {info.isSuccess
-                      ? `${info.data.verified ? 'Verified hub' : 'Stock hub'} · ${info.data.wardensConnected} of ${info.data.wardens} wardens connected`
+                      ? `${info.data.wardensConnected} of ${info.data.wardens} wardens connected`
                       : info.isError
                         ? describeError(info.error, hubUrl, app.noun).detail
                         : 'Connecting…'}

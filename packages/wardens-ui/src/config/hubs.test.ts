@@ -51,9 +51,9 @@ describe('hub URL precedence', () => {
 
 describe('preset hubs', () => {
   it('parses Name=hubUrl|trustedListUrl entries', () => {
-    expect(parseHubs('Stock hub=http://a.test:8700/|https://x.test/t.txt, Verified = http://b.test:8701 ')).toEqual([
-      { name: 'Stock hub', url: 'http://a.test:8700', trustedListUrl: 'https://x.test/t.txt' },
-      { name: 'Verified', url: 'http://b.test:8701' },
+    expect(parseHubs('First hub=http://a.test:8700/|https://x.test/t.txt, Second = http://b.test:8701 ')).toEqual([
+      { name: 'First hub', url: 'http://a.test:8700', trustedListUrl: 'https://x.test/t.txt' },
+      { name: 'Second', url: 'http://b.test:8701' },
     ])
   })
 
