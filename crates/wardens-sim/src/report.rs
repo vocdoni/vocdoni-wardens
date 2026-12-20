@@ -9,15 +9,17 @@ pub struct RunParams {
     pub nu: u8,
     pub theta: u8,
     pub q: u8,
-    pub nf: u8,
+    /// Ballot layout and size, e.g. `yesno:8`.
+    pub ballot: String,
+    pub nf: usize,
     pub max_value: u64,
+    pub build_threads: usize,
     pub voters: usize,
     pub revote: f64,
     pub revote_ballots: usize,
     pub batch: usize,
     pub mode: String,
     pub seed: u64,
-    pub partial_grace_secs: u64,
     pub ack_timeout_secs: u64,
 }
 
@@ -149,8 +151,8 @@ impl Report {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "# Feasibility run: nu={} theta={} q={} nf={}, {} voters ({})\n",
-            p.nu, p.theta, p.q, p.nf, p.voters, p.mode
+            "# Feasibility run: nu={} theta={} q={} ballot={}, {} voters ({})\n",
+            p.nu, p.theta, p.q, p.ballot, p.voters, p.mode
         );
         let _ = writeln!(s, "Date: {}  \nGit commit: {}\n", self.date, self.commit);
         let _ = writeln!(
@@ -161,8 +163,10 @@ impl Report {
         let _ = writeln!(s, "## Parameters\n");
         let _ = writeln!(s, "| parameter | value |\n|---|---|");
         let _ = writeln!(s, "| nu / theta / q | {} / {} / {} |", p.nu, p.theta, p.q);
+        let _ = writeln!(s, "| ballot layout | {} |", p.ballot);
         let _ = writeln!(s, "| fields (nf) | {} |", p.nf);
         let _ = writeln!(s, "| max value | {} |", p.max_value);
+        let _ = writeln!(s, "| build threads | {} |", p.build_threads);
         let _ = writeln!(s, "| voters | {} |", p.voters);
         let _ = writeln!(
             s,
@@ -173,7 +177,6 @@ impl Report {
         let _ = writeln!(s, "| mode | {} |", p.mode);
         let _ = writeln!(s, "| seed | {} |", p.seed);
         let _ = writeln!(s, "| hub ack timeout | {} s |", p.ack_timeout_secs);
-        let _ = writeln!(s, "| hub partial grace | {} s |", p.partial_grace_secs);
         let _ = writeln!(s, "\n## Machine\n");
         let mc = &self.machine;
         let _ = writeln!(s, "- uname: `{}`", mc.uname);
@@ -194,10 +197,20 @@ impl Report {
         );
         let _ = writeln!(
             s,
-            "| ballot build time | p50 {:.2} ms, p95 {:.2} ms (n = {}) |",
+            "| ballot build time (package, proof, signature) | p50 {:.0} ms, p95 {:.0} ms (n = {}, {:.1} s wall on {} threads) |",
             percentile(&m.build_ms, 50.0),
             percentile(&m.build_ms, 95.0),
-            m.build_ms.len()
+            m.build_ms.len(),
+            m.build_wall_secs,
+            p.build_threads
+        );
+        let proofs: Vec<f64> = m.proof_bytes.iter().map(|&b| b as f64).collect();
+        let _ = writeln!(
+            s,
+            "| ballot proof size | p50 {:.0} bytes, max {:.0} bytes (n = {}) |",
+            percentile(&proofs, 50.0),
+            percentile(&proofs, 100.0),
+            proofs.len()
         );
         match &m.open_nodes {
             Some(t) => open_row(&mut s, "warden open time (running wardens)", t),
@@ -231,8 +244,8 @@ impl Report {
         );
         let _ = writeln!(
             s,
-            "| tally time | {:.2} s from close to Finished (includes the {} s partial grace) |",
-            m.tally_secs, p.partial_grace_secs
+            "| tally time | {:.2} s from close to Finished |",
+            m.tally_secs
         );
         db_rows(&mut s, "## Database sizes before close", &m.db_before_close);
         db_rows(&mut s, "## Database sizes after Finished", &m.db_final);
@@ -241,7 +254,7 @@ impl Report {
         let _ = writeln!(s, "- hub tally: {:?}", o.hub_tally);
         let _ = writeln!(
             s,
-            "- sdk verify_election: {} ({})",
+            "- sdk verify_verified_election: {} ({})",
             if o.verified { "passed" } else { "failed" },
             o.verify_detail
         );
@@ -276,15 +289,16 @@ mod tests {
                 nu: 5,
                 theta: 3,
                 q: 4,
+                ballot: "yesno:16".into(),
                 nf: 16,
-                max_value: 10,
+                max_value: 1,
+                build_threads: 4,
                 voters: 100,
                 revote: 0.1,
                 revote_ballots: 10,
                 batch: 256,
                 mode: "in-process".into(),
                 seed: 1,
-                partial_grace_secs: 2,
                 ack_timeout_secs: 120,
             },
             machine: MachineInfo {
@@ -298,6 +312,8 @@ mod tests {
                 package_bytes: 1234,
                 envelope_bytes: 9999,
                 build_ms: vec![1.0, 2.0, 3.0],
+                proof_bytes: vec![100, 120],
+                build_wall_secs: 1.5,
                 open_nodes: Some(open.clone()),
                 open_bench: Some(open),
                 aggregate_bench: Some(crate::metrics::AggregateBench {
@@ -331,7 +347,8 @@ mod tests {
             "1234 bytes",
             "package size (v8)",
             "sums of 1000 packages 12.5 ms, one check_aggregate 3.5 ms",
-            "p50 2.00 ms, p95 3.00 ms",
+            "p50 2 ms, p95 3 ms",
+            "p50 100 bytes, max 120 bytes",
             "running wardens",
             "micro-benchmark",
             "p50 100 ms, p95 200 ms",
@@ -342,7 +359,7 @@ mod tests {
             "| hub | 2.0 KiB | 1.0 KiB | 0.5 KiB | 0.0 KiB |",
             "expected tally: [1, 2]",
             "hub tally: [1, 2]",
-            "verify_election: passed",
+            "verify_verified_election: passed",
         ] {
             assert!(md.contains(needle), "missing {needle:?} in\n{md}");
         }

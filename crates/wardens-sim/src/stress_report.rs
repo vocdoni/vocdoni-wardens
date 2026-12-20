@@ -291,7 +291,13 @@ pub fn render(run: &StressRun) -> String {
     }
     let _ = writeln!(s, "## Parameters\n");
     let _ = writeln!(s, "| parameter | value |\n|---|---|");
-    let _ = writeln!(s, "| nf / max value | {} / {} |", a.nf, a.max_value);
+    let _ = writeln!(
+        s,
+        "| ballot layout / fields / max value | {} / {} / {} |",
+        a.ballot,
+        a.nf(),
+        a.max_value()
+    );
     let _ = writeln!(s, "| revote fraction | {} |", a.revote);
     let _ = writeln!(
         s,
@@ -299,11 +305,7 @@ pub fn render(run: &StressRun) -> String {
         a.batch, a.submitters
     );
     let _ = writeln!(s, "| committee stride | {} |", a.committee_stride);
-    let _ = writeln!(
-        s,
-        "| hub ack timeout / partial grace | {} s / {} s |",
-        a.ack_timeout_secs, a.partial_grace_secs
-    );
+    let _ = writeln!(s, "| hub ack timeout | {} s |", a.ack_timeout_secs);
     let _ = writeln!(s, "| extra hub flags | `{}` |", a.hub_args.join(" "));
     let _ = writeln!(s, "| faults | `{}` |", a.faults.join(" "));
     let _ = writeln!(
@@ -332,6 +334,17 @@ pub fn render(run: &StressRun) -> String {
     ] {
         let _ = writeln!(s, "| {name} | {b:.1} | {:.1} |", e - b);
     }
+    let proofs: Vec<f64> = run.proof_bytes.iter().map(|&b| b as f64).collect();
+    let _ = writeln!(
+        s,
+        "\nBallot build (package, proof, signature): p50 {:.0} ms, p95 {:.0} ms; proof p50 {:.0} bytes, max {:.0} bytes ({} ballots, {} build threads).",
+        percentile(&run.build_ms, 50.0),
+        percentile(&run.build_ms, 95.0),
+        percentile(&proofs, 50.0),
+        percentile(&proofs, 100.0),
+        run.build_ms.len(),
+        crate::build_threads(a.build_threads)
+    );
     let attempt: Vec<f64> = batches(run).map(|b| b.attempt_ms).collect();
     let total: Vec<f64> = batches(run).map(|b| b.total_ms).collect();
     let (a50, a95, a99) = pcts(&attempt);
@@ -626,15 +639,19 @@ pub fn json(run: &StressRun) -> Value {
         "label": a.label, "date": run.date, "commit": run.commit,
         "params": {
             "wardens": a.wardens, "elections": a.elections, "nu": a.nu, "theta": a.theta, "q": a.q,
-            "nf": a.nf, "max_value": a.max_value, "voters": a.voters, "revote": a.revote, "batch": a.batch,
+            "ballot": a.ballot, "nf": a.nf(), "max_value": a.max_value(), "voters": a.voters, "revote": a.revote, "batch": a.batch,
             "submitters": a.submitters, "committee_stride": a.committee_stride, "hub_args": a.hub_args,
-            "faults": a.faults, "ack_timeout_secs": a.ack_timeout_secs, "partial_grace_secs": a.partial_grace_secs,
+            "faults": a.faults, "ack_timeout_secs": a.ack_timeout_secs,
             "retry_backoff_ms": a.retry_backoff_ms, "max_attempts": a.max_attempts, "sdk_retry": a.sdk_retry, "seed": a.seed,
         },
         "machine": {"cpu": run.machine.cpu_model, "cores": run.machine.cores,
                     "load_start": run.machine.loadavg_start, "load_end": run.machine.loadavg_end},
         "phases": {"ceremony": run.ceremony_phase, "build": run.build_phase,
                    "submit": run.submit_phase, "close": run.close_phase},
+        "ballot_build": {"threads": crate::build_threads(a.build_threads), "p50_ms": percentile(&run.build_ms, 50.0),
+            "p95_ms": percentile(&run.build_ms, 95.0),
+            "proof_bytes_p50": percentile(&run.proof_bytes.iter().map(|&b| b as f64).collect::<Vec<_>>(), 50.0),
+            "proof_bytes_max": run.proof_bytes.iter().max()},
         "throughput": throughput(run),
         "errors": errors_total(run),
         "statuses": run.statuses,

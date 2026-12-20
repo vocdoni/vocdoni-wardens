@@ -8,6 +8,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+wardens-daemons.workspace = true
+wardens-ballot.workspace = true
+wardens-circuit.workspace = true
+wardens-complaint.workspace = true
 wardens-hub.workspace = true
 wardens-node.workspace = true
 wardens-sdk.workspace = true

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 exclude = ["vendor"]
 # A plain `cargo build` or `cargo test` covers the fast crates only; the STARK proof crates
-# (wardens-ballot, -circuit, -complaint, -daemons, -e2e-verified, -wasm, -sdk-wasm, -cli) need
+# (wardens-ballot, -circuit, -complaint, -daemons, -e2e-verified, -wasm, -sdk-wasm, -cli, and the simulator, which proves every ballot) need
 # `--workspace` or `-p`.
 default-members = [
     "crates/csp",
@@ -14,7 +14,6 @@ default-members = [
     "crates/wardens-sdk",
     "crates/wardens-gate",
     "crates/wardens-e2e",
-    "crates/wardens-sim",
 ]
 
 [workspace.package]
@@ -34,6 +33,7 @@ csp = { path = "crates/csp" }
 wardens-ballot = { path = "crates/wardens-ballot" }
 wardens-circuit = { path = "crates/wardens-circuit" }
 wardens-complaint = { path = "crates/wardens-complaint" }
+wardens-daemons = { path = "crates/wardens-daemons" }
 ml-kem = { version = "0.3.7", features = ["zeroize"] }
 slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
