@@ -524,7 +524,7 @@ export interface components {
       pruned: boolean;
       /**
        * Format: int64
-       * @description Packages held in quarantine now (verified elections).
+       * @description Packages held in quarantine now.
        */
       quarantinedCount: number;
       /**
@@ -645,7 +645,7 @@ export interface components {
      * @enum {string}
      */
     Failure: 'ceremony_timeout' | 'tally_timeout' | 'inconsistent';
-    /** @description The freeze of a verified election. */
+    /** @description The election's freeze: the exclusion set and counted set a quorum of wardens certified. */
     FreezeView: {
       /** @description Committee indices whose freeze acks are stored. */
       ackIndices: number[];

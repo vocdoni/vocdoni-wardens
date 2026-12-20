@@ -439,7 +439,7 @@ pub struct ElectionDetail {
     /// Set once the election is closed.
     #[schema(required = true)]
     pub manifest_head: Option<Hex32>,
-    /// Packages held in quarantine now (verified elections).
+    /// Packages held in quarantine now.
     pub quarantined_count: u64,
     /// Packages in the ingest queue now, offered ones included.
     pub queued_count: u64,
@@ -636,7 +636,7 @@ pub struct RefusedBallot {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BallotStatus {
     Logged(LoggedBallot),
-    /// Held in quarantine (verified elections); nothing more is served.
+    /// Held in quarantine; nothing more is served.
     Quarantined,
     Rejected(RejectedBallot),
     Queued(QueuedBallot),
@@ -672,7 +672,7 @@ pub struct AbstainEntry {
     pub index: u8,
 }
 
-/// The freeze of a verified election.
+/// The election's freeze: the exclusion set and counted set a quorum of wardens certified.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FreezeView {
