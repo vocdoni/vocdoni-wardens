@@ -154,8 +154,8 @@ export const submitResponse = (
 };
 
 /**
- * A `BatchDigestsResponse` built from a served `GET /batches/{n}/packages`: its log entry and
- * `digests` (hex), as `GET /batches/{n}/digests` serves them.
+ * A `BatchDigestsResponse` built from a served `GET /batches/{n}/packages`: its log entry,
+ * `digests` (hex) and its body addresses, as `GET /batches/{n}/digests` serves them.
  */
 export const digestsFromBatch = (batchPackages: Uint8Array, digests: string[]): Uint8Array => {
   const at = { o: 0 };
@@ -178,7 +178,10 @@ export const digestsFromBatch = (batchPackages: Uint8Array, digests: string[]): 
   }
   const entry = batchPackages.subarray(0, at.o + 32); // ... log_head
   const hex = digests.flatMap(d => [...Buffer.from(d, 'hex')]);
-  return new Uint8Array([...entry, ...encodeVarint(digests.length), ...hex]);
+  // `body_hashes` ends the packages response: one address per envelope.
+  const n = encodeVarint(digests.length);
+  const bodies = batchPackages.subarray(batchPackages.length - n.length - 32 * digests.length);
+  return new Uint8Array([...entry, ...n, ...hex, ...bodies]);
 };
 
 // The recording predates `GET /batches/{n}/digests`; batch 1 holds the counted package alone.
