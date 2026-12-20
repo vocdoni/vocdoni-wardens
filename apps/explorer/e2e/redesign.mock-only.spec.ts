@@ -14,7 +14,7 @@ import {
 import { glossaryTerms } from '../../../packages/wardens-ui/src/components/help/glossary'
 import { expectAccessible } from './axe'
 import { asHub, MOCK } from './env'
-import { openHubMenu, closeHubMenu, openTab, pasteTrustedList, runVerification, switchHub, useNoList } from './helpers'
+import { openHubMenu, closeHubMenu, openTab, pasteTrustedList, runVerification, switchHub, toggleProofs, useNoList } from './helpers'
 
 const [main, second] = MOCK_HUBS
 const hub = asHub
@@ -450,13 +450,40 @@ test('a small finished election is checked as its page opens, and the result blo
   const block = page.getByTestId('result-block')
   await expect(block).toHaveAttribute('data-mark', 'checked', { timeout: 15_000 })
   await expect(block.getByTestId('result-mark')).toContainText('checked by your browser: these totals are the sum of the counted ballots')
-  await expect(block.getByTestId('trust-short')).toHaveText('In short: the count adds up, and every ballot carries a proof that it followed the rules.')
+  // The check that starts by itself skips the proofs, so the ballots' line stays neutral.
+  await expect(block.getByTestId('trust-short')).toHaveText('In short: the count adds up. The ballot proofs were not checked in this browser.')
+  await expect(block.getByTestId('ballots-proven')).toHaveAttribute('data-tone', 'neutral')
+  await expect(block.getByTestId('ballots-proven')).toContainText('carries a proof, not checked here')
   await expect(block.getByTestId('ballots-proven')).toContainText('The hub and every warden checked each proof when the ballot arrived.')
   await expect(block.getByTestId('layout-result')).toHaveAttribute('data-consistent', 'true')
   await expect(page.getByTestId('verdict-badge')).toHaveText('The count is correct')
   await expect(page.getByTestId('auto-check')).toContainText('started this check by itself')
   await expect(page.getByRole('button', { name: 'Verify again' })).toBeEnabled()
   await expect(block).toHaveCount(1)
+
+  // With every proof checked here, the ballots' line turns good.
+  await toggleProofs(page)
+  await expect(await runVerification(page)).toHaveText('The count is correct')
+  await expect(block.getByTestId('trust-short')).toHaveText('In short: the count adds up, and every ballot carries a proof that it followed the rules.')
+  await expect(block.getByTestId('ballots-proven')).toHaveAttribute('data-tone', 'good')
+  await expect(block.getByTestId('ballots-proven')).toContainText('proofs checked here')
+})
+
+test('after a passed check "did not approve" comes from the count the check rebuilt, not the hub\'s', async ({ page }) => {
+  const e = mockElection(main, 'inflated-count')
+  await page.goto('/')
+  await switchHub(page, hub(main))
+  await page.goto(`/elections/${e.electionId}?check=manual`)
+  const block = page.getByTestId('result-block')
+  // As the hub reports it: 9 counted, which the yes/no sums cannot refute.
+  await expect(block.getByTestId('counted-line')).toContainText('9 ballots')
+  await expect(block.getByTestId('statement-not-approved')).toHaveText(['4', '7', '2', '9', '6', '3'])
+  await pasteTrustedList(page, mockTrustedList(main))
+  await expect(await runVerification(page)).toHaveText('The count is correct')
+  await expect(block).toHaveAttribute('data-mark', 'checked')
+  await expect(block.getByTestId('counted-line')).toContainText('7 ballots')
+  await expect(block.getByTestId('statement-not-approved')).toHaveText(['2', '5', '0', '7', '4', '1'])
+  await expect(block.getByTestId('statement-share')).toHaveText(['71%', '29%', '100%', '0%', '43%', '86%'])
 })
 
 test('the automatic check against the hub’s own list is worded as self-consistency, never "verified"', async ({ page }) => {

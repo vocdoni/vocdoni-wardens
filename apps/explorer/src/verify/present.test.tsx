@@ -1,6 +1,6 @@
 import { ChakraProvider } from '@chakra-ui/react'
 import { cleanup, render, screen, within } from '@testing-library/react'
-import { BALLOT_PROOFS_NOT_CHECKED } from '@vocdoni/wardens-sdk'
+import { BALLOT_PROOFS_NOT_CHECKED, PROOF_MS_PER_BALLOT } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '@vocdoni/wardens-ui'
@@ -12,7 +12,6 @@ import {
   PROOFS_NOT_CHECKED_NOTE,
   RECEIPT_MISMATCH_LABEL,
   SELF_CONSISTENCY_LABEL,
-  isNoPolicy,
   presentReport,
   proofCost,
   roughly,
@@ -31,6 +30,7 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   consistency: 'consistent',
   excludedCount: 1,
   partials: null,
+  countedCount: 7,
   checkKind: 'full',
   ballotProofsChecked: false,
   // The SDK attaches it to every full pass that did not check the proofs.
@@ -160,24 +160,26 @@ describe('report presentation', () => {
       state: null,
       tally: null,
       warnings: [],
-      error: 'the verifier returned a malformed report (verified without the ballot proofs it was asked to check)',
+      error: `${BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election`,
+      errorCode: 'no_ballot_policy',
     })
-    expect(isNoPolicy(noPolicy)).toBe(true)
     const badge = show(noPolicy)
     expect(badge.textContent).toBe(NO_POLICY_LABEL)
     expect(badge.dataset.tone).toBe('gray')
     expect(screen.getByTestId('verification-report').textContent).toContain('This hub serves no ballot policy for this election')
     expect(screen.queryByTestId('check-match')).toBeNull()
-    // Another incomplete run, or the same words without proofs asked, stays a plain incomplete.
-    expect(presentReport({ ...noPolicy, checkKind: 'full' }).label).toBe('Incomplete')
-    expect(presentReport({ ...noPolicy, error: 'log: the connection closed' }).label).toBe('Incomplete')
+    // The code decides, not the words: the same text without it stays a plain incomplete.
+    expect(presentReport({ ...noPolicy, errorCode: null }).label).toBe('Incomplete')
+    expect(presentReport({ ...noPolicy, error: 'log: the connection closed', errorCode: null }).label).toBe('Incomplete')
   })
 
   it('estimates what checking the ballot proofs costs before it runs', () => {
-    expect(proofCost(10)).toEqual({ bytes: 6_000_000, ms: 30 })
+    // The SDK's figures, so the explorer and the SDK guides quote one number.
+    expect(proofCost(10)).toEqual({ bytes: 6_000_000, ms: 10 * PROOF_MS_PER_BALLOT })
+    expect(PROOF_MS_PER_BALLOT).toBe(9)
     expect(roughly(proofCost(10).ms)).toBe('under a second')
-    expect(roughly(proofCost(2_000).ms)).toBe('about 6 seconds')
-    expect(roughly(proofCost(100_000).ms)).toBe('about 5 minutes')
+    expect(roughly(proofCost(2_000).ms)).toBe('about 18 seconds')
+    expect(roughly(proofCost(100_000).ms)).toBe('about 15 minutes')
   })
 
   it('keeps the summary of a pass free of protocol terms', () => {

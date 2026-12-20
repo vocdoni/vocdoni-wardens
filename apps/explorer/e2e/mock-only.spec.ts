@@ -81,7 +81,7 @@ test('the size guard refuses large elections and points to the CLI', async ({ pa
   await open(page, second, 'many-proofs')
   await expect(page.getByRole('button', { name: /Verify this election/ })).toBeEnabled()
   // What the proofs would cost is said before the reader asks for them.
-  await expect(page.getByTestId('proof-cost')).toContainText('For 3,000 ballots: about 1716.6 MB more to download and about 9 seconds of work')
+  await expect(page.getByTestId('proof-cost')).toContainText('For 3,000 ballots: about 1716.6 MB more to download and about 27 seconds of work')
   await toggleProofs(page)
   await expect(page.getByTestId('verification-too-large')).toContainText('limit is 2,000')
   await expect(page.getByTestId('verification-too-large')).toContainText('--proofs')

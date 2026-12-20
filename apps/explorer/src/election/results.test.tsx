@@ -1,5 +1,5 @@
 import { ChakraProvider } from '@chakra-ui/react'
-import { render, screen, within } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import {
   createRuntime,
   decodeTally,
@@ -243,12 +243,28 @@ describe('the result block per layout', () => {
 
 describe('what the result block says around the totals', () => {
   it('says in one box what was checked: the count, and that each ballot carries a proof', () => {
-    block({ tally: ['4', '3'], mark: 'checked', fields: { status: 'unavailable', reason: 'x' } })
+    block({ tally: ['4', '3'], mark: 'checked', proofsChecked: true, fields: { status: 'unavailable', reason: 'x' } })
     const box = screen.getByTestId('result-trust')
     expect(within(box).getByTestId('trust-short').textContent).toBe('In short: the count adds up, and every ballot carries a proof that it followed the rules.')
     expect(within(box).getByTestId('result-mark').textContent).toContain(`Results ${TEXT.checked}.`)
     expect(within(box).getByTestId('ballots-proven').textContent).toContain('Every ballot proves that it follows the ballot rules')
+    expect(within(box).getByTestId('ballots-proven').textContent).toContain('proofs checked here')
+    expect(within(box).getByTestId('ballots-proven').dataset.tone).toBe('good')
     expect(document.body.textContent).not.toMatch(/stock|not proven/i)
+  })
+
+  it('states the ballot proofs in the good tone only after this browser checked them', () => {
+    for (const mark of ['checked', null] as const) {
+      cleanup()
+      block({ tally: ['4', '3'], mark, fields: { status: 'unavailable', reason: 'x' } })
+      const row = screen.getByTestId('ballots-proven')
+      expect(row.dataset.tone).toBe('neutral')
+      expect(row.textContent).toContain('carries a proof, not checked here')
+    }
+    expect(screen.getByTestId('trust-short').textContent).toBe('In short: the count is not checked yet.')
+    cleanup()
+    block({ tally: ['4', '3'], mark: 'checked', fields: { status: 'unavailable', reason: 'x' } })
+    expect(screen.getByTestId('trust-short').textContent).toBe('In short: the count adds up. The ballot proofs were not checked in this browser.')
   })
 
   it('has no results to show before the end, and no ballot-validity warning', () => {

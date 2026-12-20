@@ -14,6 +14,7 @@ import {
   paramsHexOf,
   pkgDigestAt,
   voterCount,
+  countedCount,
   type Coord,
   type MockElection,
   type MockHub,
@@ -233,7 +234,7 @@ const ballotOf = (hub: MockHub, e: MockElection, pkgDigest: string): BallotDetai
 }
 
 const resultOf = (hub: MockHub, e: MockElection): ResultDetail => ({
-  ...(hub.schema === 17 ? { countedCount: e.state === 'finished' ? voterCount(e) - e.excluded.length : null } : {}),
+  ...(hub.schema === 17 ? { countedCount: e.state === 'finished' ? (e.servedCountedCount ?? countedCount(e)) : null } : {}),
   state: e.state,
   failure: e.failure,
   tally: e.tally,

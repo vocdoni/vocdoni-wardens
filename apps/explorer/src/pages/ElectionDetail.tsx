@@ -58,7 +58,9 @@ const ElectionDetailPage = () => {
   const tally = mark && check.report ? check.report.tally : hubTally
   const matches = mark && result.data ? sameTally(tally, hubTally) : undefined
   const fields = useFieldTally(electionId, tally, mark ? check.report?.paramsDigest : undefined)
-  const counted = check.report?.receipt?.countedTotal ?? result.data?.countedCount
+  // After a passed check the count is the check's own; the hub's goes only with the hub's totals.
+  const checkedCount = mark ? (check.report?.countedCount ?? check.report?.receipt?.countedTotal) : undefined
+  const counted = checkedCount ?? result.data?.countedCount
   const doc = metadata.status === 'ok' ? metadata.doc : undefined
   const read = useLayoutResult(electionId, doc, tally, counted)
 
@@ -176,6 +178,7 @@ const ElectionDetailPage = () => {
                 fields={fields}
                 counted={counted}
                 mark={mark}
+                proofsChecked={mark !== null && check.report?.ballotProofsChecked === true}
                 checking={check.state.status === 'running'}
                 waitsForReader={check.tooLargeForAuto}
                 differs={matches === false}

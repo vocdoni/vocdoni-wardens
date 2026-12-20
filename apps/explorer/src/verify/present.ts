@@ -1,4 +1,4 @@
-import { BALLOT_PROOFS_NOT_CHECKED, isReceiptParamsMismatch } from '@vocdoni/wardens-sdk'
+import { BALLOT_PROOFS_NOT_CHECKED, isNoBallotPolicy, isReceiptParamsMismatch, PROOF_BYTES_PER_BALLOT, PROOF_MS_PER_BALLOT } from '@vocdoni/wardens-sdk'
 import type { VerificationReport } from '~types/api'
 
 export type Tone = 'green' | 'orange' | 'red' | 'gray' | 'blue'
@@ -40,23 +40,14 @@ export const NOT_COUNTED_LABEL = 'Checked: this ballot is not counted'
 
 export const RECEIPT_MISMATCH_LABEL = "This receipt does not match the election's signed parameters"
 
-/** A proof-checking run that found no policy to check the proofs against: the SDK makes it `incomplete`. */
+/** A proof-checking run that found no policy to check the proofs against (`no_ballot_policy`). */
 export const NO_POLICY_LABEL = 'Incomplete: the ballot proofs could not be checked'
-const NO_POLICY_ERROR = 'without the ballot proofs it was asked to check'
-
-/** Whether an `incomplete` report is a proof-checking run on an election whose hub serves no policy. */
-export const isNoPolicy = (report: Pick<VerificationReport, 'verdict' | 'checkKind' | 'error'>): boolean =>
-  report.verdict === 'incomplete' && report.checkKind === 'fullWithProofs' && (report.error ?? '').includes(NO_POLICY_ERROR)
 
 /** The caveat of a pass that did not check the ballot proofs; it starts with the SDK's warning. */
 export const PROOFS_NOT_CHECKED_NOTE =
   `${BALLOT_PROOFS_NOT_CHECKED.charAt(0).toUpperCase()}${BALLOT_PROOFS_NOT_CHECKED.slice(1)} in this browser: ballot ` +
   'validity rests on the hub and the wardens, who check each proof when a ballot arrives. Tick “Check every ballot ' +
   'proof” to check them yourself.'
-
-/** What checking every ballot proof adds per ballot, measured in a browser. */
-export const PROOF_BYTES_PER_BALLOT = 600_000
-export const PROOF_MS_PER_BALLOT = 3
 
 /** The extra download and work of checking the proofs of `ballots` ballots. */
 export const proofCost = (ballots: number) => ({ bytes: ballots * PROOF_BYTES_PER_BALLOT, ms: ballots * PROOF_MS_PER_BALLOT })
@@ -185,7 +176,7 @@ export const presentReport = (report: VerificationReport): VerdictView => {
       return { ...base, tone: 'gray', label: 'Cancelled', summary: 'The check was stopped before it finished.' }
     default:
       // Receipts are unsigned, so a mismatch says nothing against the hub: a warning, never red.
-      if (isNoPolicy(report)) {
+      if (isNoBallotPolicy(report)) {
         return {
           ...base,
           tone: 'gray',

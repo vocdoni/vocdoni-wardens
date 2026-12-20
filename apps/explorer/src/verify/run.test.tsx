@@ -26,6 +26,7 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   consistency: 'consistent',
   excludedCount: 0,
   partials: null,
+  countedCount: 7,
   checkKind: 'full',
   ballotProofsChecked: false,
   warnings: [],

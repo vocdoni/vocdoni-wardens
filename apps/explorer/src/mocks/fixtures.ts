@@ -79,6 +79,8 @@ export interface MockElection {
   metadata?: { doc: MockMetadata; tampered?: boolean }
   /** Census size, when the default (the voters, at least 8) does not suit. */
   censusSize?: number
+  /** The `countedCount` the hub serves when it is not the counted set's size. */
+  servedCountedCount?: number
 }
 
 /** A description document, version 3 (SPEC.md "Election metadata"). */
@@ -298,6 +300,8 @@ const mainElections = (): MockElection[] => {
     described(e, 'projects', PROJECTS, ['5', '4', '2'], 470),
     described(e, 'days', DAYS, ['9', '8', '4'], 480),
     described(e, 'motions', MOTIONS, ['5', '2', '7', '0', '3', '6'], 490),
+    // The same ballots, but the hub claims 9 counted: only a check's own count gives "did not approve".
+    { ...described(e, 'inflated-count', MOTIONS, ['5', '2', '7', '0', '3', '6'], 500), servedCountedCount: 9 },
     e('broken-totals', {
       batches: [3],
       tally: [BROKEN_TOTAL, '2'],
@@ -478,6 +482,8 @@ export const batchSize = (e: MockElection, batchNo: number) =>
 export const ballotCount = (e: MockElection) =>
   Array.isArray(e.batches) ? e.batches.reduce((a, b) => a + b, 0) : e.batches.count * e.batches.k
 export const voterCount = (e: MockElection) => ballotCount(e) - e.revotes.length
+/** The size of the counted set a check rebuilds: each voter's latest ballot, minus the excluded. */
+export const countedCount = (e: MockElection) => voterCount(e) - e.excluded.length
 
 const same = (a: Coord, b: Coord) => a[0] === b[0] && a[1] === b[1]
 const offsetOf = (e: MockElection, [batchNo, position]: Coord) =>

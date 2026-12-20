@@ -177,8 +177,9 @@ const TrustRow = ({ tone, icon, topic, status, children, 'data-testid': testId }
   )
 }
 
-const SHORT: Record<'checked' | 'self' | 'none', string> = {
-  checked: 'In short: the count adds up, and every ballot carries a proof that it followed the rules.',
+const SHORT: Record<'proven' | 'checked' | 'self' | 'none', string> = {
+  proven: 'In short: the count adds up, and every ballot carries a proof that it followed the rules.',
+  checked: 'In short: the count adds up. The ballot proofs were not checked in this browser.',
   self: 'In short: not independently checked yet.',
   none: 'In short: the count is not checked yet.',
 }
@@ -187,10 +188,10 @@ const SHORT: Record<'checked' | 'self' | 'none', string> = {
  * What a reader can rely on, in one box: the count and the ballots are two separate questions, so
  * a checked count never reads as a proof of the ballots.
  */
-const TrustSummary = ({ mark, checking, waitsForReader }: { mark: ResultMark; checking?: boolean; waitsForReader?: boolean }) => (
+const TrustSummary = ({ mark, checking, waitsForReader, proofsChecked }: { mark: ResultMark; checking?: boolean; waitsForReader?: boolean; proofsChecked?: boolean }) => (
   <Box border='1px solid' borderColor='border.emphasized' borderRadius='md' p={4} data-testid='result-trust' aria-live='polite'>
     <Text fontWeight='bold' data-testid='trust-short'>
-      {checking && !mark ? 'Your browser is checking the count now…' : SHORT[mark ?? 'none']}
+      {checking && !mark ? 'Your browser is checking the count now…' : SHORT[mark === 'checked' && proofsChecked ? 'proven' : (mark ?? 'none')]}
     </Text>
     <Stack as='ul' listStyleType='none' m={0} p={0} mt={3} gap={3}>
       {mark === 'checked' ? (
@@ -220,7 +221,12 @@ const TrustSummary = ({ mark, checking, waitsForReader }: { mark: ResultMark; ch
           </Text>
         </TrustRow>
       )}
-      <TrustRow tone='good' topic='Each ballot' status='carries a proof' data-testid='ballots-proven'>
+      <TrustRow
+        tone={proofsChecked ? 'good' : 'neutral'}
+        topic='Each ballot'
+        status={proofsChecked ? 'proofs checked here' : 'carries a proof, not checked here'}
+        data-testid='ballots-proven'
+      >
         <Text fontSize='sm'>
           Every ballot proves that it follows the <Term id='ballot-rules'>ballot rules</Term>, without showing the vote.
           The hub and every warden checked each proof when the ballot arrived.
@@ -250,13 +256,15 @@ export interface ResultBlockProps {
   waitsForReader?: boolean
   /** A passed check computed other totals than the hub reports. */
   differs?: boolean
+  /** A passed check in this browser checked every ballot proof. */
+  proofsChecked?: boolean
 }
 
 /**
  * The one place an election's totals are drawn. A check never adds a second copy: it changes the
  * mark on this block, and its numbers replace the hub's here when they differ.
  */
-export const ResultBlock = ({ election, doc, tally, result, decoding, fields, counted, mark, checking, waitsForReader, differs }: ResultBlockProps) => {
+export const ResultBlock = ({ election, doc, tally, result, decoding, fields, counted, mark, checking, waitsForReader, differs, proofsChecked }: ResultBlockProps) => {
   const finished = election.state === 'finished'
   const metadata = doc?.metadata
   const view = doc && result ? layoutView(doc, result, finished) : undefined
@@ -285,7 +293,7 @@ export const ResultBlock = ({ election, doc, tally, result, decoding, fields, co
       </Flex>
 
       <Stack gap={5}>
-        {tally !== null && <TrustSummary mark={mark} checking={checking} waitsForReader={waitsForReader} />}
+        {tally !== null && <TrustSummary mark={mark} checking={checking} waitsForReader={waitsForReader} proofsChecked={proofsChecked} />}
         {differs && (
           <Notice status='error' title='The hub reported other totals'>
             The numbers shown here are the ones your browser computed from the counted ballots. Do not rely on what this

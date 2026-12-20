@@ -15,7 +15,7 @@ describe('mock hubs, read through the SDK', () => {
     expect(info).toMatchObject({ protocolVersion: WardensSDK.protocol.protocol, envelopeVersion: WardensSDK.protocol.envelope })
     expect(ELECTION_STATES.every((state) => stateCount(info, state) > 0)).toBe(true)
     const first = await sdk.api.elections.list()
-    expect(first.pagination).toMatchObject({ totalItems: 31, lastPage: 1, nextPage: 1, previousPage: null })
+    expect(first.pagination).toMatchObject({ totalItems: 32, lastPage: 1, nextPage: 1, previousPage: null })
     expect(first.elections).toHaveLength(20)
     await expect(sdk.api.elections.list({ page: 2 })).rejects.toMatchObject({ apiCode: 4043, status: 404 })
 

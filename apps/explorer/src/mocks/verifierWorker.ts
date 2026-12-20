@@ -7,6 +7,7 @@ import { sha256Hex } from '~mocks/sha256'
 import {
   ballotAt,
   batchCount,
+  countedCount,
   findBallot,
   mockCodeParts,
   mockHex,
@@ -98,6 +99,7 @@ const respond = (call: MockVerifierCall) => {
     consistency: null as string | null,
     excludedCount: null as number | null,
     partials: null as number | null,
+    countedCount: null as number | null,
     checkKind: light ? 'light' : proofs ? 'fullWithProofs' : 'full',
     ballotProofsChecked: false,
     warnings: [] as string[],
@@ -150,6 +152,14 @@ const respond = (call: MockVerifierCall) => {
   if (call.expectedParamsHex !== undefined && call.expectedParamsHex !== paramsHexOf(e)) return receiptMismatch()
   const steps = Math.min(batchCount(e), 12)
   const bytes = steps * 26_400
+  // As the core: proofs asked of an election without a policy give no verdict, with a code.
+  if (noPolicy) {
+    return answer('incomplete', {
+      checkKind: 'fullWithProofs',
+      error: `${BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election`,
+      errorCode: 'no_ballot_policy',
+    })
+  }
   if (e.verifierOutcome === 'trap') throw new Trap()
   if (e.verifierOutcome === 'incomplete') {
     return answer('incomplete', { bytesReceived: 26_400, error: 'log: the connection closed after batch 1 of 2' }, 1)
@@ -169,6 +179,7 @@ const respond = (call: MockVerifierCall) => {
         manifestHead: mockHex(`${e.key}/manifest`),
         partials: e.partials.length,
         excludedCount: e.excluded.length,
+        countedCount: countedCount(e),
         ballotProofsChecked: proofs,
         warnings: proofs ? [] : [BALLOT_PROOFS_NOT_CHECKED],
         bytesReceived: bytes,
@@ -177,11 +188,7 @@ const respond = (call: MockVerifierCall) => {
     )
   }
   if (e.state !== 'finished') return answer('notClosed', { bytesReceived: 2_048 }, Math.min(steps, 1))
-  const warnings = proofs
-    ? []
-    : noPolicy
-      ? [`${BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election`]
-      : [BALLOT_PROOFS_NOT_CHECKED]
+  const warnings = proofs ? [] : [BALLOT_PROOFS_NOT_CHECKED]
 
   return answer(
     'verified',
@@ -192,6 +199,7 @@ const respond = (call: MockVerifierCall) => {
       consistency: consistencyOf(e.consistency),
       excludedCount: e.excluded.length,
       partials: e.partials.length,
+      countedCount: countedCount(e),
       ballotProofsChecked: proofs,
       warnings,
       receipt: call.pkgDigest ? receiptOf(e, call.pkgDigest, call.expectedParamsHex !== undefined) : null,
