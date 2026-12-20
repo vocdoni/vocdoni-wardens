@@ -15,7 +15,11 @@ use wardens_protocol::wire::{ANNOUNCE_WINDOW, routes};
 
 use crate::bodies::{ANY_LEN, BodyFetcher, BodySink, Failed, Item, Verified, check_body};
 use crate::config::Url;
-use crate::hub_api::{BodyAnswer, BodyError, HubApi, body_client, get_body};
+use crate::error::NodeError;
+use crate::hub_api::{
+    BodyAnswer, BodyError, HUB_STALLED, HUB_WRONG_LENGTH, HubApi, body_client, get_body,
+};
+use crate::metrics::{FetchFailure, FetchSource};
 use crate::store::{self, ElectionRow, MIN_FREE_BYTES};
 use crate::{Core, blocking, locked};
 
@@ -263,7 +267,7 @@ impl<A> Fetcher<A> {
 
 /// A body checked against its item: not the announced bytes, or the result of [`check_body`].
 enum Checked {
-    Wrong,
+    Wrong(FetchFailure),
     Done(Result<Verified, Failed>),
 }
 
@@ -274,9 +278,11 @@ async fn check(core: &Weak<Core>, row: &Arc<ElectionRow>, item: Item, bytes: Vec
     };
     let row = row.clone();
     blocking(move || {
-        let len_ok = item.len == ANY_LEN || bytes.len() == item.len as usize;
-        if !len_ok || body_hash(&bytes) != item.body_hash {
-            return Ok(Checked::Wrong);
+        if item.len != ANY_LEN && bytes.len() != item.len as usize {
+            return Ok(Checked::Wrong(FetchFailure::Length));
+        }
+        if body_hash(&bytes) != item.body_hash {
+            return Ok(Checked::Wrong(FetchFailure::Address));
         }
         Ok(Checked::Done(check_body(
             &core,
@@ -290,13 +296,21 @@ async fn check(core: &Weak<Core>, row: &Arc<ElectionRow>, item: Item, bytes: Vec
     .unwrap_or(Checked::Done(Err(Failed::Unavailable)))
 }
 
-fn metric(core: &Weak<Core>, fetched: bool) {
+/// Counts one read of `source`: fetched, or failed for `reason`.
+fn metric(core: &Weak<Core>, source: FetchSource, failed: Option<FetchFailure>) {
     if let Some(core) = core.upgrade() {
-        if fetched {
-            core.metrics.body_fetched();
-        } else {
-            core.metrics.body_fetch_failed();
+        match failed {
+            None => core.metrics.body_fetched(source),
+            Some(reason) => core.metrics.body_fetch_failed(source, reason),
         }
+    }
+}
+
+/// The `reason` label of an answer without bytes.
+fn no_body(answer: &BodyAnswer) -> FetchFailure {
+    match answer {
+        BodyAnswer::Busy { .. } => FetchFailure::Busy,
+        _ => FetchFailure::Missing,
     }
 }
 
@@ -310,6 +324,7 @@ async fn fetch_one<A: HubApi>(
     item: Item,
     token: [u8; 32],
 ) -> Result<Verified, Failed> {
+    use FetchSource::{Hub, Mirror};
     let max = max_body_len(&row.params);
     let exact = (item.len != ANY_LEN).then_some(item.len as usize);
     if exact.is_some_and(|n| n > max) {
@@ -327,56 +342,66 @@ async fn fetch_one<A: HubApi>(
         let fault = match get_body(client, &at, &token, cap, exact).await {
             Ok(BodyAnswer::Bytes(b)) => match check(&core, &row, item, b).await {
                 Checked::Done(r) => {
-                    metric(&core, true);
+                    metric(&core, Mirror, None);
                     locked(skip).good();
                     return r;
                 }
-                Checked::Wrong => "wrong body",
+                Checked::Wrong(why) => why,
             },
             // A stall costs every item `BODY_STALL`: skipped like a wrong body.
-            Err(BodyError::Wrong(_)) => "wrong length",
-            Err(BodyError::Stalled) => "stalled",
+            Err(BodyError::Wrong(_)) => FetchFailure::Length,
+            Err(BodyError::Stalled) => FetchFailure::Stalled,
             Ok(answer) => {
-                metric(&core, false);
+                metric(&core, Mirror, Some(no_body(&answer)));
                 tracing::debug!(mirror = %url, ?answer, "body mirror: no body");
                 continue;
             }
             Err(BodyError::Failed(e)) => {
-                metric(&core, false);
+                metric(&core, Mirror, Some(FetchFailure::Error));
                 tracing::debug!(mirror = %url, error = %e, "body mirror: read failed");
                 continue;
             }
         };
-        metric(&core, false);
+        metric(&core, Mirror, Some(fault));
         locked(skip).fault(Instant::now());
-        tracing::warn!(mirror = %url, reason = fault, "body mirror skipped");
+        tracing::warn!(mirror = %url, reason = fault.label(), "body mirror skipped");
     }
     let (mut tries, mut waited) = (0, false);
     while tries < 2 {
-        match src.hub.body(&eid, &item.body_hash, cap, &token).await {
+        let fault = match src.hub.body(&eid, &item.body_hash, cap, &token).await {
             Ok(BodyAnswer::Bytes(b)) => match check(&core, &row, item, b).await {
                 Checked::Done(r) => {
-                    metric(&core, true);
+                    metric(&core, Hub, None);
                     return r;
                 }
-                Checked::Wrong => tries += 1,
+                Checked::Wrong(why) => why,
             },
             Ok(BodyAnswer::Busy { retry_after }) if !waited => {
                 waited = true;
-                metric(&core, false);
+                metric(&core, Hub, Some(FetchFailure::Busy));
                 tokio::time::sleep(retry_after.min(MAX_BUSY_WAIT)).await;
                 continue;
             }
             Ok(answer) => {
-                metric(&core, false);
+                metric(&core, Hub, Some(no_body(&answer)));
                 tracing::debug!(?answer, "hub: no body");
                 return Err(Failed::Unavailable);
             }
-            Err(_) => tries += 1,
-        }
-        metric(&core, false);
+            Err(e) => hub_fault(&e),
+        };
+        tries += 1;
+        metric(&core, Hub, Some(fault));
     }
     Err(Failed::Unavailable)
+}
+
+/// The `reason` label of a failed hub read ([`HubApi::body`] folds [`BodyError`] into these).
+fn hub_fault(e: &NodeError) -> FetchFailure {
+    match e {
+        NodeError::Http(m) if m.starts_with(HUB_WRONG_LENGTH) => FetchFailure::Length,
+        NodeError::Unreachable(m) if m == HUB_STALLED => FetchFailure::Stalled,
+        _ => FetchFailure::Error,
+    }
 }
 
 /// Checked results not yet handed to the sink.

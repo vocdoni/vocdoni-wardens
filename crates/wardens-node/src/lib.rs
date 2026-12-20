@@ -1016,6 +1016,7 @@ async fn log_bodies(core: Weak<Core>) {
             failures = m.body_fetch_failures_total,
             verified_set = m.verified_set_entries,
             evictions = m.verified_set_evictions_total,
+            labeled = %m.labeled_bodies(),
             "bodies:"
         );
     }

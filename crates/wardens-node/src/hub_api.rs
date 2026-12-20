@@ -225,6 +225,11 @@ pub(crate) fn body_client() -> Result<reqwest::Client, NodeError> {
         .map_err(|e| NodeError::Http(e.to_string()))
 }
 
+/// How [`HttpHubApi`]'s body read reports [`BodyError::Wrong`] and [`BodyError::Stalled`], so
+/// the fetcher can label them.
+pub(crate) const HUB_WRONG_LENGTH: &str = "wrong body length: ";
+pub(crate) const HUB_STALLED: &str = "body read stalled";
+
 /// Why a body read gave no answer.
 #[derive(Debug)]
 pub(crate) enum BodyError {
@@ -406,8 +411,8 @@ impl HubApi for HttpHubApi {
         get_body(&self.bodies, &url, token, max, None)
             .await
             .map_err(|e| match e {
-                BodyError::Wrong(m) => NodeError::Http(m),
-                BodyError::Stalled => NodeError::Unreachable("body read stalled".into()),
+                BodyError::Wrong(m) => NodeError::Http(format!("{HUB_WRONG_LENGTH}{m}")),
+                BodyError::Stalled => NodeError::Unreachable(HUB_STALLED.into()),
                 BodyError::Failed(e) => e,
             })
     }

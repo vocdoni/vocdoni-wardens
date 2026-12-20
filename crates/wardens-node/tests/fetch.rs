@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use common::fetch::*;
 use common::*;
 use wardens_node::hub_api::{HttpHubApi, HubApi};
+use wardens_node::metrics::{FetchFailure, FetchSource};
 use wardens_protocol::Digest;
 use wardens_protocol::package::{BallotEnvelope, pkg_digest};
 use wardens_protocol::wire::{ANNOUNCE_WINDOW, ErrorCode, HubToWarden, WardenToHub, hex32};
@@ -84,6 +85,15 @@ async fn a_forging_mirror_is_skipped_and_the_hub_serves_the_body_and_the_batch_i
     assert_eq!(
         (m.bodies_fetched_total, m.body_fetch_failures_total),
         (2, 1)
+    );
+    // By label: the forged body is the mirror's wrong address, both bodies came from the hub.
+    assert_eq!(
+        (
+            m.bodies_fetched(FetchSource::Hub),
+            m.bodies_fetched(FetchSource::Mirror),
+            m.body_fetch_failures(FetchSource::Mirror, FetchFailure::Address),
+        ),
+        (2, 0, 1)
     );
 
     let r = h.node.handle_push(h.offer(0, h.head, &pkgs)).await;
@@ -172,6 +182,11 @@ async fn a_stalled_source_is_dropped_after_10_s() {
         "connection closed"
     );
     assert_eq!(staller.with(|l| l.written), 100);
+    let m = h.node.metrics();
+    assert_eq!(
+        m.body_fetch_failures(FetchSource::Mirror, FetchFailure::Stalled),
+        1
+    );
 }
 
 /// SPEC.md "Limits": a `Content-Length` other than the announced length is refused before the
@@ -202,6 +217,12 @@ async fn a_differing_content_length_is_refused() {
     let (v, _) = reported_n(&h.hub, 2, WAIT).await;
     assert_eq!(v, digests(&envs));
     assert_eq!((longer.requests(), shorter.requests()), (1, 1), "skipped");
+    // A differing `Content-Length` and a short body are both the wrong length.
+    let m = h.node.metrics();
+    assert_eq!(
+        m.body_fetch_failures(FetchSource::Mirror, FetchFailure::Length),
+        2
+    );
 }
 
 /// SPEC.md "Limits": no redirect is followed, from a mirror or the hub, so the fetch token
@@ -256,6 +277,14 @@ async fn a_404_drops_the_item_without_retry() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(hub_reads(&h.hub, &hash), 1);
     assert_eq!(missing.requests(), 2);
+    let m = h.node.metrics();
+    assert_eq!(
+        (
+            m.body_fetch_failures(FetchSource::Mirror, FetchFailure::Missing),
+            m.body_fetch_failures(FetchSource::Hub, FetchFailure::Missing),
+        ),
+        (2, 1)
+    );
 }
 
 /// SPEC.md "Limits": the hub is never skipped; a wrong body from it is read once more, then
@@ -277,6 +306,20 @@ async fn a_wrong_hub_body_is_retried_once_then_unavailable() {
     assert_eq!(f, vec![(digests(&envs[..1])[0], ErrorCode::Unavailable)]);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(hub_reads(&h.hub, &hash), 2);
+    // R19: a body at the wrong address is a fetch failure each time, labeled so.
+    let m = h.node.metrics();
+    assert_eq!(
+        m.body_fetch_failures(FetchSource::Hub, FetchFailure::Address),
+        2
+    );
+    assert_eq!(m.body_fetch_failures_total, 2);
+    assert_eq!(m.bodies_fetched(FetchSource::Hub), 1);
+    assert!(
+        m.labeled_bodies()
+            .contains("body_fetch_failures_total{source=hub,reason=address}=2"),
+        "{}",
+        m.labeled_bodies()
+    );
 }
 
 /// SPEC.md "Limits": at most `ANNOUNCE_WINDOW` announced items per election wait or run; the
