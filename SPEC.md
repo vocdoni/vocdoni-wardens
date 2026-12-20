@@ -1792,7 +1792,8 @@ choice, `--no-proofs` in the CLI, [Command-line verifier](#136-command-line-veri
 so in its report, and then ballot validity rests on the wardens' checks: every custody
 certificate and the freeze certificate hold at least one honest warden that ran the validator, as
 long as fewer than q wardens are dishonest. A terminal election migrated from before the policy
-table has no stored policy, so its proofs are reported as not checked.
+table has no stored policy, so its proofs cannot be checked: the audit gives `incomplete` unless
+proofs are skipped.
 
 #### 7.2.7 Voter check
 
@@ -3142,7 +3143,9 @@ wardens-cli watch group     --hub URL --group ID --manifest-digest HEX [--interv
 `verify election` and `verify group` check every ballot proof by default, against the policy the hub
 serves for the election (checked against the signed params first); `--no-proofs` skips that, and
 the report says plainly that ballot proofs were not checked. An election with no stored policy (a
-terminal one migrated from before the policy table) is reported the same way. The browser
+terminal one migrated from before the policy table, or a hub that withholds it) gives
+`incomplete` unless `--no-proofs`, since otherwise the hub under audit would choose whether its
+proofs are checked. The browser
 verifier keeps proof checking optional, for its cost, and says so when it skips it.
 The receipt file is `{"electionId", "pkgDigest", "paramsHex"}`; `--code` takes a
 [verification code](#46-verification-code), resolved against the hub's params first. The report goes to stdout as JSON,
