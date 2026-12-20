@@ -1894,7 +1894,7 @@ check stays the reference.
 - Ballot validity, unless the verifier passes a `BallotValidator` (see [Verification](#726-verification)).
 - The proof systems. A false complaint censors one ballot, and the tally soundness argument starts
   from valid ballot proofs, so both rest on the injected proof systems: for the ballot STARK at
-  least 102.55 proven bits under DKT26 and 100.15 under BCHKS25 (list-decoding, weakest round) and
+  least 104.96 proven bits under DKT26 and 100.13 under BCHKS25 (list-decoding, weakest round) and
   104.96 conjectured classical bits for one proof (100.18 under DKT26 for an earlier election's
   P16x4 proof, [STARK security](#11-stark-security)), for the
   complaint proof 100.48 and 107.06, which is not a 128-bit claim (see [Security
@@ -2095,8 +2095,8 @@ ballot mode and `max_weight`. The organizer-signed params carry its rules as `ba
   version (`PolicyError::ParamsVersion`).
 - Inside these bounds the tallest table has 512 rows (T_ntt from ν = 15). The security test
   covers the shapes that set the tallest table, the widest batch and the most constraints, and
-  at each the ballot proof keeps at least 100 proven bits under both the DKT26 and the BCHKS25
-  accounting ([STARK security](#11-stark-security)).
+  at each the ballot proof keeps at least 100 proven bits under the DKT26 accounting and under
+  BCHKS25 in both its readings ([STARK security](#11-stark-security)).
 
 ### 8.5 Packing
 
@@ -2500,10 +2500,10 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   `BLAKE3` under the tag `stark-hedge` of 32 fresh OS bytes and a mix, which for the ballot prover
   is `h_secret("ballot-hedge", seeds || Shamir coefficients || package digest)`, so a broken OS RNG
   alone cannot repeat salts across two statements. Proving fails if entropy is missing; a fixed
-  seed exists only in tests. Every table is at least 128 rows, more than the hiding budget at 28
-  queries needs (`2 · (28 + 2 · 2) = 64`; the legacy profile's 46 queries need 100). On the
+  seed exists only in tests. Every table is at least 128 rows, more than the hiding budget at 31
+  queries needs (`2 · (31 + 2 · 2) = 70`; the legacy profile's 46 queries need 100). On the
   combined codeword FRI reveals the 16 final coefficients and `arity − 1` siblings per query and
-  round: 212 values at the smallest statement (256 rows, rounds of arity 4, 4, 2), 338 under the
+  round: 233 values at the smallest statement (256 rows, rounds of arity 4, 4, 2), 338 under the
   legacy profile, against the random codeword's 512 unknowns (`ring_has_all_four_tables`).
 - Blind ring over the lookup terminals. A LogUp proof publishes each table's running sum, and
   that sum could leak the private values sent on a bus. Every table therefore sends a fresh random
@@ -2516,41 +2516,44 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
 - Soundness. The conjectured figure assumes the proximity-gap conjecture for Reed-Solomon codes
   and is what deployed STARKs quote. The proven figure uses the list-decoding (Johnson) regime
   and a correlated-agreement theorem that counts the exceptional folding and batching challenges,
-  under two accountings. DKT26 (Dao, Kominers, Thaler, ePrint 2026/2056, Theorem 5.12 with
+  under three accountings. DKT26 (Dao, Kominers, Thaler, ePrint 2026/2056, Theorem 5.12 with
   Appendix B.1–B.2, a 2026 preprint) counts `8·n·(m + 1/2)^3 / (3ρ)` per degree of the curve;
   it is what Plonky3's security module charges. BCHKS25 (Ben-Sasson, Carmon, Haböck, Kopparty,
   Saraf, ePrint 2025/2055, Theorems 4.2 and 4.6 for curves, 1.5 for lines) counts
-  `(2(m + 1/2)^5 + 3(m + 1/2)·γ·ρ)·n / (3ρ^1.5) + (m + 1/2)/√ρ`, with `m` the smallest its proof
-  (§3.2) needs; Theorems 4.2 and 4.6 print a proximity parameter twice that, which read literally
-  gives about 97.6 bits for this profile. Each proven figure is the weakest round: the minimum over
+  `(2(m + 1/2)^5 + 3(m + 1/2)·γ·ρ)·n / (3ρ^1.5) + (m + 1/2)/√ρ`, read two ways: at the `m` its
+  proof (§3.2) and Theorem 1.5 need, `√ρ/(2η)`, and literally, at the `m = ⌈√ρ/η⌉` Theorems 4.2
+  and 4.6 print (twice as large, `η` the distance below the Johnson radius). Each proven figure is the weakest round: the minimum over
   the ALI, DEEP, FRI query, FRI commit (per folding round), batch-combination, LogUp and collision
   terms, each with the grinding placed before its challenge; the union bound over every term and
-  every folding round is lower. `crates/wardens-circuit/src/security.rs` computes both on the real
+  every folding round is lower. `crates/wardens-circuit/src/security.rs` computes all three on the real
   batch (all four tables, LogUp fingerprint included, with the degree and quotient chunks measured
   on the setup's packed lookups), its DKT26 figure checked against Plonky3's, and a unit test
   (`security_bound_holds_on_supported_shapes`) fails below 100 conjectured bits or below 100
-  proven bits under either accounting, at 27 shapes up to 16 wardens, 24 lanes and 64 fields, and
-  fails if one query fewer still passes. The ballot proof has 102.55 to 102.82 proven bits under
-  DKT26 (union bound 100.82 to 101.33) and 100.15 to 100.24 under BCHKS25 (union bound 98.28 to
-  98.77), bound by the FRI query or commit term, and 104.96 to 106.44 conjectured (bound by the
-  LogUp term). Without its 21 bits of grinding the query term alone would give about 81.6 under
-  DKT26 and 79.2 under BCHKS25. These are individual-proof classical estimates.
-- FRI profiles. The ballot proof uses P64x4: blow-up 64 (`log_blowup = 6`), 28 queries, a 21-bit
-  proof of work on the queries (the prover grinds about 2^21 hashes), a 21-bit proof of work on
-  the batch combination, a 9-bit one on each commit-phase round, 4-to-1 folding
+  proven bits under any of the three, at 27 shapes up to 16 wardens, 24 lanes and 64 fields, and
+  fails if one query fewer still passes. The ballot proof has 104.96 to 106.11 proven bits under
+  DKT26 (bound by the LogUp or the FRI query term; union bound 102.91 to 103.96), 100.78 to 101.96
+  under BCHKS25 at its proof's `m` (bound by the FRI commit or batch term; union bound 98.88 to
+  100.08) and 100.13 to 100.15 under BCHKS25 read literally (bound by the FRI query or commit
+  term; union bound 98.38 to 99.12), and 104.96 to 106.44 conjectured (bound by the LogUp term).
+  Without its 20 bits of grinding the literal reading's query term would give about 80 bits.
+  These are individual-proof classical estimates.
+- FRI profiles. The ballot proof uses P64x4: blow-up 64 (`log_blowup = 6`), 31 queries, a 20-bit
+  proof of work on the queries (the prover grinds about 2^20 hashes), a 19-bit proof of work on
+  the batch combination, an 8-bit one on each commit-phase round, 4-to-1 folding
   (`max_log_arity = 2`), a final polynomial of 16 coefficients (`log_final_poly_len = 4`) and
   Merkle caps of height 5: every commitment is 32 digests and openings stop 5 levels below the root.
   The shortest committed tree has more than 5 levels, so every cap holds exactly 32 digests and
   the decoder refuses any other count (`WireError::Cap`), as p3 reads only the digests it indexes.
   Earlier elections' proofs (`0xB5`) use P16x4: blow-up 16, 46 queries, 16-bit query and batch
   proofs of work, none on the commit phase, the same folding and final polynomial, one-digest
-  commitments; they keep 100.18 to 100.62 proven bits under DKT26 (97.77 under BCHKS25) and are
+  commitments; they keep 100.18 to 100.62 proven bits under DKT26 (97.77 and 94.70 under the two
+  BCHKS25 readings) and are
   verified, never made. The
   complaint proof uses P16 (binary folding) with 45 queries, the same 16-bit query proof of
   work, a 14-bit batch proof of work, no commit-phase proof of work and one-digest commitments.
   None reaches 128 bits.
-- 100 proven bits. The ballot proof has at least 102.55 proven bits under DKT26, 100.15 under
-  BCHKS25 and 104.96 conjectured, the complaint proof 100.48 (DKT26) and 107.06. Every exclusion and the ballot validity behind the tally rest
+- 100 proven bits. The ballot proof has at least 104.96 proven bits under DKT26, 100.78 and
+  100.13 under the two BCHKS25 readings and 104.96 conjectured, the complaint proof 100.48 (DKT26) and 107.06. Every exclusion and the ballot validity behind the tally rest
   on these figures.
 - Constant time. The STARK provers (ballot and complaint) are not claimed constant time: the
   ballot prover's range histogram is indexed by the coefficients of `r`, and trace generation
@@ -3396,9 +3399,9 @@ AMD Ryzen 9 9950X3D (16 cores, 32 threads), rustc 1.99.1, release build, Node 22
 WASM. The proving and verifying rows run on one thread; the ballot rows use the `bench` fixture of
 `scripts/wasm-bench.sh` at `n` 8 (`L` 2), warm medians of three Node processes (BENCHMARK.md). The
 ballot rows were measured with the P16x4 profile of earlier elections ([STARK
-security](#11-stark-security)); a P64x4 proof at 5 / 3 and 8 fields is about 397 KB, two thirds of
-the P16x4 one, and takes about 515 ms to prove on one thread of an Intel i9-14900K (1.23 s at
-16 / 9 and 16 fields), with 1.6 to 2.1 ms to verify (BENCHMARK.md "Ballot STARK, profile P64x4").
+security](#11-stark-security)); a P64x4 proof at 5 / 3 and 8 fields is about 434 KB, 72 % of the
+P16x4 one, and takes about 371 ms to prove on one thread of an Intel i9-14900K (1.09 s at 16 / 9
+and 16 fields), with 1.7 to 2.2 ms to verify (BENCHMARK.md "Ballot STARK, profile P64x4").
 
 | ν / θ | Native prove | WASM prove | WASM memory | Proof | Native verify |
 |---|---|---|---|---|---|
@@ -3547,8 +3550,9 @@ Every claim below is conditional. Where an assumption fails, the claim does not 
 - **ML-KEM decryption failure.** An honest ciphertext fails to decapsulate with probability about
   2^-164.8, so "an honest ciphertext is never malformed" is not claimed. That probability, per
   ciphertext, is part of the honest-ballot exclusion budget.
-- **Proof systems.** The ballot STARK reports at least 102.55 proven bits under DKT26 (a 2026
-  preprint), 100.15 under BCHKS25 (both list-decoding, weakest round, grinding included) and 104.96
+- **Proof systems.** The ballot STARK reports at least 104.96 proven bits under DKT26 (a 2026
+  preprint), 100.13 under BCHKS25 read literally (both list-decoding, weakest round, grinding
+  included) and 104.96
   conjectured classical bits for one proof at every supported shape (100.18 proven under DKT26 for
   the P16x4 proofs of earlier elections), the complaint proof 100.48 (DKT26) and
   107.06. These are not 128-bit system claims, and they do not compose without loss over millions
