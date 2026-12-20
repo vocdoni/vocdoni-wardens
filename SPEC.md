@@ -561,9 +561,10 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PROFILE_ID` | `0x01` | `wardens_crypto::lattice` | The lattice profile (`profile_bytes`, 40 bytes) |
 | `PROOF_VERSION` | `0xB6` | `wardens_circuit::wire` | The ballot STARK proof (FRI profile P64x4). `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused |
 | `LEGACY_PROOF_VERSION` | `0xB5` | `wardens_circuit::wire` | The ballot STARK proof of earlier elections (FRI profile P16x4): verified for an election of the legacy suite only, never proved, refused at submission |
-| `COMPLAINT_PROOF_VERSION` | `0xC5` | `wardens_complaint::proof` | The complaint proof (45 queries, 14-bit batch PoW). `0x63`, `0x64` and `0xC4` are reserved, never reused |
-| `PROOF_SUITE` | `[0xB6, 0xC5]` | `wardens_ballot::params` | Both proof versions, inside `ballot_rules` |
-| `LEGACY_PROOF_SUITES` | `[[0xB5, 0xC5]]` | `wardens_ballot::params` | Suites of earlier elections: their `ballot_rules` still validate, and only an auditing validator (`StarkValidator::auditing`) registers them |
+| `COMPLAINT_PROOF_VERSION` | `0xC6` | `wardens_complaint::proof` | The complaint proof (P32x4, 36 queries, PoW 20 / 8 / 20). `0x63`, `0x64` and `0xC4` are reserved, never reused |
+| `LEGACY_COMPLAINT_PROOF_VERSION` | `0xC5` | `wardens_complaint::proof` | Complaints of earlier elections (P16, 45 queries, 14-bit batch PoW): verified only for an election whose suite names it (`verify_complaint_of_suite`), never made |
+| `PROOF_SUITE` | `[0xB6, 0xC6]` | `wardens_ballot::params` | Both proof versions, inside `ballot_rules` |
+| `LEGACY_PROOF_SUITES` | `[[0xB5, 0xC5], [0xB6, 0xC5]]` | `wardens_ballot::params` | Suites of earlier elections: their `ballot_rules` still validate, and only an auditing validator (`StarkValidator::auditing`) registers them |
 | `RULES_ENCODING_VERSION` | `0x02` | `wardens_ballot::params` | The `ballot_rules` input |
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
@@ -1623,7 +1624,7 @@ what became of each submitted ballot ([Ingest queue](#65-ingest-queue)).
 
 The warden proves complaints in the background and stores each proof and its
 digest in its database, so proofs survive a restart. Its complaint proofs, of every election it
-serves, share one proving budget of `proving_slots` slots (default: one per core while each gets 0.6
+serves, share one proving budget of `proving_slots` slots (default: one per core while each gets 1.25
 GiB of `MemAvailable`, at most 4 where that cannot be read; see "Sizing" under [Limits](#155-limits)).
 Each proof takes one slot, granted in arrival order. A committed package that does not open (only
 possible for a warden that missed its admission and caught up later) is proved the same way. The
@@ -1897,7 +1898,8 @@ check stays the reference.
   least 104.96 proven bits under DKT26 and 100.13 under BCHKS25 (list-decoding, weakest round) and
   104.96 conjectured classical bits for one proof (100.18 under DKT26 for an earlier election's
   P16x4 proof, [STARK security](#11-stark-security)), for the
-  complaint proof 100.48 and 107.06, which is not a 128-bit claim (see [Security
+  complaint proof at least 105.05 proven bits under DKT26 and 100.20 under BCHKS25 and 107.06
+  conjectured, which is not a 128-bit claim (see [Security
   contract](#151-security-contract)). The complaint witness is the warden's
   KEM seed, proved on statements a voter chooses, so the prover MUST be zero-knowledge per proof
   with hedged randomness.
@@ -2128,15 +2130,20 @@ Here it is `wardens_ballot::params::ballot_rules(mode, max_weight, voter_cap)`:
 
 ```
 ballot_rules = BLAKE3 derive_key("vocdoni-wardens-stark v1 ballot rules",
-    0x02 || 0xB6 0xC5 || n || min_value, max_value, max_value_sum, min_value_sum,
+    0x02 || 0xB6 0xC6 || n || min_value, max_value, max_value_sum, min_value_sum,
     max_weight (u64 LE) || e || flags || B || k || L || profile (40 bytes))
 ```
 
-`0x02` is the rules encoding version. `0xB6 0xC5` are the version bytes of the ballot and
+`0x02` is the rules encoding version. `0xB6 0xC6` are the version bytes of the ballot and
 complaint proofs (`PROOF_SUITE`; each crate asserts its own at compile time), so the digest also
-names the statements and the FRI profile the election needs. Earlier elections carry the same
-digest over `0xB5 0xC5` (`LEGACY_PROOF_SUITES`); the policy takes its suite from the digest its
-params carry, and the verifier picks the proof version and FRI profile from that suite. `flags` packs `unique_values`,
+names the statements and the FRI profiles the election needs. Earlier elections carry the same
+digest over `0xB5 0xC5` or `0xB6 0xC5` (`LEGACY_PROOF_SUITES`); the policy takes its suite from the
+digest its params carry, and the ballot verifier picks the proof version and FRI profile from that
+suite. So does the complaint verifier: hubs and wardens (`WardensComplaintVerifier`) take the
+current `0xC6` only, and an auditor (`AuditingComplaintVerifier`, in the SDK, WASM and CLI checks)
+binds each election's policy to its signed params first and takes only the complaint version that
+policy's suite names, so a `0xC5` complaint counts only in an election whose rules name `0xC5`
+(the current suite without a policy). `flags` packs `unique_values`,
 `cost_from_weight` and `weighted` in bits 0 to 2; `B`, `k` and `L` are the [packing](#85-packing).
 `profile` is `wardens_crypto::lattice::profile_bytes`: the profile id, `d`, `n`, `m`, the bound,
 `σ` and the digest of the sampler table, so a verifier only serves elections under the lattice
@@ -2145,7 +2152,7 @@ organizer signs it with the rest of the params in `CreateElection`, so an electi
 rules: a policy whose rules hash to anything else fails `validate` (`PolicyError::BallotRules`),
 and `StarkValidator` refuses every ballot of params whose `ballot_rules` is not its registered
 policy's. The hub, the wardens and the daemons use `StarkValidator::new`, which registers a policy of
-the current `PROOF_SUITE` only, so no new election takes P16x4 proofs; the SDK verifier, the WASM
+the current `PROOF_SUITE` only, so no new election takes P16x4 ballot or P16 complaint proofs; the SDK verifier, the WASM
 verifier and the CLI use `StarkValidator::auditing`, which also registers `LEGACY_PROOF_SUITES` and
 so still checks earlier elections.
 
@@ -2277,7 +2284,8 @@ the wardens (`fetch_verified_election_data(.., true)` and `Some(&validator)`).
   it targets (which can leave its complaint out) or with the hub (which picks the Ready messages
   in the freeze), decides after the close whether that one package counts.
 - Complaint soundness and seed choice. A false complaint would censor one ballot, so exclusions
-  rest on the complaint proof's soundness (107.06 bits conjectured, 100.48 proven; see
+  rest on the complaint proof's soundness (107.06 bits conjectured; 105.05, 101.99 and 100.20 proven
+  under DKT26 and the two BCHKS25 readings; see
   [STARK security](#11-stark-security)). The complaint proves that the warden's key is ML-KEM KeyGen of its
   seed `d`, so the decryption failure bound of an honestly generated key, 2^-164.8 per honest
   ciphertext, holds for every warden; nothing proves that the seed itself was drawn at random.
@@ -2406,9 +2414,10 @@ witness code with a fixed shape that does not branch on secrets (`crates/wardens
 
 Complaint proof cost (BENCHMARK.md, one complaint per proof):
 
-| Profile | Prove, 1 thread / 32 threads | Verify, first / cached setup | Proof | Peak RSS | Conjectured / proven bits |
+| Profile | Prove, 1 thread / 32 threads | Verify, first / cached setup | Proof | Peak RSS | Conjectured / proven bits (DKT26, BCHKS25, BCHKS25 literal) |
 |---|---|---|---|---|---|
-| P16, 45 queries, 14-bit batch PoW | 0.89 to 0.90 s / 0.19 s | about 30 ms / 8 to 10 ms | 2.44 MB | 0.57 to 0.61 GB | 107.06 / 100.48 |
+| P32x4, 36 queries, PoW 20 / 8 / 20 (`0xC6`) | 1.66 to 1.74 s / 0.30 to 0.32 s | about 30 ms / 6 ms | 2.0 MB | 1.12 to 1.16 GB | 107.06 / 105.05, 101.99, 100.20 |
+| P16, 45 queries, 14-bit batch PoW (`0xC5`, earlier elections) | 0.92 s / 0.21 s | about 30 ms / 7.5 ms | 2.44 MB | 0.58 GB | 107.06 / 100.48, 97.73, 95.08 |
 
 ### 10.4 Resolution at admission
 
@@ -2460,8 +2469,8 @@ waiting, until `tally_deadline` (default 1 h after the close). So the election f
 each of ν − r + 1 targeted wardens, its residual exceeds what it proves before `tally_deadline`,
 less the time the freeze acks need, and only while q of the other wardens can
 still ack those packages at admission ("Sizing" under [Limits](#155-limits)). A warden proves about
-`proving_slots` / 0.96 complaints a second: in 30 minutes about 4 × 1800 / 0.96 ≈ 7,500 packages
-with 4 slots and 60,000 with 32. Each bad package needs its
+`proving_slots` / 1.7 complaints a second: in 30 minutes about 4 × 1800 / 1.7 ≈ 4,200 packages
+with 4 slots and 33,900 with 32 (each slot needs about 1.25 GiB). Each bad package needs its
 own census entry or credential, the voter's signature and a valid ballot proof, and names its
 `voter_id` publicly.
 
@@ -2549,12 +2558,21 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   commitments; they keep 100.18 to 100.62 proven bits under DKT26 (97.77 and 94.70 under the two
   BCHKS25 readings) and are
   verified, never made. The
-  complaint proof uses P16 (binary folding) with 45 queries, the same 16-bit query proof of
-  work, a 14-bit batch proof of work, no commit-phase proof of work and one-digest commitments.
+  complaint proof (`0xC6`) uses P32x4: blow-up 32, 36 queries, query, commit and batch proofs of
+  work of 20, 8 and 20 bits, the same folding, final polynomial and caps of 32 digests. It has
+  105.05 proven bits under DKT26 (bound by the FRI query term; union bound 103.05), 101.99 under
+  BCHKS25 at its proof's `m` (FRI query; 100.69) and 100.20 read literally (FRI commit; 97.94), and
+  107.06 conjectured (LogUp), for a seed and a malformed claim by every warden index
+  (`complaint_keeps_100_bits`; the index is an AIR constant, so ν does not change the shape).
+  Earlier elections' complaints (`0xC5`) use P16 (binary folding) with 45 queries, a 16-bit query
+  and a 14-bit batch proof of work and one-digest commitments: 100.48 proven bits under DKT26, 97.73
+  and 95.08 under the two BCHKS25 readings; auditors verify them for elections whose suite names
+  `0xC5`, nothing makes them.
   None reaches 128 bits.
 - 100 proven bits. The ballot proof has at least 104.96 proven bits under DKT26, 100.78 and
   100.13 under the two BCHKS25 readings (weakest round; 98.88 and 98.38 summed over the rounds) and
-  104.96 conjectured; the complaint proof 100.48 (DKT26 only) and 107.06. Every exclusion and the ballot validity behind the tally rest
+  104.96 conjectured; the complaint proof 105.05, 101.99 and 100.20 (weakest round; 103.05, 100.69
+  and 97.94 summed) and 107.06. Every exclusion and the ballot validity behind the tally rest
   on these figures.
 - Constant time. The STARK provers (ballot and complaint) are not claimed constant time: the
   ballot prover's range histogram is indexed by the coefficients of `r`, and trace generation
@@ -2981,8 +2999,8 @@ Elections are created, voted and verified through `wardens-sdk` as in
 `crates/wardens-daemons/tests/smoke.rs`, which starts the hub and three wardens from these entry points
 (parsed from command lines) and runs one verified election with a bad-ciphertext voter rejected
 at admission. A warden's complaint proofs, of every election it serves, share one budget of
-`--proving-slots` (default: one per core while each gets 0.6 GiB free); a complaint proof takes one
-slot (about 0.6 GB). Set `tally_deadline` from the
+`--proving-slots` (default: one per core while each gets 1.25 GiB free); a complaint proof takes one
+slot (about 1.15 GB). Set `tally_deadline` from the
 residual bound under [Proven complaints](#10-proven-complaints).
 
 ### 13.4 Sizing under load
@@ -3450,17 +3468,20 @@ in all). Most of it is the partials, the r acks and the ν commitment sums. Buil
 tree over 10^6 digests takes 245 ms on one thread, and a path is built and checked in under 10 µs
 (`crates/wardens-protocol/tests/counted.rs`, an ignored test).
 
-Complaint proofs, `complaint-bench` (P16 with 45 queries and a 14-bit batch proof of work, median
-of three processes of five proofs each):
+Complaint proofs, `complaint-bench` (P32x4 with 36 queries and query, commit and batch proof of
+work of 20, 8 and 20 bits, two processes of five proofs each, Intel i9-14900K, one thread
+pinned):
 
 | Kind | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS, 1 / 32 threads |
 |---|---|---|---|---|
-| seed claim | 0.893 s / 0.190 s | 30 ms | 2.44 MB | 0.58 / 0.61 GB |
-| malformed claim | 0.901 s / 0.194 s | 29 ms | 2.44 MB | 0.57 / 0.60 GB |
+| seed claim | 1.66 to 1.74 s / 0.31 to 0.32 s | 31 to 32 ms (1 thread), 28 to 29 ms (32) | 2.0 MB | 1.12 / 1.15 to 1.16 GB |
+| malformed claim | 1.68 to 1.70 s / 0.30 to 0.32 s | 31 ms (1 thread), 28 to 29 ms (32) | 2.0 MB | 1.12 / 1.16 GB |
 
 Verify is the first check of a statement; a process that already verified it reuses the setup and
-verifies in 8 to 10 ms. Proving scales to the 16 physical cores (0.184 s on 16 threads) and no
-further. Both proofs verify with the vendored `p3-batch-stark`, which infers each instance's
+verifies in 6 to 7 ms. Proving is 4.6 times faster on 8 threads (0.36 to 0.38 s) and 5.4 times on
+32. Earlier
+elections' `0xC5` complaints (P16, 45 queries) took 0.92 s on one thread, 2.44 MB and 0.58 GB on
+the same host. Both proofs verify with the vendored `p3-batch-stark`, which infers each instance's
 quotient degree once at setup instead of on every proof; proofs are byte-identical either way.
 
 ### 14.4 History
@@ -3555,8 +3576,9 @@ Every claim below is conditional. Where an assumption fails, the claim does not 
   preprint), 100.13 under BCHKS25 read literally (both list-decoding, weakest round, grinding
   included) and 104.96
   conjectured classical bits for one proof at every supported shape (100.18 proven under DKT26 for
-  the P16x4 proofs of earlier elections), the complaint proof 100.48 (DKT26) and
-  107.06. These are not 128-bit system claims, and they do not compose without loss over millions
+  the P16x4 proofs of earlier elections), the complaint proof at least 105.05 under DKT26, 101.99
+  and 100.20 under the two BCHKS25 readings (100.48 under DKT26 only for the `0xC5` complaints of
+  earlier elections) and 107.06 conjectured. These are not 128-bit system claims, and they do not compose without loss over millions
   of ballots.
 - **Election parameters.** The organizer's signature over `canonical(params)` anchors the
   committee, θ, q, the census root or the CSP key, the window and the ballot rules, and the election
