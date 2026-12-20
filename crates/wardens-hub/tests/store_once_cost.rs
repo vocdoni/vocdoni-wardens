@@ -367,3 +367,274 @@ fn bytes_written_per_ballot_and_writer_hold() {
         "{commit_wal} bytes of WAL for one 512-batch commit, bound {bound}"
     );
 }
+
+/// Per-file body store cost (plan M1): bodies arrive at `BODY_RATE`/s, handler threads write and
+/// fsync them under `tmp/`, one writer renames each group into `bodies/` and commits its rows.
+const BODY_LEN: usize = 660_000;
+const BODY_RATE: u64 = 300;
+const BODY_HANDLERS: usize = 8;
+/// Readers fetch each committed body this many times, as the wardens will.
+const BODY_READERS: usize = 8;
+const BODY_READS: usize = 5;
+const BODY_GROUP: usize = 1_024;
+const BODY_WAIT: Duration = Duration::from_millis(5);
+
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn fill_random(buf: &mut [u8], state: &mut u64) {
+    for c in buf.chunks_mut(8) {
+        let r = xorshift(state).to_le_bytes();
+        c.copy_from_slice(&r[..c.len()]);
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn fsync_dir(p: &std::path::Path) {
+    std::fs::File::open(p).unwrap().sync_all().unwrap();
+}
+
+struct Written {
+    arrival: Instant,
+    start: Instant,
+    tmp: PathBuf,
+    hash: [u8; 32],
+}
+
+fn body_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("WARDENS_COST_DIR")
+            .expect("WARDENS_COST_DIR: a directory on the disk under test"),
+    )
+}
+
+#[test]
+#[ignore = "about 20 GB of writes for 100 s at 300/s: run in release on the target disk"]
+fn body_files_cost() {
+    use std::sync::mpsc;
+    use std::sync::{Mutex, atomic::AtomicU64, atomic::Ordering};
+    let secs: u64 = env_or("BODY_COST_SECS", 100);
+    let root = body_dir().join("cost");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("tmp")).unwrap();
+    std::fs::create_dir_all(root.join("bodies")).unwrap();
+    let mut db = Connection::open(root.join("meta.db")).unwrap();
+    db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    db.pragma_update(None, "synchronous", "FULL").unwrap();
+    db.execute_batch(
+        "CREATE TABLE bodies (election_id BLOB NOT NULL, pkg_digest BLOB NOT NULL, len INTEGER NOT NULL,
+         PRIMARY KEY (election_id, pkg_digest)) STRICT, WITHOUT ROWID;",
+    )
+    .unwrap();
+
+    let total = BODY_RATE * secs;
+    let (job_tx, job_rx) = mpsc::channel::<Instant>();
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let (done_tx, done_rx) = mpsc::channel::<Written>();
+    let seed = Arc::new(AtomicU64::new(0x9e37_79b9_7f4a_7c15));
+    let handlers: Vec<_> = (0..BODY_HANDLERS)
+        .map(|_| {
+            let (rx, tx, seed, tmp_dir) = (
+                job_rx.clone(),
+                done_tx.clone(),
+                seed.clone(),
+                root.join("tmp"),
+            );
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let mut st = seed.fetch_add(0x1234_5678_9abc_def1, Ordering::Relaxed) | 1;
+                let mut buf = vec![0u8; BODY_LEN];
+                loop {
+                    let Ok(arrival) = rx.lock().unwrap().recv() else {
+                        break;
+                    };
+                    let start = Instant::now();
+                    fill_random(&mut buf, &mut st);
+                    let hash = pkg_digest(&buf);
+                    let mut rnd = [0u8; 16];
+                    fill_random(&mut rnd, &mut st);
+                    let tmp = tmp_dir.join(hex(&rnd));
+                    let mut f = std::fs::File::create(&tmp).unwrap();
+                    f.write_all(&buf).unwrap();
+                    f.sync_all().unwrap();
+                    tx.send(Written {
+                        arrival,
+                        start,
+                        tmp,
+                        hash,
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    drop(done_tx);
+    let (read_tx, read_rx) = mpsc::channel::<PathBuf>();
+    let read_rx = Arc::new(Mutex::new(read_rx));
+    let readers: Vec<_> = (0..BODY_READERS)
+        .map(|_| {
+            let rx = read_rx.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::with_capacity(BODY_LEN);
+                while let Ok(path) = rx.lock().unwrap().recv() {
+                    buf.clear();
+                    std::io::Read::read_to_end(&mut std::fs::File::open(path).unwrap(), &mut buf)
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+
+    let pacer = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        for i in 0..total {
+            let due = t0 + Duration::from_secs_f64(i as f64 / BODY_RATE as f64);
+            if let Some(d) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(d);
+            }
+            job_tx.send(due).unwrap();
+        }
+    });
+
+    let (mut from_start, mut from_arrival, mut holds) = (Vec::new(), Vec::new(), Vec::new());
+    let mut sizes = Vec::new();
+    let t0 = Instant::now();
+    let mut seen = 0u64;
+    while seen < total {
+        let Ok(first) = done_rx.recv() else { break };
+        let mut group = vec![first];
+        let deadline = Instant::now() + BODY_WAIT;
+        while group.len() < BODY_GROUP {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match done_rx.recv_timeout(left) {
+                Ok(w) => group.push(w),
+                Err(_) => break,
+            }
+        }
+        let hold = Instant::now();
+        let mut dirs = std::collections::BTreeSet::new();
+        for w in &group {
+            let dir = root.join("bodies").join(hex(&EID)).join(hex(&w.hash[..1]));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::rename(&w.tmp, dir.join(hex(&w.hash))).unwrap();
+            dirs.insert(dir);
+        }
+        let finals: Vec<PathBuf> = group
+            .iter()
+            .map(|w| {
+                root.join("bodies")
+                    .join(hex(&EID))
+                    .join(hex(&w.hash[..1]))
+                    .join(hex(&w.hash))
+            })
+            .collect();
+        for d in &dirs {
+            fsync_dir(d);
+        }
+        let tx = db.transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare_cached("INSERT OR IGNORE INTO bodies VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for w in &group {
+                ins.execute(params![&EID[..], &w.hash[..], BODY_LEN as i64])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let end = Instant::now();
+        holds.push(ms(end - hold));
+        sizes.push(group.len() as f64);
+        for w in &group {
+            from_start.push(ms(end - w.start));
+            from_arrival.push(ms(end - w.arrival));
+        }
+        for p in finals {
+            for _ in 0..BODY_READS {
+                read_tx.send(p.clone()).unwrap();
+            }
+        }
+        seen += group.len() as u64;
+    }
+    drop(read_tx);
+    for r in readers {
+        r.join().unwrap();
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    pacer.join().unwrap();
+    for h in handlers {
+        h.join().unwrap();
+    }
+    println!(
+        "body_files_cost ({BODY_READERS} readers, {BODY_READS} reads a body): {seen} bodies of {BODY_LEN} B in {elapsed:.1} s ({:.1}/s), {} groups, mean group {:.1}, max {}",
+        seen as f64 / elapsed,
+        sizes.len(),
+        sizes.iter().sum::<f64>() / sizes.len() as f64,
+        sizes.iter().cloned().fold(0.0, f64::max)
+    );
+    println!("{:<34} {:>9} {:>9} {:>9}", "ms", "p50", "p99", "max");
+    for (name, v) in [
+        ("202 latency (tmp write start)", &mut from_start),
+        ("202 latency (from arrival)", &mut from_arrival),
+        ("writer hold (rename..commit)", &mut holds),
+    ] {
+        let max = v.iter().cloned().fold(0.0, f64::max);
+        println!(
+            "{name:<34} {:>9.1} {:>9.1} {:>9.1}",
+            pct(v, 50),
+            pct(v, 99),
+            max
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "creates 10^6 sparse files under WARDENS_COST_DIR: run by hand and delete them"]
+fn body_files_restart_scan() {
+    const FILES: usize = 1_000_000;
+    let root = body_dir().join("scan");
+    let _ = std::fs::remove_dir_all(&root);
+    let mut paths = Vec::with_capacity(FILES);
+    for p in 0..256 {
+        std::fs::create_dir_all(root.join(hex(&[p as u8]))).unwrap();
+    }
+    let mut st = 0x2545_f491_4f6c_dd1du64;
+    for _ in 0..FILES {
+        let hash = xorshift(&mut st).to_le_bytes();
+        let hash = [hash, hash, hash, hash].concat();
+        let path = root.join(hex(&hash[..1])).join(hex(&hash));
+        if let Ok(f) = std::fs::File::create_new(&path) {
+            f.set_len(BODY_LEN as u64).unwrap();
+            paths.push(path);
+        }
+    }
+    let t = Instant::now();
+    let mut bytes = 0u64;
+    for p in &paths {
+        bytes += std::fs::metadata(p).unwrap().len();
+    }
+    let stat = t.elapsed();
+    let t = Instant::now();
+    let mut listed = 0usize;
+    for d in std::fs::read_dir(&root).unwrap() {
+        listed += std::fs::read_dir(d.unwrap().path()).unwrap().count();
+    }
+    let list = t.elapsed();
+    println!(
+        "body_files_restart_scan: {} files, stat of a path list {:.2} s ({bytes} B), tree listing {:.2} s ({listed} entries)",
+        paths.len(),
+        stat.as_secs_f64(),
+        list.as_secs_f64()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
