@@ -16,6 +16,7 @@ use common::{
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use wardens_ballot::mode::BallotMode;
+use wardens_ballot::testing::fake_ballot_off_polynomial;
 use wardens_circuit::circuit::ProveError;
 use wardens_circuit::config::ProverConfig;
 use wardens_circuit::validator::StarkValidator;
@@ -179,6 +180,14 @@ fn forgeries(
     .expect("outsider ballot");
     let mut unsigned = honest[3].clone();
     unsigned.voter_sig[17] ^= 1;
+    // Voter 5's shares toward warden 1 moved off the polynomial (each commitment still opens),
+    // under the proof of its honest package: no proof of such shares exists, so admission
+    // refuses what the tally's cross-check would otherwise have to catch.
+    let lanes = vec![0; usize::from(e.keys.params.num_fields)];
+    let (start, matrix) = (e.keys.params.start, e.circuit.matrix());
+    let mut off = fake_ballot_off_polynomial(&e.keys, matrix, &v.sk, &lanes, &[1], start, rng)
+        .expect("off-polynomial ballot");
+    off.validity_proof = honest[5].validity_proof.clone();
     use AdmissionError::{BadVoterSignature, InvalidProof, NotInCensus, WeightMismatch};
     vec![
         ("another voter's proof", other, InvalidProof),
@@ -191,10 +200,11 @@ fn forgeries(
         ),
         ("not in census", outsider, NotInCensus),
         ("bad voter signature", unsigned, BadVoterSignature),
+        ("shares off the polynomial", off, InvalidProof),
     ]
 }
 
-/// ν = 5, θ = 3, 12 weighted voters in verified mode: six forged envelopes refused at admission,
+/// ν = 5, θ = 3, 12 weighted voters in verified mode: seven forged envelopes refused at admission,
 /// three batches (the third holds two revotes), unanimous freeze, the aggregate openings, the
 /// SDK's verified tally, every voter's receipt, each check auditing every ballot proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -203,7 +213,6 @@ async fn verified_tally_and_voter_receipts() {
     let c = Cluster::start_with("verified", NU, verified(None)).await;
     let mut rng = StdRng::seed_from_u64(0xF0_12);
     let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS)).await;
-    assert!(e.policy.wardens.verified());
     eprintln!(
         "cluster and verified election ready ({} lanes): {:?}",
         e.policy.wardens.num_fields,

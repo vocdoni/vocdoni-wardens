@@ -3115,6 +3115,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-hub",
  "wardens-node",

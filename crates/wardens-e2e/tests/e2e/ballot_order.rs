@@ -7,7 +7,8 @@ use wardens_protocol::package::{BallotEnvelope, CLOCK_SKEW};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::AdmissionError;
 use wardens_sdk::{
-    Fate, ReceiptError, Voter, cast_ballot_at, fetch_verified_election_data, verify_ballot_counted,
+    Fate, ReceiptError, cast_ballot, cast_ballot_at, fetch_verified_election_data,
+    verify_ballot_counted,
 };
 
 use crate::harness::*;
@@ -16,7 +17,7 @@ use crate::verified::{timeouts, verified_cluster, verified_election};
 /// Voter 0 signs `held` (votes 1), then `later` (votes 0, a second later); `later` is logged
 /// first and `held` is then refused as cast behind it. Voter 1 casts twice in one second: the
 /// later logged one counts. Voters 2 and 3 vote 1. Expected tally: 0 + 1 + 1 + 1.
-async fn held_ballot_scenario(c: &Cluster, e: &Election, proofs: bool) -> [BallotEnvelope; 2] {
+async fn held_ballot_scenario(c: &Cluster, e: &Election) -> [BallotEnvelope; 2] {
     let s = e.params.start;
     let held = build_ballot_cast_at(&e.keys, 0, vec![1], s).await;
     let later = build_ballot_cast_at(&e.keys, 0, vec![0], s + 1).await;
@@ -24,10 +25,7 @@ async fn held_ballot_scenario(c: &Cluster, e: &Election, proofs: bool) -> [Ballo
     let tie_second = build_ballot_cast_at(&e.keys, 1, vec![1], s + 1).await;
     let mut b0 = vec![later.clone(), tie_first];
     b0.extend(build_ballots(&e.keys, &[(2, vec![1]), (3, vec![1])]).await);
-    let mut b1 = vec![held.clone(), tie_second];
-    if proofs {
-        (b0, b1) = (with_proofs(b0), with_proofs(b1));
-    }
+    let b1 = vec![held.clone(), tie_second];
     c.submit(e, b0).await;
     // The older ballot is refused alone at enqueue; the tie is queued and logged.
     let r = c.submit(e, b1).await;
@@ -53,9 +51,7 @@ async fn held_ballot_scenario(c: &Cluster, e: &Election, proofs: bool) -> [Ballo
 async fn an_sdk_revote_behind_the_logged_ballot_is_signed_again_and_counted() {
     let cfg = ClusterConfig::new(3, timeouts(Duration::from_secs(20)));
     let c = Cluster::start("order-retry", cfg).await;
-    let e = c
-        .create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1, 2])
-        .await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &[0, 1, 2]).await;
     let s = e.params.start;
     let first = build_ballot_cast_at(&e.keys, 0, vec![0], s + 20).await;
     let coerced = build_ballot_cast_at(&e.keys, 1, vec![0], now_s() + CLOCK_SKEW).await;
@@ -63,11 +59,10 @@ async fn an_sdk_revote_behind_the_logged_ballot_is_signed_again_and_counted() {
     c.submit(&e, [vec![first, coerced], other].concat()).await;
     let client = c.client();
     // Voter 0 revotes from a device whose clock is at `start`: one refusal, one retry.
-    let voter = Voter::new(voter_sk(0));
     let mut casts = Vec::new();
     cast_ballot_at(&client, &e.keys, s, |at| {
         casts.push(at);
-        voter.build_ballot_at(&e.keys, &[1], at)
+        Ok(ballot_at(&e.keys, 0, &[1], at))
     })
     .await
     .expect("the retry is logged");
@@ -75,8 +70,7 @@ async fn an_sdk_revote_behind_the_logged_ballot_is_signed_again_and_counted() {
     assert_eq!(casts[0], s);
     assert!(casts[1] >= s + 20, "{casts:?}");
     // Voter 1 revotes at once with its clock: the coerced ballot dated ahead is tied, not beaten.
-    Voter::new(voter_sk(1))
-        .cast(&client, &e.keys, &[1])
+    cast_ballot(&client, &e.keys, |at| Ok(ballot_at(&e.keys, 1, &[1], at)))
         .await
         .expect("the honest revote is logged");
     c.close(&e).await;
@@ -87,19 +81,8 @@ async fn an_sdk_revote_behind_the_logged_ballot_is_signed_again_and_counted() {
     c.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_older_ballot_submitted_last_is_refused() {
-    let cfg = ClusterConfig::new(3, timeouts(Duration::from_secs(20)));
-    let c = Cluster::start("order-unverified", cfg).await;
-    let e = c
-        .create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1, 2, 3])
-        .await;
-    held_ballot_scenario(&c, &e, false).await;
-    c.shutdown().await;
-}
-
-/// The verified election also freezes one counted-set digest at the hub and every warden, and
-/// the receipt check finds the refused older ballot in no batch.
+/// The refused older ballot is not logged; the election freezes one counted-set digest at the
+/// hub and every warden, and the receipt check finds the refused ballot in no batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_ballot_is_refused_in_a_verified_election() {
     let c = Cluster::start(
@@ -108,7 +91,7 @@ async fn an_older_ballot_is_refused_in_a_verified_election() {
     )
     .await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
-    let [held, later] = held_ballot_scenario(&c, &e, true).await;
+    let [held, later] = held_ballot_scenario(&c, &e).await;
     let data = fetch_verified_election_data(&c.client(), &e.id, true)
         .await
         .unwrap();

@@ -45,7 +45,6 @@ async fn ac_e18_sdk_refuses_bad_key_sets() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),
-                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
                 ready_deadline: Duration::from_secs(60),
@@ -61,7 +60,7 @@ async fn ac_e18_sdk_refuses_bad_key_sets() {
         ),
     )
     .await;
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0]).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &[0]).await;
     let info = c.client().election(&e.id).await.unwrap();
     let trusted = c.trusted();
 

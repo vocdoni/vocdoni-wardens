@@ -18,7 +18,6 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),
-                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 // All 8 wardens sign their SLH-DSA challenge responses at once on this host. On
                 // 4 vCPUs that can take over 10 s, and then every retry round times out together.
@@ -37,23 +36,22 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
     )
     .await;
     let census: Vec<u32> = (0..30).collect();
-    // (committee, theta, q, nf, max_value)
+    // (committee, theta, q, nf, largest vote)
     let shapes: [(&[usize], u8, u8, u8, u64); 3] = [
         (&[1, 2, 3], 2, 2, 1, 1),
         (&[4, 5, 6, 7, 8], 3, 4, 4, 5),
         (&[8, 2, 6, 4], 3, 3, 2, 9),
     ];
     let mut elections = Vec::new();
-    for (committee, theta, q, nf, max) in shapes {
+    for (committee, theta, q, nf, _) in shapes {
         elections.push(
-            c.create(c.spec(committee, theta, q, nf, max, 600), &census)
+            c.create(c.spec(committee, theta, q, nf, 600), &census)
                 .await,
         );
     }
     let mut all_votes = Vec::new();
-    for (k, e) in elections.iter().enumerate() {
-        let nf = usize::from(e.params.num_fields);
-        let max = e.params.max_value;
+    for (k, (e, shape)) in elections.iter().zip(shapes).enumerate() {
+        let (nf, max) = (usize::from(e.params.num_fields), shape.4);
         let votes: Vec<Vote> = census
             .iter()
             .map(|n| {
