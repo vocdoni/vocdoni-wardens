@@ -686,19 +686,33 @@ organizer signs the params, so the id fixes the bytes; the params and the wire a
 election without a description keeps a random nonce. The hub stores the bytes whose hash is the
 nonce, once ([Explorer API](#135-explorer-api)); a reader recomputes the hash before showing them.
 
-`MetadataV3` (`wardens_sdk::metadata`): `{ v: 3, salt, title, description, layout, groupSize?,
-access, gate? }`, or a shard's description `{ v: 4, ..., group: { id, shard, shards, attempt } }`
-([Election groups](#54-election-groups)). Versions 1 and 2 are gone: readers treat them as absent.
-An election is one ballot mode, so a document describes one question. `layout` is one of the four
-below, each with its texts (`title`, `description` and `options` of `{ title, description }` for
-`single`, `multiple` and `ranked`, with `blank` on `single` and `min` and `max` on `multiple`;
-`statements` of `{ title, description }` for `yesno`). `groupSize` (1..=64) is a presentation hint,
-after Davinci's `groupSize`: it groups fields for display, and no check reads it.
-`validate_metadata(bytes, policy)` takes the election's `StarkElectionParams` (the policy), already
-checked against the signed params, and accepts a document only if:
+`Metadata` (`wardens_sdk::metadata`), version 3:
+
+```json
+{"v": 3, "salt": "<32 hex>", "title": "...", "description": "...",
+ "layout": {...}, "groupSize": 4, "access": "links", "gate": "https://..."}
+```
+
+`groupSize` and `gate` are optional; a shard's description is `v: 4` with a required
+`group: {"id", "shard", "shards", "attempt"}` ([Election groups](#54-election-groups)). An
+election is one ballot mode, so a document describes one question: the election's `title` and
+`description` are the question, and `layout` is one of four objects, tagged by `type`:
+
+- `{"type": "single", "options": [{"title", "description"}, ...], "blank": true}` (`blank`
+  optional, false when absent);
+- `{"type": "multiple", "options": [...], "min": m, "max": M}`;
+- `{"type": "ranked", "options": [...]}`;
+- `{"type": "yesno", "statements": [{"title", "description"}, ...]}`.
+
+Versions 1 and 2 and their `questions` list are gone: readers treat such a document as absent.
+`groupSize` (1..=64) is a presentation hint, after Davinci's `groupSize`: it groups fields for
+display, and no check reads it. `validate_metadata(bytes, policy)` takes the election's
+`StarkElectionParams` (the policy), already checked against the signed params, and accepts a
+document only if:
 
 - the hash of the bytes is the signed `organizer_nonce`, the bytes are UTF-8 and parse as this object
-  with no unknown or repeated key, and `v = 3` without `group` or `v = 4` with it;
+  with no unknown or repeated key (in the document, its layout, options, statements and group),
+  and `v = 3` without `group` or `v = 4` with it;
 - in `v = 4`, `group.id` is 64 lowercase hex characters (the group id), `1 ≤ shards ≤ 1024`,
   `shard < shards`, `attempt` a u16 (0 for the original election, `k` for the k-th rerun), and
   `access` is not `open`; the election id then fixes its group, index, shard count and attempt;
@@ -706,8 +720,9 @@ checked against the signed params, and accepts a document only if:
   elections never share an id);
 - every text is free of C0 and C1 controls and of the bidi controls U+202A-202E and U+2066-2069,
   descriptions may hold a line feed, and lengths in Unicode scalar values are: title 1..=120,
-  description ≤ 4,000, question title 1..=200, question description ≤ 2,000, option or statement
-  title 1..=120, option or statement description ≤ 1,000;
+  description ≤ 4,000, option title 1..=120, option description ≤ 1,000, statement title
+  1..=200, statement description ≤ 2,000;
+- `groupSize`, when present, is 1..=64, and the layout's own bounds hold (the table below);
 - `access` is `links`, `email` or `open`; `gate` is present exactly when `access = open`, an
   `http` or `https` URL of at most 256 bytes without credentials, query or fragment (a page
   served over https only uses an https gate); `open` goes with CSP eligibility and the others with a census;
@@ -727,7 +742,7 @@ description as absent. A reader shows a shard's group label only after a manifes
 digest, signed by the election's organizer, lists this election at this index (or an amendment
 does); before that it says the election "claims a group (not confirmed)".
 
-Readers (voting app, explorer, CLI) fetch the policy, check it against the signed params, then
+Readers (voting app, explorer, CLI, gate) fetch the policy, check it against the signed params, then
 validate the description. The SDK refuses, before signing, a layout whose packing exceeds 24 lanes
 (`PolicyError::Lanes`); at `N = 10^6` every layout above fits (64 fields take 22 lanes,
 [Parameters and limits](#84-parameters-and-limits)). The voting app creates elections with `maxWeight = 1`.
