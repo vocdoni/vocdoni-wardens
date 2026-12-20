@@ -373,6 +373,9 @@ fn bytes_written_per_ballot_and_writer_hold() {
 const BODY_LEN: usize = 660_000;
 const BODY_RATE: u64 = 300;
 const BODY_HANDLERS: usize = 8;
+/// Readers fetch each committed body this many times, as the wardens will.
+const BODY_READERS: usize = 8;
+const BODY_READS: usize = 5;
 const BODY_GROUP: usize = 1_024;
 const BODY_WAIT: Duration = Duration::from_millis(5);
 
@@ -407,7 +410,8 @@ struct Written {
 
 fn body_dir() -> PathBuf {
     PathBuf::from(
-        std::env::var("BODY_COST_DIR").expect("BODY_COST_DIR: a directory on the disk under test"),
+        std::env::var("WARDENS_COST_DIR")
+            .expect("WARDENS_COST_DIR: a directory on the disk under test"),
     )
 }
 
@@ -472,6 +476,21 @@ fn body_files_cost() {
         })
         .collect();
     drop(done_tx);
+    let (read_tx, read_rx) = mpsc::channel::<PathBuf>();
+    let read_rx = Arc::new(Mutex::new(read_rx));
+    let readers: Vec<_> = (0..BODY_READERS)
+        .map(|_| {
+            let rx = read_rx.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::with_capacity(BODY_LEN);
+                while let Ok(path) = rx.lock().unwrap().recv() {
+                    buf.clear();
+                    std::io::Read::read_to_end(&mut std::fs::File::open(path).unwrap(), &mut buf)
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
 
     let pacer = std::thread::spawn(move || {
         let t0 = Instant::now();
@@ -509,6 +528,15 @@ fn body_files_cost() {
             std::fs::rename(&w.tmp, dir.join(hex(&w.hash))).unwrap();
             dirs.insert(dir);
         }
+        let finals: Vec<PathBuf> = group
+            .iter()
+            .map(|w| {
+                root.join("bodies")
+                    .join(hex(&EID))
+                    .join(hex(&w.hash[..1]))
+                    .join(hex(&w.hash))
+            })
+            .collect();
         for d in &dirs {
             fsync_dir(d);
         }
@@ -530,7 +558,16 @@ fn body_files_cost() {
             from_start.push(ms(end - w.start));
             from_arrival.push(ms(end - w.arrival));
         }
+        for p in finals {
+            for _ in 0..BODY_READS {
+                read_tx.send(p.clone()).unwrap();
+            }
+        }
         seen += group.len() as u64;
+    }
+    drop(read_tx);
+    for r in readers {
+        r.join().unwrap();
     }
     let elapsed = t0.elapsed().as_secs_f64();
     pacer.join().unwrap();
@@ -538,7 +575,7 @@ fn body_files_cost() {
         h.join().unwrap();
     }
     println!(
-        "body_files_cost: {seen} bodies of {BODY_LEN} B in {elapsed:.1} s ({:.1}/s), {} groups, mean group {:.1}, max {}",
+        "body_files_cost ({BODY_READERS} readers, {BODY_READS} reads a body): {seen} bodies of {BODY_LEN} B in {elapsed:.1} s ({:.1}/s), {} groups, mean group {:.1}, max {}",
         seen as f64 / elapsed,
         sizes.len(),
         sizes.iter().sum::<f64>() / sizes.len() as f64,
@@ -562,7 +599,7 @@ fn body_files_cost() {
 }
 
 #[test]
-#[ignore = "creates 10^6 sparse files under BODY_COST_DIR: run by hand and delete them"]
+#[ignore = "creates 10^6 sparse files under WARDENS_COST_DIR: run by hand and delete them"]
 fn body_files_restart_scan() {
     const FILES: usize = 1_000_000;
     let root = body_dir().join("scan");
