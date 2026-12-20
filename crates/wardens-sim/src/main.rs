@@ -168,9 +168,8 @@ pub fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
-/// The ballots proved at once: `--build-threads`, else a quarter of the cores. Each proof is
-/// already multithreaded, and one thread per core makes the proofs fight over the cores (minutes
-/// instead of seconds on 8 cores).
+/// The ballots proved at once: `--build-threads`, else a quarter of the cores, as each proof is
+/// already multithreaded.
 pub fn build_threads(arg: Option<usize>) -> usize {
     arg.unwrap_or_else(|| cores() / 4).max(1)
 }
