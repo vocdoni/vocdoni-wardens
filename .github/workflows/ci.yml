@@ -64,6 +64,8 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+      # The scripts' own helpers, such as the populate script's private output files.
+      - run: node --test scripts/lib/*.test.mjs
       # A job-local root: self-hosted runners share ~/.cargo, whose bin other jobs may change.
       - run: |
           cargo install wasm-bindgen-cli --locked --root "$RUNNER_TEMP/wasm-bindgen" --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"

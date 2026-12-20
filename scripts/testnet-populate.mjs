@@ -14,8 +14,9 @@
 // Without a gate the credential elections are skipped. The gate public url is the one written
 // into the descriptions (default: the gate url). Needs the built SDK: scripts/sdk-wasm-build.sh,
 // then `pnpm --filter @vocdoni/wardens-sdk build`.
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { privateDir, writePrivate } from './lib/private-files.mjs';
 
 const [hubUrl, trustedFile, outDir, gateUrl, gatePublicArg, voteUrlArg] = process.argv.slice(2);
 if (!hubUrl || !trustedFile || !outDir) {
@@ -24,7 +25,7 @@ if (!hubUrl || !trustedFile || !outDir) {
 }
 const S = await import(new URL('../packages/wardens-sdk-js/dist/index.node.mjs', import.meta.url).href);
 const trusted = await readFile(trustedFile, 'utf8');
-await mkdir(outDir, { recursive: true });
+await privateDir(outDir);
 const runtime = S.createRuntime();
 const owned = [];
 const sdkFor = async config => {
@@ -278,23 +279,23 @@ const playScenario = async (sc, gateConfig, connected, created) => {
   }
   say(`${casts.length} proven ballots logged (${sc.revotes ?? 0} revotes)`);
   const codes = await Promise.all(casts.map(c => S.encodeReceiptCode(c.receipt, { runtime })));
-  await writeFile(join(outDir, `${electionId}.codes.txt`), codes.join('\n') + '\n');
+  await writePrivate(join(outDir, `${electionId}.codes.txt`), codes.join('\n') + '\n');
 
   const entry = { title: sc.title, name: sc.name, layout: sc.layout.type, eligibility: eligibility.type, electionId, ballots: casts.length, state: sc.open ? 'open' : 'finished' };
   if (sc.open) {
     // Voters who have not voted yet, so the election can still be voted in later.
     const pending = voterKeys.slice(sc.voted);
     if (sc.csp) {
-      if (voteBase) await writeFile(join(outDir, `${electionId}.links.txt`), `${voteBase}/vote/${electionId}\n`);
+      if (voteBase) await writePrivate(join(outDir, `${electionId}.links.txt`), `${voteBase}/vote/${electionId}\n`);
     } else {
       const seeds = await Promise.all(pending.map(async k => hex(await k.exportSeed())));
       if (voteBase) {
-        await writeFile(join(outDir, `${electionId}.links.txt`), seeds.map(sd => `${voteBase}/vote/${electionId}#${sd}`).join('\n') + '\n');
+        await writePrivate(join(outDir, `${electionId}.links.txt`), seeds.map(sd => `${voteBase}/vote/${electionId}#${sd}`).join('\n') + '\n');
       } else {
-        await writeFile(join(outDir, `${electionId}.pending-voters.json`), JSON.stringify(seeds.map(seedHex => ({ seedHex })), null, 2));
+        await writePrivate(join(outDir, `${electionId}.pending-voters.json`), JSON.stringify(seeds.map(seedHex => ({ seedHex })), null, 2));
       }
     }
-    await writeFile(join(outDir, `${electionId}.organizer-seed.hex`), hex(await organizerKey.exportSeed()));
+    await writePrivate(join(outDir, `${electionId}.organizer-seed.hex`), hex(await organizerKey.exportSeed()));
     return entry;
   }
 
@@ -343,7 +344,7 @@ try {
     if (failures.length) break;
   }
   const failed = failures.map(f => ({ error: String(f), electionId: f?.electionId ?? null }));
-  await writeFile(join(outDir, 'summary.json'), JSON.stringify({ hubUrl, elections: summary, failed }, null, 2));
+  await writePrivate(join(outDir, 'summary.json'), JSON.stringify({ hubUrl, elections: summary, failed }, null, 2));
   console.log(JSON.stringify(summary, null, 2));
   if (failures.length) throw failures[0];
 } catch (err) {
