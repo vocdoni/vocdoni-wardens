@@ -12,7 +12,7 @@ use wardens_crypto::{Ciphertext, Digest};
 use wardens_protocol::batch::{verify_cert_in_log, verify_log};
 use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier};
 use wardens_protocol::package::Package;
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, ExclusionSet};
 use wardens_protocol::validator::ValidityError;
@@ -498,7 +498,6 @@ async fn verified_with(
         });
     }
     let mut org = Org::new(seed, &ElectionSpec::new(4, 2, 3, 2, 3));
-    org.params.flags |= FLAG_VERIFIED;
     let vks = c.ready(&mut org).await;
     (c, org, vks)
 }

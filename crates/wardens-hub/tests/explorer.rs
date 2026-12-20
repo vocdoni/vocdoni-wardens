@@ -16,7 +16,7 @@ use wardens_protocol::complaint::{
     ComplaintClaim, ComplaintError, ComplaintVerifier, complaint_digest, encode_complaint,
 };
 use wardens_protocol::package::{BallotEnvelope, Package, PackageLayout, parse_package};
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::ValidityError;
 use wardens_protocol::wire::{
@@ -1099,7 +1099,6 @@ async fn no_explorer_answer_holds_a_ciphertext() {
         w.set_behavior(|b| b.ready = false);
     }
     let mut org = Org::new(321, &ElectionSpec::new(4, 2, 3, 1, 8));
-    org.params.flags |= FLAG_VERIFIED;
     let vks = c.ready(&mut org).await;
     let mut ballot = |v: usize| {
         let mut e = org.ballot(&vks, v, &[1]);

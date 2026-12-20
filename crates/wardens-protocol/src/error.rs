@@ -185,7 +185,7 @@ pub enum TallyError {
     Signature(CryptoError),
     #[error("crypto: {0}")]
     Crypto(CryptoError),
-    #[error("exclusion set does not follow from the reports")]
+    #[error("exclusion set does not follow from the Ready messages")]
     ExclusionMismatch,
     #[error("counted set digest does not recompute from the log and the exclusion set")]
     CountedSetMismatch,

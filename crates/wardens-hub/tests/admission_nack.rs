@@ -18,7 +18,7 @@ use wardens_protocol::complaint::{
     encode_complaint,
 };
 use wardens_protocol::package::{BallotEnvelope, Package};
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::ValidityError;
 use wardens_protocol::wire::{
@@ -104,7 +104,6 @@ impl Setup {
         })
         .await;
         let mut org = Org::new(11, &ElectionSpec::new(4, 2, 3, 1, 40));
-        org.params.flags |= FLAG_VERIFIED;
         let vks = c.ready(&mut org).await;
         Setup { c, org, vks }
     }
@@ -121,7 +120,6 @@ impl Setup {
         })
         .await;
         let mut org = Org::new_csp(11, &ElectionSpec::new(4, 2, 3, 1, 40), max_voters);
-        org.params.flags |= FLAG_VERIFIED;
         let vks = c.ready(&mut org).await;
         Setup { c, org, vks }
     }

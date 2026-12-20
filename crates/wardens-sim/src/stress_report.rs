@@ -278,7 +278,7 @@ pub fn render(run: &StressRun) -> String {
     let _ = writeln!(s, "Date: {}  \nGit commit: {}\n", run.date, run.commit);
     let _ = writeln!(
         s,
-        "Result: {} ({ok}/{} elections finished with the expected tally and passed verify_election)\n",
+        "Result: {} ({ok}/{} elections finished with the expected tally and passed the audit)\n",
         if ok == run.elections.len() && run.error.is_none() {
             "ALL OK"
         } else {

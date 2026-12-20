@@ -115,10 +115,10 @@ CREATE TABLE IF NOT EXISTS tally_exclusion (
     excluded         BLOB NOT NULL                -- postcard Vec<Digest>
 ) STRICT;
 
--- The warden's own exclusion report (verified elections: its Ready), re-sent unchanged.
+-- The warden's Ready, re-sent unchanged.
 CREATE TABLE IF NOT EXISTS exclusion_report (
     election_id BLOB PRIMARY KEY,
-    message     BLOB NOT NULL                     -- postcard WardenToHub::ExclusionReport or ::Ready
+    message     BLOB NOT NULL                     -- postcard WardenToHub::Ready
 ) STRICT;
 
 -- D7.8 publication: exactly one signed PartialResult or Abstain per election.
