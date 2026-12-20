@@ -208,14 +208,23 @@ const scenarios = [
 
 const gate = gateUrl ? new S.GateClient({ url: gateUrl }) : undefined;
 
-/** One scenario end to end; returns its summary entry. */
+/** One scenario end to end; returns its summary entry. A failure after the create carries the election's id. */
 const runScenario = async (sc, gateConfig, connected) => {
+  const created = {};
+  try {
+    return await playScenario(sc, gateConfig, connected, created);
+  } catch (err) {
+    throw Object.assign(err instanceof Error ? err : new Error(String(err)), { electionId: created.electionId ?? null });
+  }
+};
+
+const playScenario = async (sc, gateConfig, connected, created) => {
   const say = msg => log(`${sc.title}: ${msg}`);
   const organizerKey = await key();
   const organizer = await sdkFor({ signer: organizerKey });
   const voterKeys = await Promise.all(Array.from({ length: sc.voters }, key));
   const eligibility = sc.csp
-    ? { type: 'csp', cspPublicKey: gateConfig.cspPublicKey, maxVoters: sc.voters }
+    ? { type: 'csp', cspPublicKey: gateConfig.cspPublicKey, maxVoters: sc.open ? 500 : sc.voters }
     : { type: 'census', voters: await Promise.all(voterKeys.map(async k => ({ publicKey: await k.getPublicKey() }))) };
   // A small test network has fewer wardens than the scenario asks for.
   const nu = Math.min(sc.nu, connected);
@@ -237,6 +246,7 @@ const runScenario = async (sc, gateConfig, connected) => {
       ...(sc.csp ? { gate: gatePublic } : {}),
     },
   });
+  created.electionId = electionId;
   if (!metadataUploaded) throw new Error(`${sc.title}: the description was not uploaded`);
   await organizer.waitForReady(electionId, { timeoutMs: 300_000 });
   const doc = await organizer.api.elections.metadata(electionId);
@@ -314,6 +324,7 @@ const runScenario = async (sc, gateConfig, connected) => {
 };
 
 const summary = [];
+const failures = [];
 try {
   const gateConfig = await gate?.config();
   const connected = (await (await sdkFor({})).api.wardens.list({ limit: 100 })).wardens.filter(w => w.connected).length;
@@ -321,12 +332,20 @@ try {
     if (sc.csp && !gate) log(`== skipped (no gate url): ${sc.title}`);
     return !sc.csp || gate;
   });
-  // Three at a time: each voter's SDK proves in its own worker.
+  // Three at a time: each voter's SDK proves in its own worker. A failure lets the others of its
+  // group finish, stops the run and is listed in the summary with its election, to close by hand.
   for (let i = 0; i < run.length; i += 3) {
-    summary.push(...(await Promise.all(run.slice(i, i + 3).map(sc => runScenario(sc, gateConfig, connected)))));
+    const done = await Promise.allSettled(run.slice(i, i + 3).map(sc => runScenario(sc, gateConfig, connected)));
+    for (const d of done) {
+      if (d.status === 'fulfilled') summary.push(d.value);
+      else failures.push(d.reason);
+    }
+    if (failures.length) break;
   }
-  await writeFile(join(outDir, 'summary.json'), JSON.stringify({ hubUrl, elections: summary }, null, 2));
+  const failed = failures.map(f => ({ error: String(f), electionId: f?.electionId ?? null }));
+  await writeFile(join(outDir, 'summary.json'), JSON.stringify({ hubUrl, elections: summary, failed }, null, 2));
   console.log(JSON.stringify(summary, null, 2));
+  if (failures.length) throw failures[0];
 } catch (err) {
   console.error('populate FAILED:', err);
   process.exitCode = 1;
