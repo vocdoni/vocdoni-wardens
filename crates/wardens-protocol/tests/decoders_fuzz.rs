@@ -49,7 +49,8 @@ proptest! {
             ElectionInfo, CensusResponse, SubmitBatch, CloseElection,
             CloseResponse, LogResponse, BatchResponse, ManifestResponse, ExclusionsResponse,
             ResultResponse, WardensResponse, ApiError, SubmitResponse, PackageStatus,
-            QueueStatus, BatchDigestsResponse, GroupPost, GroupObjectsResponse);
+            QueueStatus, BatchDigestsResponse, GroupPost, GroupObjectsResponse,
+            BatchPackagesResponse, CountedProofResponse, FreezeResponse);
         let _ = peek_envelope_count(&bytes);
         let _ = parse_hex32(&String::from_utf8_lossy(&bytes));
     }
@@ -185,4 +186,73 @@ fn canonical_length_u32_max_is_rejected_before_reading() {
             max: 1952
         })
     );
+}
+
+/// The protocol 13 messages and responses round-trip, and refuse trailing bytes, a padded
+/// varint and a count of u32::MAX without allocating it.
+#[test]
+fn protocol_13_messages_decode_strictly() {
+    use wardens_protocol::counted::{CountedProof, LeafPath};
+    let path = LeafPath {
+        position: 3,
+        leaf: [4; 32],
+        siblings: vec![[5; 32]],
+    };
+    let hub = HubToWarden::EnvelopesAvailable {
+        election_id: [1; 32],
+        first_seq: 200,
+        items: vec![([2; 32], [3; 32], 660_000)],
+    };
+    let warden = [
+        WardenToHub::EnvelopesChecked {
+            election_id: [1; 32],
+            verified: vec![[2; 32]],
+            failed: vec![([3; 32], ErrorCode::BadSignature)],
+        },
+        WardenToHub::BodiesMissing {
+            election_id: [1; 32],
+            batch_no: 300,
+            d_b: [4; 32],
+            digests: vec![[2; 32]],
+        },
+    ];
+    let counted = CountedProofResponse {
+        proof: CountedProof::Member(path.clone()),
+        body: Some(CountedBody {
+            body_hash: [6; 32],
+            proofs_path: path,
+        }),
+    };
+    fn strict<T>(v: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let bytes = encode(v).unwrap();
+        assert_eq!(&decode::<T>(&bytes).unwrap(), v);
+        assert_eq!(
+            decode::<T>(&[bytes.as_slice(), &[0]].concat()),
+            Err(DecodeError::TrailingBytes)
+        );
+        assert!(decode::<T>(&bytes[..bytes.len() - 1]).is_err());
+    }
+    strict(&hub);
+    for w in &warden {
+        strict(w);
+    }
+    strict(&counted);
+    // A padded first_seq (200 = 0xC8 0x01) is refused.
+    let bytes = encode(&hub).unwrap();
+    let at = 1 + 32;
+    assert_eq!(bytes[at..at + 2], [0xC8, 0x01]);
+    let padded = [&bytes[..at], &[0xC8, 0x81, 0x00], &bytes[at + 2..]].concat();
+    assert_eq!(
+        decode::<HubToWarden>(&padded),
+        Err(DecodeError::InvalidValue("non-canonical encoding"))
+    );
+    // EnvelopesAvailable claiming u32::MAX items.
+    let mut huge = vec![15u8];
+    huge.extend_from_slice(&[1; 32]);
+    huge.push(0);
+    huge.extend_from_slice(&VARINT_U32_MAX);
+    assert!(decode::<HubToWarden>(&huge).is_err());
 }

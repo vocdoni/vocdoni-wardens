@@ -16,12 +16,14 @@ use wardens_protocol::complaint::{
 };
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
-    ComplaintSet, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
+    ComplaintSet, Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest,
+    counted_set_digest, freeze_ack_body,
 };
 use wardens_protocol::package::{
     FullPackage, Package, PackageLayout, build_package, check_full_share, parse_full_package,
 };
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::proofs::{ProofsTree, leaf, path_with, verify_path};
 use wardens_protocol::tally::{
     CommitmentSums, ExclusionSet, FinalManifest, LoggedPackage, counted_set, final_digests,
 };
@@ -287,7 +289,15 @@ impl World {
             readys,
             counted_set_digest: counted_set_digest(&self.params.election_id, &counted),
             sums_digest: self.sums(&counted).digest(&self.params.election_id),
+            proofs_root: ProofsTree::new(self.bodies(&counted)).root(),
         }
+    }
+
+    /// `(package digest, body_hash)` of each package of `counted`; a body stands in by its hash.
+    fn bodies(&self, counted: &[LoggedPackage]) -> Vec<(Digest, Digest)> {
+        (counted.iter())
+            .map(|p| (p.digest, h("test-body", &[&p.digest])))
+            .collect()
     }
 
     /// The commitment sums of `counted`.
@@ -989,4 +999,201 @@ fn a_ready_is_attributed_only_once_its_signature_holds() {
         check(&other),
         Err(ReadyRefusal::Unauthenticated(_))
     ));
+}
+
+// ---------------------------------------------------------------- proofs_root
+
+/// The freeze with a proofs root is acked under `freeze-ack-proofs`, over the 165-byte body of
+/// `freeze-ack-sums` followed by the root.
+#[test]
+fn a_proofs_freeze_signs_under_freeze_ack_proofs() {
+    let mut w = world(31);
+    let req = honest(&mut w).0;
+    let freeze = req.freeze();
+    assert_eq!(freeze.proofs_root, Some(req.proofs_root));
+    let body = freeze_ack_body(&freeze, 2);
+    assert_eq!(body.len(), 197);
+    let legacy = Freeze {
+        proofs_root: None,
+        ..freeze.clone()
+    };
+    assert_eq!(body[..165], freeze_ack_body(&legacy, 2)[..]);
+    assert_eq!(body[165..], req.proofs_root);
+    let ack = FreezeAck::create(freeze.clone(), 2, &w.f.wardens[1], &mut w.f.rng).unwrap();
+    ack.verify(&w.params, &w.f.trusted).unwrap();
+    let pk = w.f.wardens[1].public_key();
+    pk.verify("freeze-ack-proofs", &body, &ack.sig).unwrap();
+    assert!(pk.verify("freeze-ack-sums", &body, &ack.sig).is_err());
+    // The signed body covers the root: another root, or none, fails the signature.
+    let mut moved = ack.clone();
+    moved.freeze.proofs_root = Some([9; 32]);
+    assert!(matches!(
+        moved.verify(&w.params, &w.f.trusted),
+        Err(TallyError::Signature(_))
+    ));
+    moved.freeze.proofs_root = None;
+    assert!(matches!(
+        moved.verify(&w.params, &w.f.trusted),
+        Err(TallyError::Signature(_))
+    ));
+}
+
+/// A protocol 12 freeze (no proofs root) still verifies under `freeze-ack-sums`, alone and in a
+/// certificate, but no ack over one is created again.
+#[test]
+fn a_legacy_freeze_verifies_and_cannot_be_created() {
+    let mut w = world(32);
+    let legacy = Freeze {
+        proofs_root: None,
+        ..honest(&mut w).0.freeze()
+    };
+    assert_eq!(
+        FreezeAck::create(legacy.clone(), 1, &w.f.wardens[0], &mut w.f.rng),
+        Err(TallyError::LegacyFreeze)
+    );
+    let acks: Vec<FreezeAck> = (1..=3u8)
+        .map(|i| {
+            let sk = &w.f.wardens[usize::from(i - 1)];
+            let body = freeze_ack_body(&legacy, i);
+            assert_eq!(body.len(), 165);
+            FreezeAck {
+                freeze: legacy.clone(),
+                index: i,
+                sig: sk.sign("freeze-ack-sums", &body, &mut w.f.rng).unwrap(),
+            }
+        })
+        .collect();
+    acks[0].verify(&w.params, &w.f.trusted).unwrap();
+    let cert = FreezeCertificate {
+        freeze: legacy.clone(),
+        acks: acks.clone(),
+    };
+    cert.verify(&w.params, &w.f.trusted).unwrap();
+    // A legacy ack given a root does not verify under either tag.
+    let mut rooted = acks[0].clone();
+    rooted.freeze.proofs_root = Some([1; 32]);
+    assert!(matches!(
+        rooted.verify(&w.params, &w.f.trusted),
+        Err(TallyError::Signature(_))
+    ));
+}
+
+#[test]
+fn acks_over_different_proofs_roots_do_not_form_a_certificate() {
+    let mut w = world(33);
+    let freeze = honest(&mut w).0.freeze();
+    let mut acks: Vec<FreezeAck> = (1..=3u8)
+        .map(|i| {
+            let sk = &w.f.wardens[usize::from(i - 1)];
+            FreezeAck::create(freeze.clone(), i, sk, &mut w.f.rng).unwrap()
+        })
+        .collect();
+    let cert = |acks: Vec<FreezeAck>| FreezeCertificate {
+        freeze: freeze.clone(),
+        acks,
+    };
+    cert(acks.clone()).verify(&w.params, &w.f.trusted).unwrap();
+    let other = Freeze {
+        proofs_root: Some([9; 32]),
+        ..freeze.clone()
+    };
+    acks[2] = FreezeAck::create(other, 3, &w.f.wardens[2], &mut w.f.rng).unwrap();
+    assert_eq!(
+        cert(acks).verify(&w.params, &w.f.trusted),
+        Err(TallyError::FreezeMismatch)
+    );
+}
+
+/// A warden recomputes the root from the `body_hash` it stored for each counted package.
+#[test]
+fn check_proofs_root_refuses_a_changed_body_hash() {
+    let mut w = world(34);
+    let req = honest(&mut w).0;
+    let excluded = req.set.as_set();
+    let counted = counted_set(&w.params, &w.log, &excluded).unwrap();
+    let mut bodies = w.bodies(&counted);
+    assert!(bodies.len() >= 2);
+    assert_eq!(req.check_proofs_root(&bodies), Ok(()));
+    // Order of the checker's list does not matter: the tree sorts by package digest.
+    bodies.reverse();
+    assert_eq!(req.check_proofs_root(&bodies), Ok(()));
+    let mut changed = bodies.clone();
+    changed[0].1[0] ^= 1;
+    assert_eq!(
+        req.check_proofs_root(&changed),
+        Err(TallyError::ProofsRootMismatch)
+    );
+    assert_eq!(
+        req.check_proofs_root(&bodies[1..]),
+        Err(TallyError::ProofsRootMismatch)
+    );
+}
+
+fn pairs(n: u8) -> Vec<(Digest, Digest)> {
+    // Package digests in no particular order, each with its own body hash.
+    (0..n)
+        .map(|i| (h("pkg", &[&[i.wrapping_mul(37)]]), h("bh", &[&[i]])))
+        .collect()
+}
+
+/// The proofs tree has the counted tree's shape and leaf order (package digests, sorted), its
+/// own leaf and node tags, and the zero root when empty.
+#[test]
+fn proofs_tree_has_the_counted_tree_shape_and_order() {
+    use wardens_protocol::counted::{CountedTree, level_widths};
+    assert_eq!(ProofsTree::new([]).root(), [0; 32]);
+    assert_eq!(ProofsTree::new([]).count(), 0);
+    for n in 1..=9u8 {
+        let p = pairs(n);
+        let tree = ProofsTree::new(p.iter().copied());
+        let mut reversed = p.clone();
+        reversed.reverse();
+        assert_eq!(ProofsTree::new(reversed).root(), tree.root());
+        assert_eq!(tree.count(), u64::from(n));
+        let widths: Vec<u64> = tree.levels().iter().map(|l| l.len() as u64).collect();
+        assert_eq!(widths, level_widths(u64::from(n)));
+        let counted = CountedTree::new(p.iter().map(|(d, _)| *d));
+        let mut sorted = p.clone();
+        sorted.sort();
+        for (i, (pkg, bh)) in sorted.iter().enumerate() {
+            assert_eq!(counted.levels()[0][i], *pkg);
+            assert_eq!(tree.levels()[0][i], leaf(pkg, bh));
+            assert_eq!(leaf(pkg, bh), h("proofs-leaf", &[pkg, bh]));
+        }
+        if n == 1 {
+            assert_eq!(tree.root(), leaf(&p[0].0, &p[0].1));
+        }
+        if n == 2 {
+            let l = &tree.levels()[0];
+            assert_eq!(tree.root(), h("proofs-node", &[&l[0], &l[1]]));
+        }
+    }
+}
+
+#[test]
+fn proofs_path_verifies_and_fails_for_another_body_hash() {
+    for n in 1..=9u8 {
+        let p = pairs(n);
+        let tree = ProofsTree::new(p.iter().copied());
+        let (root, count) = (tree.root(), tree.count());
+        for (pkg, bh) in &p {
+            let path = tree.path(pkg).unwrap();
+            assert!(verify_path(&root, count, pkg, bh, &path));
+            // The store reader's path is the same.
+            let read = |level: usize, i: u64| -> Result<Digest, ()> {
+                Ok(tree.levels()[level][i as usize])
+            };
+            assert_eq!(path_with(count, path.position, read), Ok(path.clone()));
+            let mut other = *bh;
+            other[31] ^= 1;
+            assert!(!verify_path(&root, count, pkg, &other, &path));
+            // The root binds no count (the counted-set digest does): a position past it fails.
+            assert!(!verify_path(&root, path.position, pkg, bh, &path));
+            let mut short = path.clone();
+            if short.siblings.pop().is_some() {
+                assert!(!verify_path(&root, count, pkg, bh, &short));
+            }
+        }
+        assert!(tree.path(&[0xEE; 32]).is_none());
+    }
 }

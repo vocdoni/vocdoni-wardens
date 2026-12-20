@@ -312,10 +312,10 @@ fn header_checks_precede_the_body_parse() {
     );
 }
 
-fn junk_envelope(proof_len: usize) -> BallotEnvelope {
+fn junk_envelope(package_len: usize, proof_len: usize) -> BallotEnvelope {
     BallotEnvelope {
         version: 1,
-        package: vec![],
+        package: vec![0; package_len],
         voter_pk: vec![],
         voter_sig: vec![],
         validity_proof: Some(vec![0; proof_len]),
@@ -323,15 +323,17 @@ fn junk_envelope(proof_len: usize) -> BallotEnvelope {
     }
 }
 
-/// A batch over `MAX_BATCH_BYTES` is refused whatever its content; at the limit it is checked.
+/// A batch whose public envelopes are over `MAX_BATCH_BYTES` is refused whatever its content; at
+/// the limit it is checked. Proofs do not count.
 #[test]
 fn a_batch_over_the_byte_limit_is_refused() {
-    use wardens_protocol::wire::{MAX_BATCH_BYTES, batch_bytes};
+    use wardens_protocol::wire::{MAX_BATCH_BYTES, batch_public_bytes};
     let c = case();
-    let base = batch_bytes(&[junk_envelope(0)]);
-    let at_limit = junk_envelope(MAX_BATCH_BYTES - base);
+    let base = batch_public_bytes(&[junk_envelope(0, 0)]);
+    // A proof of a quarter of the cap on top changes nothing.
+    let at_limit = junk_envelope(MAX_BATCH_BYTES - base, MAX_BATCH_BYTES / 4);
     assert_eq!(
-        batch_bytes(std::slice::from_ref(&at_limit)),
+        batch_public_bytes(std::slice::from_ref(&at_limit)),
         MAX_BATCH_BYTES
     );
     assert!(matches!(
@@ -344,7 +346,7 @@ fn a_batch_over_the_byte_limit_is_refused() {
         ),
         Err(BatchCheckError::Refused { position: 0, .. })
     ));
-    let over = junk_envelope(MAX_BATCH_BYTES - base + 1);
+    let over = junk_envelope(MAX_BATCH_BYTES - base + 1, 0);
     assert_eq!(
         check_batch(&c.params, Some(&c.census), None, &[over], PackageForm::Full),
         Err(BatchCheckError::TooLarge {

@@ -211,4 +211,8 @@ pub enum TallyError {
     SumsMismatch,
     #[error("counted-set proof does not open the counted-set digest")]
     BadCountedProof,
+    #[error("a freeze without a proofs root is verified, never signed")]
+    LegacyFreeze,
+    #[error("proofs root does not recompute from the counted bodies")]
+    ProofsRootMismatch,
 }

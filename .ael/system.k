@@ -378,6 +378,18 @@ ael.Decision("verified_only_elections") {
     rejected_alternatives = {policy_directories = "No app or script can create elections when every hub and warden needs a file installed first.", dropping_the_flag_bit = "Changes every params digest and election id for no gain."}
 }
 
+ael.Decision("digest_only_custody") {
+    title = "Digest-only custody with addressed bodies"
+    statement = "The custody offer names each package by digest and body hash; members fetch and check each body, addressed by the hash of its exact bytes, before the offer, and the freeze binds the root of the checked body hashes."
+    rationale = "Offers that carried every proof to every member made hub egress and the single custody round the ingest bottleneck, while the trust each ack expresses needs only the checked bytes named."
+    governs = [ref.component("hub"), ref.component("warden"), ref.component("protocol")]
+    motivated_by = [ref.requirement("universal_verifiability")]
+    rejected_alternatives = {
+        push_bodies_on_the_session = "Keeps one copy per member on the hub's link, too slow for the targets."
+        unbound_bodies = "Without proofs_root a freeze quorum would not attest which proof bytes it checked."
+    }
+}
+
 # ---------------------------------------------------------------------------------------------
 # Behavior
 # ---------------------------------------------------------------------------------------------

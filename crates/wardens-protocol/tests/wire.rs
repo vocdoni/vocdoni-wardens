@@ -18,20 +18,23 @@ fn ws_frames_round_trip() {
             params: f.params.clone(),
             organizer_sig: vec![1, 2, 3],
         },
+        HubToWarden::SessionAccepted {
+            warden_id: [4; 32],
+            fetch_token: [5; 32],
+        },
         HubToWarden::CustodyOffer {
             election_id: [1; 32],
             batch_no: 4,
             prev_head: [2; 32],
             d_b: [3; 32],
-            envelopes: vec![BallotEnvelope {
-                version: wardens_protocol::package::ENVELOPE_VERSION,
-                package: vec![9; 10],
-                voter_pk: vec![7; 5],
-                voter_sig: vec![6; 4],
-                validity_proof: Some(vec![8; 3]),
-                csp_sig: None,
-            }],
+            digests: vec![[6; 32]],
+            body_hashes: vec![[7; 32]],
             cts: vec![vec![5; 1088]],
+        },
+        HubToWarden::EnvelopesAvailable {
+            election_id: [1; 32],
+            first_seq: 300,
+            items: vec![([6; 32], [7; 32], 660_000)],
         },
         HubToWarden::TallyStart {
             manifest: FinalManifest {
@@ -61,14 +64,25 @@ fn ws_frames_round_trip() {
         trailing.push(0);
         assert!(decode::<Frame<HubToWarden>>(&trailing).is_err());
     }
-    let w = Frame {
-        id: 1,
-        msg: WardenToHub::ElectionKey(f.key_set.keys[0].clone()),
-    };
-    assert_eq!(
-        decode::<Frame<WardenToHub>>(&encode(&w).unwrap()).unwrap(),
-        w
-    );
+    for msg in [
+        WardenToHub::ElectionKey(f.key_set.keys[0].clone()),
+        WardenToHub::EnvelopesChecked {
+            election_id: [1; 32],
+            verified: vec![[2; 32]],
+            failed: vec![([3; 32], ErrorCode::Unavailable)],
+        },
+        WardenToHub::BodiesMissing {
+            election_id: [1; 32],
+            batch_no: 4,
+            d_b: [3; 32],
+            digests: vec![[6; 32]],
+        },
+    ] {
+        let w = Frame { id: 1, msg };
+        let bytes = encode(&w).unwrap();
+        assert_eq!(decode::<Frame<WardenToHub>>(&bytes).unwrap(), w);
+        assert!(decode::<Frame<WardenToHub>>(&[bytes.as_slice(), &[0]].concat()).is_err());
+    }
 }
 
 #[test]
@@ -114,6 +128,7 @@ fn error_codes_map_to_http_status() {
     assert_eq!(ErrorCode::BatchRejected.http_status(), 422);
     assert_eq!(ErrorCode::InvalidState.http_status(), 409);
     assert_eq!(ErrorCode::Unavailable.http_status(), 503);
+    assert_eq!(ErrorCode::BodiesMissing.http_status(), 409);
 }
 
 #[test]
@@ -126,7 +141,12 @@ fn retryable_codes_are_the_503s() {
         assert!(code.is_retryable(), "{code:?}");
         assert_eq!(code.http_status(), 503);
     }
-    for code in [ErrorCode::NotOpen, ErrorCode::Internal, ErrorCode::NotFound] {
+    for code in [
+        ErrorCode::NotOpen,
+        ErrorCode::Internal,
+        ErrorCode::NotFound,
+        ErrorCode::BodiesMissing,
+    ] {
         assert!(!code.is_retryable(), "{code:?}");
     }
     // Appended last: the postcard index of the older codes is unchanged.
@@ -151,22 +171,18 @@ fn election_state_db_strings_round_trip() {
     assert_eq!(ElectionState::from_db_str("nope"), None);
 }
 
-/// `ν = 16`, 64 fields: 189,553 bytes.
-fn largest_package() -> usize {
-    use wardens_protocol::package::PackageLayout;
-    let n = PackageLayout { nu: 16, nf: 64 }.len();
-    assert_eq!(n, 189_553);
-    n
+#[test]
+fn protocol_version_is_13() {
+    // 13: digest-only custody offers, body announcements and `proofs_root` in the freeze.
+    assert_eq!(PROTOCOL_VERSION, 13);
 }
 
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 12 is verified-only (no exclusion report or set, the policy in `CreateElection`);
-    // 1 to 11 were used before.
-    assert_eq!(PROTOCOL_VERSION, 12);
+    // 12 carried every envelope and proof in the custody offer; 1 to 11 were used before.
     assert_eq!(wardens_protocol::wire::PROTOCOL_HEADER, "wardens-protocol");
-    for old in 1..=11u16 {
+    for old in 1..=12u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }
@@ -190,137 +206,456 @@ fn the_handshake_variants_keep_index_0() {
     assert_eq!(auth[0], 0);
 }
 
-/// A full batch of real-size envelopes, filled with proofs up to `MAX_BATCH_BYTES` as
-/// `batch_bytes` counts it: the encoded offer and catch-up response, voter keys and
-/// signatures included, stay within the count and the transport limits.
-#[test]
-fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
-    use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
-    use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
-    // nu = 16, num_fields = 64: the largest package, with a CSP signature. The byte cap binds
-    // before the count.
-    let package = vec![1u8; largest_package()];
-    let keyed = BallotEnvelope {
+/// A public envelope (no proof) of a `(ν, nf)` package of `form`'s length, with a CSP signature
+/// when `csp`.
+fn public_envelope(nu: usize, nf: usize, csp: bool) -> BallotEnvelope {
+    use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN};
+    use wardens_protocol::package::PackageLayout;
+    BallotEnvelope {
         version: wardens_protocol::package::ENVELOPE_VERSION,
-        package,
+        package: vec![1u8; PackageLayout { nu, nf }.public_len()],
         voter_pk: vec![2; USER_PK_LEN],
         voter_sig: vec![3; USER_SIG_LEN],
-        validity_proof: Some(Vec::new()),
-        csp_sig: Some(vec![6; USER_SIG_LEN]),
-    };
-    let fit = (MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&keyed);
-    let k = fit.min(DEFAULT_MAX_BATCH as usize);
-    assert!(k < DEFAULT_MAX_BATCH as usize, "{k}");
-    let room = MAX_BATCH_BYTES - batch_bytes(&vec![keyed.clone(); k]);
-    let mut envelopes = vec![keyed; k];
-    for e in &mut envelopes {
-        e.validity_proof = Some(vec![4; room / k]);
+        validity_proof: None,
+        csp_sig: csp.then(|| vec![6; USER_SIG_LEN]),
     }
-    let counted = batch_bytes(&envelopes);
-    assert!(counted <= MAX_BATCH_BYTES);
-    let offer = encode(&Frame {
+}
+
+/// A log entry of `k` packages with a certificate of 16 acks, the largest a committee signs.
+fn full_entry(k: u32) -> wardens_protocol::batch::LogEntryInfo {
+    use wardens_crypto::WARDEN_SIG_LEN;
+    use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
+    let ack = CustodyAck {
+        election_id: [1; 32],
+        batch_no: u32::MAX,
+        prev_head: [2; 32],
+        d_b: [3; 32],
+        k,
+        index: 16,
+        sig: vec![5; WARDEN_SIG_LEN],
+    };
+    LogEntryInfo {
+        batch_no: u32::MAX,
+        prev_head: [2; 32],
+        d_b: [3; 32],
+        k,
+        cert: CustodyCertificate {
+            election_id: [1; 32],
+            batch_no: u32::MAX,
+            prev_head: [2; 32],
+            d_b: [3; 32],
+            k,
+            acks: vec![ack; 16],
+        },
+        log_head: [4; 32],
+    }
+}
+
+/// `MAX_BATCH_BYTES` counts envelopes without their proofs: 1,024 public envelopes at ν = 5 and
+/// 16 fields fit in census and CSP mode, and a 592 KB proof on each adds nothing to the count.
+#[test]
+fn max_batch_bytes_counts_public_envelopes() {
+    assert_eq!(MAX_BATCH_BYTES, 60 * 1024 * 1024);
+    for csp in [false, true] {
+        let public = public_envelope(5, 16, csp);
+        let mut proven = public.clone();
+        proven.validity_proof = Some(vec![4; 592_000]);
+        assert_eq!(
+            public_envelope_bytes(&proven),
+            public_envelope_bytes(&public)
+        );
+        assert_eq!(
+            public_envelope_bytes(&proven) + 592_000,
+            envelope_bytes(&proven)
+        );
+        assert!(encode(&public).unwrap().len() <= public_envelope_bytes(&public));
+        let batch = vec![proven; 1024];
+        let counted = batch_public_bytes(&batch);
+        assert!(counted <= MAX_BATCH_BYTES, "csp {csp}: {counted}");
+        assert_eq!(counted, batch_public_bytes(&vec![public; 1024]));
+        // The whole bodies, which the queue caps and the SDK's request cut count, are far over.
+        assert!(batch_bytes(&batch) > MAX_BATCH_BYTES);
+    }
+    // ν = 16, 64 fields, CSP: the byte cap binds before the count, and one more is over it.
+    let largest = public_envelope(16, 64, true);
+    let k = (MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / public_envelope_bytes(&largest);
+    assert!(k < DEFAULT_MAX_BATCH as usize, "{k}");
+    assert!(batch_public_bytes(&vec![largest.clone(); k]) <= MAX_BATCH_BYTES);
+    assert!(batch_public_bytes(&vec![largest; k + 1]) > MAX_BATCH_BYTES);
+}
+
+/// The fullest batch the cap allows, of the largest packages and of the most packages: its
+/// catch-up and packages responses, with a body hash per package and 16 acks, stay under the
+/// 64 MiB body limit.
+#[test]
+fn batch_responses_stay_under_max_body_bytes() {
+    for (nu, nf) in [(16, 64), (1, 1)] {
+        let env = public_envelope(nu, nf, true);
+        let k = ((MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / public_envelope_bytes(&env))
+            .min(MAX_BATCH_PACKAGES as usize);
+        let envelopes = vec![env; k];
+        assert!(batch_public_bytes(&envelopes) <= MAX_BATCH_BYTES);
+        let body_hashes = vec![[8u8; 32]; k];
+        let response = encode(&BatchResponse {
+            entry: full_entry(k as u32),
+            envelopes: envelopes.clone(),
+            body_hashes: body_hashes.clone(),
+        })
+        .unwrap();
+        assert!(
+            response.len() < MAX_BODY_BYTES,
+            "{nu}/{nf}: {}",
+            response.len()
+        );
+        let packages = encode(&BatchPackagesResponse {
+            entry: full_entry(k as u32),
+            envelopes,
+            body_hashes: body_hashes.clone(),
+        })
+        .unwrap();
+        assert!(
+            packages.len() < MAX_BODY_BYTES,
+            "{nu}/{nf}: {}",
+            packages.len()
+        );
+        let digests = encode(&BatchDigestsResponse {
+            entry: full_entry(k as u32),
+            digests: vec![[9; 32]; k],
+            body_hashes,
+        })
+        .unwrap();
+        assert!(digests.len() < MAX_BODY_BYTES);
+    }
+}
+
+/// A digest-only offer of `k` packages to one member, with its own 1,088-byte ciphertexts.
+fn offer(k: usize) -> Vec<u8> {
+    encode(&Frame {
         id: u64::MAX,
         msg: HubToWarden::CustodyOffer {
             election_id: [1; 32],
             batch_no: u32::MAX,
             prev_head: [2; 32],
             d_b: [3; 32],
-            envelopes: envelopes.clone(),
-            cts: vec![vec![5; wardens_crypto::CT_LEN]; k],
+            digests: vec![[4; 32]; k],
+            body_hashes: vec![[5; 32]; k],
+            cts: vec![vec![6; wardens_crypto::CT_LEN]; k],
         },
     })
-    .unwrap();
-    // The recipient's own ciphertexts add at most 1,091 bytes per package (length prefix).
-    let with_cts = counted + k * (wardens_crypto::CT_LEN + 3);
-    assert!(offer.len() <= with_cts, "{} > {with_cts}", offer.len());
-    assert!(offer.len() <= MAX_TRANSFER_BYTES);
-    let ack = CustodyAck {
-        election_id: [1; 32],
-        batch_no: u32::MAX,
-        prev_head: [2; 32],
-        d_b: [3; 32],
-        k: k as u32,
-        index: 16,
-        sig: vec![5; WARDEN_SIG_LEN],
-    };
-    let cert = CustodyCertificate {
-        election_id: [1; 32],
-        batch_no: u32::MAX,
-        prev_head: [2; 32],
-        d_b: [3; 32],
-        k: k as u32,
-        acks: vec![ack; 16],
-    };
-    let response = encode(&BatchResponse {
-        entry: LogEntryInfo {
-            batch_no: u32::MAX,
-            prev_head: [2; 32],
-            d_b: [3; 32],
-            k: k as u32,
-            cert,
-            log_head: [4; 32],
-        },
-        envelopes,
-    })
-    .unwrap();
-    assert!(response.len() < MAX_BODY_BYTES);
+    .unwrap()
 }
 
-/// The batch with the most of the largest packages (ν = 16, 64 fields, a 1-byte proof standing
-/// for any proof, CSP signatures) under `MAX_BATCH_BYTES`: its submission and its catch-up
-/// response, with a certificate of 16 acks, fit the 64 MiB body limit, and one envelope more
-/// is over the cap.
+/// AC1: 1,024 packages at ν = 5 (the offer does not depend on ν) to one member is under 2 MiB,
+/// within 5 % of the expected 1,185 KB.
 #[test]
-fn the_largest_batch_by_count_and_its_response_fit_the_body_limit() {
-    use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
-    use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
-    let env = BallotEnvelope {
-        version: wardens_protocol::package::ENVELOPE_VERSION,
-        package: vec![1u8; largest_package()],
-        voter_pk: vec![2; USER_PK_LEN],
-        voter_sig: vec![3; USER_SIG_LEN],
-        validity_proof: Some(vec![7]),
-        csp_sig: Some(vec![6; USER_SIG_LEN]),
-    };
-    let k = (MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&env);
-    let envelopes = vec![env.clone(); k];
-    assert!(batch_bytes(&envelopes) <= MAX_BATCH_BYTES);
-    assert!(batch_bytes(&vec![env; k + 1]) > MAX_BATCH_BYTES);
-    let submission = encode(&SubmitBatch {
-        election_id: [1; 32],
-        envelopes: envelopes.clone(),
-    })
-    .unwrap();
-    assert!(submission.len() <= MAX_BODY_BYTES);
-    let ack = CustodyAck {
-        election_id: [1; 32],
-        batch_no: u32::MAX,
-        prev_head: [2; 32],
-        d_b: [3; 32],
-        k: k as u32,
-        index: 16,
-        sig: vec![5; WARDEN_SIG_LEN],
-    };
-    let response = encode(&BatchResponse {
-        entry: LogEntryInfo {
-            batch_no: u32::MAX,
-            prev_head: [2; 32],
-            d_b: [3; 32],
-            k: k as u32,
-            cert: CustodyCertificate {
-                election_id: [1; 32],
-                batch_no: u32::MAX,
-                prev_head: [2; 32],
-                d_b: [3; 32],
-                k: k as u32,
-                acks: vec![ack; 16],
+fn a_1024_package_offer_to_one_member_is_under_2_mib() {
+    let n = offer(1024).len();
+    assert!(n < 2 * 1024 * 1024, "{n}");
+    assert!(n.abs_diff(1_185_000) <= 1_185_000 / 20, "{n}");
+}
+
+/// `MAX_BATCH_PACKAGES` packages fit one chunk, so an offer never needs a chunked transfer.
+#[test]
+fn a_4096_package_offer_fits_one_chunk() {
+    let n = offer(MAX_BATCH_PACKAGES as usize).len();
+    assert!(n <= CHUNK_BYTES, "{n}");
+}
+
+/// Postcard encodes the variant index: the replaced offer keeps 3, new pushes and replies are
+/// appended, and every older variant keeps its index.
+#[test]
+fn push_and_reply_variant_indices_are_pinned() {
+    use wardens_protocol::complaint::{Ready, ReadyProgress};
+    let index = |bytes: Vec<u8>| bytes[0];
+    let hub = [
+        (
+            HubToWarden::Challenge {
+                challenge: [0; 32],
+                protocol: 13,
             },
-            log_head: [4; 32],
-        },
-        envelopes,
-    })
-    .unwrap();
-    assert!(response.len() < MAX_BODY_BYTES, "{}", response.len());
+            0,
+        ),
+        (
+            HubToWarden::SessionAccepted {
+                warden_id: [0; 32],
+                fetch_token: [0; 32],
+            },
+            1,
+        ),
+        (
+            HubToWarden::CustodyOffer {
+                election_id: [0; 32],
+                batch_no: 0,
+                prev_head: [0; 32],
+                d_b: [0; 32],
+                digests: vec![],
+                body_hashes: vec![],
+                cts: vec![],
+            },
+            3,
+        ),
+        (
+            HubToWarden::BatchCommitted {
+                election_id: [0; 32],
+                batch_no: 0,
+                d_b: [0; 32],
+                log_head: [0; 32],
+            },
+            4,
+        ),
+        (HubToWarden::Ok, 8),
+        (
+            HubToWarden::QuarantineResolved {
+                election_id: [0; 32],
+                digests: vec![],
+            },
+            13,
+        ),
+        (
+            HubToWarden::Ciphertexts {
+                election_id: [0; 32],
+                batch_no: 0,
+                d_b: [0; 32],
+                index: 1,
+                cts: vec![],
+            },
+            14,
+        ),
+        (
+            HubToWarden::EnvelopesAvailable {
+                election_id: [0; 32],
+                first_seq: 0,
+                items: vec![],
+            },
+            15,
+        ),
+    ];
+    for (m, i) in hub {
+        assert_eq!(index(encode(&m).unwrap()), i, "{m:?}");
+    }
+    let warden = [
+        (WardenToHub::Ok, 5),
+        (
+            WardenToHub::Ready(Ready {
+                election_id: [0; 32],
+                index: 1,
+                batch_count: 0,
+                manifest_head: [0; 32],
+                unopenable: vec![],
+                sig: vec![],
+            }),
+            8,
+        ),
+        (
+            WardenToHub::Progress(ReadyProgress {
+                election_id: [0; 32],
+                index: 1,
+                manifest_head: [0; 32],
+                remaining: 0,
+                issued_at: 0,
+                sig: vec![],
+            }),
+            11,
+        ),
+        (
+            WardenToHub::FetchCiphertexts {
+                election_id: [0; 32],
+                batch_no: 0,
+                d_b: [0; 32],
+            },
+            13,
+        ),
+        (
+            WardenToHub::EnvelopesChecked {
+                election_id: [0; 32],
+                verified: vec![],
+                failed: vec![],
+            },
+            14,
+        ),
+        (
+            WardenToHub::BodiesMissing {
+                election_id: [0; 32],
+                batch_no: 0,
+                d_b: [0; 32],
+                digests: vec![],
+            },
+            15,
+        ),
+    ];
+    for (m, i) in warden {
+        assert_eq!(index(encode(&m).unwrap()), i, "{m:?}");
+    }
+    assert!(decode::<HubToWarden>(&[16]).is_err());
+    assert!(decode::<WardenToHub>(&[16]).is_err());
+}
+
+/// The new constants the hub, the warden and the SDK share.
+#[test]
+fn announcement_and_fetch_constants_are_pinned() {
+    assert_eq!(ANNOUNCE_WINDOW, 16_384);
+    assert_eq!(ANNOUNCE_WINDOW, 4 * u64::from(MAX_BATCH_PACKAGES));
+    assert_eq!(MAX_ANNOUNCE_ITEMS, 1024);
+    assert_eq!(MAX_CHECKED_ITEMS, 1024);
+    assert_eq!(MAX_PUSHES_PER_SEC, 4);
+    assert_eq!(OFFER_FETCH_WAIT, std::time::Duration::from_secs(20));
+    assert_eq!(FETCH_TOKEN_HEADER, "wardens-fetch");
+    let id = [0xABu8; 32];
+    let hex = hex32(&id);
+    assert_eq!(
+        routes::body(&id, &[0xCD; 32]),
+        format!("/v1/elections/{hex}/bodies/{}", hex32(&[0xCD; 32]))
+    );
+    assert_eq!(routes::BODY, "/v1/elections/{id}/bodies/{body_hash}");
+}
+
+// ---------------------------------------------------------------- bodies
+
+mod bodies {
+    use super::*;
+    use wardens_protocol::body::{BodyError, body_bytes, body_hash, max_body_len, open_body};
+    use wardens_protocol::error::DecodeError;
+
+    fn env(proof: Option<Vec<u8>>) -> BallotEnvelope {
+        BallotEnvelope {
+            validity_proof: proof,
+            ..public_envelope(3, 2, false)
+        }
+    }
+
+    #[test]
+    fn body_bytes_are_the_public_envelope_then_the_proof() {
+        let proven = env(Some(vec![7; 1000]));
+        let body = body_bytes(&proven).unwrap();
+        let prefix = encode(&env(None)).unwrap();
+        assert_eq!(body, [prefix.as_slice(), &[7; 1000]].concat());
+        assert_eq!(
+            body_hash(&body),
+            wardens_crypto::h("body", &[body.as_slice()])
+        );
+        let len = Some(body.len() as u32);
+        let opened = open_body(&body, &body_hash(&body), len, body.len()).unwrap();
+        assert_eq!(opened, proven);
+        // Without a proof the body is the envelope alone, and opens with none.
+        let bare = body_bytes(&env(None)).unwrap();
+        assert_eq!(bare, prefix);
+        assert_eq!(
+            open_body(&bare, &body_hash(&bare), None, usize::MAX).unwrap(),
+            env(None)
+        );
+    }
+
+    #[test]
+    fn open_body_checks_length_and_hash_before_decoding() {
+        // Not an envelope at all: only a decode would notice.
+        let junk = vec![0xFFu8; 5000];
+        let hash = body_hash(&junk);
+        assert!(matches!(
+            open_body(&junk, &hash, Some(5000), 5000),
+            Err(BodyError::Decode(_))
+        ));
+        assert_eq!(
+            open_body(&junk, &hash, Some(4999), 5000),
+            Err(BodyError::Length {
+                got: 5000,
+                want: 4999
+            })
+        );
+        assert_eq!(
+            open_body(&junk, &[0; 32], Some(5000), 5000),
+            Err(BodyError::Hash)
+        );
+        assert_eq!(open_body(&junk, &[0; 32], None, 5000), Err(BodyError::Hash));
+        // A real body under another address is refused by its hash, not decoded.
+        let body = body_bytes(&env(Some(vec![1; 10]))).unwrap();
+        assert_eq!(
+            open_body(&body, &hash, Some(body.len() as u32), body.len()),
+            Err(BodyError::Hash)
+        );
+    }
+
+    #[test]
+    fn open_body_refuses_a_proof_in_the_envelope_prefix() {
+        let inner = encode(&env(Some(vec![1; 10]))).unwrap();
+        let body = [inner.as_slice(), &[2; 10]].concat();
+        assert!(matches!(
+            open_body(&body, &body_hash(&body), None, body.len()),
+            Err(BodyError::Decode(DecodeError::InvalidValue(_)))
+        ));
+        // A padded length inside the prefix is not the canonical encoding.
+        let padded = re_pad(&body_bytes(&env(None)).unwrap());
+        assert_eq!(
+            open_body(&padded, &body_hash(&padded), None, padded.len()),
+            Err(BodyError::Decode(DecodeError::InvalidValue(
+                "non-canonical encoding"
+            )))
+        );
+    }
+
+    /// `good` with the package length after its version byte padded by one varint byte.
+    fn re_pad(good: &[u8]) -> Vec<u8> {
+        let last = 1 + good[1..].iter().position(|b| b & 0x80 == 0).unwrap();
+        [&good[..last], &[good[last] | 0x80, 0x00], &good[last + 1..]].concat()
+    }
+
+    #[test]
+    fn open_body_refuses_over_max() {
+        let body = body_bytes(&env(Some(vec![1; 100]))).unwrap();
+        let (hash, len) = (body_hash(&body), body.len());
+        assert!(open_body(&body, &hash, Some(len as u32), len).is_ok());
+        assert_eq!(
+            open_body(&body, &hash, Some(len as u32), len - 1),
+            Err(BodyError::TooLong)
+        );
+    }
+
+    /// The largest body an election admits: its largest public envelope, CSP signature included
+    /// in CSP mode, and the largest proof.
+    #[test]
+    fn max_body_len_is_the_largest_public_envelope_and_proof() {
+        let f = common::fixture(3, 2, 2, 2, 1, 61);
+        let largest = encode(&public_envelope(3, 2, false)).unwrap().len();
+        assert_eq!(max_body_len(&f.params), largest + MAX_PROOF_BYTES);
+        let mut csp = f.params.clone();
+        csp.eligibility = wardens_protocol::params::Eligibility::Csp {
+            csp_pk: wardens_protocol::credential::CspPublicKey::from_user_key(
+                &f.organizer.public_key(),
+            ),
+            max_voters: 10,
+        };
+        let largest = encode(&public_envelope(3, 2, true)).unwrap().len();
+        assert_eq!(max_body_len(&csp), largest + MAX_PROOF_BYTES);
+    }
+
+    /// A body is the hub's public form: none of the voter's ν ciphertexts is in it.
+    #[test]
+    fn a_body_holds_no_ciphertext() {
+        use wardens_protocol::package::{build_package, parse_full_package, public_form};
+        let mut f = common::fixture(5, 3, 4, 2, 1, 62);
+        let vid = f.census[0];
+        let start = f.verified.params.start;
+        let full =
+            build_package(&f.verified, &f.matrix, &vid, 1, start, &[1, 2], &mut f.rng).unwrap();
+        let voter = f
+            .voters
+            .iter()
+            .find(|v| wardens_protocol::params::voter_id(v.public_key().as_bytes()) == vid)
+            .unwrap();
+        let mut submitted =
+            BallotEnvelope::sign(&f.params, full.clone(), voter, &mut f.rng).unwrap();
+        submitted.validity_proof = Some(vec![9; 4096]);
+        let public = BallotEnvelope {
+            package: public_form(&f.params, &submitted.package).unwrap(),
+            ..submitted.clone()
+        };
+        let body = body_bytes(&public).unwrap();
+        let cts = parse_full_package(&f.params, &full).unwrap().cts;
+        assert_eq!(cts.len(), 5);
+        for ct in &cts {
+            let ct = ct.as_bytes();
+            assert!(body.windows(ct.len()).all(|w| w != ct));
+        }
+    }
 }
 
 /// The envelope's postcard encoding starts with its version byte, and a CSP signature adds its
@@ -410,6 +745,7 @@ fn error_variant_indices_are_pinned() {
         C::Internal,
         C::Unavailable,
         C::ProtocolVersion,
+        C::BodiesMissing,
     ];
     for (i, c) in codes.iter().enumerate() {
         assert_eq!(encode(c).unwrap(), [i as u8], "{c:?}");

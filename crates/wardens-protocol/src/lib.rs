@@ -12,6 +12,7 @@
 
 pub mod admission;
 pub mod batch;
+pub mod body;
 pub mod ceremony;
 pub mod complaint;
 #[cfg(feature = "test-complaints")]
@@ -26,6 +27,7 @@ pub mod metadata;
 pub mod package;
 pub mod parallel;
 pub mod params;
+pub mod proofs;
 pub mod session;
 pub mod state;
 pub mod tags;

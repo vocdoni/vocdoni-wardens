@@ -8,12 +8,14 @@ use wardens_crypto::{
     KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, ballot_ctx, h, signing_message,
 };
 use wardens_protocol::batch::*;
+use wardens_protocol::body::{body_bytes, body_hash};
 use wardens_protocol::ceremony::*;
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::freeze::{Freeze, FreezeAck, counted_set_digest, freeze_ack_body};
 use wardens_protocol::package::*;
 use wardens_protocol::params::Eligibility;
 use wardens_protocol::params::*;
+use wardens_protocol::proofs::{ProofsTree, leaf};
 use wardens_protocol::session::*;
 use wardens_protocol::tally::*;
 
@@ -217,18 +219,47 @@ fn generate() -> String {
     o.sig("csp-credential", &tuple, &csp_sig);
     let mut sums = CommitmentSums::new(&params);
     sums.add(&parsed).unwrap();
-    let freeze = Freeze {
+    // The protocol 12 freeze, which wardens no longer create: signed here directly.
+    let legacy = Freeze {
         election_id: eid,
         batch_count: 1,
         manifest_head: head0,
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: counted,
         sums_digest: sums.digest(&eid),
+        proofs_root: None,
+    };
+    let legacy_body = freeze_ack_body(&legacy, 1);
+    let legacy_ack = FreezeAck {
+        freeze: legacy.clone(),
+        index: 1,
+        sig: wardens[0]
+            .sign("freeze-ack-sums", &legacy_body, &mut rng)
+            .unwrap(),
+    };
+    o.put("commitment_sums_digest", &legacy.sums_digest);
+    o.sig("freeze-ack-sums", &legacy_body, &legacy_ack.sig);
+    // Protocol 13: the body address of the envelope (public form, a stand-in proof) and the
+    // proofs root, over the counted package and over three fixed leaves.
+    let public_env = BallotEnvelope {
+        package: public.clone(),
+        validity_proof: Some(vec![0xB5; 64]),
+        ..env.clone()
+    };
+    let body = body_bytes(&public_env).unwrap();
+    let bh = body_hash(&body);
+    o.put("body", &body);
+    o.put("body_hash", &bh);
+    o.put("proofs_leaf", &leaf(&pd, &bh));
+    let three = ProofsTree::new((1..=3u8).map(|i| ([i; 32], [i + 0x10; 32])));
+    o.put("proofs_root_3", &three.root());
+    let freeze = Freeze {
+        proofs_root: Some(ProofsTree::new([(pd, bh)]).root()),
+        ..legacy.clone()
     };
     let freeze_ack = FreezeAck::create(freeze.clone(), 1, &wardens[0], &mut rng).unwrap();
-    o.put("commitment_sums_digest", &freeze.sums_digest);
     o.sig(
-        "freeze-ack-sums",
+        "freeze-ack-proofs",
         &freeze_ack_body(&freeze, 1),
         &freeze_ack.sig,
     );
@@ -246,6 +277,7 @@ fn generate() -> String {
     ack.verify(&params, &trusted).unwrap();
     abstain.verify(&params, &trusted).unwrap();
     partial.verify(&params, &trusted).unwrap();
+    legacy_ack.verify(&params, &trusted).unwrap();
     freeze_ack.verify(&params, &trusted).unwrap();
     CspPublicKey::from_user_key(&csp.public_key())
         .verify(&eid, &vid, 1, &csp_sig)

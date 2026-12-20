@@ -13,7 +13,7 @@ use crate::package::{
 use crate::params::{Census, ElectionParams, Eligibility, voter_id};
 use crate::tags::sig as st;
 use crate::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
-use crate::wire::{AdmissionError, MAX_BATCH_BYTES, MAX_PROOF_BYTES, batch_bytes};
+use crate::wire::{AdmissionError, MAX_BATCH_BYTES, MAX_PROOF_BYTES, batch_public_bytes};
 use crate::{Digest, VoterId};
 
 /// An envelope whose voter is eligible and signed its package; `package.weight` is the
@@ -29,7 +29,8 @@ pub struct Eligible {
 /// Why a warden refuses an offered or caught-up batch.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BatchCheckError {
-    #[error("batch of {bytes} bytes, over MAX_BATCH_BYTES")]
+    /// The envelopes without their proofs (`batch_public_bytes`) are over `MAX_BATCH_BYTES`.
+    #[error("batch of {bytes} public bytes, over MAX_BATCH_BYTES")]
     TooLarge { bytes: usize },
     #[error("package {position}: {error:?}")]
     Refused {
@@ -169,9 +170,9 @@ pub fn check_envelope(
     Ok(eligible)
 }
 
-/// Warden check of a batch: at most `MAX_BATCH_BYTES`, every envelope eligible, no repeat, and
-/// every proof valid; the lowest failing position is reported. `validator = None` skips the
-/// proofs, for an auditor that chose not to check them; a warden always passes one.
+/// Warden check of a batch: public bytes at most `MAX_BATCH_BYTES`, every envelope eligible, no
+/// repeat, and every proof valid; the lowest failing position is reported. `validator = None`
+/// skips the proofs, for an auditor that chose not to check them; a warden always passes one.
 pub fn check_batch(
     params: &ElectionParams,
     census: Option<&Census>,
@@ -218,7 +219,7 @@ pub fn check_batch_known(
     form: PackageForm,
     known: &[bool],
 ) -> Result<(), BatchCheckError> {
-    let bytes = batch_bytes(envelopes);
+    let bytes = batch_public_bytes(envelopes);
     if bytes > MAX_BATCH_BYTES {
         return Err(BatchCheckError::TooLarge { bytes });
     }
@@ -272,7 +273,7 @@ pub fn check_batch_digests_on(
     form: PackageForm,
     threads: usize,
 ) -> Result<Vec<Digest>, BatchCheckError> {
-    let bytes = batch_bytes(envelopes);
+    let bytes = batch_public_bytes(envelopes);
     if bytes > MAX_BATCH_BYTES {
         return Err(BatchCheckError::TooLarge { bytes });
     }

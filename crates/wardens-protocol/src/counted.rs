@@ -41,23 +41,42 @@ pub struct CountedTree {
     levels: Vec<Vec<Digest>>,
 }
 
+/// Every level over `leaves`, leaves first, pairing with `node`: the shape the counted tree and
+/// the proofs tree (`crate::proofs`) share.
+pub(crate) fn build_levels(
+    leaves: Vec<Digest>,
+    node: fn(&Digest, &Digest) -> Digest,
+) -> Vec<Vec<Digest>> {
+    let mut levels = vec![leaves];
+    while let Some(top) = levels.last().filter(|l| l.len() > 1) {
+        let next = top
+            .chunks(2)
+            .map(|pair| match pair {
+                [l, r] => node(l, r),
+                [one] => *one,
+                _ => EMPTY_ROOT,
+            })
+            .collect();
+        levels.push(next);
+    }
+    levels
+}
+
+/// The root of `levels`; [`EMPTY_ROOT`] for no leaves.
+pub(crate) fn root_of(levels: &[Vec<Digest>]) -> Digest {
+    match levels.last().map(|l| l.as_slice()) {
+        Some([root]) => *root,
+        _ => EMPTY_ROOT,
+    }
+}
+
 impl CountedTree {
     pub fn new(digests: impl IntoIterator<Item = Digest>) -> CountedTree {
         let mut leaves: Vec<Digest> = digests.into_iter().collect();
         leaves.sort_unstable();
-        let mut levels = vec![leaves];
-        while let Some(top) = levels.last().filter(|l| l.len() > 1) {
-            let next = top
-                .chunks(2)
-                .map(|pair| match pair {
-                    [l, r] => node(l, r),
-                    [one] => *one,
-                    _ => EMPTY_ROOT,
-                })
-                .collect();
-            levels.push(next);
+        CountedTree {
+            levels: build_levels(leaves, node),
         }
-        CountedTree { levels }
     }
 
     pub fn count(&self) -> u64 {
@@ -67,10 +86,7 @@ impl CountedTree {
     }
 
     pub fn root(&self) -> Digest {
-        match self.levels.last().map(|l| l.as_slice()) {
-            Some([root]) => *root,
-            _ => EMPTY_ROOT,
-        }
+        root_of(&self.levels)
     }
 
     pub fn digest(&self, election_id: &ElectionId) -> Digest {
@@ -134,26 +150,7 @@ pub fn prove_with<E>(
         }
     }
     let found = lo < count && read(0, lo)? == *receipt;
-    let mut path = |position: u64| -> Result<LeafPath, E> {
-        let leaf = read(0, position)?;
-        let mut siblings = Vec::new();
-        let (mut i, mut width, mut level) = (position, count, 0usize);
-        while width > 1 {
-            if i % 2 == 1 {
-                siblings.push(read(level, i - 1)?);
-            } else if i + 1 < width {
-                siblings.push(read(level, i + 1)?);
-            }
-            i /= 2;
-            width = width.div_ceil(2);
-            level += 1;
-        }
-        Ok(LeafPath {
-            position,
-            leaf,
-            siblings,
-        })
-    };
+    let mut path = |position: u64| path_at(count, position, &mut read);
     if found {
         return Ok(CountedProof::Member(path(lo)?));
     }
@@ -162,10 +159,46 @@ pub fn prove_with<E>(
     Ok(CountedProof::Absent { below, above })
 }
 
+/// The path of leaf `position` in a tree over `count` leaves whose node `i` of `level` is
+/// `read(level, i)`; `position` must be below `count`.
+pub(crate) fn path_at<E>(
+    count: u64,
+    position: u64,
+    read: &mut impl FnMut(usize, u64) -> Result<Digest, E>,
+) -> Result<LeafPath, E> {
+    let leaf = read(0, position)?;
+    let mut siblings = Vec::new();
+    let (mut i, mut width, mut level) = (position, count, 0usize);
+    while width > 1 {
+        if i % 2 == 1 {
+            siblings.push(read(level, i - 1)?);
+        } else if i + 1 < width {
+            siblings.push(read(level, i + 1)?);
+        }
+        i /= 2;
+        width = width.div_ceil(2);
+        level += 1;
+    }
+    Ok(LeafPath {
+        position,
+        leaf,
+        siblings,
+    })
+}
+
 impl LeafPath {
     /// The root this path gives in a tree over `count` leaves; `None` when the path does not
     /// have the shape that position and count fix.
     fn root(&self, count: u64) -> Option<Digest> {
+        self.root_with(count, node)
+    }
+
+    /// [`Self::root`] for a tree whose inner nodes are `node`.
+    pub(crate) fn root_with(
+        &self,
+        count: u64,
+        node: fn(&Digest, &Digest) -> Digest,
+    ) -> Option<Digest> {
         if self.position >= count {
             return None;
         }

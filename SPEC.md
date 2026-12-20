@@ -554,7 +554,7 @@ does not re-encode to the same bytes, such as a padded varint.
 
 | Constant | Value | Where | What it versions |
 |---|---|---|---|
-| `PROTOCOL_VERSION` | 12 | `wardens_protocol::wire` | Hub and warden sessions and wire types, and the `wardens-protocol` header of every election creation and ballot submission; 12 removes the report-based tally's messages and carries the ballot policy in `CreateElection` |
+| `PROTOCOL_VERSION` | 13 | `wardens_protocol::wire` | Hub and warden sessions and wire types, and the `wardens-protocol` header of every election creation and ballot submission; 12 removes the report-based tally's messages and carries the ballot policy in `CreateElection`; 13 makes the custody offer digest-only (package digests, body hashes and the member's own ciphertexts), adds body announcements (`EnvelopesAvailable`, `EnvelopesChecked`, `BodiesMissing`), the fetch token of `SessionAccepted`, body hashes in batch responses and `proofs_root` in the freeze |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
 | `PACKAGE_VERSION` | 8 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at`, in its full and its public form |
 | `ENVELOPE_VERSION` | 2 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`); `package` is the full form when submitted |
@@ -567,8 +567,8 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `GROUP_VERSION` | 1 | `wardens_protocol::group` | The group manifest and the rerun amendment ([Election groups](#54-election-groups)) |
-| `HUB_SCHEMA_VERSION` | 22 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of shard descriptions (`v: 4`) and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`), drops the report-based tally's table (`exclusion_reports`) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
-| `NODE_SCHEMA_VERSION` | 17 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`); 17 stores each election's ballot policy (`election_policies`), drops the cached outgoing messages (`exclusion_report`, `freeze_ack`, `tally_output`, in protocol 11 encodings; every election of a migrated file is terminal) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
+| `HUB_SCHEMA_VERSION` | 23 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of shard descriptions (`v: 4`) and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`), drops the report-based tally's table (`exclusion_reports`) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED`; 23 moves envelope and proof bytes to write-once body files (`ballot_bodies` keeps `body_hash` and lengths, `ballot_body_parts` is dropped), adds `body_unlinks`, the queue's `env_bytes`, `proofs_tree` and `freezes.proofs_root` |
+| `NODE_SCHEMA_VERSION` | 18 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`); 17 stores each election's ballot policy (`election_policies`), drops the cached outgoing messages (`exclusion_report`, `freeze_ack`, `tally_output`, in protocol 11 encodings; every election of a migrated file is terminal) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED`; 18 adds `body_hash`, `body_id`, `verified_at` and `ann_seq` to `validated` (the verified set) and `body_hash` to `packages` |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
 a version 16 to 21 file to 22 and the warden a version 14 to 16 file to 17, each in the transaction
@@ -602,10 +602,10 @@ stored election, signature and proof.
 
 | Kind | Tags (`wardens_protocol::tags`) |
 |---|---|
-| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer`, `election-metadata` (an election description's nonce), `gate-invitations` (a gate invitation list), `group-roll`, `group-id`, `group-shard`, `group-manifest`, `group-common` and `group-result` ([Election groups](#54-election-groups)) |
-| Hash, local or prover only | `offer-check` (a warden's cache of checked envelopes, never on the wire), `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
-| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential`, `gate/invitations`, `organizer-request/group`, `organizer-request/group-amend`, `organizer-request/group-result` |
-| Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums) |
+| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer`, `election-metadata` (an election description's nonce), `gate-invitations` (a gate invitation list), `group-roll`, `group-id`, `group-shard`, `group-manifest`, `group-common` and `group-result` ([Election groups](#54-election-groups)), `body` (a ballot body's address), `proofs-leaf` and `proofs-node` (the proofs tree a freeze binds, [Admission rules](#71-admission-rules)) |
+| Hash, local or prover only | `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
+| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-proofs`, `freeze-ack-sums` (protocol 12 freezes, verified only), `partial-aggregate`, `abstain`, `csp-credential`, `gate/invitations`, `organizer-request/group`, `organizer-request/group-amend`, `organizer-request/group-result` |
+| Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums), `offer-check` (a warden's cache key of an envelope checked inside an offer) |
 
 ### 4.3 Ballot package
 
@@ -1464,8 +1464,13 @@ proofs are added here.
   ([Binaries and the ballot policy](#133-binaries-and-the-ballot-policy)). It
   rejects a ballot without a proof, or with one over 4 MiB (`MAX_PROOF_BYTES`), as
   `InvalidProof`, and keeps every admitted proof next to its package.
-- The custody offer and every catch-up batch (`GET /batches/{n}`) carry the proofs. Before a
-  warden acks, it checks that every package is eligible (see
+- Every proof travels in its ballot's body: the bytes `postcard(envelope, public form, no proof)
+  || proof`, addressed by `body_hash = H("body", bytes)` and fixed by the hub at enqueue. No body
+  holds a ciphertext. A reader checks the length and `body_hash` of what it received before it
+  decodes anything (`wardens_protocol::body::open_body`). The custody offer names each package's
+  body (`body_hashes`) and catch-up batches (`GET /batches/{n}`) list them; the envelopes there
+  carry no proof. Before a warden acks, it checks, from the body the offer names, that every
+  package is eligible (see
   [Eligibility](#51-census-and-csp-modes)) with a `pkgDigest` and a `(voter_id, nonce)`
   unique in the batch, and that every proof verifies with the voter's weight. Otherwise it
   stores nothing and answers the offer with `BatchRejected` and the reason instead of an ack.
@@ -1485,8 +1490,16 @@ proofs are added here.
   rejects it for good. An honest package has no valid complaint, so no warden, and no group of
   wardens, can reject or exclude it; a voter who sends bad ciphertexts only gets its own ballot
   rejected.
-- Batches are capped by bytes, not by count; see [Limits](#155-limits). `Sequencer::enqueue_batches`
-  splits a submission to fit.
+- Batches are capped by count and by bytes; see [Limits](#155-limits). `MAX_BATCH_BYTES` (60 MiB)
+  counts the envelopes without their proofs (`batch_public_bytes`), at the hub's batch check, the
+  offer and the batch responses, so 1,024 envelopes fit at ν = 5 in either eligibility mode. A
+  `POST /batches` is bounded by `MAX_BODY_BYTES` alone: `Sequencer::enqueue_batches` cuts requests
+  at it, counting whole bodies (`batch_bytes`).
+- A freeze binds `proofs_root`, the root of a Merkle tree with the counted tree's shape and leaf
+  order whose leaf for each counted package is `H("proofs-leaf", pkg_digest || body_hash)` (inner
+  nodes `proofs-node`, `wardens_protocol::proofs`); its acks are signed under `freeze-ack-proofs`
+  (`freeze-ack-sums` body, then the root, 197 bytes). A freeze made under protocol 12 has no root
+  and verifies under `freeze-ack-sums`; no warden signs one again.
 
 ### 7.2 Verified tally
 
@@ -1720,9 +1733,9 @@ one fails, four packages at a time (the keys come from the verified key set). On
 is what an exclusion needs; the hub checked every complaint and refused any warden with a bad
 one. The
 counted set is each voter's final package, then minus X; an earlier package is never counted
-instead. The warden then stores and signs one `FreezeAck` under the tag `freeze-ack-sums`, over
+instead. The warden then stores and signs one `FreezeAck` under the tag `freeze-ack-proofs`, over
 `election_id || i || batch_count || manifest_head || exclusion_digest || counted_set_digest ||
-sums_digest`, but only if it can open every counted package, so every signer can sum. A different freeze later gets `ConflictingTallyInput` and the
+sums_digest || proofs_root` ([Admission rules](#71-admission-rules)), but only if it can open every counted package, so every signer can sum. A different freeze later gets `ConflictingTallyInput` and the
 warden publishes nothing more for that election; a valid quorum certificate over another freeze
 halts the election at that warden, and the halt is stored. The hub collects r acks into a
 `FreezeCertificate` and sends it on; at every partial it checks that the counted set and the sums
@@ -2795,7 +2808,14 @@ timers of [Binaries and the ballot policy](#133-binaries-and-the-ballot-policy).
 `--admission-wait-ms`, `--max-queued-ballots`,
 `--max-queued-bytes`, `--max-queue-bytes-total` and `--max-queued-per-voter` ([Ingest
 queue](#65-ingest-queue)); `--max-queued-batches`, `--batch-queue-wait-ms` and
-`--max-batch-waiters` are accepted and ignored with a warning, for one release. `--heavy-reads` sizes the seats of large reads, and `--cors-origin`
+`--max-batch-waiters` are accepted and ignored with a warning, for one release. Protocol 13
+fixes the body announcements' bounds (`wardens_protocol::wire`): the hub announces at most
+`ANNOUNCE_WINDOW` (16,384, four times `MAX_BATCH_PACKAGES`) unlogged rows per election, at most
+1,024 items per `EnvelopesAvailable` (`MAX_ANNOUNCE_ITEMS`) and a warden reports at most 1,024
+digests per `EnvelopesChecked` (`MAX_CHECKED_ITEMS`), each side at most 4 of them per second and
+election (`MAX_PUSHES_PER_SEC`); a warden fetches an offer's missing bodies for at most
+`OFFER_FETCH_WAIT` (20 s, below the 30 s `ack_timeout`), and sends its fetch token in the
+`wardens-fetch` header (`FETCH_TOKEN_HEADER`). `--heavy-reads` sizes the seats of large reads, and `--cors-origin`
 and `--cors-write-origin` allow browser origins ([Explorer API](#135-explorer-api)). Who may create
 elections is a flag too: `--organizers <file>` (one hex ML-DSA-65 public key per line, `#`
 comments) or, for development and tests only, `--allow-any-organizer`; the two exclude each other,
@@ -2866,7 +2886,7 @@ older binary refuses a newer file; 22 does not go back (`--downgrade-schema 21` 
 `--downgrade-schema 17` an 18 file to 17, each refusing any other version, the last refused while
 any envelope is queued. No backup is
 restored for it ([Secrets and backups](#154-secrets-and-backups)). A new hub database uses 16 KiB
-pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (12), the params version (5), the package version
+pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (13), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
@@ -3307,6 +3327,11 @@ Wardens store the public packages and their own ciphertexts only. The hub stores
 and the CSP signature in CSP mode) and every ballot proof: about 0.6 MB
 more per ballot at ν = 5 and 8 fields ([Measured numbers](#143-measured-numbers)), about ten times
 the package. Disk use per ballot measured before every election was verified is under [History](#144-history).
+
+A custody offer to one member carries, per package, its digest, its body hash and that member's
+1,088-byte ciphertext, about 1,154 bytes whatever ν: 1,185 KB for 1,024 packages and 4.7 MB at
+`MAX_BATCH_PACKAGES`, under one 8 MiB chunk. Bodies, about 660 KB at ν = 5 and 8 fields, travel
+apart, one copy per member or mirror.
 
 ### 14.2 Lattice code
 

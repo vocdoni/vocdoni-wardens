@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::{CustodyAck, CustodyNack, LogEntryInfo};
 use crate::ceremony::{ElectionKeySet, WardenElectionKey};
 use crate::complaint::{Ready, ReadyProgress};
-use crate::counted::CountedProof;
+use crate::counted::{CountedProof, LeafPath};
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
 use crate::group::SignedGroupObject;
@@ -21,7 +21,7 @@ use crate::{Digest, ElectionId, WardenId};
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election. Clients send it
 /// with every ballot submission in [`PROTOCOL_HEADER`].
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 /// HTTP header of `POST /v1/elections` and `POST /v1/elections/{id}/batches` holding
 /// [`PROTOCOL_VERSION`] in decimal: a request without it, or with another value, is refused
 /// before its body is read.
@@ -36,7 +36,8 @@ pub const MAX_WS_MESSAGE_BYTES: usize = CHUNK_BYTES + 64 * 1024;
 /// Largest message sent in chunks (its encoding). Below sqlite's default 1e9-byte blob limit, so
 /// a stored message fits one row.
 pub const MAX_TRANSFER_BYTES: usize = 768 * 1024 * 1024;
-/// A hub's default `max_batch`: at ν = 5 the `MAX_BATCH_BYTES` cap binds at about 880 envelopes.
+/// A hub's default `max_batch`: at ν = 5 it binds before `MAX_BATCH_BYTES`, at ν = 16 the cap
+/// binds at about 350 envelopes.
 pub const DEFAULT_MAX_BATCH: u32 = 1024;
 /// Hard upper bound on the packages of one batch (`K`), whatever a hub's configured
 /// `max_batch`: a warden refuses a `CustodyOffer` with more before storing anything.
@@ -45,9 +46,10 @@ pub const MAX_BATCH_PACKAGES: u32 = 4096;
 /// (`wardens_circuit::wire::MAX_PROOF_BYTES` is this constant): twice the largest honest proof,
 /// 1.82 MB, rounded up to a power of two.
 pub const MAX_PROOF_BYTES: usize = 4 * 1024 * 1024;
-/// Cap on [`batch_bytes`] of one batch, in every election, so its catch-up
-/// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
-pub const MAX_BATCH_BYTES: usize = 48 * 1024 * 1024;
+/// Cap on [`batch_public_bytes`] of one batch (envelopes without their proofs), in every
+/// election, so its `BatchResponse` (plus body hashes and at most 16 acks) stays below the
+/// 64 MiB body limit. Proofs travel one body at a time.
+pub const MAX_BATCH_BYTES: usize = 60 * 1024 * 1024;
 /// Largest proof inside a complaint blob: the complaint crate's `MAX_COMPLAINT_PROOF_BYTES`
 /// (4 MiB, pinned by a test there).
 pub const MAX_COMPLAINT_INNER_PROOF_BYTES: usize = 4 << 20;
@@ -61,11 +63,25 @@ pub const RETRY_AFTER_SECS: u64 = 1;
 /// all retry at the same moment.
 pub const BUSY_RETRY_AFTER_SECS: std::ops::RangeInclusive<u64> = 2..=5;
 pub const CONTENT_TYPE: &str = "application/octet-stream";
+/// Unlogged queue rows the hub announces per election, oldest first, and the unfetched
+/// announced items a warden keeps per election.
+pub const ANNOUNCE_WINDOW: u64 = 4 * MAX_BATCH_PACKAGES as u64;
+/// Items of one `EnvelopesAvailable`.
+pub const MAX_ANNOUNCE_ITEMS: usize = 1024;
+/// Digests of one `EnvelopesChecked`, `verified` and `failed` together.
+pub const MAX_CHECKED_ITEMS: usize = 1024;
+/// `EnvelopesAvailable` pushes, and `EnvelopesChecked` replies, per second and election.
+pub const MAX_PUSHES_PER_SEC: u32 = 4;
+/// How long a warden fetches the bodies an offer names before it answers `BodiesMissing`;
+/// below the hub's 30 s `ack_timeout`.
+pub const OFFER_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// HTTP header carrying a member's fetch token (hex) on a body read.
+pub const FETCH_TOKEN_HEADER: &str = "wardens-fetch";
 
 /// Route templates (axum 0.8 `{param}` syntax) and client path builders.
 pub mod routes {
     use super::hex32;
-    use crate::ElectionId;
+    use crate::{Digest, ElectionId};
 
     pub const HEALTH: &str = "/v1/health";
     pub const ELECTIONS: &str = "/v1/elections";
@@ -100,6 +116,8 @@ pub mod routes {
     pub const GROUP: &str = "/v1/elections/{id}/group";
     /// Every manifest and amendment a hub holds for a group id.
     pub const GROUPS: &str = "/v1/groups/{groupId}";
+    /// A ballot body by its address (`crate::body`): public, no listing.
+    pub const BODY: &str = "/v1/elections/{id}/bodies/{body_hash}";
 
     pub fn election(id: &ElectionId) -> String {
         format!("/v1/elections/{}", hex32(id))
@@ -173,6 +191,9 @@ pub mod routes {
     pub fn groups(group_id: &[u8; 32]) -> String {
         format!("/v1/groups/{}", hex32(group_id))
     }
+    pub fn body(id: &ElectionId, body_hash: &Digest) -> String {
+        format!("{}/bodies/{}", election(id), hex32(body_hash))
+    }
 }
 
 /// Lowercase hex of a 32-byte id (path segments, file names).
@@ -238,25 +259,54 @@ pub fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, Decode
     Ok(v)
 }
 
-/// Bytes of a custody offer besides its envelopes (ids, digests, counts), rounded up.
+/// [`decode`] of a value at the front of `bytes`, returning the bytes after it: the prefix must
+/// be the value's canonical encoding.
+pub(crate) fn decode_prefix<T: DeserializeOwned + Serialize>(
+    bytes: &[u8],
+) -> Result<(T, &[u8]), DecodeError> {
+    let (v, rest) =
+        postcard::take_from_bytes::<T>(bytes).map_err(|e| DecodeError::Postcard(e.to_string()))?;
+    let prefix = bytes
+        .get(..bytes.len() - rest.len())
+        .ok_or(DecodeError::Truncated)?;
+    if postcard::serialize_with_flavor(&v, Exact(prefix)) != Ok(true) {
+        return Err(DecodeError::InvalidValue("non-canonical encoding"));
+    }
+    Ok((v, rest))
+}
+
+/// Bytes of a batch's envelope list besides its envelopes (ids, digests, counts), rounded up.
 pub const BATCH_FRAMING_BYTES: usize = 1024;
 
-/// Upper bound of one envelope in an encoded offer: its version byte, package, voter key,
-/// signature, proof and CSP signature, with five varint lengths and two option tags.
+/// Upper bound of one encoded envelope: its version byte, package, voter key, signature, proof
+/// and CSP signature, with five varint lengths and two option tags. The whole body, for the
+/// queue caps and the SDK's request cut.
 pub fn envelope_bytes(e: &BallotEnvelope) -> usize {
+    public_envelope_bytes(e).saturating_add(e.validity_proof.as_ref().map_or(0, Vec::len))
+}
+
+/// [`envelope_bytes`] without the proof: what [`MAX_BATCH_BYTES`] counts.
+pub fn public_envelope_bytes(e: &BallotEnvelope) -> usize {
     e.package
         .len()
         .saturating_add(e.voter_pk.len())
         .saturating_add(e.voter_sig.len())
-        .saturating_add(e.validity_proof.as_ref().map_or(0, Vec::len))
         .saturating_add(e.csp_sig.as_ref().map_or(0, Vec::len))
         .saturating_add(53)
 }
 
-/// Upper bound of the encoded size of a custody offer of these envelopes.
+/// Upper bound of the encoded size of these envelopes with their proofs and framing.
 pub fn batch_bytes<'a>(envelopes: impl IntoIterator<Item = &'a BallotEnvelope>) -> usize {
     envelopes.into_iter().fold(BATCH_FRAMING_BYTES, |acc, e| {
         acc.saturating_add(envelope_bytes(e))
+    })
+}
+
+/// Upper bound of the encoded size of these envelopes without their proofs, with framing: the
+/// count [`MAX_BATCH_BYTES`] caps.
+pub fn batch_public_bytes<'a>(envelopes: impl IntoIterator<Item = &'a BallotEnvelope>) -> usize {
+    envelopes.into_iter().fold(BATCH_FRAMING_BYTES, |acc, e| {
+        acc.saturating_add(public_envelope_bytes(e))
     })
 }
 
@@ -308,6 +358,9 @@ pub enum ErrorCode {
     Unavailable,
     /// The other side speaks another session protocol version (handshake).
     ProtocolVersion,
+    /// A warden could not fetch the bodies an offer names: a delivery fault, never a refusal of
+    /// the ballots (`WardenToHub::BodiesMissing` names them).
+    BodiesMissing,
 }
 
 impl ErrorCode {
@@ -326,7 +379,8 @@ impl ErrorCode {
             | ErrorCode::InvalidState
             | ErrorCode::NotOpen
             | ErrorCode::Conflict
-            | ErrorCode::ConflictingTallyInput => 409,
+            | ErrorCode::ConflictingTallyInput
+            | ErrorCode::BodiesMissing => 409,
             ErrorCode::BodyTooLarge | ErrorCode::BatchTooLarge => 413,
             ErrorCode::BatchRejected => 422,
             ErrorCode::Busy | ErrorCode::InsufficientCustody | ErrorCode::Unavailable => 503,
@@ -437,21 +491,28 @@ pub enum HubToWarden {
     /// Sent once the session signature is accepted; election data only after this.
     SessionAccepted {
         warden_id: WardenId,
+        /// Grants the member's seats on the body route (`FETCH_TOKEN_HEADER`); fresh per
+        /// connect.
+        fetch_token: [u8; 32],
     },
     KeyCeremonyRequest {
         params: ElectionParams,
         organizer_sig: Vec<u8>,
     },
+    /// Digest-only: a warden checks each package from the body `body_hashes` names, which it
+    /// verified on arrival or fetches now (SPEC.md "Custody").
     CustodyOffer {
         election_id: ElectionId,
         batch_no: u32,
         prev_head: Digest,
         d_b: Digest,
-        /// As admitted, voter key and signature included, so a warden checks each one itself.
-        envelopes: Vec<BallotEnvelope>,
-        /// The recipient's own `ct_i` of each envelope, in position order: each hashes to the
-        /// `cd_i` of the recipient's slot (SPEC.md "Custody"). Last, so the fields before it are
-        /// encoded once for the whole committee.
+        /// Package digests, in position order.
+        digests: Vec<Digest>,
+        /// The address of each package's body, in position order.
+        body_hashes: Vec<Digest>,
+        /// The recipient's own `ct_i` of each package, in position order: each hashes to the
+        /// `cd_i` of the recipient's slot. Last, so the fields before it are encoded once for
+        /// the whole committee.
         cts: Vec<Vec<u8>>,
     },
     BatchCommitted {
@@ -504,6 +565,14 @@ pub enum HubToWarden {
         index: u8,
         cts: Vec<(Digest, Vec<u8>)>,
     },
+    /// A hint: queued packages a member may fetch and check before their offer, as `(package
+    /// digest, body_hash, body length)` in queue order. `first_seq` is the `seq` of the oldest
+    /// unlogged queued row.
+    EnvelopesAvailable {
+        election_id: ElectionId,
+        first_seq: u64,
+        items: Vec<(Digest, Digest, u32)>,
+    },
 }
 
 /// Warden -> hub.
@@ -549,6 +618,21 @@ pub enum WardenToHub {
         election_id: ElectionId,
         batch_no: u32,
         d_b: Digest,
+    },
+    /// Announced packages whose body this warden verified and recorded, or could not; `failed`
+    /// codes are `BadSignature`, `BatchRejected`, `InvalidState` or `Unavailable`.
+    EnvelopesChecked {
+        election_id: ElectionId,
+        verified: Vec<Digest>,
+        failed: Vec<(Digest, ErrorCode)>,
+    },
+    /// Answer to a `CustodyOffer`, instead of an ack: the packages whose body this warden could
+    /// not fetch within `OFFER_FETCH_WAIT`.
+    BodiesMissing {
+        election_id: ElectionId,
+        batch_no: u32,
+        d_b: Digest,
+        digests: Vec<Digest>,
     },
 }
 
@@ -689,6 +773,8 @@ pub struct QueueStatus {
 pub struct BatchDigestsResponse {
     pub entry: LogEntryInfo,
     pub digests: Vec<Digest>,
+    /// The address of each package's body, in position order.
+    pub body_hashes: Vec<Digest>,
 }
 
 /// `GET /v1/elections/{id}/packages/{digest}`: what became of a submitted package.
@@ -758,20 +844,23 @@ pub struct LogResponse {
     pub entries: Vec<LogEntryInfo>,
 }
 
-/// `GET /v1/elections/{id}/batches/{n}`.
+/// `GET /v1/elections/{id}/batches/{n}`: the public envelopes, every `validity_proof` `None`;
+/// each proof is in the body `body_hashes` names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchResponse {
     pub entry: LogEntryInfo,
-    /// As in `CustodyOffer`, in position order.
+    /// In position order.
     pub envelopes: Vec<BallotEnvelope>,
+    /// The address of each envelope's body, in position order.
+    pub body_hashes: Vec<Digest>,
 }
 
-/// `GET /v1/elections/{id}/batches/{n}/packages`: as `BatchResponse`, every `validity_proof`
-/// `None`, so eligibility is checkable without the proofs.
+/// `GET /v1/elections/{id}/batches/{n}/packages`: the same as [`BatchResponse`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchPackagesResponse {
     pub entry: LogEntryInfo,
     pub envelopes: Vec<BallotEnvelope>,
+    pub body_hashes: Vec<Digest>,
 }
 
 /// `GET /v1/elections/{id}/manifest` (404 `NotFound` before close).
@@ -811,6 +900,8 @@ pub struct FreezeSummary {
     pub ready_indices: Vec<u8>,
     pub counted_set_digest: Digest,
     pub sums_digest: Digest,
+    /// `None` for a freeze made under protocol 12, which has no request form now.
+    pub proofs_root: Option<Digest>,
 }
 
 impl FreezeSummary {
@@ -821,22 +912,26 @@ impl FreezeSummary {
             ready_indices: r.readys.iter().map(|x| x.index).collect(),
             counted_set_digest: r.counted_set_digest,
             sums_digest: r.sums_digest,
+            proofs_root: Some(r.proofs_root),
         }
     }
 
-    /// The request, given the Ready of each index in `ready_indices`, in that order.
+    /// The request, given the Ready of each index in `ready_indices`, in that order; `None` for
+    /// other indices or a protocol 12 summary.
     pub fn with_readys(self, readys: Vec<Ready>) -> Option<FreezeRequest> {
         let same = readys.len() == self.ready_indices.len()
             && readys
                 .iter()
                 .zip(&self.ready_indices)
                 .all(|(r, i)| r.index == *i);
-        same.then_some(FreezeRequest {
+        let proofs_root = self.proofs_root.filter(|_| same)?;
+        Some(FreezeRequest {
             manifest: self.manifest,
             set: self.set,
             readys,
             counted_set_digest: self.counted_set_digest,
             sums_digest: self.sums_digest,
+            proofs_root,
         })
     }
 }
@@ -853,6 +948,15 @@ pub struct SumsResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CountedProofResponse {
     pub proof: CountedProof,
+    /// `None` for an absent package or an election frozen under protocol 12.
+    pub body: Option<CountedBody>,
+}
+
+/// A counted package's body and its leaf in the frozen proofs tree (`crate::proofs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountedBody {
+    pub body_hash: Digest,
+    pub proofs_path: LeafPath,
 }
 
 /// `GET /v1/elections/{id}/readys/{index}`: the stored Ready of a warden.
