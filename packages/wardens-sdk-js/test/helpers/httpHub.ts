@@ -72,12 +72,11 @@ const TRUSTED_KEYS = VERIFIED.trusted
  */
 export const verifiedHandler: HttpHandler = ({ method, path }) => {
   if (method !== 'GET') return { status: 400, body: apiError('BadRequest') };
-  if (path === '/explorer/v1/info') return { body: info({ verified: true }) };
+  if (path === '/explorer/v1/info') return { body: info() };
   if (path === `/explorer/v1/elections/${VERIFIED.electionId}`) {
     return {
       body: summary({
         electionId: VERIFIED.electionId,
-        verified: true,
         batchCount: 2,
         params: { maxValue: '1' },
       }),

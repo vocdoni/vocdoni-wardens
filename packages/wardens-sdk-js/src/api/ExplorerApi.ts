@@ -58,11 +58,15 @@ export interface ExplorerApiOptions {
   openMetadata?: MetadataOpener;
 }
 
-/** Binds a description's bytes to an election and its params as served: `openMetadata`. */
+/**
+ * Binds a description's bytes to an election, its params as served and the ballot policy the
+ * hub serves for it (`openMetadata`).
+ */
 export type MetadataOpener = (
   bytes: Uint8Array,
   paramsHex: Hex,
-  electionId: Hex
+  electionId: Hex,
+  options?: CallOptions
 ) => Promise<MetadataDocument>;
 
 type Query = Record<string, string | number | undefined>;
@@ -112,7 +116,7 @@ export class ExplorerApi {
     this.groups = new GroupsApi(get);
   }
 
-  /** Versions, whether the hub is a verified one, and counts of wardens and elections. */
+  /** Versions and counts of wardens and elections. */
   async info(options?: CallOptions): Promise<HubInfo> {
     const info = await this.request<HubInfo>('/info', undefined, options);
     const route = `${EXPLORER_API_PREFIX}/info`;
@@ -305,9 +309,9 @@ export class ElectionsApi {
   }
 
   /**
-   * The description, bound by the `openMetadata` option to the params the hub serves (`sdk.api`
-   * has it; without it, `ConfigError`). `null` without one; a mismatch throws `VerificationError`
-   * `metadata_mismatch`, never shown.
+   * The description, bound by the `openMetadata` option to the params and the ballot policy the
+   * hub serves (`sdk.api` has it; without it, `ConfigError`). `null` without one; a mismatch
+   * throws `VerificationError` `metadata_mismatch`, never shown.
    */
   async metadata(electionId: Hex, options?: CallOptions): Promise<MetadataDocument | null> {
     if (this.open === undefined) {
@@ -317,7 +321,7 @@ export class ElectionsApi {
     const bytes = await this.metadataBytes(eid, options);
     if (bytes === null) return null;
     const { paramsHex } = await this.get(eid, options);
-    return this.open(bytes, paramsHex, eid);
+    return this.open(bytes, paramsHex, eid, options);
   }
 
   /** Logged packages per time bucket (1 to 96, default 48); `null` on a hub without the route. */
@@ -395,7 +399,7 @@ export class ElectionsApi {
     return ballot;
   }
 
-  /** The tally, partial sums and, for a verified election, the freeze. */
+  /** The tally, partial sums and the freeze. */
   async result(electionId: Hex, options?: CallOptions): Promise<ResultDetail> {
     const path = `/elections/${id(electionId)}/result`;
     const route = EXPLORER_API_PREFIX + path;

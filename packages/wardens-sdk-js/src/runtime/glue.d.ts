@@ -26,7 +26,7 @@ export class PreparedOut {
   describe(): string;
   params(): Uint8Array;
   census(): Uint8Array;
-  policy(): Uint8Array | undefined;
+  policy(): Uint8Array;
 }
 
 /** A key set opened against the trusted list and the organizer's signature. */
@@ -36,7 +36,7 @@ export class KeySet {
   params(): Uint8Array;
 }
 
-/** A verified election's policy, bound to its key set's params. */
+/** An election's ballot policy, bound to its key set's params. */
 export class Policy {
   free(): void;
   describe(): string;
@@ -111,7 +111,7 @@ export function election_prepare(
 export function prepared_check(
   params: Uint8Array,
   census: Uint8Array,
-  policy: Uint8Array | null | undefined,
+  policy: Uint8Array,
   organizer_pk: Uint8Array,
   trusted: TrustedSet,
   now: bigint,
@@ -126,6 +126,7 @@ export function election_create_signing(params: Uint8Array): string;
 export function election_create_request(
   params: Uint8Array,
   census: Uint8Array,
+  policy: Uint8Array,
   sig: Uint8Array,
   trusted: TrustedSet,
   now: bigint
@@ -177,14 +178,6 @@ export function credential_open(credential: Uint8Array, keys: KeySet, voter_pk: 
 export function cast_at(keys: KeySet, now: bigint, min?: bigint | null): bigint;
 export function ballot_prepare(
   keys: KeySet,
-  voter_pk: Uint8Array,
-  votes: BigUint64Array,
-  weight: bigint,
-  castAt: bigint,
-  credential?: Uint8Array | null
-): PendingBallot;
-export function ballot_prepare_verified(
-  keys: KeySet,
   policy: Policy,
   voter_pk: Uint8Array,
   votes: BigUint64Array,
@@ -219,9 +212,14 @@ export function credential_verify(
   voter_id_hex: string
 ): bigint;
 
-// Election descriptions, ballots by question, verification codes and gate invitations.
+// Election descriptions, ballots by layout, verification codes and gate invitations.
 export function metadata_build(draft_json: string): string;
-export function metadata_open(doc: Uint8Array, params: Uint8Array, election_id_hex: string): string;
+export function metadata_open(
+  doc: Uint8Array,
+  params: Uint8Array,
+  policy: Uint8Array,
+  election_id_hex: string
+): string;
 export function metadata_layout(doc: Uint8Array): string;
 export function group_open(
   objects: Uint8Array,
@@ -254,6 +252,7 @@ export function ballot_encode(doc: Uint8Array, answers_json: string): BigUint64A
 export function tally_decode(
   doc: Uint8Array,
   params: Uint8Array,
+  policy: Uint8Array,
   tally: BigUint64Array,
   counted: bigint
 ): string;

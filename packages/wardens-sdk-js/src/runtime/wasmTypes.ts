@@ -29,16 +29,17 @@ export interface Report {
   hubUrl: string | null;
   electionId: string;
   paramsDigest: string | null;
-  verifiedElection: boolean | null;
   manifestHead: string | null;
   state: 'finished' | 'failed_inconsistent' | null;
-  /** Decimal strings, per field (stock) or per packed lane (verified), as the hub publishes it. */
+  /** Decimal strings, per packed lane of the ballot policy, as the hub publishes it. */
   tally: string[] | null;
   consistency: 'consistent' | 'noCrossCheck' | null;
   excludedCount: number | null;
   partials: number | null;
   checkKind: CheckKind;
   ballotProofsChecked: boolean;
+  /** What the verdict does not cover, e.g. "ballot proofs not checked" (`BALLOT_PROOFS_NOT_CHECKED`). */
+  warnings: string[];
   /** The receipt asked about; its fate fields are answers only when `verdict` is `verified`. */
   receipt: ReceiptReport | null;
   trustSource: TrustSource | null;

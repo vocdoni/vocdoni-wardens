@@ -23,7 +23,6 @@ const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) =
   hubUrl: call.hubUrl,
   electionId: call.electionId,
   paramsDigest: 'aa'.repeat(32),
-  verifiedElection: true,
   manifestHead: 'bb'.repeat(32),
   state: 'finished',
   tally: [BIG, '3'],
@@ -33,6 +32,8 @@ const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) =
   checkKind:
     call.kind === 'checkReceipt' ? 'light' : call.checkBallotProofs ? 'fullWithProofs' : 'full',
   ballotProofsChecked: call.checkBallotProofs,
+  warnings:
+    call.checkBallotProofs || call.kind === 'checkReceipt' ? [] : ['ballot proofs not checked'],
   receipt: call.pkgDigest
     ? {
         pkgDigest: call.pkgDigest,
@@ -123,7 +124,7 @@ describe('verifier wrapper', () => {
       trustSource: 'user',
       receipt: { pkgDigest: ID_B, counted: true, finalForVoter: true, pinned: false },
       partials: 3,
-      verifiedElection: true,
+      warnings: [],
     });
     expect(progress.map(p => p.batchesDone)).toEqual([1, 2, 3]);
     expect(progress[0]).toEqual({
@@ -309,10 +310,8 @@ describe('verifier wrapper', () => {
         (call: MockVerifierCall) => rawReport(call, { consistency: 'no_cross_check' }),
       ],
       ['state', (call: MockVerifierCall) => rawReport(call, { state: 'failed_tally_timeout' })],
-      [
-        'verifiedElection',
-        (call: MockVerifierCall) => rawReport(call, { verifiedElection: undefined }),
-      ],
+      ['warnings', (call: MockVerifierCall) => rawReport(call, { warnings: undefined })],
+      ['warnings', (call: MockVerifierCall) => rawReport(call, { warnings: [1] })],
       [
         'trustListSha256 differs from the request',
         (call: MockVerifierCall) => rawReport(call, { trustListSha256: sha256('another list') }),
@@ -359,8 +358,19 @@ describe('verifier wrapper', () => {
       'incomplete'
     );
     expect(parseReport(base, context).verdict).toBe('verified');
-    // A run that asked for proofs may answer `full`: a stock election has none.
-    expect(parseReport(base, { ...context, checkKind: 'fullWithProofs' }).verdict).toBe('verified');
+    // A run that asked for proofs and did not check them is never verified.
+    expect(parseReport(base, { ...context, checkKind: 'fullWithProofs' }).verdict).toBe(
+      'incomplete'
+    );
+    const unchecked = {
+      ...base,
+      verdict: 'incomplete',
+      error: 'ballot proofs not checked: no policy',
+    };
+    expect(parseReport(unchecked, { ...context, checkKind: 'fullWithProofs' })).toMatchObject({
+      verdict: 'incomplete',
+      error: 'ballot proofs not checked: no policy',
+    });
   });
 
   it('resolves cancelled when the signal aborts', async () => {

@@ -539,7 +539,7 @@ export interface components {
       timeline: components['schemas']['TimelineStep'][];
     };
     /**
-     * @description The group an election's stored v2 description claims (SPEC.md "Election groups").
+     * @description The group an election's stored shard (v4) description claims (SPEC.md "Election groups").
      *     `manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that
      *     lists the election; readers still compare it with the digest they pinned.
      */
@@ -591,8 +591,6 @@ export interface components {
        *     (`GET /elections/{electionId}/metadata`) before trusting it.
        */
       title: string | null;
-      /** @description The params' verified flag (ballot and complaint proofs). */
-      verified: boolean;
       /**
        * Format: int64
        * @description Distinct voters in the log.
@@ -754,11 +752,9 @@ export interface components {
       /**
        * Format: int32
        * @description The hub-warden session protocol version.
-       * @example 11
+       * @example 12
        */
       protocolVersion: number;
-      /** @description This hub has a ballot validator, so it serves verified elections only. */
-      verified: boolean;
       /**
        * Format: int32
        * @description Registered wardens.

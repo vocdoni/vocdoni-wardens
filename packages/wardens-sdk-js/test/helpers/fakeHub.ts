@@ -3,6 +3,8 @@ export interface FakeAnswer {
   status?: number;
   body?: unknown;
   text?: string;
+  /** A postcard body, sent as `application/octet-stream`. */
+  bytes?: Uint8Array;
   headers?: Record<string, string>;
 }
 
@@ -12,10 +14,14 @@ export const fakeFetch = (answer: (url: URL) => FakeAnswer | Promise<FakeAnswer>
     const url = new URL(String(input));
     urls.push(url.toString());
     const a = await answer(url);
-    return new Response(a.text ?? JSON.stringify(a.body ?? {}), {
-      status: a.status ?? 200,
-      headers: { 'content-type': 'application/json', ...a.headers },
-    });
+    const type = a.bytes ? 'application/octet-stream' : 'application/json';
+    return new Response(
+      (a.bytes as BodyInit | undefined) ?? a.text ?? JSON.stringify(a.body ?? {}),
+      {
+        status: a.status ?? 200,
+        headers: { 'content-type': type, ...a.headers },
+      }
+    );
   }) as typeof fetch;
   return { fetchImpl, urls };
 };
@@ -42,7 +48,6 @@ export const summary = (over: Record<string, unknown> = {}) => ({
   numFields: 2,
   maxValue: '76861433640456465',
   eligibility: 'census',
-  verified: false,
   organizerPk: 'ab',
   batchCount: 1,
   ballotCount: 3,
@@ -52,10 +57,9 @@ export const summary = (over: Record<string, unknown> = {}) => ({
 
 /** `GET /explorer/v1/info` of a hub on this build's protocol versions. */
 export const info = (over: Record<string, unknown> = {}) => ({
-  protocolVersion: 11,
+  protocolVersion: 12,
   envelopeVersion: 2,
-  hubSchemaVersion: 16,
-  verified: false,
+  hubSchemaVersion: 22,
   wardens: 3,
   wardensConnected: 3,
   elections: { keyCeremony: 1, ready: 2, closing: 0, tallying: 0, finished: 4, failed: 1 },

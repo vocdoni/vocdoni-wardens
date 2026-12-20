@@ -39,6 +39,7 @@ const isString: Check = v => typeof v === 'string';
 const isCount: Check = v => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 const isHex32: Check = v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 const isTally: Check = v => Array.isArray(v) && v.every(isDecimalString);
+const isWarnings: Check = v => Array.isArray(v) && v.every(isString);
 const oneOf =
   (...values: readonly unknown[]): Check =>
   v =>
@@ -63,7 +64,6 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
   hubUrl: nullable(isString),
   electionId: isString,
   paramsDigest: nullable(isHex32),
-  verifiedElection: nullable(isBool),
   manifestHead: nullable(isHex32),
   state: oneOf('finished', 'failed_inconsistent', null),
   tally: nullable(isTally),
@@ -72,6 +72,7 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
   partials: nullable(isCount),
   checkKind: oneOf(...CHECK_KINDS),
   ballotProofsChecked: isBool,
+  warnings: isWarnings,
   trustSource: oneOf('user', 'config', 'hub'),
   trustListSha256: nullable(isHex32),
   bytesReceived: isCount,
@@ -84,6 +85,12 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
  * receipts are unsigned, so this is `incomplete`, never `refuted` (ruling R36).
  */
 export const RECEIPT_PARAMS_MISMATCH = 'receipt_params_mismatch';
+
+/**
+ * The warning of a full check that did not check the ballot proofs: every other check passed,
+ * but the ballots' validity rests on the hub and the wardens that checked them.
+ */
+export const BALLOT_PROOFS_NOT_CHECKED = 'ballot proofs not checked';
 
 /** Whether the report is an `incomplete` run on a receipt that does not match the election. */
 export const isReceiptParamsMismatch = (report: Pick<Report, 'verdict' | 'errorCode'>): boolean =>
@@ -137,7 +144,6 @@ export const localReport = (
   hubUrl: context.hubUrl,
   electionId: context.electionId,
   paramsDigest: null,
-  verifiedElection: null,
   manifestHead: null,
   state: null,
   tally: null,
@@ -146,6 +152,7 @@ export const localReport = (
   partials: null,
   checkKind: context.checkKind,
   ballotProofsChecked: false,
+  warnings: [],
   receipt: null,
   trustSource: context.trustSource,
   trustListSha256: context.trustListSha256,
@@ -163,7 +170,8 @@ const fields = <T>(r: Loose, schema: Record<string, Check>): T | string => {
   return out as T;
 };
 
-// A full check runs with proofs only on a verified election, so `full` answers either request.
+// A proof-checking run that found no policy to check against may report `full`; it is then
+// never `verified` (see parseReport).
 const kindAnswers = (asked: CheckKind, got: CheckKind) =>
   asked === 'fullWithProofs' ? got !== 'light' : asked === got;
 
@@ -195,6 +203,13 @@ export const parseReport = (raw: unknown, context: ReportContext): Report => {
   if (!kindAnswers(context.checkKind, report.checkKind)) {
     return malformed('checkKind differs from the request');
   }
+  if (
+    context.checkKind === 'fullWithProofs' &&
+    report.verdict === 'verified' &&
+    !report.ballotProofsChecked
+  ) {
+    return malformed('verified without the ballot proofs it was asked to check');
+  }
   // A report naming another anchor than the one this run was given is not this run's.
   if (report.trustSource !== context.trustSource) {
     return malformed('trustSource differs from the request');
@@ -211,7 +226,21 @@ export const parseReport = (raw: unknown, context: ReportContext): Report => {
   }
 
   const error = report.error === null ? null : [...report.error].slice(0, MAX_ERROR_CHARS).join('');
-  return { ...report, hubUrl: context.hubUrl, electionId: context.electionId, receipt, error };
+  const warnings = report.warnings.map(w => [...w].slice(0, MAX_ERROR_CHARS).join(''));
+  // A verdict that did not cover the ballot proofs always says so, whatever the module wrote.
+  const unproven =
+    report.verdict === 'verified' && report.checkKind !== 'light' && !report.ballotProofsChecked;
+  if (unproven && !warnings.some(w => w.startsWith(BALLOT_PROOFS_NOT_CHECKED))) {
+    warnings.push(BALLOT_PROOFS_NOT_CHECKED);
+  }
+  return {
+    ...report,
+    hubUrl: context.hubUrl,
+    electionId: context.electionId,
+    receipt,
+    error,
+    warnings,
+  };
 };
 
 /** A progress value from the verifier; `null` when it is not one. */

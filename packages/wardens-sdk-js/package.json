@@ -1,6 +1,6 @@
 {
   "name": "@vocdoni/wardens-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript SDK for vocdoni-wardens: organize elections, cast ballots, issue CSP credentials, read a hub's explorer API and verify elections and receipts, on the protocol's Rust code compiled to WebAssembly",
   "type": "module",
   "main": "dist/index.node.cjs",

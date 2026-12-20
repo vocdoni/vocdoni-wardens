@@ -74,7 +74,7 @@ const first = async <T>(gen: AsyncGenerator<T>) => {
 
 type Call = (sdk: WardensSDK, fx: Fixtures) => Promise<unknown>;
 
-const config = (fx: Fixtures) => electionConfig('stock census', undefined, fx.cspKey, NOW);
+const config = (fx: Fixtures) => electionConfig('census', undefined, fx.cspKey, NOW);
 
 /** Every public method of the facade and its services. */
 const CALLS: Record<string, Call> = {
@@ -155,7 +155,7 @@ describe.skipIf(!REAL)('the trust table over the whole facade (SDK spec §3, AC5
       cspKey,
       voterId,
       prepared: await valid.organizer.prepareElection(
-        electionConfig('stock census', undefined, cspKey, NOW)
+        electionConfig('census', undefined, cspKey, NOW)
       ),
       built: await valid.voter.buildBallot(BALLOT),
       credential: await valid.csp.issueCredential({ electionId: ID, voterId }),

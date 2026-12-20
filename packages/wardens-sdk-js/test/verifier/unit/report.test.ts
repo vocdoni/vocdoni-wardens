@@ -49,7 +49,6 @@ const specReport = {
   hubUrl: null,
   electionId: hex('aa'),
   paramsDigest: hex('11'),
-  verifiedElection: false,
   manifestHead: hex('22'),
   state: 'finished',
   tally: ['3', '76861433640456465'],
@@ -58,6 +57,7 @@ const specReport = {
   partials: 3,
   checkKind: 'full',
   ballotProofsChecked: false,
+  warnings: ['ballot proofs not checked'],
   receipt: {
     pkgDigest: hex('00'),
     logged: false,
@@ -140,6 +140,14 @@ describe('the report contract with the wasm crate', () => {
       'errorCode'
     );
 
+    // A verified run without its proofs says so even when the module did not.
+    expect(parseReport({ ...specReport, warnings: [] }, context).warnings).toEqual([
+      'ballot proofs not checked',
+    ]);
+    expect(
+      parseReport({ ...specReport, verdict: 'refuted', warnings: [] }, context).warnings
+    ).toEqual([]);
+
     const long = parseReport(
       { ...specReport, verdict: 'incomplete', error: 'é'.repeat(5000) },
       context
@@ -183,7 +191,7 @@ describe.skipIf(!REAL)('the report of the real verifier', () => {
     const counted = await run(VERIFIED.counted, true);
     expect(counted).toMatchObject({
       verdict: 'verified',
-      verifiedElection: true,
+      warnings: ['ballot proofs not checked'],
       state: 'finished',
       tally: ['13'],
       checkKind: 'full',

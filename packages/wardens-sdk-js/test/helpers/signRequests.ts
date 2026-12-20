@@ -128,8 +128,8 @@ const organizerGlue = (): Promise<OrganizerGlue> => {
   return glue;
 };
 
-/** Canonical params of a stock census election of `organizerPk`, open for ten minutes. */
-export const stockParams = async (organizerPk: Uint8Array, voterPk: Uint8Array) => {
+/** Canonical params of a census election of `organizerPk` (two yes/no statements), open ten minutes. */
+export const censusParams = async (organizerPk: Uint8Array, voterPk: Uint8Array) => {
   const wasm = await organizerGlue();
   const wardens = [1, 2, 3].map(() => randomBytes(32));
   const list = wardens.map((pk, i) => `${bytesToHex(pk)} warden-${i}`).join('\n');
@@ -142,7 +142,20 @@ export const stockParams = async (organizerPk: Uint8Array, voterPk: Uint8Array) 
     start: String(now),
     end: String(now + 600),
     eligibility: { type: 'census', voters: [{ publicKey: bytesToHex(voterPk) }] },
-    ballot: { type: 'stock', numFields: 2, maxValue: '10' },
+    ballot: {
+      mode: {
+        numFields: 2,
+        minValue: '0',
+        maxValue: '1',
+        uniqueValues: false,
+        costExponent: 1,
+        maxValueSum: '2',
+        minValueSum: '0',
+        costFromWeight: false,
+        weighted: false,
+      },
+      maxWeight: '1',
+    },
   };
   const trusted = wasm.trusted_parse(list);
   try {

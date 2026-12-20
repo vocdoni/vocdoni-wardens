@@ -157,13 +157,16 @@ export class GroupClient {
 
 /** `verifyGroup`'s report; `outcome` is the Rust `GroupOutcome` as JSON. */
 export interface GroupReport {
-  verdict: 'complete' | 'complete_unchecked' | 'incomplete' | 'error';
+  verdict: 'complete' | 'incomplete' | 'error';
   error: string | null;
   trustedListSha256: string | null;
+  /** What the verdict does not cover, e.g. "ballot proofs not checked" without `checkBallotProofs`. */
+  warnings: string[];
   outcome: unknown;
 }
 
 export interface VerifyGroupOptions extends GroupOptions {
+  /** Check every ballot proof of every shard; default false, and the report then warns. */
   checkBallotProofs?: boolean;
   /** Shards checked at once (default 4). */
   parallel?: number;
@@ -175,9 +178,9 @@ export interface VerifyGroupOptions extends GroupOptions {
 }
 
 /**
- * `verify_group` in WASM: every shard of the group checked against `trustedListText`, the
- * covered tallies summed. An `incomplete` outcome's totals are a partial sum: never show them
- * as the result.
+ * `verify_group` in WASM: every shard of the group checked against `trustedListText`, and the
+ * covered shards' per-field sums added (each shard's lanes decoded with its own policy). An
+ * `incomplete` outcome's totals are a partial sum: never show them as the result.
  */
 export const verifyGroup = async (
   hubUrl: string,

@@ -11,7 +11,7 @@ export type CensusVoter = ({ voterId: Hex } | { publicKey: Uint8Array | Hex }) &
   weight?: bigint | number;
 };
 
-/** The rules a verified ballot proves it follows. */
+/** The rules every ballot's proof enforces; `modeOfLayout` gives a description layout's. */
 export interface BallotMode {
   numFields: number;
   minValue: bigint;
@@ -38,10 +38,8 @@ export interface ElectionConfig {
   eligibility:
     | { type: 'census'; voters: readonly CensusVoter[] }
     | { type: 'csp'; cspPublicKey: Uint8Array | Hex; maxVoters: number };
-  /** Required unless `metadata` lays out the stock ballot; with `metadata` it must match. */
-  ballot?:
-    | { type: 'stock'; numFields: number; maxValue: bigint | number }
-    | { type: 'verified'; mode: BallotMode; maxWeight: bigint | number };
+  /** The ballot every proof enforces; `mode` may be left out with `metadata`. */
+  ballot?: ElectionBallot;
   /**
    * The election's description (createElection only): built with a fresh salt, bound to the id
    * through the nonce, checked against the params before anything is sent, uploaded after.
@@ -49,6 +47,15 @@ export interface ElectionConfig {
   metadata?: MetadataDraft;
   /** 32-byte hex; default random. `buildMetadata`'s nonce binds a description to the id. */
   organizerNonce?: Hex;
+}
+
+/**
+ * The ballot mode and the largest voter weight. Without `mode`, the `metadata` layout's
+ * (`modeOfLayout`); with both they must be equal. `maxWeight` defaults to 1.
+ */
+export interface ElectionBallot {
+  mode?: BallotMode;
+  maxWeight?: bigint | number;
 }
 
 /** An invitation for a mail gate: the address and the voter key seed its link carries. */
@@ -69,7 +76,7 @@ export interface ElectionParamsInfo {
   maxValue: bigint;
   start: bigint;
   end: bigint;
-  /** Bit 0: θ = 1 allowed; bit 1: verified. */
+  /** Bit 0: θ = 1 allowed; bit 1: verified, always set. */
   flags: number;
   organizerPk: Hex;
   eligibility:
@@ -79,10 +86,8 @@ export interface ElectionParamsInfo {
   committee: Hex[];
 }
 
-export interface PolicyFile {
-  electionId: Hex;
-  /** `<electionId>.policy`. */
-  fileName: string;
+/** The ballot policy the create request carries: the hub serves it, wardens check it. */
+export interface ElectionPolicy {
   /** `StarkElectionParams::encode()`, at most 8,192 bytes. */
   bytes: Uint8Array;
   /** Computed in WASM. */
@@ -100,22 +105,14 @@ export interface PreparedElection {
   paramsHex: Hex;
   /** Postcard `Vec<CensusEntry>`, sorted; the empty vector in CSP mode. */
   census: Uint8Array;
-  /** Present exactly when the election is verified. */
-  policy: PolicyFile | null;
+  policy: ElectionPolicy;
 }
 
-export type CreateStage =
-  'policy-install' | 'policy-wait' | 'warden-delay' | 'signing' | 'submitting';
+export type CreateStage = 'signing' | 'submitting';
 
 export interface CreateOptions extends CallOptions {
   /** Awaited after preparation and before the hook, the signature and the POST (createElection only). */
   onPrepared?: (prepared: PreparedElection) => void | Promise<void>;
-  /** Puts the policy file in the policy directory of the hub and of every committee warden. */
-  installPolicy?: (policy: PolicyFile) => Promise<void>;
-  /** Default 30_000: how long the hub may take to serve the policy. */
-  policyTimeoutMs?: number;
-  /** Default 10_000: two default warden rescans. A heuristic, not an acknowledgement. */
-  wardenPolicyDelayMs?: number;
   /** Synchronous; an exception it throws is logged and ignored. */
   onProgress?: (stage: CreateStage) => void;
 }
@@ -160,9 +157,9 @@ export interface ElectionResultInfo {
   electionId: Hex;
   state: 'finished' | 'failed';
   failure: FailureKind | null;
-  /** As published: per field (stock) or per lane (verified). */
+  /** As published: per packed lane of the ballot policy. */
   tally: bigint[] | null;
-  /** Verified elections with a trusted list: the per-field sums, decoded with the authenticated policy; else null. */
+  /** With a trusted list: the per-field sums, decoded with the authenticated policy; else null. */
   fieldTally: bigint[] | null;
   consistency: 'consistent' | 'noCrossCheck' | null;
   partials: number[];

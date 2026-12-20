@@ -50,7 +50,6 @@ const report = (over: Partial<Report>): Report => ({
   hubUrl: 'http://hub.test:8700',
   electionId: '',
   paramsDigest: null,
-  verifiedElection: null,
   manifestHead: null,
   state: 'finished',
   tally: null,
@@ -59,6 +58,7 @@ const report = (over: Partial<Report>): Report => ({
   partials: null,
   checkKind: 'full',
   ballotProofsChecked: false,
+  warnings: [],
   receipt: null,
   trustSource: 'user',
   trustListSha256: null,
@@ -88,7 +88,7 @@ describe.skipIf(!REAL)('the organizer after creation, on the real WASM', () => {
     const hub = creatingHub();
     const h = harness({ runtime, handler: hub.handler, signer, list: set.list });
     const prepared = await h.organizer.prepareElection(
-      electionConfig('stock census', set.committee, cspPublicKey, start)
+      electionConfig('census', set.committee, cspPublicKey, start)
     );
     await h.organizer.submitElection(prepared);
     const body = hub.state.created?.body as Uint8Array;
@@ -193,7 +193,7 @@ describe.skipIf(!REAL)('the organizer after creation, on the real WASM', () => {
       );
       const h = harness({ runtime, handler: hub.handler, signer, list: set.list });
       const mine = await h.organizer.prepareElection(
-        electionConfig('stock census', set.committee, cspPublicKey)
+        electionConfig('census', set.committee, cspPublicKey)
       );
       await h.organizer.submitElection(mine);
       h.hub.requests.length = 0;
@@ -533,7 +533,7 @@ describe.skipIf(!REAL)('the organizer after creation, on the real WASM', () => {
                   : undefined
         );
         const h = harness({ runtime, handler: hub.handler, signer, list });
-        const config = electionConfig('stock census', set.committee, cspPublicKey);
+        const config = electionConfig('census', set.committee, cspPublicKey);
         const draft = { ...prepared } as PreparedElection;
         rows[name] = {
           prepareElection: await outcome(() => h.organizer.prepareElection(config)),

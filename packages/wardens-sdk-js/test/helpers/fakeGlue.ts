@@ -147,7 +147,6 @@ export async function verify_election(
     hubUrl,
     electionId,
     paramsDigest: expectedParamsHex ? sha(expectedParamsHex) : null,
-    verifiedElection: true,
     manifestHead: null,
     state: 'finished',
     tally: ['1'],
@@ -156,6 +155,7 @@ export async function verify_election(
     partials: 0,
     checkKind: checkBallotProofs ? 'fullWithProofs' : 'full',
     ballotProofsChecked: checkBallotProofs,
+    warnings: checkBallotProofs ? [] : ['ballot proofs not checked'],
     receipt: receiptHex
       ? {
           pkgDigest: receiptHex,

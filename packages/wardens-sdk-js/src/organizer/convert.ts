@@ -9,7 +9,7 @@ import type {
   CensusVoter,
   ElectionConfig,
   ElectionParamsInfo,
-  PolicyFile,
+  ElectionPolicy,
   PreparedElection,
 } from './types';
 
@@ -34,9 +34,8 @@ export interface ParamsJson {
   committee: string[];
 }
 
-export interface PolicyFileJson {
-  electionId: string;
-  fileName: string;
+/** `PolicyJson` of the WASM: the policy's digests. */
+export interface PolicyJson {
   sha256: string;
   rulesDigest: string;
   policyDigest: string;
@@ -47,7 +46,7 @@ export interface PreparedJson {
   electionId: string;
   paramsHex: string;
   params: ParamsJson;
-  policy: PolicyFileJson | null;
+  policy: PolicyJson;
 }
 
 const config = (message: string) => new InvalidInputError('config', message);
@@ -147,21 +146,11 @@ export const configToJson = (input: ElectionConfig): string => {
   }
 
   if (!isObject(ballot)) throw config('ballot must be an object');
-  if (ballot.type === 'stock') {
-    out.ballot = {
-      type: 'stock',
-      numFields: u8(ballot.numFields, 'ballot.numFields'),
-      maxValue: u64ToDecimal(ballot.maxValue, 'ballot.maxValue'),
-    };
-  } else if (ballot.type === 'verified') {
-    out.ballot = {
-      type: 'verified',
-      mode: modeJson(ballot.mode),
-      maxWeight: u64ToDecimal(ballot.maxWeight, 'ballot.maxWeight'),
-    };
-  } else {
-    throw config('ballot.type must be "stock" or "verified"');
-  }
+  if (ballot.mode === undefined) throw config('ballot.mode is required without metadata');
+  out.ballot = {
+    mode: modeJson(ballot.mode as BallotMode),
+    maxWeight: u64ToDecimal(ballot.maxWeight ?? 1, 'ballot.maxWeight'),
+  };
   return JSON.stringify(out);
 };
 
@@ -189,9 +178,7 @@ export const paramsFromJson = (p: ParamsJson): ElectionParamsInfo => ({
 const toJson = (value: unknown): string =>
   JSON.stringify(value, (_key, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
 
-const policyMeta = (policy: PolicyFile | PolicyFileJson): PolicyFileJson => ({
-  electionId: policy.electionId,
-  fileName: policy.fileName,
+const policyMeta = (policy: ElectionPolicy | PolicyJson): PolicyJson => ({
   sha256: policy.sha256,
   rulesDigest: policy.rulesDigest,
   policyDigest: policy.policyDigest,
@@ -210,13 +197,13 @@ export const expectedJson = (prepared: PreparedElection): string =>
 export const preparedOf = (
   described: PreparedJson,
   census: Uint8Array,
-  policy: Uint8Array | null
+  policy: Uint8Array
 ): PreparedElection => ({
   electionId: described.electionId,
   params: paramsFromJson(described.params),
   paramsHex: described.paramsHex,
   census,
-  policy: described.policy && policy ? { ...policyMeta(described.policy), bytes: policy } : null,
+  policy: { ...policyMeta(described.policy), bytes: policy },
 });
 
 /** Hex for bytes, decimal strings for u64: the saved form of a draft. */
@@ -224,15 +211,15 @@ export const serializePreparedElection = (prepared: PreparedElection): string =>
   if (!isObject(prepared)) throw malformed('a prepared election is an object');
   const { census, policy } = prepared;
   if (!(census instanceof Uint8Array)) throw malformed('census must be bytes');
-  if (policy !== null && !(isObject(policy) && policy.bytes instanceof Uint8Array)) {
-    throw malformed('policy must be null or carry its bytes');
+  if (!(isObject(policy) && policy.bytes instanceof Uint8Array)) {
+    throw malformed('policy must carry its bytes');
   }
   return toJson({
     electionId: prepared.electionId,
     paramsHex: prepared.paramsHex,
     params: prepared.params,
     census: bytesToHex(census),
-    policy: policy && { ...policyMeta(policy), bytes: bytesToHex(policy.bytes) },
+    policy: { ...policyMeta(policy), bytes: bytesToHex(policy.bytes) },
   });
 };
 
@@ -335,14 +322,7 @@ const parseParams = (value: unknown): ElectionParamsInfo => {
   };
 };
 
-const POLICY_KEYS = [
-  'electionId',
-  'fileName',
-  'bytes',
-  'sha256',
-  'rulesDigest',
-  'policyDigest',
-] as const;
+const POLICY_KEYS = ['bytes', 'sha256', 'rulesDigest', 'policyDigest'] as const;
 
 /**
  * The strict shape of a saved draft: exact keys, lowercase hex, decimal strings. The WASM checks
@@ -357,19 +337,13 @@ export const parsePreparedShape = (json: string): PreparedElection => {
     throw malformed('a saved prepared election is JSON');
   }
   const o = exactKeys(raw, ['electionId', 'paramsHex', 'params', 'census', 'policy'], 'draft');
-  let policy: PolicyFile | null = null;
-  if (o.policy !== null) {
-    const p = exactKeys(o.policy, POLICY_KEYS, 'policy');
-    if (typeof p.fileName !== 'string') throw malformed('policy.fileName must be a string');
-    policy = {
-      electionId: hexField(p.electionId, 'policy.electionId', 32),
-      fileName: p.fileName,
-      bytes: bytesOfHex(hexField(p.bytes, 'policy.bytes')),
-      sha256: hexField(p.sha256, 'policy.sha256', 32),
-      rulesDigest: hexField(p.rulesDigest, 'policy.rulesDigest', 32),
-      policyDigest: hexField(p.policyDigest, 'policy.policyDigest', 32),
-    };
-  }
+  const p = exactKeys(o.policy, POLICY_KEYS, 'policy');
+  const policy: ElectionPolicy = {
+    bytes: bytesOfHex(hexField(p.bytes, 'policy.bytes')),
+    sha256: hexField(p.sha256, 'policy.sha256', 32),
+    rulesDigest: hexField(p.rulesDigest, 'policy.rulesDigest', 32),
+    policyDigest: hexField(p.policyDigest, 'policy.policyDigest', 32),
+  };
   return {
     electionId: hexField(o.electionId, 'electionId', 32),
     params: parseParams(o.params),

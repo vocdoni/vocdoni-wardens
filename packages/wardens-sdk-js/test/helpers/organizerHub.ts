@@ -98,15 +98,55 @@ export const wardensResponse = (wardens: FakeWarden[]) =>
     )
   );
 
+const readVarint = (b: Uint8Array, at: number): [number, number] => {
+  let r = 0;
+  for (let s = 0, i = at; i < b.length && s < 28; s += 7, i++) {
+    r |= (b[i] & 0x7f) << s;
+    if (b[i] < 0x80) return [r, i + 1 - at];
+  }
+  return [-1, 0];
+};
+
+const POLICY_VERSION = 3;
+
+/**
+ * The ballot policy that ends a `CreateElection` body (`varint(len) || policy`), found by its
+ * own shape: the policy's version, then canonical params whose version, id and nonce (65 bytes,
+ * the same in both encodings) are the ones the body starts with. `null` when it has none.
+ */
+export const policyOfBody = (body: Uint8Array): Uint8Array | null => {
+  for (let len = 1; len <= 8192 && len < body.length; len++) {
+    const at = body.length - len;
+    const head = varint(len);
+    if (!head.every((x, i) => body[at - head.length + i] === x)) continue;
+    const policy = body.subarray(at);
+    if (policy[0] !== POLICY_VERSION) continue;
+    const [k, n] = readVarint(policy, 1);
+    if (k <= 65 || 1 + n + k > policy.length) continue;
+    const head65 = policy.subarray(1 + n, 1 + n + 65);
+    if (head65.every((x, i) => body[i] === x)) return new Uint8Array(policy);
+  }
+  return null;
+};
+
+/** A `CreateElection` body without the policy that ends it. */
+export const withoutPolicy = (body: Uint8Array): Uint8Array => {
+  const policy = policyOfBody(body);
+  return policy
+    ? body.subarray(0, body.length - policy.length - varint(policy.length).length)
+    : body;
+};
+
 /**
  * `GET /v1/elections/{id}` of the election a `CreateElection` body created: its params and
  * organizer signature, with no key set yet.
  */
 export const electionInfo = (
-  createBody: Uint8Array,
+  body: Uint8Array,
   censusLength: number,
   state: HubState = 'key_ceremony'
 ) => {
+  const createBody = withoutPolicy(body);
   const sigAt = createBody.length - SIG_BYTES;
   const params = createBody.subarray(0, sigAt - varint(SIG_BYTES).length - censusLength);
   return concat(
@@ -168,6 +208,7 @@ export interface HubRequest {
   method: string;
   path: string;
   body: Uint8Array;
+  headers: Headers;
 }
 export type HubAnswer =
   { status?: number; body?: Uint8Array; headers?: Record<string, string> } | 'drop' | 'hang';
@@ -180,7 +221,12 @@ export const fakeHub = (handler: HubHandler) => {
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     const body = init?.body ? new Uint8Array(init.body as Uint8Array) : new Uint8Array(0);
-    const req = { method: init?.method ?? 'GET', path: url.pathname, body };
+    const req = {
+      method: init?.method ?? 'GET',
+      path: url.pathname,
+      body,
+      headers: new Headers(init?.headers),
+    };
     requests.push(req);
     pending++;
     try {
@@ -254,8 +300,8 @@ export const MODE = {
   weighted: true,
 };
 
-export type Shape = 'stock census' | 'stock csp' | 'verified census' | 'verified csp';
-export const SHAPES: Shape[] = ['stock census', 'stock csp', 'verified census', 'verified csp'];
+export type Shape = 'census' | 'csp';
+export const SHAPES: Shape[] = ['census', 'csp'];
 
 export const electionConfig = (
   shape: Shape,
@@ -263,7 +309,6 @@ export const electionConfig = (
   cspPublicKey: Uint8Array,
   start = NOW
 ): ElectionConfig => {
-  const verified = shape.startsWith('verified');
   return {
     nu: 3,
     theta: 2,
@@ -277,12 +322,10 @@ export const electionConfig = (
           type: 'census',
           voters: [1, 2, 3, 4].map(i => ({
             voterId: bytesToHex(randomBytes(32)),
-            weight: verified ? i : 1,
+            weight: i,
           })),
         },
-    ballot: verified
-      ? { type: 'verified', mode: MODE, maxWeight: 4n }
-      : { type: 'stock', numFields: 2, maxValue: 10n },
+    ballot: { mode: MODE, maxWeight: 4n },
   };
 };
 
@@ -362,8 +405,8 @@ export const harness = (o: HarnessOptions): Harness => {
 };
 
 /**
- * A hub that creates elections: it serves the policy once installed, answers the create POST
- * and then the election's info. `script` may answer a request first.
+ * A hub that creates elections: it answers the create POST, then serves the election's info
+ * and the policy the POST carried. `script` may answer a request first.
  */
 export const creatingHub = (script?: (req: HubRequest) => HubAnswer | undefined) => {
   const state = {
@@ -382,6 +425,8 @@ export const creatingHub = (script?: (req: HubRequest) => HubAnswer | undefined)
     if (req.method === 'POST' && req.path === '/v1/elections') {
       const id = idOfBody(req.body);
       state.created ??= { body: req.body, id: bytesToHex(id) };
+      const policy = policyOfBody(req.body);
+      if (policy) state.policies.set(bytesToHex(id), policy);
       return { body: createResponse(id) };
     }
     const policy = /^\/v1\/elections\/([0-9a-f]{64})\/policy$/.exec(req.path);
@@ -396,12 +441,7 @@ export const creatingHub = (script?: (req: HubRequest) => HubAnswer | undefined)
     }
     return { status: 404, body: apiError('NotFound') };
   };
-  /** The hook of `createElection`: the file goes where the hub serves it. */
-  const installPolicy = (policy: { electionId: string; bytes: Uint8Array }) => {
-    state.policies.set(policy.electionId, new Uint8Array(policy.bytes));
-    return Promise.resolve();
-  };
-  return { state, handler, installPolicy };
+  return { state, handler };
 };
 
 /** A fresh organizer key, its public key, and a CSP key. */
@@ -443,11 +483,7 @@ export const redundantPaths = (prepared: PreparedElection): string[] => {
     }
   };
   walk(prepared.params, 'params');
-  if (prepared.policy) {
-    for (const k of ['electionId', 'fileName', 'sha256', 'rulesDigest', 'policyDigest']) {
-      out.push(`policy.${k}`);
-    }
-  }
+  for (const k of ['sha256', 'rulesDigest', 'policyDigest']) out.push(`policy.${k}`);
   return out;
 };
 

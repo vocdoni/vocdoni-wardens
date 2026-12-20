@@ -9,15 +9,17 @@ import {
 } from './config';
 import { CspIssuer } from './csp/CspIssuer';
 import {
+  hasHubErrorCode,
   HubVersionError,
   NotInitializedError,
   SignerError,
+  VerificationError,
   WardensError,
   WasmError,
 } from './errors';
-import { HubTransport } from './hub/transport';
+import { HubTransport, MAX_POLICY_BYTES } from './hub/transport';
 import { PUBLIC_KEY_BYTES } from './keys/serialize';
-import { openMetadata } from './metadata';
+import { openMetadata, type MetadataDocument } from './metadata';
 import { Organizer } from './organizer/organizer';
 import type {
   CreateOptions,
@@ -102,8 +104,8 @@ export class WardensSDK {
       fetch: this.config.fetch,
       timeoutMs: settings.timeouts.requestMs,
       logger: this.config.logger,
-      openMetadata: (bytes, paramsHex, electionId) =>
-        openMetadata(bytes, paramsHex, electionId, { runtime: this.runtime() }),
+      openMetadata: (bytes, paramsHex, electionId, options) =>
+        this.openDescription(bytes, paramsHex, electionId, options?.signal),
     });
     if (this.config.trustedWardens !== undefined) {
       const source = settings.trustSource ?? 'user';
@@ -239,7 +241,7 @@ export class WardensSDK {
     return this.verifier.verifyElection(electionId, options);
   }
 
-  /** The light check of one receipt of a verified election; needs a trusted list. */
+  /** The light check of one receipt; needs a trusted list. */
   checkReceipt(receipt: Receipt | string, options?: CallOptions): Promise<Report> {
     return this.verifier.checkReceipt(receipt, options);
   }
@@ -307,8 +309,35 @@ export class WardensSDK {
     this.config.logger.info('hub checked', {
       protocol: info.protocolVersion,
       envelope: info.envelopeVersion,
-      verified: info.verified,
     });
+  }
+
+  // A description is shown only under a served policy that binds the params; without one, or
+  // with a policy of other params, it is a mismatch like a document that does not fit.
+  private async openDescription(
+    bytes: Uint8Array,
+    paramsHex: Hex,
+    electionId: Hex,
+    signal?: AbortSignal
+  ): Promise<MetadataDocument> {
+    const mismatch = (detail: string, cause: unknown) =>
+      new VerificationError('metadata_mismatch', detail, { cause });
+    let policy: Uint8Array;
+    try {
+      policy = await this.transport.get(`/v1/elections/${electionId}/policy`, {
+        signal,
+        maxBytes: MAX_POLICY_BYTES,
+      });
+    } catch (err) {
+      if (!hasHubErrorCode(err, 'NotFound')) throw err;
+      throw mismatch('the hub serves no ballot policy for this election', err);
+    }
+    try {
+      return await openMetadata(bytes, paramsHex, policy, electionId, { runtime: this.runtime() });
+    } catch (err) {
+      if (!(err instanceof VerificationError) || err.reason !== 'policy') throw err;
+      throw mismatch(err.detail, err);
+    }
   }
 
   // SDK spec §3 init step 3: the configured signer answers with a key of the right length.

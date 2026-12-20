@@ -130,25 +130,32 @@ describe('castBallot', () => {
       recast: false,
       attempts: 1,
     });
-    expect(built[0]).toMatchObject({ pkgDigest: FIRST, castAt: 1_500, weight: 1n, proofBytes: 0 });
+    expect(built[0]).toMatchObject({
+      pkgDigest: FIRST,
+      castAt: 1_500,
+      weight: 1n,
+      proofBytes: 1000,
+    });
     expect(double.requests).toHaveLength(1);
     expect(double.requests[0]).toMatchObject({ purpose: 'ballot', paramsHex: PARAMS_HEX });
     expect(stages.map(s => s.stage)).toEqual([
       'key-set',
+      'policy',
       'weight',
       'building',
+      'proving',
       'signing',
       'submitting',
     ]);
   });
 
-  it('clamps cast_at to the window and keeps the census weight of a verified election', async () => {
-    const { voter, fake } = setup(undefined, { election: { verified: true }, clock: () => 9_999 });
+  it('clamps cast_at to the window and keeps the census weight', async () => {
+    const { voter, fake } = setup(undefined, { clock: () => 9_999 });
     const result = await voter.castBallot(BALLOT);
     expect(result.castAt).toBe(END);
     expect(fake.log).toContain('policy_open');
     expect(fake.log).toContain('census_weight');
-    expect(fake.log).toContain('ballot_prepare_verified');
+    expect(fake.log).toContain('ballot_prepare');
   });
 
   it('is not ready while the election has no key set', async () => {
@@ -164,9 +171,8 @@ describe('castBallot', () => {
   });
 
   it('is not ready while the hub serves no policy', async () => {
-    const { voter, double } = setup(
-      req => (req.path === `${ELECTION}/policy` ? apiErrorJson(404, 'NotFound') : undefined),
-      { election: { verified: true } }
+    const { voter, double } = setup(req =>
+      req.path === `${ELECTION}/policy` ? apiErrorJson(404, 'NotFound') : undefined
     );
     expect(await failure(voter.castBallot(BALLOT))).toMatchObject({
       name: 'ElectionNotReadyError',

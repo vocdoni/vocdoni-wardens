@@ -20,13 +20,13 @@ const logged = await sdk.waitForBallotStatus(electionId, cast.pkgDigest);
 console.log(logged.status, logged.batchNo, logged.certified); // 'logged' 3 true
 ```
 
-`votes` has one value per ballot field. Values are integers (`number` or `bigint`); one out of range, or the wrong count, is a `BallotRuleError` before anything is sent. A verified election takes the same call: the SDK fetches the policy from the hub, checks it against the signed params, reads the voter's weight from the served census (or from `weight` in the config) and proves the ballot in the `work` worker, which is much slower than a stock ballot.
+`votes` has one value per field of the election's ballot mode (`encodeAnswers` gives them for a description's layout). Values are integers (`number` or `bigint`); a ballot the mode refuses (a value out of range, the wrong count, sums out of bounds) is a `BallotRuleError` before anything is proven or sent. The SDK fetches the policy from the hub, checks it against the signed params, reads the voter's weight from the served census (or from `weight` in the config, or the credential) and proves the ballot in the `work` worker; `onProgress` reports `key-set`, `policy`, `weight`, `building`, `proving`, `signing` and `submitting`. Proving takes seconds, so show the progress.
 
 | Config field | Meaning |
 |---|---|
 | `credential` | CSP elections: the 3,381-byte credential |
-| `weight` | Verified census elections: the census weight; default: read from the census |
-| `policy` | Verified elections: the policy bytes; default: fetched from the hub |
+| `weight` | Census elections: the census weight; default: read from the census |
+| `policy` | The policy bytes; default: fetched from the hub. Checked against the signed params either way. |
 | `expectedParamsHex`, `expectedOrganizerKey` | Pin the election: refuse params or an organizer other than these |
 | `allowThetaOne` | Accept a committee threshold of 1 |
 

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
+  BALLOT_PROOFS_NOT_CHECKED,
   InvalidInputError,
   RECEIPT_PARAMS_MISMATCH,
   VerificationError,
@@ -58,12 +59,14 @@ describe.skipIf(!REAL)('verification on the real WASM over a recorded verified e
     expect(counted).toMatchObject({
       verdict: 'verified',
       hubUrl: hub.url,
-      verifiedElection: true,
       state: 'finished',
       tally: VERIFIED.tally,
       checkKind: 'full',
       trustSource: 'user',
       trustListSha256: sdk.trust?.sha256,
+      // Proof checking is optional in the browser, and a report without it says so.
+      ballotProofsChecked: false,
+      warnings: [BALLOT_PROOFS_NOT_CHECKED],
       receipt: {
         pkgDigest: VERIFIED.counted,
         logged: true,
@@ -103,7 +106,7 @@ describe.skipIf(!REAL)('verification on the real WASM over a recorded verified e
     expect(counted).toMatchObject({
       verdict: 'verified',
       checkKind: 'light',
-      verifiedElection: true,
+      warnings: [],
       tally: VERIFIED.tally,
       receipt: { counted: true, pinned: true },
     });

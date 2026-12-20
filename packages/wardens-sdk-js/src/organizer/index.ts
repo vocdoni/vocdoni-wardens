@@ -1,23 +1,18 @@
 export { serializePreparedElection } from './convert';
-export {
-  DEFAULT_POLICY_TIMEOUT_MS,
-  DEFAULT_WARDEN_POLICY_DELAY_MS,
-  Organizer,
-  parsePreparedElection,
-  type OrganizerContext,
-} from './organizer';
+export { Organizer, parsePreparedElection, type OrganizerContext } from './organizer';
 export type {
   BallotMode,
   CensusVoter,
   CreateOptions,
   CreateStage,
   CreatedElection,
+  ElectionBallot,
   ElectionConfig,
   ElectionParamsInfo,
+  ElectionPolicy,
   ElectionResultInfo,
   ElectionStateInfo,
   OrganizerService,
-  PolicyFile,
   PreparedElection,
   ReadyElection,
   WaitForReadyOptions,

@@ -25,7 +25,10 @@ export const CHECK_KINDS: readonly CheckKind[] = ['full', 'fullWithProofs', 'lig
 
 /** Options of `verifyElection`. */
 export interface VerifyOptions extends CallOptions {
-  /** Also check every ballot's validity proof (verified elections). Default false. */
+  /**
+   * Also check every ballot's validity proof. Default false (it costs seconds per ballot in a
+   * browser); a report without them carries the warning `BALLOT_PROOFS_NOT_CHECKED`.
+   */
   checkBallotProofs?: boolean;
   /** A full Receipt pins its params; a bare digest is an unpinned lookup. */
   receipt?: Receipt | Hex;
@@ -34,7 +37,7 @@ export interface VerifyOptions extends CallOptions {
   selfConsistency?: boolean;
 }
 
-/** A verified election's policy file: the ballot's real fields and how they pack into lanes. */
+/** An election's ballot policy: the ballot's fields and how they pack into lanes. */
 export interface BallotPolicy {
   electionId: Hex;
   /** Digest of the params the policy is of; it binds no other params. */
@@ -68,9 +71,9 @@ export interface DecodedTally {
 export interface VerifierService {
   verifyElection(electionId: Hex, options?: VerifyOptions): Promise<Report>;
   checkReceipt(receipt: Receipt | string, options?: CallOptions): Promise<Report>;
-  /** The hub's policy of a verified election, as served; `null` when it serves none. */
+  /** The hub's policy of the election, as served; `null` when it serves none. */
   describePolicy(electionId: Hex, options?: CallOptions): Promise<BallotPolicy | null>;
-  /** A verified election's lane tally as per-field sums; `null` when the hub serves no policy. */
+  /** An election's lane tally as per-field sums; `null` when the hub serves no policy. */
   decodeTally(
     electionId: Hex,
     lanes: readonly (string | bigint)[],
