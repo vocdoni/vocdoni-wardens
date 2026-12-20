@@ -13,9 +13,10 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 | What limited it (unverified, historical) | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
 | Distributed test network (unverified, historical) | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); the hub caps ingest at about 200 ballots/s whatever the CPU, and with the ingest queue a client waits 2 s instead of 16 s but the rate drops to about 100/s |
 | Largest at ν = 16 (unverified, historical) | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
-| Ballot proof, native, one thread | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
-| Ballot proof, WASM (Node) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
-| Ballot proof size and verify | 582 to 959 KB over the grid, 2.3 to 3.7 ms to verify; the widest policy the circuit accepts (20-bit values, 62-bit cost range, ν = θ = 16) reaches 1.82 MB, under half of `MAX_PROOF_BYTES` |
+| Ballot proof, profile P64x4 (current) | ν = 5, 8 fields: 396.8 KB median (399.8 KB max), 515 ms median to prove on one thread, 1.62 ms to verify; ν = 16, 16 fields: 429.2 KB, 1.23 s, 2.12 ms (Intel i9-14900K, [Ballot STARK, profile P64x4](#ballot-stark-profile-p64x4)) |
+| Ballot proof, native, one thread (P16x4) | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
+| Ballot proof, WASM (Node, P16x4) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
+| Ballot proof size and verify (P16x4) | 582 to 959 KB over the grid, 2.3 to 3.7 ms to verify; the widest policy the circuit accepts (20-bit values, 62-bit cost range, ν = θ = 16) reaches 1.82 MB, under half of `MAX_PROOF_BYTES` |
 | Admission at the hub | 0.10 ms per envelope without a proof (0.14 ms with a CSP credential), 2.4 ms with one; 5,800 proved envelopes/s on 32 threads |
 | Verified, single machine | largest 20,000 voters at ν = 5; 97 proofs/s on 32 threads (about 6 per physical core), 27/s at ν = 16; verified ingest about 110 ballots/s with one batch in flight |
 | Warden tally | 1.44 ms of CPU per counted ballot per warden; 0.30 ms of wall time per counted ballot with five wardens on 32 threads (5 minutes at 10^6) |
@@ -97,6 +98,35 @@ xychart-beta
 A package costs `0.73·ν` ms to build (one opening and one ML-KEM encapsulation per warden), and
 each warden's custody check is one `check_share`, 0.73 ms, whatever ν and the lane count. The
 aggregate check and the commitment sums are negligible next to them.
+
+## Ballot STARK, profile P64x4
+
+New elections prove under P64x4 (blowup 64, 4-to-1 folding, caps of 32 digests, SPEC.md "STARK
+security"); the grids below were measured with P16x4, the profile of earlier elections. The
+starting profile (28 queries, query, commit and batch proof of work 20, 6 and 18 bits) had 100.77
+proven bits under DKT26 but 97.77 under BCHKS25. Each candidate below clears 100 under both
+(weakest round, `security_bound_holds_on_supported_shapes`, worst of its 27 shapes).
+
+Measured on an Intel Core i9-14900K (one P-core thread pinned with `taskset`, other jobs running on
+the host), at commit `398fe84` with the profile constants changed per candidate: approval
+fixtures (`fixture <dir> 5 3 8 light`, `fixture <dir> 16 9 16 light`), `examples/native <dir> 6`
+and `examples/verify <dir> 3`, round robin over the candidates for 8 rounds, so 40 warm proofs and
+24 verifications per cell. Proof sizes vary with the salts and proof-of-work witnesses.
+
+| Profile (queries, query / commit / batch PoW bits) | Proven DKT26 / BCHKS25 | ν = 5: proof median / max | ν = 5: prove median (mean, p90) | ν = 5: verify | ν = 16: proof median / max | ν = 16: prove median | ν = 16: verify |
+|---|---|---|---|---|---|---|---|
+| start (28, 20 / 6 / 18) | 100.77 / 97.77 | 396,567 / 400,535 B | 381 ms (386, 437) | 1.62 ms | 429,160 / 432,760 B | 1,136 ms | 2.15 ms |
+| **chosen** (28, 21 / 9 / 21) | 102.55 / 100.15 | 396,791 / 399,831 B | 515 ms (548, 713) | 1.62 ms | 429,192 / 432,760 B | 1,232 ms | 2.12 ms |
+| (29, 20 / 8 / 19) | 103.01 / 100.55 | 408,805 / 413,414 B | 375 ms (385, 457) | 1.65 ms | 442,441 / 446,698 B | 1,160 ms | 2.17 ms |
+| (30, 17 / 8 / 19) | 102.87 / 100.33 | 421,715 / 424,756 B | 357 ms (365, 407) | 1.71 ms | 456,058 / 460,347 B | 1,113 ms | 2.22 ms |
+| (31, 20 / 8 / 19) | 104.96 / 100.78 | 434,865 / 439,170 B | 371 ms (387, 459) | 1.74 ms | 469,963 / 473,996 B | 1,148 ms | 2.25 ms |
+
+The chosen profile keeps the proof size and buys the BCHKS25 bits with proof of work: query and
+batch grinding of 2^21 hashes each on average instead of 2^20 and 2^18, so prove time rises by a third at
+ν = 5 and its tail widens (p90 713 ms, the slowest of 40 runs 1.08 s); it stays under the 0.6 s
+median budget at ν = 5. One more query (29) would keep prove time and cost 12 KB per proof. The
+last row also passes BCHKS25 if its Theorems 4.2 and 4.6 are read with the proximity parameter
+they print (about twice the one their proof needs, SPEC.md "STARK security").
 
 ## Ballot STARK, native
 
