@@ -1,15 +1,19 @@
-//! Ballot bodies by address (SPEC.md "Admission rules"): every reader of body bytes goes through
-//! [`BodyStore`], keyed by `(election_id, body_hash)`. [`SqliteBodies`] reads the schema 23
-//! `ballot_body_parts` on its own read-only connections.
+//! Ballot bodies by address (SPEC.md "Ingest queue", Storage): every reader of body bytes goes
+//! through [`BodyStore`], keyed by `(election_id, body_hash)`. [`FileBodies`] keeps one
+//! write-once file per body under `<data-dir>/bodies/`; only the hub's writer creates or
+//! unlinks an address.
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use rusqlite::Connection;
+use wardens_protocol::wire::hex32;
 use wardens_protocol::{Digest, ElectionId};
 
 use crate::HubConfig;
 use crate::error::HubError;
-use crate::store::{self, Db, HubStoreError};
+use crate::store::{self, Db};
 
 /// What a body read finds at an address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,64 +42,403 @@ pub trait BodyStore: Send + Sync + 'static {
     fn unlogged(&self, eid: &ElectionId, hash: &Digest) -> bool;
 }
 
-/// The hub's body store: `bodies_override` under `test-hooks`, else [`SqliteBodies`] on the
-/// hub's file.
+/// The hub's body store: `bodies_override` under `test-hooks`, else the [`FileBodies`] of the
+/// data directory. Either way the files are attached to the writer and swept
+/// ([`startup_sweep`]) before the hub serves, and their full check starts in the background.
 pub fn open_store(config: &HubConfig, db: &Db) -> Result<Arc<dyn BodyStore>, HubError> {
-    let _ = db;
+    #[allow(unused_mut)]
+    let mut files = FileBodies::open(&config.db_path());
+    #[cfg(feature = "test-hooks")]
+    {
+        files.crash_at = config.hooks.crash_at;
+    }
+    let files = Arc::new(files);
+    db.attach_files(files.clone())?;
+    db.write_now(|c| startup_sweep(c, &files))?;
+    background_check(config.db_path(), files.clone(), db.dead_flag());
     #[cfg(feature = "test-hooks")]
     if let Some(b) = &config.bodies_override {
         return Ok(b.clone());
     }
-    Ok(Arc::new(SqliteBodies::open(&config.db_path())?))
+    Ok(files)
 }
 
-/// Bodies in `ballot_body_parts`, read on a pool of read-only connections it opens itself, so
-/// a caller holding a reader or the writer never waits for a seat of its own pool.
-pub struct SqliteBodies {
-    path: PathBuf,
-    idle: Mutex<Vec<Connection>>,
+/// A body written and fsynced under its election's `tmp/`, waiting for the writer to give it
+/// its address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Staged {
+    pub eid: ElectionId,
+    pub hash: Digest,
+    pub len: u64,
+    pub env_len: u64,
+    pub tmp: PathBuf,
 }
 
-impl SqliteBodies {
-    pub fn open(path: &Path) -> Result<SqliteBodies, HubStoreError> {
-        let first = store::open_reader(path)?;
-        Ok(SqliteBodies {
-            path: path.to_path_buf(),
-            idle: Mutex::new(vec![first]),
+/// Staged bodies a request hands to the writer: whatever is still here when it drops (the
+/// request gone before the writer took them) is unlinked.
+#[derive(Debug, Default)]
+pub struct StagedJob(pub Vec<Staged>);
+
+impl Drop for StagedJob {
+    fn drop(&mut self) {
+        for s in self.0.drain(..) {
+            let _ = std::fs::remove_file(&s.tmp);
+        }
+    }
+}
+
+fn io(e: std::io::Error) -> store::HubStoreError {
+    store::HubStoreError::Bodies(e.to_string())
+}
+
+/// One file per body: `<root>/<eid hex>/<aa>/<hash hex>`, `<hash hex>.env` once its proof is
+/// purged, and `<root>/<eid hex>/tmp/` for files not yet at their address.
+pub struct FileBodies {
+    root: PathBuf,
+    unlogged: Mutex<HashMap<ElectionId, HashSet<Digest>>>,
+    /// The writer's dead flag: no file is linked or unlinked once it is set.
+    dead: OnceLock<Arc<AtomicBool>>,
+    /// The terminal purge's counted set and scan position (`store::purge_step`).
+    pub(crate) purge_keep: Mutex<Option<store::PurgeKeep>>,
+    #[cfg(feature = "test-hooks")]
+    pub crash_at: Option<crate::hooks::HubCrashPoint>,
+}
+
+impl FileBodies {
+    /// The bodies of the hub file at `db_path`, in `bodies/` beside it.
+    pub fn open(db_path: &Path) -> FileBodies {
+        let dir = db_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        FileBodies {
+            root: dir.join("bodies"),
+            unlogged: Mutex::default(),
+            dead: OnceLock::new(),
+            purge_keep: Mutex::default(),
+            #[cfg(feature = "test-hooks")]
+            crash_at: None,
+        }
+    }
+
+    /// The bodies of the file `conn` has open.
+    pub fn of(conn: &rusqlite::Connection) -> FileBodies {
+        FileBodies::open(Path::new(conn.path().unwrap_or_default()))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn set_dead(&self, flag: Arc<AtomicBool>) {
+        let _ = self.dead.set(flag);
+    }
+
+    /// True once the writer is dead: a simulated crash leaves every file as it is.
+    pub fn stopped(&self) -> bool {
+        self.dead.get().is_some_and(|d| d.load(Ordering::SeqCst))
+    }
+
+    /// Fires `point` if the test armed it: the writer is dead from here on.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn crash_point(&self, point: crate::hooks::HubCrashPoint) -> bool {
+        if self.crash_at != Some(point) {
+            return false;
+        }
+        tracing::warn!(?point, "test hook: simulated crash");
+        if let Some(d) = self.dead.get() {
+            d.store(true, Ordering::SeqCst);
+        }
+        true
+    }
+
+    fn election_dir(&self, eid: &ElectionId) -> PathBuf {
+        self.root.join(hex32(eid))
+    }
+
+    fn tmp_dir(&self, eid: &ElectionId) -> PathBuf {
+        self.election_dir(eid).join("tmp")
+    }
+
+    /// The file of body `hash`.
+    pub fn address(&self, eid: &ElectionId, hash: &Digest) -> PathBuf {
+        let hex = hex32(hash);
+        self.election_dir(eid).join(&hex[..2]).join(hex)
+    }
+
+    /// The envelope file a proof purge leaves.
+    pub fn env_path(&self, eid: &ElectionId, hash: &Digest) -> PathBuf {
+        let mut p = self.address(eid, hash).into_os_string();
+        p.push(".env");
+        PathBuf::from(p)
+    }
+
+    /// Writes `bytes` to a new file under the election's `tmp/`, named after `name`, and fsyncs
+    /// it.
+    fn write_tmp(&self, eid: &ElectionId, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        let dir = self.tmp_dir(eid);
+        ensure_dir(&dir)?;
+        let mut r = [0u8; 8];
+        rand::Rng::fill_bytes(&mut wardens_crypto::os_rng(), &mut r);
+        let path = dir.join(format!("{name}.{}", hex_bytes(&r)));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(path)
+    }
+
+    /// Writes body `bytes` (`env_len` of them the envelope) to `tmp/<hash hex>.<random>`.
+    pub fn stage(&self, eid: &ElectionId, bytes: &[u8], env_len: u64) -> std::io::Result<Staged> {
+        let hash = wardens_protocol::body::body_hash(bytes);
+        let tmp = self.write_tmp(eid, &hex32(&hash), bytes)?;
+        Ok(Staged {
+            eid: *eid,
+            hash,
+            len: bytes.len() as u64,
+            env_len,
+            tmp,
         })
     }
 
-    fn with<T>(
+    /// [`FileBodies::stage`] of an envelope in its public form, its proof set.
+    pub fn stage_envelope(
         &self,
-        f: impl FnOnce(&Connection) -> Result<T, HubStoreError>,
-    ) -> Result<T, HubStoreError> {
-        let taken = self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop();
-        let conn = match taken {
-            Some(c) => c,
-            None => store::open_reader(&self.path)?,
+        eid: &ElectionId,
+        env: &wardens_protocol::package::BallotEnvelope,
+    ) -> Result<Staged, store::HubStoreError> {
+        let bytes = wardens_protocol::body::body_bytes(env)?;
+        let env_len = bytes.len() - env.validity_proof.as_ref().map_or(0, Vec::len);
+        self.stage(eid, &bytes, env_len as u64).map_err(io)
+    }
+
+    /// Hard-links a staged file to its address (a file left there by a deleted row of the same
+    /// bytes is replaced); returns the directory to fsync.
+    pub fn link(&self, s: &Staged) -> std::io::Result<PathBuf> {
+        let addr = self.address(&s.eid, &s.hash);
+        let dir = addr.parent().map(Path::to_path_buf).unwrap_or_default();
+        ensure_dir(&dir)?;
+        match std::fs::hard_link(&s.tmp, &addr) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&addr)?;
+                std::fs::hard_link(&s.tmp, &addr)?;
+            }
+            r => r?,
+        }
+        Ok(dir)
+    }
+
+    /// Unlinks the file at `hash`'s address and, with `env`, its envelope file. Missing files
+    /// are no error. Returns the directory to fsync.
+    pub fn unlink(&self, eid: &ElectionId, hash: &Digest, env: bool) -> std::io::Result<PathBuf> {
+        let addr = self.address(eid, hash);
+        remove_if_there(&addr)?;
+        if env {
+            remove_if_there(&self.env_path(eid, hash))?;
+        }
+        Ok(addr.parent().map(Path::to_path_buf).unwrap_or_default())
+    }
+
+    /// Writes the envelope file of a body from the first `env_len` bytes of its file (temporary
+    /// file, fsync, rename); returns the directory to fsync, `None` when the body file is gone.
+    pub fn write_env(
+        &self,
+        eid: &ElectionId,
+        hash: &Digest,
+        env_len: u64,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let Some(env) = self.prefix(&self.address(eid, hash), env_len)? else {
+            return Ok(None);
         };
-        let out = f(&conn);
-        self.idle
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(conn);
-        out
+        let tmp = self.write_tmp(eid, &format!("{}.env", hex32(hash)), &env)?;
+        let to = self.env_path(eid, hash);
+        std::fs::rename(&tmp, &to)?;
+        Ok(to.parent().map(Path::to_path_buf))
+    }
+
+    /// The first `n` bytes of `path`, `None` if it does not exist or is shorter.
+    fn prefix(&self, path: &Path, n: u64) -> std::io::Result<Option<Vec<u8>>> {
+        let f = match std::fs::File::open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            r => r?,
+        };
+        let mut out = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+        f.take(n).read_to_end(&mut out)?;
+        Ok((out.len() as u64 == n).then_some(out))
+    }
+
+    /// Adds a body to the unlogged set (before its file is linked).
+    pub fn add_unlogged(&self, eid: &ElectionId, hash: &Digest) {
+        self.set().entry(*eid).or_default().insert(*hash);
+    }
+
+    /// Takes a body out of the unlogged set (after the commit that logs or deletes its row).
+    pub fn remove_unlogged(&self, eid: &ElectionId, hash: &Digest) {
+        let mut set = self.set();
+        if let Some(s) = set.get_mut(eid) {
+            s.remove(hash);
+            if s.is_empty() {
+                set.remove(eid);
+            }
+        }
+    }
+
+    /// Replaces the unlogged set (start-up).
+    pub fn set_unlogged(&self, bodies: impl IntoIterator<Item = (ElectionId, Digest)>) {
+        let mut set = self.set();
+        set.clear();
+        for (e, h) in bodies {
+            set.entry(e).or_default().insert(h);
+        }
+    }
+
+    fn set(&self) -> std::sync::MutexGuard<'_, HashMap<ElectionId, HashSet<Digest>>> {
+        self.unlogged.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Every file under an election's `tmp/`: its election, path and the address it names (a
+    /// purge's envelope file names none).
+    pub fn tmp_files(&self) -> std::io::Result<Vec<(ElectionId, PathBuf, Option<Digest>)>> {
+        let mut out = Vec::new();
+        for (eid, dir) in self.elections()? {
+            let tmp = dir.join("tmp");
+            let entries = match std::fs::read_dir(&tmp) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                r => r?,
+            };
+            for e in entries {
+                let path = e?.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let mut parts = name.split('.');
+                let hash = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(h), Some(_), None) => wardens_protocol::wire::parse_hex32(h).ok(),
+                    _ => None,
+                };
+                out.push((eid, path, hash));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The elections that have a directory, with it.
+    fn elections(&self) -> std::io::Result<Vec<(ElectionId, PathBuf)>> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            r => r?,
+        };
+        let mut out = Vec::new();
+        for e in entries {
+            let path = e?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if let Ok(eid) = wardens_protocol::wire::parse_hex32(name) {
+                out.push((eid, path));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every body and envelope file of `eid` (all elections with `None`): `(election, hash,
+    /// is_env, size)`; a file of any other name is listed with no hash.
+    pub fn files(&self, eid: Option<&ElectionId>) -> std::io::Result<Vec<FileEntry>> {
+        let mut out = Vec::new();
+        for (e, dir) in self.elections()? {
+            if eid.is_some_and(|want| *want != e) {
+                continue;
+            }
+            for sub in std::fs::read_dir(&dir)? {
+                let sub = sub?.path();
+                if sub.file_name().is_some_and(|n| n == "tmp") || !sub.is_dir() {
+                    continue;
+                }
+                for f in std::fs::read_dir(&sub)? {
+                    let f = f?;
+                    let path = f.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let (stem, env) = match name.strip_suffix(".env") {
+                        Some(s) => (s, true),
+                        None => (name, false),
+                    };
+                    out.push(FileEntry {
+                        eid: e,
+                        hash: wardens_protocol::wire::parse_hex32(stem).ok(),
+                        env,
+                        size: f.metadata()?.len(),
+                        path,
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
-fn io(e: HubStoreError) -> std::io::Error {
-    std::io::Error::other(e.to_string())
+/// One file of the body directory ([`FileBodies::files`]).
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    pub eid: ElectionId,
+    pub hash: Option<Digest>,
+    pub env: bool,
+    pub size: u64,
+    pub path: PathBuf,
 }
 
-impl BodyStore for SqliteBodies {
+fn hex_bytes(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn remove_if_there(p: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// Creates `dir` and its missing parents, fsyncing the parent of each one it creates.
+pub(crate) fn ensure_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        ensure_dir(parent)?;
+    }
+    match std::fs::create_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        r => r?,
+    }
+    if let Some(parent) = dir.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+/// fsyncs a directory, so the names created or removed in it are durable.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// fsyncs each directory once.
+pub fn sync_dirs(dirs: &BTreeSet<PathBuf>) -> std::io::Result<()> {
+    for d in dirs {
+        sync_dir(d)?;
+    }
+    Ok(())
+}
+
+impl BodyStore for FileBodies {
     fn read(&self, eid: &ElectionId, hash: &Digest) -> std::io::Result<BodyRead> {
-        self.with(|c| store::stored_body(c, eid, hash, None))
-            .map_err(io)
-            .map(|found| match found {
-                Some((_, true)) => BodyRead::Purged,
-                Some((bytes, false)) => BodyRead::Present(bytes),
-                None => BodyRead::Missing,
-            })
+        match std::fs::read(self.address(eid, hash)) {
+            Ok(b) => Ok(BodyRead::Present(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(if self.env_path(eid, hash).exists() {
+                    BodyRead::Purged
+                } else {
+                    BodyRead::Missing
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn read_envelope(
@@ -104,9 +447,14 @@ impl BodyStore for SqliteBodies {
         hash: &Digest,
         env_len: u64,
     ) -> std::io::Result<Option<Vec<u8>>> {
-        self.with(|c| store::stored_body(c, eid, hash, Some(env_len)))
-            .map_err(io)
-            .map(|found| found.map(|(bytes, _)| bytes))
+        if let Some(b) = self.prefix(&self.address(eid, hash), env_len)? {
+            return Ok(Some(b));
+        }
+        match std::fs::read(self.env_path(eid, hash)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn intact(&self, eid: &ElectionId, hash: &Digest, len: u64) -> std::io::Result<bool> {
@@ -119,8 +467,54 @@ impl BodyStore for SqliteBodies {
     }
 
     fn unlogged(&self, eid: &ElectionId, hash: &Digest) -> bool {
-        // A failed read answers "unlogged": its cache header is the short one.
-        self.with(|c| store::body_unlogged(c, eid, hash))
-            .unwrap_or(true)
+        self.set().get(eid).is_some_and(|s| s.contains(hash))
     }
+}
+
+/// The start-up step before the hub serves (SPEC.md "Ingest queue", Storage): sweeps `tmp/`,
+/// drains `body_unlinks`, refuses queued and held rows whose file is missing or short, and
+/// rebuilds the unlogged set.
+pub fn startup_sweep(
+    conn: &mut rusqlite::Connection,
+    files: &FileBodies,
+) -> Result<(), store::HubStoreError> {
+    for (eid, tmp, hash) in files.tmp_files().map_err(io)? {
+        if let Some(hash) = hash
+            && store::body_at(conn, &eid, &hash)?.is_none()
+        {
+            files.unlink(&eid, &hash, false).map_err(io)?;
+        }
+        std::fs::remove_file(&tmp).map_err(io)?;
+    }
+    store::drain_unlinks(conn, files)?;
+    store::refuse_missing_bodies(conn, files, crate::now_ms())?;
+    files.set_unlogged(store::unlogged_bodies(conn)?);
+    Ok(())
+}
+
+/// The full comparison of the body directory and the table, after start, off the serving path:
+/// every problem is logged at `error` and counted in `body_corrupt_total`.
+fn background_check(db_path: PathBuf, files: Arc<FileBodies>, dead: Arc<AtomicBool>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn_blocking(move || {
+        let conn = match store::open_reader(&db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "body check not started");
+                return;
+            }
+        };
+        match store::check_files(&conn, &files, None, true, &|| dead.load(Ordering::SeqCst)) {
+            Ok(problems) => {
+                for p in &problems {
+                    store::BODY_CORRUPT.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(problem = %p, "ballot body check");
+                }
+                tracing::info!(problems = problems.len(), "ballot body check done");
+            }
+            Err(e) => tracing::warn!(error = %e, "body check failed"),
+        }
+    });
 }

@@ -570,3 +570,221 @@ async fn no_vacuum_step_runs_during_a_custody_round() {
     .expect("no step after a committed round");
     c.kill().await;
 }
+
+/// The election of the proof purge tests: one logged and one queued body in a store, then
+/// `state`. Returns the store, its files and both rows.
+fn purge_store(
+    name: &str,
+    state: &str,
+) -> (
+    Connection,
+    wardens_hub::bodies::FileBodies,
+    [hub_store::QueueIn; 2],
+) {
+    use common::body_files::*;
+    let (_, mut conn) = store_with(name, &[PEID]);
+    let files = wardens_hub::bodies::FileBodies::of(&conn);
+    let rows = [row(1, 1), row(2, 2)];
+    hub_store::enqueue(&mut conn, &[job(PEID, rows.to_vec())], NOW, ROOMY).unwrap();
+    let cert = wardens_protocol::batch::CustodyCertificate {
+        election_id: PEID,
+        batch_no: 0,
+        prev_head: [1; 32],
+        d_b: [7; 32],
+        k: 1,
+        acks: vec![],
+    };
+    hub_store::commit_batch(
+        &mut conn,
+        &PEID,
+        &inflight(&rows[0]),
+        &cert,
+        &[2; 32],
+        NOW,
+        10,
+        &[],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+        params![PEID.as_slice(), state],
+    )
+    .unwrap();
+    (conn, files, rows)
+}
+
+const PEID: [u8; 32] = [0x78; 32];
+
+/// `(body_rows, body_bytes)` of the purge tests' election, and `len` summed over its rows.
+fn body_counts(c: &Connection) -> (i64, i64, i64) {
+    let (rows, bytes) = c
+        .query_row(
+            "SELECT body_rows, body_bytes FROM elections WHERE election_id = ?1",
+            [PEID.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let len = c
+        .query_row(
+            "SELECT coalesce(sum(len), 0) FROM ballot_bodies WHERE election_id = ?1",
+            [PEID.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (rows, bytes, len)
+}
+
+/// AC11 hub half, SPEC.md "Retention": the purge of a Finished election leaves the proofs of
+/// the counted set on disk and only the envelopes of the superseded and excluded packages; the
+/// hub still serves every logged envelope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_purge_keeps_only_counted_proofs_on_disk() {
+    use common::body_files::*;
+    let (c, org, logged) = finished_with_exclusion("retention_counted", 402).await;
+    wait_purged(&c.dir).await;
+    let files = dir_files(&c.dir);
+    let eid = org.eid();
+    // Voter 0's first package is superseded, voter 2's excluded; the other two are counted.
+    let want = [(false, true), (true, false), (true, false), (false, true)];
+    for (i, (e, want)) in logged.iter().zip(want).enumerate() {
+        let hash = address(e);
+        assert_eq!(on_disk(&files, &eid, &hash), want, "package {i}");
+        if !want.0 {
+            assert_eq!(
+                read(&files, &eid, &hash),
+                wardens_hub::bodies::BodyRead::Purged
+            );
+        }
+    }
+    for n in 0..2u32 {
+        let b: wardens_protocol::wire::BatchResponse = c.http.get_ok(&routes::batch(&eid, n)).await;
+        assert_eq!(b.envelopes.len(), 2);
+    }
+    assert_eq!(
+        common::body_files::file_problems(&c.dir.join("hub.db")),
+        Vec::<String>::new()
+    );
+    c.kill().await;
+}
+
+/// SPEC.md "Retention" (owner decision 2): a Failed election keeps no proof: every logged body
+/// is reduced to its envelope, which still reads back.
+#[test]
+fn failed_purge_keeps_no_proof() {
+    use common::body_files::*;
+    let (mut conn, files, rows) = purge_store("purge_failed", "failed_tally_timeout");
+    while !hub_store::purge_step_with(&mut conn, &files, &PEID, NOW).unwrap() {
+        hub_store::drain_unlinks(&mut conn, &files).unwrap();
+    }
+    hub_store::drain_unlinks(&mut conn, &files).unwrap();
+    let logged = address(&rows[0].envelope);
+    assert_eq!(on_disk(&files, &PEID, &logged), (false, true));
+    assert_eq!(
+        on_disk(&files, &PEID, &address(&rows[1].envelope)),
+        (false, false)
+    );
+    let env = wardens_protocol::wire::encode(&wardens_protocol::package::BallotEnvelope {
+        validity_proof: None,
+        ..rows[0].envelope.clone()
+    })
+    .unwrap();
+    let got = wardens_hub::bodies::BodyStore::read_envelope(&files, &PEID, &logged, 0).unwrap();
+    assert_eq!(got, Some(env));
+    assert!(files.files(Some(&PEID)).unwrap().iter().all(|f| f.env));
+}
+
+/// The proof purge's order: the envelope file is written and fsynced before the transaction
+/// that marks the body purged, and the body file goes only after it, through `body_unlinks`.
+/// A transaction that fails leaves both files.
+#[test]
+fn purge_writes_env_then_unlinks_the_body() {
+    use common::body_files::*;
+    let (mut conn, files, rows) = purge_store("purge_order", "failed_tally_timeout");
+    // The queued body went with the terminal state; the writer drained it after that job.
+    hub_store::drain_unlinks(&mut conn, &files).unwrap();
+    let hash = address(&rows[0].envelope);
+    conn.execute_batch(
+        "CREATE TRIGGER no_purge BEFORE UPDATE OF proof_purged ON ballot_bodies
+         BEGIN SELECT RAISE(ABORT, 'test: the purge transaction fails'); END;",
+    )
+    .unwrap();
+    assert!(hub_store::purge_proofs(&mut conn, &files, &PEID, false).is_err());
+    assert_eq!(on_disk(&files, &PEID, &hash), (true, true), "nothing lost");
+    conn.execute_batch("DROP TRIGGER no_purge").unwrap();
+    assert_eq!(
+        hub_store::purge_proofs(&mut conn, &files, &PEID, false).unwrap(),
+        1
+    );
+    assert_eq!(
+        on_disk(&files, &PEID, &hash),
+        (true, true),
+        "unlinked after the commit"
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM body_unlinks"), 1);
+    assert_eq!(hub_store::drain_unlinks(&mut conn, &files).unwrap(), 1);
+    assert_eq!(on_disk(&files, &PEID, &hash), (false, true));
+    assert_eq!(
+        hub_store::purge_proofs(&mut conn, &files, &PEID, false).unwrap(),
+        0
+    );
+}
+
+/// `ballot_bodies_written_once` allows one update only: the proof purge (`proof_purged` 0 to 1,
+/// `len = env_len`, nothing else), once, on a terminal election that purges.
+#[test]
+fn the_written_once_trigger_allows_only_the_purge_update_once() {
+    let (conn, _, _) = purge_store("purge_trigger", "ready");
+    let purge = "UPDATE ballot_bodies SET proof_purged = 1, len = env_len
+        WHERE id = (SELECT min(id) FROM ballot_bodies)";
+    assert!(conn.execute(purge, []).is_err(), "a live election");
+    conn.execute("UPDATE elections SET state = 'failed_tally_timeout'", [])
+        .unwrap();
+    for other in [
+        "UPDATE ballot_bodies SET len = len - 1",
+        "UPDATE ballot_bodies SET body_hash = zeroblob(32)",
+        "UPDATE ballot_bodies SET env_len = env_len - 1",
+        "UPDATE ballot_bodies SET proof_purged = 1",
+        "UPDATE ballot_bodies SET proof_purged = 1, len = env_len, env_len = env_len - 1",
+    ] {
+        assert!(conn.execute(other, []).is_err(), "{other}");
+    }
+    conn.execute("UPDATE elections SET proof_purge = 0", [])
+        .unwrap();
+    assert!(
+        conn.execute(purge, []).is_err(),
+        "an election that keeps its proofs"
+    );
+    conn.execute("UPDATE elections SET proof_purge = 1", [])
+        .unwrap();
+    assert_eq!(conn.execute(purge, []).unwrap(), 1);
+    assert!(conn.execute(purge, []).is_err(), "once");
+    assert!(
+        conn.execute("UPDATE ballot_bodies SET proof_purged = 0", [])
+            .is_err()
+    );
+}
+
+/// `body_bytes` keeps the bytes on disk: the purge subtracts each proof, the rows stay.
+#[test]
+fn body_bytes_follow_the_purge() {
+    use common::body_files::*;
+    let (mut conn, files, rows) = purge_store("purge_bytes", "failed_tally_timeout");
+    let (n, bytes, len) = body_counts(&conn);
+    assert_eq!(
+        (n, bytes),
+        (1, len),
+        "the queued body went with the terminal state"
+    );
+    let proof = rows[0].envelope.validity_proof.as_ref().unwrap().len() as i64;
+    while !hub_store::purge_step_with(&mut conn, &files, &PEID, NOW).unwrap() {}
+    hub_store::drain_unlinks(&mut conn, &files).unwrap();
+    let (n, after, len) = body_counts(&conn);
+    assert_eq!((n, after, len), (1, bytes - proof, bytes - proof));
+    let on_disk: u64 = files
+        .files(Some(&PEID))
+        .unwrap()
+        .iter()
+        .map(|f| f.size)
+        .sum();
+    assert_eq!(on_disk as i64, after);
+}

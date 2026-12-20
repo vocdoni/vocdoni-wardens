@@ -1,6 +1,7 @@
 //! Ballot bodies (SPEC.md "Ingest queue", Storage): an admitted envelope is written once, at
-//! enqueue; a commit, a hold and a re-admission move its reference; a refused envelope writes
-//! nothing; a body goes with its last reference. Every test ends with the invariant query.
+//! enqueue, to its file; a commit, a hold and a re-admission move its reference; a refused
+//! envelope writes nothing; a body goes with its last reference. Every test ends with the
+//! invariant query.
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,9 +23,18 @@ fn body_hash_of(e: &wardens_protocol::package::BallotEnvelope) -> [u8; 32] {
     wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(e).unwrap())
 }
 
-/// The body store of `conn`'s file, as the hub opens it.
-fn bs(conn: &rusqlite::Connection) -> wardens_hub::bodies::SqliteBodies {
-    wardens_hub::bodies::SqliteBodies::open(std::path::Path::new(conn.path().unwrap())).unwrap()
+/// The body files of `conn`'s file, as the hub opens them.
+fn bs(conn: &rusqlite::Connection) -> wardens_hub::bodies::FileBodies {
+    wardens_hub::bodies::FileBodies::of(conn)
+}
+
+/// Every purge step of the election, with the body files' unlinks drained after each.
+fn purge(conn: &mut Connection) {
+    let files = bs(conn);
+    while !hub_store::purge_step_with(conn, &files, &EID, NOW).unwrap() {
+        hub_store::drain_unlinks(conn, &files).unwrap();
+    }
+    hub_store::drain_unlinks(conn, &files).unwrap();
 }
 const NOW: i64 = 1_000_000;
 
@@ -323,22 +333,23 @@ fn refused_envelopes_write_no_body() {
 #[test]
 fn a_terminal_state_frees_a_large_queue_at_once() {
     let (_, mut conn) = store("terminal");
-    let mut i = 0u32;
-    while i < 100_000 {
-        let rows = (i..i + 1024)
-            .map(|k| {
-                let mut r = row_of(0, 0, 10, HEADER_LEN, false);
-                r.digest[..4].copy_from_slice(&k.to_le_bytes());
-                r.envelope.voter_pk = r.digest[..4].to_vec();
-                r.voter_id = r.digest;
-                r.nonce = r.digest;
-                r.cts.clear();
-                r
-            })
-            .collect();
-        enqueue(&mut conn, rows);
-        i += 1024;
-    }
+    // The rows as the enqueue writes them, in SQL: 100,000 body files would only slow the setup.
+    let i = 100_000u32;
+    conn.execute(
+        "WITH RECURSIVE n(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM n WHERE k + 1 < ?2)
+         INSERT INTO ballot_bodies (election_id, len, env_len, body_hash)
+         SELECT ?1, 200, 150, randomblob(32) FROM n",
+        params![EID.as_slice(), i],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+             received_at, bytes, state, body_id, head, pkg_len, env_bytes)
+         SELECT ?1, id, randomblob(32), randomblob(32), randomblob(32), 10, 0, 200, 'queued',
+             id, x'00', 100, 150 FROM ballot_bodies",
+        params![EID.as_slice()],
+    )
+    .unwrap();
     assert_eq!(bodies(&conn), i64::from(i));
     let t = std::time::Instant::now();
     hub_store::fail(
@@ -447,7 +458,7 @@ fn a_rejected_package_keeps_its_body_until_the_purge() {
     )
     .unwrap();
     assert_eq!(bodies(&conn), 1, "kept through the terminal state");
-    while !hub_store::purge_step(&mut conn, &EID, NOW).unwrap() {}
+    purge(&mut conn);
     assert_eq!(bodies(&conn), 0, "the purge deletes the row and its body");
     sound(&conn);
 }
@@ -474,7 +485,7 @@ fn after_the_purge_only_logged_bodies_remain() {
         4,
         "the queued ones went with the terminal state"
     );
-    while !hub_store::purge_step(&mut conn, &EID, NOW).unwrap() {}
+    purge(&mut conn);
     let logged = count(
         &conn,
         "SELECT count(*) FROM log_packages WHERE body_id IS NOT NULL",
@@ -605,12 +616,11 @@ fn a_damaged_body_fails_its_read_and_is_refused_when_queued() {
     let (_, mut conn) = store("damaged");
     enqueue(&mut conn, vec![row(1, 1), row(2, 2)]);
     let before = hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed);
-    conn.execute_batch(
-        "DROP TRIGGER ballot_body_parts_written_once;
-         UPDATE ballot_body_parts SET bytes = x'02ff'
-         WHERE id = (SELECT min(id) FROM ballot_body_parts);",
-    )
-    .unwrap();
+    // The first body's file overwritten, its length kept.
+    let addr = bs(&conn).address(&EID, &body_hash_of(&row(1, 1).envelope));
+    let mut bytes = std::fs::read(&addr).unwrap();
+    bytes[..2].copy_from_slice(&[0x02, 0xff]);
+    std::fs::write(&addr, bytes).unwrap();
     let (rows, damaged) = hub_store::load_queued(&conn, &bs(&conn), &EID, &[0, 1], 2).unwrap();
     assert_eq!((rows.len(), damaged), (1, vec![0]));
     assert!(hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) > before);
@@ -662,39 +672,26 @@ fn the_body_check_finds_a_body_that_is_not_its_package() {
         Vec::<String>::new()
     );
     let conn = Connection::open(&path).unwrap();
-    // The log row's body swapped for another package's, as a damaged file could hold it.
-    let other =
-        hub_store::insert_body(&conn, &EID, &row_of(3, 3, 10, 300, false).envelope).unwrap();
-    let id: i64 = conn
-        .query_row("SELECT body_id FROM log_packages", [], |r| r.get(0))
-        .unwrap();
-    conn.execute_batch(
-        "DROP TRIGGER ballot_body_parts_written_once; DROP TRIGGER ballot_bodies_written_once",
-    )
-    .unwrap();
-    conn.execute(
-        "DELETE FROM ballot_body_parts WHERE id >= ?1 * 4096 AND id < (?1 + 1) * 4096",
-        [id],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE ballot_body_parts SET id = id - (?2 - ?1) * 4096
-         WHERE id >= ?2 * 4096 AND id < (?2 + 1) * 4096",
-        [id, other],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE ballot_bodies SET (len, env_len) = (SELECT len, env_len FROM ballot_bodies WHERE id = ?2)
-         WHERE id = ?1",
-        [id, other],
-    )
-    .unwrap();
-    conn.execute("DELETE FROM ballot_bodies WHERE id = ?1", [other])
-        .unwrap();
+    // The log row's body file holds another package's body of the same length, as a damaged
+    // file could.
+    let files = bs(&conn);
+    let logged = body_hash_of(&row_of(1, 1, 10, 300, true).envelope);
+    let other = wardens_protocol::body::body_bytes(&row_of(3, 1, 10, 300, true).envelope).unwrap();
+    assert_eq!(
+        other.len() as u64,
+        std::fs::metadata(files.address(&EID, &logged))
+            .unwrap()
+            .len()
+    );
+    std::fs::write(files.address(&EID, &logged), other).unwrap();
     drop(conn);
     let found = hub_store::check_bodies(&path, None).unwrap();
-    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found.len(), 2, "{found:?}");
     assert!(found[0].starts_with("log_packages 0/0: body "), "{found:?}");
+    assert!(
+        found[1].contains("file does not hash to its address"),
+        "{found:?}"
+    );
     assert_eq!(hub_store::check_bodies(&path, Some(&EID)).unwrap(), found);
     assert!(
         hub_store::check_bodies(&path, Some(&[1; 32]))
@@ -703,13 +700,15 @@ fn the_body_check_finds_a_body_that_is_not_its_package() {
     );
 }
 
-/// `len` bytes of envelopes of new voters, enqueued 64 at a time.
+/// About `len` bytes of rows in hub.db: envelopes of new voters with 16 ciphertexts each (the
+/// bodies themselves go to files), enqueued 64 at a time.
 fn fill(conn: &mut Connection, from: u32, len: usize) {
-    let n = len.div_ceil(57_000) as u32;
+    let n = len.div_ceil(16 * 1088) as u32;
     for chunk in (from..from + n).collect::<Vec<_>>().chunks(64) {
         let rows = (chunk.iter())
             .map(|i| {
-                let mut r = row_of(0, 0, 10, 57_000, false);
+                let mut r = row_of(0, 0, 10, HEADER_LEN, false);
+                r.cts = (1..=16u8).map(|k| vec![k; 1088]).collect();
                 r.digest[..4].copy_from_slice(&i.to_le_bytes());
                 r.envelope.voter_pk = r.digest[..4].to_vec();
                 (r.voter_id, r.nonce) = (r.digest, r.digest);
@@ -894,11 +893,11 @@ fn a_ballots_ciphertexts_are_appended_under_its_body() {
     sound(&conn);
 }
 
-/// Lever (b): a body's bytes fill their pages, four parts to a 16 KiB page: 64 envelopes of
-/// 57,374 bytes take about 3.5 pages each, where one record per body took a leaf to itself and
-/// three overflow pages. Each reads back as written, its proof apart.
+/// Schema 23: a body's bytes leave hub.db for its file: 64 envelopes of 57,374 bytes add well
+/// under one page each to the file, and each file holds exactly the body's bytes. Each reads
+/// back as written, its proof apart.
 #[test]
-fn bodies_fill_their_pages() {
+fn bodies_live_in_their_files() {
     let (_, conn) = store("page_fill");
     let used = |c: &Connection| count(c, "PRAGMA page_count") - count(c, "PRAGMA freelist_count");
     let before = used(&conn);
@@ -911,25 +910,29 @@ fn bodies_fill_their_pages() {
         .map(|k| hub_store::insert_body(&conn, &EID, &env(k)).unwrap())
         .collect();
     let pages = (used(&conn) - before) as f64 / 64.0;
-    assert!(pages < 3.75, "{pages} pages per body");
+    assert!(pages < 0.5, "{pages} pages per body");
     let env = env(7);
+    let bytes = wardens_protocol::body::body_bytes(&env).unwrap();
+    let file = bs(&conn).address(&EID, &wardens_protocol::body::body_hash(&bytes));
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
     let (stored, proof) = hub_store::read_body(&conn, &bs(&conn), ids[7]).unwrap();
     assert_eq!(stored, encode(&public(&env)).unwrap());
     assert_eq!(proof, env.validity_proof);
 }
 
 /// Gate G5: a refused queued package, a dropped held one and the queue of an election that
-/// ended leave no body part and no ciphertext row behind; the invariant query would list one.
+/// ended leave no body file and no ciphertext row behind once the unlinks are drained; the file
+/// check would list one.
 #[test]
-fn freed_bodies_leave_no_part_and_no_ciphertext() {
+fn freed_bodies_leave_no_file_and_no_ciphertext() {
     let (_, mut conn) = store("no_orphans");
-    let orphans = |c: &Connection| {
+    let orphans = |c: &mut Connection| {
+        let files = bs(c);
+        hub_store::drain_unlinks(c, &files).unwrap();
         (
-            count(
-                c,
-                "SELECT count(*) FROM ballot_body_parts
-                 WHERE id / 4096 NOT IN (SELECT id FROM ballot_bodies)",
-            ),
+            hub_store::check_files(c, &files, None, false, &|| false)
+                .unwrap()
+                .len() as i64,
             count(
                 c,
                 "SELECT count(*) FROM cts WHERE body_id IS NOT NULL
@@ -943,50 +946,40 @@ fn freed_bodies_leave_no_part_and_no_ciphertext() {
         vec![old.clone(), new.clone(), row(3, 3), row(4, 4)],
     );
     hub_store::refuse(&mut conn, &EID, &[2], AdmissionError::CustodyRefused, NOW).unwrap();
-    assert_eq!(orphans(&conn), (0, 0), "refused");
+    assert_eq!(orphans(&mut conn), (0, 0), "refused");
     hold(&mut conn, &old);
     hold(&mut conn, &new);
-    assert_eq!(orphans(&conn), (0, 0), "dropped");
+    assert_eq!(orphans(&mut conn), (0, 0), "dropped");
     hub_store::fail(
         &mut conn,
         &EID,
         wardens_protocol::state::FailReason::TallyTimeout,
     )
     .unwrap();
-    assert_eq!(orphans(&conn), (0, 0), "ended with a queue");
+    assert_eq!(orphans(&mut conn), (0, 0), "ended with a queue");
     assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 0);
+    // The held package keeps its body until the purge: one file per body row.
+    assert_eq!(
+        bs(&conn).files(Some(&EID)).unwrap().len() as i64,
+        bodies(&conn)
+    );
     sound(&conn);
-    // Kill counterpart: without the trigger that frees a body's parts, the invariant lists them.
-    conn.execute_batch("DROP TRIGGER ballot_body_parts_gone")
+    // Kill counterpart: without the trigger that lists a deleted body's address, its file stays
+    // and the file check lists it.
+    conn.execute_batch("DROP TRIGGER ballot_bodies_unlinked")
         .unwrap();
     let id = hub_store::insert_body(&conn, &EID, &row(9, 9).envelope).unwrap();
     conn.execute("DELETE FROM ballot_bodies WHERE id = ?1", [id])
         .unwrap();
-    let found = hub_store::body_violations(&conn).unwrap();
-    assert!(
-        found.iter().any(|v| v.contains("ballot_body_parts")),
-        "{found:?}"
-    );
+    assert_eq!(orphans(&mut conn).0, 1);
 }
 
-/// Gate G6: on a file of 4 KiB pages a body holds at most 4,096 parts of 992 bytes; a larger
+/// Gate G6: a body holds at most what one request carries (`MAX_BODY_BYTES`); a larger
 /// envelope is refused `Malformed` and stores nothing, one under the bound is queued.
 #[test]
-fn an_envelope_over_its_parts_is_malformed() {
-    let path = tmpdir("parts_bound").join("hub.db");
-    let c = Connection::open(&path).unwrap();
-    c.execute_batch("PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;")
-        .unwrap();
-    drop(c);
-    let mut conn = hub_store::open(&path).unwrap();
-    assert_eq!(count(&conn, "PRAGMA page_size"), 4096);
-    conn.execute(
-        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis)
-         VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
-        params![EID.as_slice(), [1u8; 32].as_slice()],
-    )
-    .unwrap();
-    let bound = 4096 * 992;
+fn an_envelope_over_the_body_bound_is_malformed() {
+    let (_, mut conn) = store("body_bound");
+    let bound = wardens_protocol::wire::MAX_BODY_BYTES;
     let over = row_of(1, 1, 10, bound + 1, false);
     let under = row_of(2, 2, 10, bound - 10_000, false);
     assert_eq!(
@@ -1012,8 +1005,12 @@ fn a_body_is_written_once() {
             .is_err()
     );
     assert!(
-        conn.execute("UPDATE ballot_body_parts SET bytes = x'00'", [])
-            .is_err()
+        conn.execute(
+            "UPDATE ballot_bodies SET proof_purged = 1, len = env_len",
+            []
+        )
+        .is_err(),
+        "no purge of a live election's body"
     );
     assert!(
         conn.execute("UPDATE log_packages SET body_id = NULL", [])
@@ -1078,6 +1075,14 @@ mod crash {
             assert!(hub_store::enqueue(c, &[job(vec![row(3, 3)])], NOW, ROOMY).is_err());
         });
         assert_eq!(bodies(&conn), 2);
+        // Neither the cut row's address nor a temporary file is left.
+        let files = bs(&conn);
+        assert!(
+            !files
+                .address(&EID, &body_hash_of(&row(3, 3).envelope))
+                .exists()
+        );
+        assert!(files.tmp_files().unwrap().is_empty());
     }
 
     #[test]

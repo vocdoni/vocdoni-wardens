@@ -641,9 +641,8 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreErro
 }
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`: a new file gets every schema
-/// text, a version 16 to 22 file is migrated in the transaction that reads its version and a
-/// version 16 to 19 file then moves its envelopes into bodies ([`move_into_bodies`]); any other
-/// version is refused.
+/// text; a 16 to 22 file is migrated in the transaction that reads its version, then its bodies
+/// move ([`move_into_bodies`], [`move_into_files`]); any other version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     open_upgrading(path, MOVE_CHUNK_BYTES, None)
 }
@@ -713,6 +712,7 @@ fn open_with(
         if version < 20 {
             upgrade_room(&tx, path)?;
         }
+        files_room(path)?;
         // Its DDL reads every row of the tables it indexes: no row count to report.
         progress.step(
             Phase::Migrating,
@@ -771,6 +771,9 @@ fn open_with(
         room_for_moves(path, queued, held)?;
     }
     if !bodies::move_reporting(&mut conn, chunk, max_chunks, progress)? {
+        return Ok(conn);
+    }
+    if !bodies::move_into_files(&mut conn, chunk, max_chunks, progress)? {
         return Ok(conn);
     }
     let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
@@ -840,6 +843,20 @@ fn room_for_moves(path: &std::path::Path, queued: u64, held: u64) -> Result<(), 
         return Err(HubStoreError::Schema(format!(
             "the upgrade to schema 20 moves {queued} queued and {held} held envelopes: \
              {free} bytes free, {need} needed; nothing was changed"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses the upgrade to 23, before anything changes, when moving the bodies into files would
+/// leave less than 2 GiB plus one chunk free.
+fn files_room(path: &std::path::Path) -> Result<(), HubStoreError> {
+    let check = check_upgrade(path)?;
+    if check.to_files > 0 && check.free < check.needed {
+        return Err(HubStoreError::Schema(format!(
+            "the upgrade to schema 23 moves {} bytes of ballot bodies into files: {} bytes \
+             free, {} needed; nothing was changed",
+            check.to_files, check.free, check.needed
         )));
     }
     Ok(())
@@ -3966,6 +3983,8 @@ pub struct Db {
     /// Test hook: a forced checkpoint after a job takes this much longer.
     #[cfg(feature = "test-hooks")]
     checkpoint_delay: Option<std::time::Duration>,
+    /// The body files, settled after every writer job ([`crate::store::after_job`]).
+    files: Arc<std::sync::OnceLock<Arc<crate::bodies::FileBodies>>>,
 }
 
 impl Db {
@@ -3978,7 +3997,37 @@ impl Db {
             wal: None,
             #[cfg(feature = "test-hooks")]
             checkpoint_delay: None,
+            files: Arc::default(),
         }
+    }
+
+    /// Attaches the body files: the writer's connection gets the temporary trigger that notes
+    /// logged bodies, and every later job is followed by [`after_job`].
+    pub fn attach_files(&self, files: Arc<crate::bodies::FileBodies>) -> Result<(), HubStoreError> {
+        let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        guard.execute_batch(BODY_LOGGED_TEMP)?;
+        files.set_dead(self.dead.clone());
+        let _ = self.files.set(files);
+        Ok(())
+    }
+
+    /// The attached body files.
+    pub fn files(&self) -> Option<Arc<crate::bodies::FileBodies>> {
+        self.files.get().cloned()
+    }
+
+    /// The writer's dead flag.
+    pub fn dead_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.dead.clone()
+    }
+
+    /// A writing closure run on this thread, for the start-up steps before the hub serves.
+    pub fn write_now<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, HubStoreError>,
+    ) -> Result<T, HubStoreError> {
+        let mut guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut guard)
     }
 
     /// [`Db::new`] with `readers` serving [`Db::query`].
@@ -4081,6 +4130,7 @@ impl Db {
     {
         let (conn, wal) = (self.conn.clone(), self.wal.clone());
         let dead = self.dead.clone();
+        let files = self.files.get().cloned();
         #[cfg(feature = "test-hooks")]
         let delay = self.checkpoint_delay;
         tokio::task::spawn_blocking(move || {
@@ -4090,6 +4140,12 @@ impl Db {
                 return Err(HubError::Stopped);
             }
             let out = f(&mut guard).map_err(HubError::from);
+            if let Some(files) = files
+                && !dead.load(std::sync::atomic::Ordering::SeqCst)
+                && let Err(e) = after_job(&mut guard, &files)
+            {
+                tracing::warn!(error = %e, "body files not settled after a writer job");
+            }
             if let Some(w) = wal {
                 match forced_restart(&guard, &w, WAL_POLICY) {
                     Err(e) => tracing::warn!(error = %e, "forced WAL checkpoint failed"),

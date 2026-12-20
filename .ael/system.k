@@ -52,8 +52,16 @@ ael.Invariant("private_ciphertexts_stay_private") {
 ael.Invariant("hub_keeps_the_audit_core") {
     title = "The hub keeps the audit core"
     category = "security"
-    statement = "After an election's terminal state the hub's purge leaves exactly its audit core: log, voters, ballot proofs, the ballot policy, frozen sets, freeze, partials and result, and the complaints a frozen Ready lists."
+    statement = "After an election's terminal state the hub's purge leaves exactly its audit core: log, voters, every logged envelope and the ballot proofs of the counted set (a Failed election keeps none), the ballot policy, frozen sets, freeze, partials and result, and the complaints a frozen Ready lists."
     description = "Refusals, the quarantine and unfrozen Readys go; the stored ballot policy stays; a Failed election keeps why it failed. The full audit and both receipt checks pass afterwards."
+    scope = [ref.component("hub")]
+}
+
+ael.Invariant("body_files_are_written_once") {
+    title = "Ballot body files are written once"
+    category = "security"
+    statement = "A hub gives a ballot body file its address only for a row it inserted, never changes it, and unlinks an address only when no row holds it, after the commit that freed it; a crash at any point leaves no file without its row and no row without its file."
+    description = "The request writes and fsyncs a temporary file; the writer hard-links it for an inserted row and fsyncs the directory before the commit; a second submission of the same bytes unlinks only its own temporary file; the start-up sweeps what a crash left."
     scope = [ref.component("hub")]
 }
 
@@ -158,6 +166,7 @@ ael.Component("hub") {
     preserves = [
         ref.invariant("private_ciphertexts_stay_private")
         ref.invariant("hub_keeps_the_audit_core")
+        ref.invariant("body_files_are_written_once")
         ref.invariant("group_objects_are_written_once")
         ref.invariant("shards_wait_for_their_group")
     ]
@@ -496,6 +505,14 @@ impl.Bind(ref.invariant("hub_keeps_the_audit_core")) {
         impl.symbol("a_finished_election_keeps_exactly_the_audit_core", "crates/wardens-hub/tests/retention.rs", "Every purged table holds only audit-core rows; the triggers refuse a live election's and a listed complaint")
         impl.symbol("a_failed_election_keeps_why_it_failed", "crates/wardens-hub/tests/retention.rs", "A Failed election keeps its Readys, refused partials and flags")
         impl.symbol("verified_tally_and_voter_receipts", "crates/wardens-e2e/tests/e2e/verified_tally.rs", "The full audit with ballot proofs and both receipt checks pass on the purged hub")
+        impl.symbol("finished_purge_keeps_only_counted_proofs_on_disk", "crates/wardens-hub/tests/retention.rs", "Only the counted set's proofs stay on disk; the superseded and excluded packages keep their envelopes")
+        impl.symbol("failed_purge_keeps_no_proof", "crates/wardens-hub/tests/retention.rs", "A Failed election keeps every envelope and no proof")
+    ]
+}
+
+impl.Bind(ref.invariant("body_files_are_written_once")) {
+    verified_by = [
+        impl.symbol("same_bytes_twice_already_queued_keeps_the_first_rows_file", "crates/wardens-hub/tests/body_files.rs", "Two submissions of the same bytes: the second is AlreadyQueued, its temporary file goes and the first row's file stays")
     ]
 }
 

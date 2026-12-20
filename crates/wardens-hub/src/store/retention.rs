@@ -2,10 +2,11 @@
 //! audit does not need, in bounded transactions, and the file gives the space back. Schema 19
 //! records the purge and lets it delete the rows the purge takes, of terminal elections only.
 use rusqlite::{Connection, TransactionBehavior, params};
-use wardens_protocol::ElectionId;
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::{Digest, ElectionId};
 
 use super::{HubStoreError, state_of};
+use crate::bodies::FileBodies;
 
 const TERMINAL: &str =
     "('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')";
@@ -167,10 +168,22 @@ const PURGE: [(&str, u32, bool); 8] = [
     ),
 ];
 
-/// One purge transaction of a terminal election, `secure_delete` off: the next chunk of
-/// [`PURGE`], or, once nothing is left, `purged_at`. Returns whether the purge has ended.
+/// [`purge_step_with`] the body files beside `conn`'s file.
 pub fn purge_step(
     conn: &mut Connection,
+    eid: &ElectionId,
+    now_ms: i64,
+) -> Result<bool, HubStoreError> {
+    let files = FileBodies::of(conn);
+    purge_step_with(conn, &files, eid, now_ms)
+}
+
+/// One purge transaction of a terminal election, `secure_delete` off: the next chunk of
+/// [`PURGE`], then the next chunk of proofs ([`purge_proofs`]), or, once nothing is left,
+/// `purged_at`. Returns whether the purge has ended.
+pub fn purge_step_with(
+    conn: &mut Connection,
+    files: &FileBodies,
     eid: &ElectionId,
     now_ms: i64,
 ) -> Result<bool, HubStoreError> {
@@ -189,12 +202,139 @@ pub fn purge_step(
             return Ok(false);
         }
     }
-    tx.execute(
+    let proofs: bool = tx.query_row(
+        "SELECT proof_purge FROM elections WHERE election_id = ?1",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?;
+    drop(tx);
+    if proofs && purge_proofs(conn, files, eid, finished)? > 0 {
+        return Ok(false);
+    }
+    conn.execute(
         "UPDATE elections SET purged_at = ?2 WHERE election_id = ?1",
         params![eid.as_slice(), now_ms],
     )?;
-    tx.commit()?;
+    *files.purge_keep.lock().unwrap_or_else(|p| p.into_inner()) = None;
     Ok(true)
+}
+
+/// The proof purge's state for one election: the package digests whose proofs stay (the counted
+/// set of a `Finished` election, none of a failed one) and the last body id it looked at.
+pub struct PurgeKeep {
+    eid: ElectionId,
+    keep: std::collections::HashSet<Digest>,
+    after: i64,
+}
+
+/// Proof bytes one purge transaction takes at most, and bodies.
+const PROOF_CHUNK_BYTES: u64 = 64 << 20;
+const PROOF_CHUNK_BODIES: usize = 256;
+
+/// The next chunk of the proof purge (SPEC.md "Retention"): each `.env` written and fsynced,
+/// then one transaction marks the bodies purged, which lists their files for the writer to
+/// unlink. Returns the bodies purged, 0 once none is left.
+pub fn purge_proofs(
+    conn: &mut Connection,
+    files: &FileBodies,
+    eid: &ElectionId,
+    finished: bool,
+) -> Result<usize, HubStoreError> {
+    let mut cache = files.purge_keep.lock().unwrap_or_else(|p| p.into_inner());
+    if cache.as_ref().is_none_or(|k| k.eid != *eid) {
+        let keep = if finished {
+            // No frozen set to tell the counted proofs by: every proof stays.
+            if super::stored_exclusion_set(conn, eid)?.is_none() {
+                return Ok(0);
+            }
+            let params = super::load_election(conn, eid)?
+                .ok_or(HubStoreError::NotFound)?
+                .params;
+            super::counted(conn, &params)?
+                .into_iter()
+                .map(|p| p.digest)
+                .collect()
+        } else {
+            Default::default()
+        };
+        *cache = Some(PurgeKeep {
+            eid: *eid,
+            keep,
+            after: 0,
+        });
+    }
+    let Some(state) = cache.as_mut() else {
+        return Ok(0);
+    };
+    type Row = (i64, Vec<u8>, Vec<u8>, i64, i64);
+    let mut todo: Vec<(i64, Digest, u64, u64)> = Vec::new();
+    // The scan moves on only once this chunk is committed: a failed one is tried again.
+    let (mut bytes, mut after) = (0u64, state.after);
+    loop {
+        let rows: Vec<Row> = conn
+            .prepare_cached(
+                "SELECT b.id, p.pkg_digest, b.body_hash, b.len, b.env_len
+                 FROM ballot_bodies b JOIN log_packages p ON p.body_id = b.id
+                 WHERE b.election_id = ?1 AND b.id > ?2 AND b.proof_purged = 0
+                     AND b.len > b.env_len
+                 ORDER BY b.id LIMIT 1024",
+            )?
+            .query_map(params![eid.as_slice(), after], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        if rows.is_empty() {
+            break;
+        }
+        for (id, digest, hash, len, env_len) in rows {
+            if todo.len() >= PROOF_CHUNK_BODIES || bytes >= PROOF_CHUNK_BYTES {
+                break;
+            }
+            after = id;
+            if state.keep.contains(&super::d32(digest)?) {
+                continue;
+            }
+            let u = |v: i64| u64::try_from(v).unwrap_or(0);
+            bytes = bytes.saturating_add(u(len - env_len));
+            todo.push((id, super::d32(hash)?, u(len), u(env_len)));
+        }
+        if todo.len() >= PROOF_CHUNK_BODIES || bytes >= PROOF_CHUNK_BYTES {
+            break;
+        }
+    }
+    drop(cache);
+    let io = |e: std::io::Error| HubStoreError::Bodies(e.to_string());
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut written = Vec::with_capacity(todo.len());
+    for (id, hash, _, env_len) in &todo {
+        match files.write_env(eid, hash, *env_len).map_err(io)? {
+            Some(dir) => {
+                dirs.insert(dir);
+                written.push((*id, *env_len));
+            }
+            None => tracing::error!(
+                body = id,
+                "ballot body file missing: its proof is not purged"
+            ),
+        }
+    }
+    crate::bodies::sync_dirs(&dirs).map_err(io)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (id, env_len) in &written {
+        tx.prepare_cached("UPDATE ballot_bodies SET proof_purged = 1, len = ?2 WHERE id = ?1")?
+            .execute(params![id, i64::try_from(*env_len).unwrap_or(i64::MAX)])?;
+    }
+    tx.commit()?;
+    if let Some(k) = files
+        .purge_keep
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+        .filter(|k| k.eid == *eid)
+    {
+        k.after = after;
+    }
+    Ok(todo.len())
 }
 
 /// `PRAGMA auto_vacuum` value of incremental mode.

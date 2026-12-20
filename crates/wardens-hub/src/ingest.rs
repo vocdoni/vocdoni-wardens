@@ -2,14 +2,15 @@
 //! envelopes of every request and stores them in group commits, so a lone ballot costs a share
 //! of one fsync; the gauge refuses a request over a queue cap before its body is decoded.
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use wardens_protocol::ElectionId;
 use wardens_protocol::wire::{ApiError, ErrorCode, SubmitOutcome};
 
+use crate::bodies::{FileBodies, StagedJob};
 use crate::error::api_error;
 use crate::store::{self, EnqueueJob, Enqueued, QueueLimits};
 use crate::{AppState, now_ms};
@@ -38,6 +39,8 @@ const PENDING: usize = 4096;
 
 struct Pending {
     job: EnqueueJob,
+    /// The job's bodies, written to `tmp/` by the request.
+    staged: StagedJob,
     reply: oneshot::Sender<Result<Enqueued, ApiError>>,
 }
 
@@ -45,6 +48,7 @@ struct Pending {
 pub struct Ingest {
     tx: mpsc::Sender<Pending>,
     rx: Mutex<Option<mpsc::Receiver<Pending>>>,
+    files: OnceLock<Arc<FileBodies>>,
 }
 
 impl Default for Ingest {
@@ -53,17 +57,36 @@ impl Default for Ingest {
         Ingest {
             tx,
             rx: Mutex::new(Some(rx)),
+            files: OnceLock::new(),
         }
     }
 }
 
 impl Ingest {
-    /// Stores `job` in the next group commit and answers once it is durable.
+    /// Writes and fsyncs the job's bodies to `tmp/` (SPEC.md "Ingest queue", Storage), stores
+    /// the job in the next group commit and answers once it is durable.
     pub async fn enqueue(&self, job: EnqueueJob) -> Result<Enqueued, ApiError> {
         let (reply, rx) = oneshot::channel();
         let stopped = || api_error(ErrorCode::Unavailable, "hub is stopping");
+        let (job, staged) = match self.files.get().cloned() {
+            Some(files) => {
+                let (job, staged) = tokio::task::spawn_blocking(move || {
+                    let staged = store::stage_job(&files, &job);
+                    (job, staged)
+                })
+                .await
+                .map_err(|_| stopped())?;
+                let staged = staged.map_err(|e| {
+                    tracing::error!(error = %e, "ballot bodies not written");
+                    api_error(ErrorCode::Unavailable, "ballot bodies not written")
+                })?;
+                (job, staged)
+            }
+            // Before the start-up attached the files: the writer stages them.
+            None => (job, StagedJob::default()),
+        };
         self.tx
-            .send(Pending { job, reply })
+            .send(Pending { job, staged, reply })
             .await
             .map_err(|_| stopped())?;
         rx.await.map_err(|_| stopped())?
@@ -221,8 +244,12 @@ pub fn free_bytes(dir: &std::path::Path) -> std::io::Result<u64> {
     Ok(s.f_bavail.saturating_mul(s.f_frsize))
 }
 
-/// Reads the queue totals into the gauge.
+/// Reads the queue totals into the gauge. The first call, before the hub serves, also hands the
+/// body files to the requests.
 pub async fn refresh(app: &AppState) {
+    if let Some(files) = app.db.files() {
+        let _ = app.ingest.files.set(files);
+    }
     match app.db.query(store::queue_totals).await {
         Ok(t) => app.gauge.set(t),
         Err(e) => tracing::warn!(error = %e, "queue totals not read"),
@@ -310,22 +337,49 @@ pub(crate) async fn run(app: AppState) {
 }
 
 async fn commit_group(app: &AppState, group: Vec<Pending>, stats: &mut WriterStats) {
-    let (jobs, replies): (Vec<EnqueueJob>, Vec<_>) =
-        group.into_iter().map(|p| (p.job, p.reply)).unzip();
+    let mut jobs = Vec::with_capacity(group.len());
+    let mut staged = Vec::with_capacity(group.len());
+    let mut replies = Vec::with_capacity(group.len());
+    for p in group {
+        jobs.push(p.job);
+        staged.push(p.staged);
+        replies.push(p.reply);
+    }
     let eids: Vec<ElectionId> = jobs.iter().map(|j| j.eid).collect();
     let rows = jobs.iter().map(|j| j.rows.len()).sum();
     let limits = app.gauge.limits(app);
+    let Some(files) = app.db.files() else {
+        for reply in replies {
+            let _ = reply.send(Err(api_error(ErrorCode::Unavailable, "no body store")));
+        }
+        return;
+    };
+    #[cfg(feature = "test-hooks")]
+    if app.config.hooks.crash_at == Some(crate::hooks::HubCrashPoint::AfterBodyTmp) {
+        tracing::warn!("test hook: simulated crash after the bodies' temporary files");
+        for mut s in staged {
+            drop(std::mem::take(&mut s.0));
+        }
+        app.crash();
+        return;
+    }
     let asked = std::time::Instant::now();
+    let writer_files = files.clone();
     let r = app
         .db
         .write(move |c| {
             let waited = asked.elapsed();
             let held = std::time::Instant::now();
-            let outs = store::enqueue_each(c, &jobs, now_ms(), limits);
+            // A job a request could not stage (no files attached yet) stages each inserted row.
+            let outs = store::enqueue_group(c, &writer_files, &jobs, staged, now_ms(), limits);
             let held = held.elapsed();
             Ok((outs, store::queue_totals(c), waited, held))
         })
         .await;
+    #[cfg(feature = "test-hooks")]
+    if files.stopped() {
+        app.crash();
+    }
     let outs = match r {
         Ok((outs, totals, waited, held)) => {
             stats.note(rows, waited);
