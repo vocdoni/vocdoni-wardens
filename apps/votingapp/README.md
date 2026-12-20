@@ -86,7 +86,7 @@ The hub URL is taken, in this order, from: the reader's choice in the hub menu (
 | `VOTINGAPP_EXPLORER_URL` | `VITE_EXPLORER_URL` | The explorer the election and ballot links open, as the browser reaches it |
 | `VOTINGAPP_GATE_URL` | `VITE_GATE_URL` | The `wardens-gate` of the default hub (invitation mail and open-mode credentials), as the browser reaches it; written to the runtime config as `GATE_URL` |
 
-`docker/webapp/runtime-config.sh` (repository root) writes `runtime-config.js` from the runtime variables at container start, JSON-encoded, so one image serves any network. `docker/webapp/default.conf` is shared with the explorer: history fallback and `.wasm` as `application/wasm`.
+`docker/webapp/runtime-config.sh` (repository root) writes `runtime-config.js` from the runtime variables at container start, JSON-encoded, so one image serves any network. `docker/webapp/default.conf` is shared with the explorer: history fallback, `.wasm` as `application/wasm` and the Content-Security-Policy the same script writes, which lets the page reach its own origin, any https hub and the plain-http origins of the hub and gate variables only.
 
 ## Docker
 

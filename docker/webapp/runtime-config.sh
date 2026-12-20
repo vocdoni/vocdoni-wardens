@@ -36,6 +36,22 @@ for key in $KEYS; do
 done
 printf 'window.__RUNTIME_CONFIG__ = {%s}\n' "$CONFIG" > "${ROOT}/runtime-config.js"
 
+# The Content-Security-Policy every response carries (default.conf includes the file). A reader
+# may pick any https hub; plain-http origins are allowed only as configured (a test network).
+# Only scheme, host and port are taken from a value, so it cannot add a source or directive.
+CONNECT="'self' https:"
+for key in HUB_URL HUBS GATE_URL; do
+  eval "raw=\${${PREFIX}_${key}:-}"
+  for origin in $(printf '%s' "$raw" | grep -oE 'http://[A-Za-z0-9.-]+(:[0-9]+)?' || true); do
+    case " $CONNECT " in *" $origin "*) ;; *) CONNECT="$CONNECT $origin" ;; esac
+  done
+done
+CSP="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'"
+CSP="$CSP; img-src 'self' data: blob:; font-src 'self' data:; connect-src $CONNECT"
+CSP="$CSP; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+CSP="$CSP; form-action 'self'"
+printf 'add_header Content-Security-Policy "%s" always;\n' "$CSP" > "${NGINX_CSP_FILE:-/etc/nginx/csp.conf}"
+
 # <APP>_TRUSTED_LIST_<NAME> holds a trusted-wardens list, served at /trusted/<name>.txt, for
 # hosts without a shared volume (the compose testnet mounts /trusted instead).
 env | sed -n "s/^${PREFIX}_TRUSTED_LIST_\([A-Za-z0-9_]*\)=.*/\1/p" | while read -r name; do
