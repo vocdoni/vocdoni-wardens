@@ -144,7 +144,7 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 replaces it; never replace a warden or its database while an election it serves is live
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
 to 21 to schema 22 on start (19 to 20 moves queued and held ballots into bodies, a progress line
-per 64 MiB; 22 adds the policy table and drops the report-based tally's rows), and this
+per 64 MiB; 22 adds the policy table and drops the report-based tally's one table, `exclusion_reports`), and this
 warden a schema 14 to 16 one to 17. Both refuse to start, naming the first election and their
 count, while the file holds an election that is not finished or one without the verified flag:
 finish them with the previous build or wipe the data directory (`wardens-hub --check-upgrade` and
