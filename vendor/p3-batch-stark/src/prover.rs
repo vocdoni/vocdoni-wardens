@@ -40,7 +40,7 @@ use crate::symbolic::{
 };
 use crate::transcript::{BatchProverTranscript, BatchShape};
 
-/// Per-instance quotient output: the chunk domains and their committed LDE matrices.
+/// Per-instance quotient output: the chunk domains and their evaluation matrices.
 type InstanceQuotient<SC> = (Vec<Domain<SC>>, Vec<RowMajorMatrix<Val<SC>>>);
 
 /// A single AIR instance bundled with its execution trace, public inputs,
@@ -400,7 +400,7 @@ where
     // Each instance's quotient chunks are independent, so compute them in
     // parallel. `quotient_values` already parallelises over rows; with many
     // instances this fills the cores that a single instance leaves idle.
-    let per_instance: Result<Vec<InstanceQuotient<SC>>, PcsProverError<SC>> = (0..n_instances)
+    let per_instance: Vec<InstanceQuotient<SC>> = (0..n_instances)
         .into_par_iter()
         .map(|i| {
             let _air_span = info_span!("compute quotient", air_idx = i).entered();
@@ -494,11 +494,7 @@ where
             let chunk_mats = quotient_domain.split_evals(n_chunks, q_flat);
             let chunk_domains = quotient_domain.split_domains(n_chunks);
 
-            // Compute low-degree extensions of each chunk for commitment.
-            let evals = chunk_domains.iter().zip(chunk_mats).map(|(d, m)| (*d, m));
-            let ldes = pcs.get_quotient_ldes(evals, n_chunks)?;
-
-            Ok((chunk_domains, ldes))
+            (chunk_domains, chunk_mats)
         })
         .collect();
 
@@ -506,14 +502,17 @@ where
     let mut quotient_chunk_domains = Vec::new();
     let mut quotient_chunk_mats = Vec::new();
     let mut quotient_chunk_ranges = Vec::with_capacity(n_instances);
-    for (chunk_domains, ldes) in
-        per_instance
+    for (i, (chunk_domains, chunk_mats)) in per_instance.into_iter().enumerate() {
+        // Outside the parallel loop: a hiding PCS holds a spin lock across these LDEs' parallel
+        // DFTs, and a worker waiting on them could run another instance that spins on it forever.
+        let evals = chunk_domains.iter().zip(chunk_mats).map(|(d, m)| (*d, m));
+        let ldes = pcs
+            .get_quotient_ldes(evals, num_quotient_chunks[i])
             .inspect_err(|_| transcript.abort())
             .map_err(|source| ProvingError::Pcs {
                 phase: "quotient evaluations",
                 source,
-            })?
-    {
+            })?;
         let start = quotient_chunk_domains.len();
         quotient_chunk_domains.extend(chunk_domains);
         quotient_chunk_mats.extend(ldes);

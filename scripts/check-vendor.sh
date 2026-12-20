@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fails unless each vendored crate equals its upstream 0.8.0 release except for its recorded
 # upstream-src.diff: p3-goldilocks minus the Poseidon removals, p3-batch-stark plus the
-# quotient-degree cache of crates/wardens-circuit/UPSTREAM-p3-batch-stark.md. See each UPSTREAM.md.
+# quotient-degree cache of crates/wardens-circuit/UPSTREAM-p3-batch-stark.md and the local fix of
+# its UPSTREAM.md. See each UPSTREAM.md.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -64,19 +65,26 @@ up="$(dep_tables "$WORK/p3-goldilocks/Cargo.toml" | grep -vxE 'p3-poseidon1|p3-p
 ve="$(awk '/^\[/{s=($0=="[dependencies]");next} s&&/^[A-Za-z0-9_-]+ *=/{print $1}' "$G/Cargo.toml" | LC_ALL=C sort)"
 [ -n "$up" ] && [ "$up" = "$ve" ] || die "p3-goldilocks: dependency names differ from upstream minus poseidon"
 
-# --- p3-batch-stark: the quotient-degree cache patch, as written in the PR text.
+# --- p3-batch-stark: the quotient-degree cache patch, as written in the PR text, and the local fix.
 B="$ROOT/vendor/p3-batch-stark"
 fetch p3-batch-stark 0.8.0 3de9ea6d9df5aaa3bcd70a2deb1be64b88281f0908f7b5032079dc1b1b1ead02
 # README.md is the crate's doc (`include_str!` in src/lib.rs).
 check_src p3-batch-stark "./CHANGELOG.md ./Cargo.toml ./LICENSE-APACHE ./LICENSE-MIT ./README.md ./UPSTREAM.md ./upstream-src.diff "
 if grep -q '^Only in' "$B/upstream-src.diff"; then die "p3-batch-stark: recorded diff adds or removes files"; fi
-# The recorded hunks are the PR's, line for line (headers aside).
-body() { grep -vE '^(diff |index |--- |\+\+\+ |@@ )'; }
-awk '/^```diff$/{f=1;next} /^```$/{f=0} f' "$ROOT/crates/wardens-circuit/UPSTREAM-p3-batch-stark.md" \
-  | body > "$WORK/pr.body"
-[ -s "$WORK/pr.body" ] || die "p3-batch-stark: no diff found in UPSTREAM-p3-batch-stark.md"
-body < "$B/upstream-src.diff" | cmp -s - "$WORK/pr.body" \
-  || die "p3-batch-stark: recorded diff is not the one in UPSTREAM-p3-batch-stark.md"
+# The recorded hunks are the PR's plus the local fix of UPSTREAM.md, line for line (headers
+# aside); one sorted line per hunk, since the two interleave in prover.rs.
+hunks() {
+  awk '/^(diff |index |--- |\+\+\+ |@@ )/{if(h!="")print h; h=""; next} {h=h "\001" $0}
+       END{if(h!="")print h}' | LC_ALL=C sort
+}
+blocks() { awk '/^```diff$/{f=1;next} /^```$/{f=0} f' "$1"; }
+blocks "$ROOT/crates/wardens-circuit/UPSTREAM-p3-batch-stark.md" > "$WORK/pr.diff"
+[ -s "$WORK/pr.diff" ] || die "p3-batch-stark: no diff found in UPSTREAM-p3-batch-stark.md"
+blocks "$B/UPSTREAM.md" > "$WORK/local.diff"
+[ -s "$WORK/local.diff" ] || die "p3-batch-stark: no local fix found in UPSTREAM.md"
+cat "$WORK/pr.diff" "$WORK/local.diff" | hunks > "$WORK/expected.hunks"
+hunks < "$B/upstream-src.diff" | cmp -s - "$WORK/expected.hunks" \
+  || die "p3-batch-stark: recorded diff is not UPSTREAM-p3-batch-stark.md's plus UPSTREAM.md's"
 # Same dependencies and features as upstream.
 [ "$(dep_tables "$WORK/p3-batch-stark/Cargo.toml")" = "$(dep_tables "$B/Cargo.toml")" ] \
   || die "p3-batch-stark: dependency names differ from upstream"
