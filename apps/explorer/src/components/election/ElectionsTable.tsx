@@ -54,7 +54,7 @@ export const ElectionsTable = ({ elections, loading, rows = 8, extra }: Props) =
                   </Link>
                   <ElectionTell election={e} twin={twins.has(e.electionId)} />
                 </Table.Cell>
-                <Table.Cell>
+                <Table.Cell verticalAlign='top' whiteSpace='nowrap' ps={{ base: 2, md: 4 }}>
                   <ElectionStateTag state={e.state} />
                 </Table.Cell>
                 {extra && <Table.Cell>{extra.cell(e)}</Table.Cell>}
