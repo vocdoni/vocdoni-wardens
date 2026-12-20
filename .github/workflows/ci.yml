@@ -165,6 +165,10 @@ jobs:
           -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm
           -p wardens-sdk-wasm -p wardens-cli
           -- --test-threads=2
+      # Concurrent provers on multithreaded Plonky3 with a small rayon pool; a deadlock fails it.
+      - run: >-
+          cargo test --release --locked -p wardens-circuit --features parallel --test concurrent_provers
+          -- --ignored
       # The test-hooks voter test and the ignored wasm32 export check of the shipped build.
       - run: >-
           cargo test --release --locked -p wardens-sdk-wasm --features test-hooks --test voter

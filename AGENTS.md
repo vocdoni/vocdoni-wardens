@@ -84,6 +84,9 @@ Gotchas:
   cargo test --release -p wardens-e2e --locked -- --test-threads=1
   cargo test --release --locked -p wardens-ballot -p wardens-circuit -p wardens-complaint \
     -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm -- --test-threads=2
+  # Concurrent provers on multithreaded Plonky3 (ignored by default, about 20 s).
+  cargo test --release --locked -p wardens-circuit --features parallel --test concurrent_provers \
+    -- --ignored
   ```
 
 - `scripts/wasm-kat.sh` builds the wasm library, wraps it with `wasm-bindgen` and runs
