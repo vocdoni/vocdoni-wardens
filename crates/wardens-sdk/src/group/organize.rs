@@ -1,5 +1,5 @@
 //! The organizer's side of a group (SPEC.md "Election groups"): split a frozen roll, create the
-//! shards with their v2 descriptions, sign and post the manifest; rerun a shard; sign the
+//! shards with their v4 descriptions, sign and post the manifest; rerun a shard; sign the
 //! result; and the watcher that records early closes.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -121,7 +121,7 @@ fn common_of(spec: &GroupSpec, sizes: &[u32]) -> Result<GroupCommon, SdkError> {
 }
 
 /// `organizers[i]` creates shard `i` on its hub: the group id from the roll, then each shard
-/// with its v2 description, then the signed manifest posted to every shard. Call it well
+/// with its v4 description, then the signed manifest posted to every shard. Call it well
 /// before `start`: a hub refuses the manifest from then on.
 pub async fn create_group(
     organizers: &[&Organizer],
@@ -208,7 +208,7 @@ pub async fn create_group_with<R: CryptoRng + ?Sized>(
     })
 }
 
-/// One shard election with its v2 description, created and described on `org`'s hub.
+/// One shard election with its v4 description, created and described on `org`'s hub.
 async fn create_shard<R: CryptoRng + ?Sized>(
     org: &Organizer,
     spec: &GroupSpec,

@@ -118,11 +118,11 @@ fn check_claim(
         Some(c) if c == want => Ok(()),
         Some(_) => Err(err(
             ErrorCode::BadRequest,
-            "the stored v2 description names another group, shard, shard count or attempt",
+            "the stored v4 description names another group, shard, shard count or attempt",
         )),
         None => Err(err(
             ErrorCode::BadRequest,
-            "no v2 description of this shard is stored: post it first",
+            "no v4 description of this shard is stored: post it first",
         )),
     }
 }

@@ -565,7 +565,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `GROUP_VERSION` | 1 | `wardens_protocol::group` | The group manifest and the rerun amendment ([Election groups](#54-election-groups)) |
-| `HUB_SCHEMA_VERSION` | 22 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of v2 descriptions and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`), drops the report-based tally's tables and columns and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
+| `HUB_SCHEMA_VERSION` | 22 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of shard descriptions (`v: 4`) and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`), drops the report-based tally's tables and columns and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
 | `NODE_SCHEMA_VERSION` | 17 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`); 17 stores each election's ballot policy (`election_policies`) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
@@ -915,7 +915,7 @@ result = group_id || manifest_digest || transcript
 
 A hub stores what it accepted in `group_objects` (`election_id`, kind `manifest`, `amend` or
 `result`, a reference, the group, shard and attempt, the bytes and the signature), written once and
-kept through every purge, and the group a stored v2 description claims in `group_claims`.
+kept through every purge, and the group a stored shard description (`v: 4`) claims in `group_claims`.
 
 - `POST /v1/elections/{id}/group` takes a postcard `GroupPost`: a manifest, an amendment with its
   manifest, or a signed result with its manifest (at most 4 MiB). Signatures and the bindings
@@ -924,13 +924,13 @@ kept through every purge, and the group a stored v2 description claims in `group
 - A **manifest** is accepted when it decodes and verifies, its organizer is the election's, it
   lists this election at index `i`, the stored params have that params digest, census root and
   size, `start` and `end`, and the common wardens params (the policy part is the verifier's), the
-  stored description is v2 with this group, `i`, `S` and attempt 0, and `now < start`; under the
+  stored description is v4 with this group, `i`, `S` and attempt 0, and `now < start`; under the
   hash rule every census entry must have `shard_of = i` ("census not of this shard"). The same
   bytes again answer 200 at any time; other bytes are `Conflict`. A manifest that names `http`
   URLs is refused unless the hub runs with `group_loopback_http` (tests).
 - An **amendment** is accepted by the hub of the rerun election (`id = election_id`) when that
   election's params have the amendment's params digest, the shard's census root and size and the
-  common wardens params, its description is v2 with this group,
+  common wardens params, its description is v4 with this group,
   index, `S` and the amendment's attempt, `now` is at least `group_amend_lead` (default 24 h)
   before its `start`, and its `end` is not before the manifest's; under the hash rule the census
   is checked as above. The hub stores the manifest and the amendment under it. The hub of the
@@ -942,7 +942,7 @@ kept through every purge, and the group a stored v2 description claims in `group
   one is `Conflict`.
 - A **result** is stored under an election that holds that manifest, once per transcript, at most
   8 per election (`Conflict` beyond).
-- `POST /batches` of an election whose stored description is v2 and that holds no manifest is
+- `POST /batches` of an election whose stored description is v4 and that holds no manifest is
   refused `NotOpen` ("group not published"). `POST /close` of an election that claims a group or
   holds a group object is refused `BadRequest` ("shard of a group"): shards close at `end` only.
   `GET /result` and the explorer's result answer `NotFound` ("embargoed", explorer 4047) before the
@@ -981,7 +981,7 @@ the other shards summed.
    follow, makes the shard `Invalid(Amendment)`. At a URL: the params must fit
    the manifest entry (original) or the amendment (rerun) and the common params
    (`check_shard_params`), the hub must hold a manifest byte-equal to the pinned one, the
-   description must be a valid v2 one naming this group, index, `S` and attempt, and a verified
+   description must be a valid v4 one naming this group, index, `S` and attempt, and a verified
    shard's policy must read (through the caller's `PolicyReader`) to the group's policy on an
    original attempt. Any mismatch is `Invalid`; a fetch error is `Unavailable`.
 5. `verify_election_with` runs on the election (ballot proofs too when asked). `Finished` with a
@@ -2670,7 +2670,7 @@ impl Condition for Token {
   voter unable to vote (a census with one is refused at creation). `max_value` is the per-ballot
   maximum at that weight, and `max_value × N < p` for the voter cap `N`.
 - Groups are census mode only ([Election groups](#54-election-groups)). A CSP that issues for a
-  shard election MUST scope identities by the group id in its v2 description: scoped by election
+  shard election MUST scope identities by the group id in its v4 description: scoped by election
   id, one person takes one credential per shard, so S votes.
 
 ### 12.6 Test vectors
@@ -2978,7 +2978,7 @@ a hub test fails when the two differ and when a route is missing from it.
 |---|---|
 | `/info` | Protocol, envelope and hub schema versions, whether this hub runs verified elections, the warden count and how many are connected, the election count per state |
 | `/elections?page&limit&state&organizer&warden` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts, and `title`. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed`; `warden` keeps the elections whose committee holds that warden id |
-| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, the ingest queue's row count (`queuedCount`) and the age of its oldest row (`oldestQueuedAgeMs`), the `timeline`, and `pruned`: true once the election's purge ran, when the quarantined and complaint counts read what is kept, not what happened ([Retention](#137-retention)), and `group`: the group its v2 description claims (`groupId`, `shard`, `shards`, `attempt`), the digest of the manifest this hub stored for it and `published`, or `null` |
+| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, the ingest queue's row count (`queuedCount`) and the age of its oldest row (`oldestQueuedAgeMs`), the `timeline`, and `pruned`: true once the election's purge ran, when the quarantined and complaint counts read what is kept, not what happened ([Retention](#137-retention)), and `group`: the group its shard description (`v: 4`) claims (`groupId`, `shard`, `shards`, `attempt`), the digest of the manifest this hub stored for it and `published`, or `null` |
 | `/elections/{electionId}/metadata` | The stored description document byte for byte, `application/json` ([Election metadata](#45-election-metadata)); 4046 without one |
 | `/elections/{electionId}/activity?buckets` | `{from, to, bucketSeconds, counts}`: logged packages, revotes included, per equal bucket of `[start, min(now, end + CLOCK_SKEW)]` by the `cast_at` each voter signed; `buckets` is 1 to 96 (default 48), `from` and `to` unix seconds, bucket `i` starts at `from + i·bucketSeconds` |
 | `/elections/{electionId}/batches?page&limit` | Log entries: number, previous head, `dB`, `k`, head, signer count |
