@@ -89,14 +89,6 @@ fn packed(e: &Election, votes: &[Vote]) -> Vec<Vote> {
         .collect()
 }
 
-/// Group totals (lane sums) per option under `e`'s packing, which every shard shares.
-fn per_option(e: &Election, totals: &[u128]) -> Vec<u64> {
-    let lanes: Vec<u64> = totals.iter().map(|t| u64::try_from(*t).unwrap()).collect();
-    (e.policy.packing())
-        .decode_tally(e.policy.mode.num_fields, &lanes)
-        .unwrap()
-}
-
 /// The auditor of [`opts`]: every shard's complaints and ballot proofs.
 struct Auditor {
     complaints: std::sync::Arc<dyn wardens_protocol::complaint::ComplaintVerifier>,
@@ -278,11 +270,6 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
     for (i, p) in (0..SHARDS).zip(&group.elections) {
         shards.push(ready(orgs[usize::from(i)], cluster(i), &p.election_id).await);
     }
-    // The group totals add lane sums, so every shard's voter cap must give one packing.
-    assert!(
-        (shards.iter()).all(|e| e.policy.packing() == shards[0].policy.packing()),
-        "the shards' packings differ"
-    );
 
     // Before `end`: a verification sees no shard finished. Its recording of hub A is the
     // stale mirror used below.
@@ -315,7 +302,7 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
 
     // Twenty voters per shard.
     until(start).await;
-    let mut planned = [0u64; 2];
+    let mut planned = [0u128; 2];
     let mut votes_of = BTreeMap::new();
     for i in 0..SHARDS {
         let votes: Vec<Vote> = voters_of(i)
@@ -327,7 +314,7 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
         let ballots = build_ballots(&e.keys, &packed(e, &votes)).await;
         if i != 3 {
             for (t, x) in planned.iter_mut().zip(expected_tally(2, &votes, &[])) {
-                *t += x;
+                *t += u128::from(x);
             }
         }
         votes_of.insert(i, votes);
@@ -371,7 +358,7 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
         unreachable!()
     };
     assert_eq!(*voters_not_covered, parts[3].len() as u64);
-    assert_eq!(per_option(&shards[0], &o.totals), planned);
+    assert_eq!(o.totals, planned);
     assert!(!o.signable);
     // Shard 0 answered at its second URL; the dead first one is in `tried`.
     assert_eq!(o.shards[0].url.as_deref(), Some(url_a.as_str()));
@@ -403,7 +390,7 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
     until(start2).await;
     let votes = votes_of[&3].clone();
     for (t, x) in planned.iter_mut().zip(expected_tally(2, &votes, &[])) {
-        *t += x;
+        *t += u128::from(x);
     }
     b.submit(&e3, build_ballots(&e3.keys, &packed(&e3, &votes)).await)
         .await;
@@ -441,7 +428,7 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
             (hex::encode(e3.id), Some("finished".to_string())),
         ]
     );
-    assert_eq!(per_option(&shards[0], &o.totals), planned);
+    assert_eq!(o.totals, planned);
     assert!(o.signable && !o.transcript_signed);
     let again = verify_group(
         &hubs,
@@ -630,10 +617,13 @@ async fn a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun() {
         assert_eq!(gaps.len(), 1, "shard {bad}: {gaps:?}");
         assert_eq!(gaps[0].0, bad);
         assert!(matches!(gaps[0].1, Gap::Invalid(_)), "{gaps:?}");
-        let mut want = vec![0u128; usize::from(shards[0].params.num_fields)];
+        // Each shard's lane tally read with its own packing, then summed per field.
+        let mut want = vec![0u128; usize::from(shards[0].policy.mode.num_fields)];
         for s in o.shards.iter().filter(|s| s.index != bad) {
-            for (w, v) in want.iter_mut().zip(&s.tally) {
-                *w += u128::from(*v);
+            let p = &shards[usize::from(s.index)].policy;
+            let fields = (p.packing().decode_tally(p.mode.num_fields, &s.tally)).unwrap();
+            for (w, v) in want.iter_mut().zip(fields) {
+                *w += u128::from(v);
             }
         }
         assert_eq!(o.totals, want, "the others summed");
@@ -789,7 +779,7 @@ async fn a_district_group_with_an_overlap_and_a_theta_only_shard() {
     );
     assert_eq!(o.shards[1].code, ShardCode::Covered);
     assert_eq!(o.shards[1].consistency.as_deref(), Some("no_cross_check"));
-    assert_eq!(per_option(&shards[1], &o.totals), [10, 0], "shard 1 alone");
+    assert_eq!(o.totals, [10, 0], "shard 1 alone");
 
     // Gate G2: hub A serves shard 2's true census to its verification and, read again, a census
     // without the shared voter. The second read does not match the shard's census root, so the

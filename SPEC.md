@@ -996,9 +996,11 @@ the other shards summed.
    follow, makes the shard `Invalid(Amendment)`. At a URL: the params must fit
    the manifest entry (original) or the amendment (rerun) and the common params
    (`check_shard_params`), the hub must hold a manifest byte-equal to the pinned one, the
-   description must be a valid v4 one naming this group, index, `S` and attempt, and a verified
-   shard's policy must read (through the caller's `PolicyReader`) to the group's policy on an
-   original attempt. Any mismatch is `Invalid`; a fetch error is `Unavailable`.
+   description must be a valid v4 one of the shard's policy naming this group, index, `S` and
+   attempt, and the shard's served policy must bind its signed params and carry the group's
+   ballot mode on every attempt (attempts are summed field by field) and, on an original
+   attempt, the group's weight bound. Any mismatch is `Invalid`; a fetch error is
+   `Unavailable`.
 5. `verify_election_with` runs on the election (ballot proofs too when asked). `Finished` with a
    census that fits the hash rule (every entry's `shard_of` is the index, else
    `Invalid(Partition)`) is covered; `Failed(_)` is `Failed`; not closed yet is `Unfinished`; a
@@ -1009,7 +1011,9 @@ the other shards summed.
    prefixes are merged k-way; equal prefixes are compared in full on a fresh download that must
    match the shard's census root and size (else it counts as shared), and an overlap makes both
    shards `Invalid(Overlap)`.
-7. `totals` sums the covered tallies per field in u128. `Complete` needs every shard covered and
+7. `totals` sums, per field, the covered shards' tallies, each decoded with its own shard's
+   packing, in u128 (lane sums of two shards cannot be added: a field's sum may carry out of its
+   slot). `Complete` needs every shard covered and
    every covered one `Consistent`; with a covered `NoCrossCheck` shard the outcome is
    `CompleteUnchecked`; otherwise `Incomplete` names every shard not covered with its census size
    (`voters_not_covered`) and `totals` is a partial sum, which the CLI and explorer label as such.

@@ -51,6 +51,8 @@ export interface GroupReportJson {
   trustedListSha256: string | null;
   /** What the verdict does not cover, e.g. "ballot proofs not checked". */
   warnings: string[];
+  /** `outcome.totals` is per field: each covered shard's lane tally decoded with its own
+   *  packing, then summed. */
   outcome: unknown | null;
 }
 "#;

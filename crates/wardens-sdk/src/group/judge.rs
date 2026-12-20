@@ -1,5 +1,6 @@
 //! From each shard's result to the group's status, totals, warnings and transcript
 //! (SPEC.md "Verification of a group"): pure, so every rule is tested without a hub.
+use wardens_ballot::packing::{Packing, TallyDecodeError};
 use wardens_protocol::group::{
     AmendCause, CoveredShard, GroupManifest, MIN_SHARD_VOTERS, RULE_HASH, ShardCode, ShardRecord,
     group_transcript, state_code,
@@ -9,7 +10,8 @@ use wardens_protocol::tally::Consistency;
 use wardens_protocol::{Digest, ElectionId};
 
 use super::{
-    Gap, GroupOutcome, GroupStatus, GroupWarning, NotCovered, Rerun, ShardOutcome, consistency_name,
+    Gap, GroupOutcome, GroupStatus, GroupWarning, NotCovered, Rerun, ShardOutcome,
+    consistency_name, group_mode,
 };
 
 /// What a covered shard proved.
@@ -18,8 +20,35 @@ pub struct Covered {
     pub log_head: Digest,
     pub manifest_head: Digest,
     pub counted_digest: Digest,
+    /// The lane tally, as the transcript binds it.
     pub tally: Vec<u64>,
+    /// Per-field sums: `tally` decoded with the shard's packing.
+    pub fields: Vec<u64>,
     pub consistency: Consistency,
+}
+
+impl Covered {
+    /// `tally` decoded with the shard's own `packing`: lane sums of two shards cannot be added,
+    /// since a field's sum may carry out of its `B`-bit slot into the next field.
+    pub fn decoded(
+        log_head: Digest,
+        manifest_head: Digest,
+        counted_digest: Digest,
+        tally: Vec<u64>,
+        consistency: Consistency,
+        packing: &Packing,
+        num_fields: u8,
+    ) -> Result<Covered, TallyDecodeError> {
+        let fields = packing.decode_tally(num_fields, &tally)?;
+        Ok(Covered {
+            log_head,
+            manifest_head,
+            counted_digest,
+            tally,
+            fields,
+            consistency,
+        })
+    }
 }
 
 /// One shard after its checks: covered when `covered` is set and `reason` is not.
@@ -176,17 +205,20 @@ impl ShardResult {
     }
 }
 
-/// `results` (one per shard, in index order) as the group's outcome: covered tallies summed in
-/// u128, `Complete` only with every shard covered. A `NoCrossCheck` shard counts: every ballot
-/// in it is proven.
+/// `results` (one per shard, in index order) as the group's outcome: covered shards' fields
+/// summed in u128, `Complete` only with every shard covered. A `NoCrossCheck` shard counts:
+/// every ballot in it is proven.
 pub fn judge(m: &GroupManifest, digest: Digest, results: Vec<ShardResult>) -> GroupOutcome {
-    let nf = usize::from(m.common.num_fields);
+    let nf = group_mode(&m.common.policy).map_or(0, |mode| usize::from(mode.num_fields));
     let mut totals = vec![0u128; nf];
     let (mut not_covered, mut voters_not_covered) = (Vec::new(), 0u64);
     for r in &results {
         match (&r.reason, &r.covered) {
             (None, Some(c)) => {
-                for (t, v) in totals.iter_mut().zip(&c.tally) {
+                if totals.len() < c.fields.len() {
+                    totals.resize(c.fields.len(), 0);
+                }
+                for (t, v) in totals.iter_mut().zip(&c.fields) {
                     *t += u128::from(*v);
                 }
             }
@@ -277,8 +309,29 @@ mod tests {
     use wardens_protocol::group::{GroupCommon, RULE_DISTRICT, ShardEntry};
     use wardens_protocol::state::FailReason;
 
-    use super::super::ShardFault;
+    use wardens_ballot::mode::BallotMode;
+
+    use super::super::{ShardFault, group_rules};
     use super::*;
+
+    /// Two fields of one value each, as the group's mode.
+    fn two_fields() -> BallotMode {
+        yesno(2)
+    }
+
+    fn yesno(num_fields: u8) -> BallotMode {
+        BallotMode {
+            num_fields,
+            min_value: 0,
+            max_value: 1,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: u64::from(num_fields),
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: false,
+        }
+    }
 
     fn manifest(rule: u8, sizes: &[u32]) -> GroupManifest {
         let mut m = GroupManifest {
@@ -299,7 +352,7 @@ mod tests {
                 max_value: 1,
                 flags: wardens_protocol::params::FLAG_VERIFIED,
                 committee: vec![[1; 32], [2; 32], [3; 32]],
-                policy: vec![1],
+                policy: group_rules(&two_fields(), 1).unwrap(),
             },
             shards: sizes
                 .iter()
@@ -317,20 +370,70 @@ mod tests {
         m
     }
 
+    /// A covered shard of one-slot lanes: its fields are its lanes.
     fn covered(index: u16, size: u32, tally: Vec<u64>, voters: u64, c: Consistency) -> ShardResult {
+        with(
+            index,
+            size,
+            voters,
+            Covered {
+                log_head: [4; 32],
+                manifest_head: [5; 32],
+                counted_digest: [6; 32],
+                fields: tally.clone(),
+                tally,
+                consistency: c,
+            },
+        )
+    }
+
+    fn with(index: u16, size: u32, voters: u64, c: Covered) -> ShardResult {
         let mut r = ShardResult::uncovered(index, [0x10 + index as u8; 32], 0, Gap::Unfinished);
         r.reason = None;
         r.size = size;
         r.state = Some(ElectionState::Finished);
         r.counts = [voters, voters, voters, 1];
-        r.covered = Some(Covered {
-            log_head: [4; 32],
-            manifest_head: [5; 32],
-            counted_digest: [6; 32],
-            tally,
-            consistency: c,
-        });
+        r.covered = Some(c);
         r
+    }
+
+    /// `yesno:8` over 1,000 voters packs 6 fields of 10 bits a lane: 600 yes on field 0 in
+    /// each of two shards is 1,200 for the group, though one slot holds at most 1,023.
+    #[test]
+    fn totals_decode_each_shard_before_summing_across_the_slot_width() {
+        let mode = yesno(8);
+        let packing = Packing::derive(&mode, 1, 1_000).unwrap();
+        assert_eq!((packing.bits, packing.slots, packing.lanes), (10, 6, 2));
+        let mut m = manifest(RULE_DISTRICT, &[1_000, 1_000]);
+        m.common.policy = group_rules(&mode, 1).unwrap();
+        m.common.num_fields = packing.lanes;
+        let mut votes = vec![0u64; 8];
+        votes[0] = 600;
+        votes[7] = 3;
+        let lanes = packing.pack(&mode, &votes, 1).unwrap();
+        let shard = |i| {
+            let c = Covered::decoded(
+                [4; 32],
+                [5; 32],
+                [6; 32],
+                lanes.clone(),
+                Consistency::Consistent,
+                &packing,
+                mode.num_fields,
+            )
+            .unwrap();
+            with(i, 1_000, 1_000, c)
+        };
+        let o = judge(&m, [9; 32], vec![shard(0), shard(1)]);
+        assert_eq!(o.totals, [1_200, 0, 0, 0, 0, 0, 0, 6]);
+        assert_eq!(o.shards[0].tally, lanes, "a shard reports its lane tally");
+    }
+
+    #[test]
+    fn with_no_covered_shard_the_totals_are_zero_per_field() {
+        let m = manifest(RULE_DISTRICT, &[1_000]);
+        let r = ShardResult::uncovered(0, [0x10; 32], 0, Gap::Unfinished);
+        assert_eq!(judge(&m, [9; 32], vec![r]).totals, [0, 0]);
     }
 
     #[test]
