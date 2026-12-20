@@ -20,8 +20,10 @@ const Again = ({ onClick }: { onClick: () => void }) => (
   </Button>
 )
 
+type Offer = Extract<Check, { status: 'done' }>['proofs']
+
 /** What the check said of the ballot proofs: checked, or plainly not, with the verifier's own warnings. */
-const Proofs = ({ proofs, warnings }: Coverage) => (
+const Proofs = ({ proofs, warnings, offer }: Pick<Coverage, 'proofs' | 'warnings'> & { offer?: Offer }) => (
   <Box mt={1.5} data-testid='proofs-line' data-proofs={proofs ? 'checked' : 'not-checked'}>
     {proofs ? (
       <>
@@ -35,6 +37,13 @@ const Proofs = ({ proofs, warnings }: Coverage) => (
     {warnings.length > 0 && (
       <Box fontSize='xs' mt={1} data-testid='check-warnings'>
         The check reported: {warnings.join('; ')}.
+      </Box>
+    )}
+    {offer && (
+      <Box mt={2}>
+        <Button size='xs' variant='outline' onClick={offer.run} data-testid='run-proofs'>
+          Check the ballot proofs too ({offer.size} more)
+        </Button>
       </Box>
     )}
   </Box>
@@ -101,7 +110,7 @@ export const ResultCheck = ({ check, explorerHref }: { check: Check; explorerHre
       <Notice status={outcome.proofs ? 'success' : 'neutral'} title={CHECKED}>
         This page downloaded the public record of the vote and added it up again, without relying on what the{' '}
         <Plain id='service'>voting service</Plain> says. The numbers match. Only each voter’s last ballot is counted.
-        <Proofs proofs={outcome.proofs} warnings={outcome.warnings} />
+        <Proofs proofs={outcome.proofs} warnings={outcome.warnings} offer={check.proofs} />
         <Detail summary='What was checked'>
           Every counted ballot is in the public log, the log and the count carry the signatures of the{' '}
           <Plain id='wardens'>wardens</Plain> on this site’s <Plain id='trusted-list'>list</Plain>, and the
@@ -116,7 +125,7 @@ export const ResultCheck = ({ check, explorerHref }: { check: Check; explorerHre
       <Notice status='neutral' title={SELF_CHECKED}>
         This site has no <Plain id='trusted-list'>list of trusted wardens</Plain> to compare with, so the check only shows that
         the voting service’s records agree with themselves. A dishonest service would pass it too.
-        <Proofs proofs={outcome.proofs} warnings={outcome.warnings} />
+        <Proofs proofs={outcome.proofs} warnings={outcome.warnings} offer={check.proofs} />
       </Notice>,
       'self'
     )

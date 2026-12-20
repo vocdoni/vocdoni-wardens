@@ -11,7 +11,7 @@ const retry = () => undefined
 
 describe('ResultCheck', () => {
   it('says in plain words that the totals were checked', () => {
-    const { container } = show({ status: 'done', outcome: { kind: 'checked', proofs: true, warnings: [] }, retry })
+    const { container } = show({ status: 'done', outcome: { kind: 'checked', proofs: true, warnings: [], counted: 2 }, retry })
     expect(outcome()).toBe('checked')
     expect(screen.getByText(CHECKED)).toBeTruthy()
     expect(CHECKED).toMatch(/^Checked by your browser: these totals are the sum of the counted ballots$/)
@@ -23,7 +23,7 @@ describe('ResultCheck', () => {
 
   it('says plainly that ballot proofs were not checked when the verifier skipped them, with its warnings', () => {
     const warnings = ['ballot proofs not checked']
-    const { container } = show({ status: 'done', outcome: { kind: 'checked', proofs: false, warnings }, retry })
+    const { container } = show({ status: 'done', outcome: { kind: 'checked', proofs: false, warnings, counted: 2 }, retry })
     expect(screen.getByTestId('proofs-line').getAttribute('data-proofs')).toBe('not-checked')
     expect(container.textContent).toContain(PROOFS_NOT_CHECKED)
     expect(PROOFS_NOT_CHECKED).toMatch(/^Ballot proofs were not checked by this page\./)
@@ -32,7 +32,7 @@ describe('ResultCheck', () => {
   })
 
   it('never calls a check against the hub itself checked or verified', () => {
-    const { container } = show({ status: 'done', outcome: { kind: 'self', proofs: true, warnings: [] }, retry })
+    const { container } = show({ status: 'done', outcome: { kind: 'self', proofs: true, warnings: [], counted: 2 }, retry })
     expect(outcome()).toBe('self')
     expect(screen.getByText(SELF_CHECKED)).toBeTruthy()
     expect(SELF_CHECKED).toMatch(/^Consistent with this hub’s own data, not independently checked$/)
@@ -44,9 +44,18 @@ describe('ResultCheck', () => {
     expect(refuted.container.textContent).toMatch(/do not rely on these totals/)
     expect(refuted.container.textContent).toMatch(/bad custody signature/)
     refuted.unmount()
-    const differs = show({ status: 'done', outcome: { kind: 'differs', tally: ['1'] }, retry })
+    const differs = show({ status: 'done', outcome: { kind: 'differs', tally: ['1'], counted: 2 }, retry })
     expect(differs.container.textContent).toMatch(/published other totals than this page computed/)
     expect(differs.container.textContent).not.toContain(CHECKED)
+  })
+
+  it('offers to check the ballot proofs too, with their download, when the page skipped them', () => {
+    const run = vi.fn()
+    const outcome = { kind: 'checked' as const, proofs: false, warnings: ['ballot proofs not checked'], counted: 2 }
+    const { container } = show({ status: 'done', outcome, retry, proofs: { size: 'about 5.4 MB', run } })
+    expect(container.textContent).toMatch(/about 5\.4 MB/)
+    fireEvent.click(screen.getByTestId('run-proofs'))
+    expect(run).toHaveBeenCalledOnce()
   })
 
   it('offers a button instead of a large download', () => {

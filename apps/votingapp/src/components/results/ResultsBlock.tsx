@@ -80,8 +80,10 @@ export const ResultsBlock = ({ election, description }: Props) => {
   const check = useResultCheck(election.electionId, final ? published : undefined)
   // A check that computed other totals shows its own: the page says the service published others.
   const tally = check?.status === 'done' && check.outcome.kind === 'differs' ? check.outcome.tally : published
-  // A hub before schema 17 has no counted number; it has no descriptions either.
-  const counted = q.data?.countedCount ?? election.voterCount
+  // After a check the count is the one it rebuilt. A hub before schema 17 has no counted number; it has no descriptions either.
+  const outcome = check?.status === 'done' ? check.outcome : undefined
+  const checked = outcome && (outcome.kind === 'checked' || outcome.kind === 'self' || outcome.kind === 'differs') ? outcome.counted : null
+  const counted = checked ?? q.data?.countedCount ?? election.voterCount
   const decoded = useDecodedTally(doc, tally, counted)
   const fields = useFieldTally(election.electionId, tally, !doc)
   const eligibility = election.params.eligibility
