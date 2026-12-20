@@ -21,8 +21,6 @@ const REQUIRED: GlossaryId[] = [
   'census',
   'open-mode',
   'ballot-proof',
-  'stock',
-  'verified',
   'trusted-wardens',
   'self-consistency',
   'counted-set',
