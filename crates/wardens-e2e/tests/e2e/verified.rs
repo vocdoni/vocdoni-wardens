@@ -75,21 +75,29 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
         other => panic!("expected BatchRejected, got {other:?}"),
     }
 
-    // Over MAX_BATCH_BYTES with its proofs (7 x 7 MiB): refused before admission.
+    // Proofs do not count toward MAX_BATCH_BYTES, only the public bytes do: 7 x 7 MiB of
+    // proofs is one request, and the hub refuses it per ballot (not a valid proof), not for size.
     let mut big = build_ballots(&e.keys, &votes[..7]).await;
     for b in &mut big {
         b.validity_proof = Some(vec![0; 7 << 20]);
     }
+    assert_eq!(wardens_sdk::split_for_submission(big.clone()).len(), 1);
     let req = SubmitBatch {
         election_id: e.id,
         envelopes: big,
     };
-    match c.client().submit(&req).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::BatchTooLarge, "{a:?}"),
-        other => panic!("expected BatchTooLarge, got {other:?}"),
-    }
-    // The SDK splits the same envelopes instead of sending them as one batch.
-    assert_eq!(wardens_sdk::split_for_submission(req.envelopes).len(), 2);
+    let r = c.client().submit(&req).await.expect("not refused for size");
+    assert_eq!(r.outcomes.len(), 7);
+    assert!(
+        r.outcomes.iter().all(|o| matches!(
+            o,
+            wardens_protocol::wire::SubmitOutcome::Refused {
+                error: AdmissionError::InvalidProof
+            }
+        )),
+        "{:?}",
+        r.outcomes
+    );
 
     let ballots = build_ballots(&e.keys, &votes).await;
     let r = submit_retrying(&c, &e, ballots.clone())
@@ -112,10 +120,30 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
             b
         })
         .collect();
+    // The batch carries the public envelopes; each proof is in the body the batch addresses.
+    let bare: Vec<_> = (public.iter())
+        .map(|b| {
+            let mut b = b.clone();
+            b.validity_proof = None;
+            b
+        })
+        .collect();
     assert_eq!(
-        served.envelopes, public,
-        "the hub serves each envelope: public package, voter key, signature and proof"
+        served.envelopes, bare,
+        "the hub serves each envelope: public package, voter key and signature"
     );
+    assert_eq!(served.body_hashes.len(), public.len());
+    let max = wardens_protocol::body::max_body_len(&e.params);
+    for (hash, want) in served.body_hashes.iter().zip(&public) {
+        let bytes = c
+            .client()
+            .body(&e.id, hash, max)
+            .await
+            .unwrap()
+            .expect("the hub serves the body");
+        let got = wardens_protocol::body::open_body(&bytes, hash, None, max).unwrap();
+        assert_eq!(&got, want, "the body holds the envelope and its proof");
+    }
 
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
@@ -226,7 +254,8 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
             |r| r.get(0),
         )
         .unwrap();
-    let (envelope, original) = wardens_hub::store::read_body(&hub_db, body).unwrap();
+    let bodies = wardens_hub::bodies::SqliteBodies::open(&c.hub_db_path()).unwrap();
+    let (envelope, original) = wardens_hub::store::read_body(&hub_db, &bodies, body).unwrap();
     let original = original.unwrap();
     // A dishonest hub owns its database: the write-once triggers do not stop it.
     hub_db
@@ -260,11 +289,12 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     set_proof(&[0u8; 32]);
     c.restart_warden(3).await;
     c.wait_connected(&[3], CONNECT_TIMEOUT).await;
-    // Reconcile rounds try the catch-up; wait until two were refused, and none stored the batch.
+    // Reconcile rounds try the catch-up; the tampered body no longer hashes to its address, so
+    // it is read and refused. Wait for two reads, and none stored the batch.
     wait_until(
         "two refused catch-ups",
         sc(Duration::from_secs(60)),
-        || async { (c.warden_metrics(3).batches_refused >= 2).then_some(()) },
+        || async { (c.warden_metrics(3).bodies_fetched_total >= 2).then_some(()) },
     )
     .await;
     assert_eq!(

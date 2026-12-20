@@ -103,21 +103,8 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
         "{queued:?}"
     );
     c.wait_hub_crashed(CRASH_WAIT).await;
-    // Every warden stored the offered packages as pending before the crash.
-    for i in all {
-        wait_until("pending batch 2 stored", Duration::from_secs(30), || {
-            let n: u32 = c
-                .warden_db(i)
-                .query_row(
-                    "SELECT COUNT(*) FROM packages WHERE election_id = ?1 AND batch_no = 2",
-                    [e.id.as_slice()],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            async move { (n == 10).then_some(()) }
-        })
-        .await;
-    }
+    // The offer carries digests only: a warden fetches the bodies, so the dead hub leaves nothing
+    // pending; every warden stores the batch once it is offered again and committed (below).
     c.kill_hub().await;
     c.restart_hub().await;
     c.wait_connected(&all, CONNECT_TIMEOUT).await;
@@ -132,6 +119,20 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
         (2, b1.log_head)
     );
     assert_eq!(c.client().log(&e.id).await.unwrap().entries.len(), 3);
+    for i in all {
+        wait_until("batch 2 stored", Duration::from_secs(30), || {
+            let n: u32 = c
+                .warden_db(i)
+                .query_row(
+                    "SELECT COUNT(*) FROM packages WHERE election_id = ?1 AND batch_no = 2",
+                    [e.id.as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            async move { (n == 10).then_some(()) }
+        })
+        .await;
+    }
 
     // AC13: a warden crash with a batch in flight. Warden 1 stores the packages and dies before
     // acking, so custody fails and the batch stays queued; after its restart the batch is logged

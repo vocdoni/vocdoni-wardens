@@ -164,11 +164,10 @@ async fn ac_e17_bad_sessions_get_no_election_data() {
             got.push(decode::<Frame<HubToWarden>>(&b).unwrap().msg);
         }
     }
-    assert_eq!(
-        got[0],
-        HubToWarden::SessionAccepted {
-            warden_id: c.warden_id(3)
-        }
+    assert!(
+        matches!(&got[0], HubToWarden::SessionAccepted { warden_id, .. } if *warden_id == c.warden_id(3)),
+        "{:?}",
+        got[0]
     );
     assert!(
         matches!(&got[1], HubToWarden::KeyCeremonyRequest { params: p, .. } if p.election_id == params.election_id),
