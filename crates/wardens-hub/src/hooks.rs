@@ -15,6 +15,12 @@ pub enum HubCrashPoint {
     AfterFreezeReadys,
     /// The close drain ended and the queue's rows are refused; the close has not run yet.
     AfterQueueSweep,
+    /// AC14: a group's bodies are in `tmp/`, nothing of the group is linked or stored.
+    AfterBodyTmp,
+    /// AC14: the group's bodies are linked at their addresses, its transaction not committed.
+    AfterBodyRename,
+    /// AC14: the group is committed; its temporary files and the unlink drain are left.
+    AfterBodyCommit,
 }
 
 /// A store transaction that a test makes fail at a point, as a crash there would end it:

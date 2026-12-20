@@ -1240,38 +1240,62 @@ the status route. The triggers keep the invariants: a row is inserted only while
 `queued_bytes` and `queue_head` (the lowest `seq` still queued, `next_seq` when none) follow every
 insert and delete.
 
-**Storage.** Each envelope is written once, by the enqueue transaction that admits it, after
-every check of that transaction passed: a `ballot_bodies` row holds its `len` and `env_len`, and
-`ballot_body_parts` its bytes, the public form as admitted (`postcard(BallotEnvelope)` with
-`validity_proof` None, so it keeps its version byte) followed by its
-ballot proof. The bytes go in parts of a quarter page (4,064 bytes at 16 KiB), part `k` of body
-`b` keyed `b × 4096 + k`, so parts are appended in arrival order, four fill a page and a body is
-read by key range; a body has at most 4,096 parts, so it holds at most 16,646,144 bytes in a file
-of 16 KiB pages and 4,063,232 in one of 4 KiB pages (files created before 16 KiB pages keep
-theirs), and the enqueue transaction refuses an envelope larger than that as `Malformed`,
-storing nothing (no honest envelope comes near: the largest proof is 1.82 MB). A queue row, then the
-log row (`log_packages.body_id`) or the quarantine row that takes the package over, references
-the body, and each keeps `head` (the header and `cd_1..cd_ν`, what the explorer reads) and
-`pkg_len`; `commit_batch` takes each package's reference from its queue row, or for a re-admitted
-package from its held row, fails (`Corrupt`) without one or without the package's ν ciphertexts
-in `cts`, and writes no body byte. A body has exactly one referencing row, enforced by triggers: a
-body goes in the transaction that deletes or clears its last reference (a refusal, the close
-drain, the terminal state's queue deletion, a hold dropped on arrival, a held package dropped,
-re-admitted after its log row took the body, or deleted by the purge), and bytes are never
-updated. A held package keeps its body when rejected, ballot proof included, until the purge
-([Retention](#137-retention)). `elections.body_rows` and `body_bytes` follow every insert and
-delete. Packages logged or held before schema 20 keep their bytes inline (`log_packages.bytes`,
-`log_voters`, `log_proofs`; `quarantine` columns), and every reader takes both forms: `GET
-/batches/{n}/packages` copies each stored envelope into `postcard(entry) || varint(k) ||
-envelopes` without decoding it, and `GET /batches/{n}` decodes each and adds its proof, so both
-answer the bytes they answered before. The ciphertexts of a body go with it: `cts` holds one
-row per package and member in a rowid table, appended in arrival order and found by `body_id`
-(`cts_by_body`), deleted with the body (`ON DELETE CASCADE`) and by election at the terminal state
-(`cts_by_election`), so storing a ballot's ν ciphertexts appends them instead of rebalancing a
-leaf per ballot; rows of packages logged before schema 20 have no body and are found by digest
-(a partial index). Reads do not hash a body; one that does not decode fails
-the read that decodes it and counts in `body_corrupt_total`, and a queued or held one is refused
-like a package with damaged ciphertexts. The writer never runs SQLite's automatic checkpoint
+**Storage.** Each envelope is written once, as one file, and only the hub's writer task, which
+also runs every transaction, gives a file its address or unlinks one, so the two never
+interleave. A body is the public form as admitted (`postcard(BallotEnvelope)` with
+`validity_proof` None, so it keeps its version byte) followed by its ballot proof, at its address
+`H("body", bytes)`: the file `<data-dir>/bodies/<election hex>/<aa>/<body_hash hex>` (`aa` its
+first byte), which holds exactly those bytes; hub.db holds none of them. A `ballot_bodies` row
+holds the address, `len`, `env_len` and `proof_purged`, one row per address and election
+(`UNIQUE (election_id, body_hash)`; a row without an address is refused). The request handler
+writes each admitted envelope to `<election>/tmp/<body_hash hex>.<random>` and fsyncs it before it
+hands the job to the writer. In the enqueue group the writer inserts the row after every check of
+that transaction passed; only for an inserted row it adds the address to the unlogged set (below)
+and hard-links the temporary file to the address (a file left there by a deleted row of the same
+bytes is replaced), fsyncs each touched directory once per group, then commits; the 202 follows
+the commit, and only then is each temporary file unlinked by its own name. A row not inserted
+(`AlreadyQueued`, `AlreadyLogged`, `Full`, refused) has only its temporary file unlinked; an
+address is never unlinked on that path. When a transaction rolls back (also the group's, before
+each job is tried alone), each address it linked is unlinked unless a row holds it. An
+`AFTER DELETE` trigger lists a deleted row's address in `body_unlinks` in the same transaction;
+after every writer job, before the next, the writer unlinks each listed file (and its `.env`)
+unless a row with that address exists again, fsyncs the directories and deletes the entries. A
+queue row, then the log row (`log_packages.body_id`) or the quarantine row that takes the package
+over, references the body, and each keeps `head` (the header and `cd_1..cd_ν`, what the explorer
+reads) and `pkg_len`; `commit_batch` takes each package's reference from its queue row, or for a
+re-admitted package from its held row, fails (`Corrupt`) without one or without the package's ν
+ciphertexts in `cts`, and writes no body. A body has exactly one referencing row, enforced by
+triggers: a body goes in the transaction that deletes or clears its last reference (a refusal,
+the close drain, the terminal state's queue deletion, a hold dropped on arrival, a held package
+dropped, re-admitted after its log row took the body, or deleted by the purge). A row is never
+updated but by its proof purge ([Retention](#137-retention)), which a trigger allows once, on a
+terminal election that purges: the envelope is written to `<body_hash hex>.env` (temporary file,
+fsync, rename, directory fsync), then one transaction sets `proof_purged = 1` and `len =
+env_len`, which lists the address, and the writer unlinks the body file after the commit. A held
+package keeps its body when rejected, ballot proof included, until the purge. `elections.body_rows`
+and `body_bytes` follow every insert, delete and purge: the bytes on disk in the body directory.
+The ciphertexts of a body go with it: `cts` holds one row per package and member in a rowid
+table, appended in arrival order and found by `body_id` (`cts_by_body`), deleted with the body
+(`ON DELETE CASCADE`) and by election at the terminal state (`cts_by_election`), so storing a
+ballot's ν ciphertexts appends them instead of rebalancing a leaf per ballot; rows of packages
+logged before schema 20 have no body and are found by digest (a partial index). Every reader
+reads a body by `(election_id, body_hash)` through the body store: the whole file, or the
+envelope as its first `env_len` bytes or its `.env` file; `GET /batches/{n}/packages` copies each
+stored envelope into `postcard(entry) || varint(k) || envelopes` without decoding it. The hub keeps
+in memory the addresses of the bodies of queued and held packages (the unlogged set): the writer
+adds one before its file is linked and drops it after the commit that logs or deletes its row
+(a temporary trigger of the writer's connection notes the logged ones), and the start-up rebuilds
+it from the queue and the quarantine. Measured on the hub's host (8 readers, 300 bodies/s), one
+file per body keeps the `202` at p50 7.4 ms, p99 141.7 ms and max 536.6 ms, the writer's hold
+at p99 80.5 ms, and a start-up stats 10^6 files in 0.87 s. Reads do not hash a body; one that
+does not decode fails the read that decodes it and counts in `body_corrupt_total`, and a queued
+or held one is refused like a package with damaged ciphertexts. Before the hub serves, the
+start-up unlinks, for each file left in a `tmp/`, the address it names unless a row holds it,
+then the file itself; drains `body_unlinks`; and checks that the file of every queued and held
+row exists with its `len`: a row that fails is logged at `error`, counted in
+`body_corrupt_total` and refused `CustodyRefused` (a held one is dropped). After it serves, a
+background task compares the body directory with the table, as `--check-bodies` does, logging
+and counting what differs. The writer never runs SQLite's automatic checkpoint
 (`wal_autocheckpoint = 0`, a WAL hook): a checkpoint task with its own connection, polling every
 100 ms, runs a `PASSIVE` checkpoint once the WAL holds 64 MiB not yet checkpointed; under steady
 writes `PASSIVE` never lets the WAL start over, so once it holds 256 MiB the task follows its
@@ -1281,11 +1305,13 @@ writer forces a `RESTART` only when the WAL passes 512 MiB (`wal_forced_checkpoi
 per 5 s. A `RESTART` never waits for a reader: it runs with a busy timeout of 0 (the writer's
 10 s is restored after it), a busy one is tried again 5 s later, and each checkpoint's result
 refreshes the WAL size the task reads, so an idle hub runs no checkpoint. `wardens-hub --data-dir <dir> --check-bodies [election]`,
-offline and read-only, decodes every referenced body (of one election or all), compares its
-package's `pkg-digest` with its row's, checks that each body has exactly one referencing row
-and that no body part or ciphertext row outlives its body,
-lists what fails and exits non-zero if anything does. A body is never repaired in place: a
-damaged one is repaired by restoring the database, within the rules of [Secrets and
+offline and read-only, decodes every referenced body's envelope (of one election or all),
+compares its package's `pkg-digest` with its row's, checks that each body has exactly one
+referencing row and that no ciphertext row outlives its body, hashes every unpurged file
+against its address and `len`, checks the length of every `.env` file against `env_len` (a
+purged envelope is covered by its package digest), lists files with no row and rows with no
+file, and exits non-zero if anything fails. A body is never repaired in place: a damaged one is
+repaired by restoring the data directory, within the rules of [Secrets and
 backups](#154-secrets-and-backups).
 
 **Submission.** `POST /v1/elections/{id}/batches` carries a `SubmitBatch` of 1 to `max_batch`
@@ -1440,11 +1466,31 @@ data directory's filesystem plus the bytes queued, read every 5 s. If the free s
 read, the hub-wide cap is `--max-queue-bytes-total` if set, else there is none, logged at `error`.
 The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the log's copy of each
 ballot take more on disk, and the 2 GiB floor is the disk guard: below it every submission is
-`Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
+`Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing. The body
+files live in the data directory, so the floor counts them. A body holds at most what one
+request carries (`MAX_BODY_BYTES`, 64 MiB): the enqueue transaction refuses a larger envelope as
+`Malformed` and stores nothing (no honest envelope comes near: the largest proof is 1.82 MB).
 
-**Rollback.** Schema 22 does not go back: `--downgrade-schema 21` (hub) and `warden
-downgrade-schema 16` are not provided and refuse with that message, since every election of a
-22 file is verified-only and no earlier build serves it; wipe the data directory to run one.
+**Rollback.** The upgrade to hub schema 23 (refused, the file unchanged, while an election is
+not terminal) gives every body its address in the transaction that reads the version, then moves
+the bytes of every body still in hub.db (`ballot_body_parts`) and of every package logged inline
+before schema 20 (with its `log_voters` and `log_proofs` rows) to its file, 64 MiB a
+transaction, each file fsynced before the transaction that drops its bytes; a move cut short
+resumes at the next start, its progress on `/v1/health`, and `--check-upgrade` reports the bytes
+to move and the free space needed (the 2 GiB floor, one chunk and the bytes). It re-encodes the
+stored freezes and their acks with no `proofs_root`, and the elections it finds keep their proofs
+(`proof_purge = 0`, [Retention](#137-retention)). Schemas 23 (hub) and 18 (warden) go back only
+before an election is created at
+23: `wardens-hub --data-dir <dir> --downgrade-schema 22` is refused while the upgrade to 23 has
+not finished its move into files or while any election was created at 23 (its proofs may be
+purged; roll forward instead); otherwise it copies every body file back into parts, 64 MiB a
+transaction (resumable), and its last transaction re-encodes the stored freezes and their acks to
+protocol 12 (no `proofs_root`) and drops what schema 23 added; the body directory goes last.
+`warden downgrade-schema 17` is refused while an election is live, and drops each package's
+`body_hash` and the verified set's columns. Schema 22 does not go back: `--downgrade-schema 21`
+(hub) and `warden downgrade-schema 16` are not provided and refuse with that message, since every
+election of a 22 file is verified-only and no earlier build serves it; wipe the data directory to
+run one.
 `wardens-hub --data-dir <dir> --downgrade-schema 20` takes a version 21 file back to
 20 while it holds no group object ([Election groups](#54-election-groups)); `--downgrade-schema
 19` then takes a version 20 file back to 19 once no election that is not terminal holds a queued, held or logged ballot: every body goes
@@ -3290,8 +3336,14 @@ writes go in between, it deletes the election's `ingest_refused` rows, every `qu
 for a `Finished` election also the Readys not frozen, the `rejected_partials`
 and the `warden_flags`. A `Failed` election keeps those, which show which warden was missing.
 Deleting a `quarantine` row deletes its body; the queue's bodies went with the terminal
-transaction. Kept: `elections`, `election_keys`, `census`, `log_entries`, `log_packages` with
-the `ballot_bodies` they reference, `log_voters`, `log_proofs` (ballot proofs), `manifests`, `exclusion_sets`, `election_policies`, frozen Readys
+transaction. Last, for an election created at schema 23 (`proof_purge`), it purges the ballot
+proofs the audit does not need: for a `Finished` election those of the logged packages outside
+the counted set (superseded or excluded), for a `Failed` election every one; each body is reduced
+to its envelope file ([Ingest queue](#65-ingest-queue), Storage), at most 64 MiB of proofs or 256
+bodies a transaction. Kept: `elections`, `election_keys`, `census`, `log_entries`, `log_packages`
+with the `ballot_bodies` they reference and their files (every envelope, and the ballot proofs of
+the counted set; a `Failed` election keeps none), `log_voters` and `log_proofs` (empty once the
+upgrade to 23 moved them into files), `manifests`, `exclusion_sets`, `election_policies`, frozen Readys
 with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze_acks`,
 `partials`, `abstains`, `results`, `election_metadata`, `election_events` and `election_wardens`;
 `wardens` and `warden_seen` are not per election. The last transaction sets
@@ -3309,7 +3361,8 @@ light receipt check, the full audit with ballot proofs and every explorer route 
 a purged election.
 
 Properties given up after the purge: a rejected ballot can no longer be checked against its
-complaint; warden accountability evidence (strikes, bans, rejected partials, late Readys, the
+complaint; the proof of a superseded or excluded package, or of any package of a `Failed`
+election, can no longer be checked (its envelope can); warden accountability evidence (strikes, bans, rejected partials, late Readys, the
 complaints of packages not excluded) is gone from a finished election; and a ballot the log does
 not hold reads `Unknown` (explorer: `unknown`, with `pruned: true` on the election), whatever refused it, including one refused at the end
 of the close drain after its 202. Nothing deletes a whole election: the hub keeps the audit core

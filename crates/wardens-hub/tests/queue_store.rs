@@ -30,8 +30,8 @@ fn body_hash_of(e: &wardens_protocol::package::BallotEnvelope) -> [u8; 32] {
 }
 
 /// The body store of `conn`'s file, as the hub opens it.
-fn bs(conn: &rusqlite::Connection) -> wardens_hub::bodies::SqliteBodies {
-    wardens_hub::bodies::SqliteBodies::open(std::path::Path::new(conn.path().unwrap())).unwrap()
+fn bs(conn: &rusqlite::Connection) -> wardens_hub::bodies::FileBodies {
+    wardens_hub::bodies::FileBodies::of(conn)
 }
 const NOW: i64 = 1_000_000;
 

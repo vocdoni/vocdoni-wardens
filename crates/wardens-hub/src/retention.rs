@@ -50,11 +50,15 @@ pub async fn purge_all(
     pace: &mut VacuumPace,
 ) -> Result<(Vec<ElectionId>, bool), HubError> {
     let todo = app.db.read(store::unpurged).await?;
+    let files = app.db.files().ok_or(HubError::Stopped)?;
     for eid in &todo {
         let (eid, started, mut steps) = (*eid, Instant::now(), 1u32);
         while !app
             .db
-            .write(move |c| store::purge_step(c, &eid, now_ms()))
+            .write({
+                let files = files.clone();
+                move |c| store::purge_step_with(c, &files, &eid, now_ms())
+            })
             .await?
         {
             steps += 1;

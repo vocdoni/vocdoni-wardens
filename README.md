@@ -163,6 +163,14 @@ migration; `{"status":"ok"}` means ready. The hub logs the step every 10 s.
 The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
 hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
 not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).
+Besides `hub.db` it holds `bodies/`, one write-once file per ballot body (envelope and proof):
+`bodies/<election hex>/<aa>/<body_hash hex>`, `<body_hash hex>.env` once the purge dropped its
+proof, and a `tmp/` per election that the start-up clears. Back up `hub.db` and `bodies/`
+together, with the hub stopped. `wardens-hub --data-dir ... --check-bodies [election]` (stopped)
+hashes every body file against its address, checks the length of every `.env` file, lists files
+without a row and rows without a file, and exits non-zero if it finds any
+([Ingest queue](SPEC.md#65-ingest-queue)). `--downgrade-schema 22` moves the bodies back into
+`hub.db` while no election was created at schema 23.
 
 Browsers read the hub only if its operator allows their origin, and write to it only if the
 operator allows that too. The flags are repeatable and take `*` or a bare `http(s)://host[:port]`;

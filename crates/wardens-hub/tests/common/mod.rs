@@ -261,13 +261,16 @@ pub fn finish_and_verify(path: &std::path::Path) {
     .unwrap();
 }
 
-/// Turns a schema 23 file back into 22, as a hub of the previous release left it (the draft of
-/// schema 23 has no downgrade yet), so a test can reach the older downgrade steps.
+/// Turns a schema 23 file without bodies back into 22, as a hub of the previous release left
+/// it, also with elections created at 23 (which `downgrade_to_22` refuses), so a test can reach
+/// the older downgrade steps.
 pub fn back_to_22(path: &std::path::Path) {
     rusqlite::Connection::open(path)
         .unwrap()
         .execute_batch(
-            "DROP TRIGGER ballot_bodies_unlinked;
+            "DROP TRIGGER ballot_bodies_purged;
+             DROP TRIGGER ballot_bodies_written_once;
+             DROP TRIGGER ballot_bodies_unlinked;
              DROP TRIGGER ballot_bodies_hashed;
              DROP INDEX ballot_bodies_by_hash;
              DROP TABLE body_unlinks;
@@ -294,8 +297,14 @@ CREATE TRIGGER IF NOT EXISTS freezes_set_once BEFORE UPDATE ON freezes
 WHEN OLD.certificate IS NOT NULL OR NEW.counted_set_digest != OLD.counted_set_digest
     OR NEW.sums != OLD.sums
 BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
+CREATE TRIGGER IF NOT EXISTS ballot_bodies_written_once BEFORE UPDATE ON ballot_bodies
+BEGIN SELECT RAISE(ABORT, 'a ballot body is written once'); END;
 "#,
         )
+        .unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(wardens_hub::store::BODY_PARTS_20)
         .unwrap();
 }
 

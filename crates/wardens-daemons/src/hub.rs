@@ -29,7 +29,8 @@ pub struct HubArgs {
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
     #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum", "check_upgrade", "check_bodies"])]
     pub registry: Option<PathBuf>,
-    /// Takes the database in `--data-dir` back to this schema version and exits: 20 from 21 with
+    /// Takes the database in `--data-dir` back to this schema version and exits: 22 from 23
+    /// while no election was created at 23 (the body files go back into hub.db), 20 from 21 with
     /// no group object, 19 from 20 once no live election holds a ballot, 18 from 19, or 17 from
     /// 18 with an empty ingest queue only. Schema 22 does not go back (SPEC.md "Rollback").
     #[arg(long, value_name = "VERSION")]
@@ -43,8 +44,9 @@ pub struct HubArgs {
     #[arg(long, conflicts_with_all = ["downgrade_schema", "vacuum"])]
     pub check_upgrade: bool,
     /// Offline: checks every ballot body of hub.db, or of one election (hex id), against its
-    /// row's package digest, lists any damage and exits non-zero if there is (SPEC.md "Ingest
-    /// queue").
+    /// row's package digest, hashes every body file against its address and sizes every
+    /// envelope file, lists any damage, stray file or missing file and exits non-zero if there
+    /// is (SPEC.md "Ingest queue").
     #[arg(long, value_name = "ELECTION", num_args = 0..=1, default_missing_value = "",
         conflicts_with_all = ["downgrade_schema", "vacuum", "check_upgrade"])]
     pub check_bodies: Option<String>,
@@ -200,6 +202,7 @@ pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
     use wardens_hub::store;
     if let Some(v) = args.downgrade_schema {
         let r = match v {
+            22 => store::downgrade_to_22(&db, store::MOVE_CHUNK_BYTES).map_err(Into::into),
             21 => Err(anyhow!(
                 "schema 22 does not go back to 21: keep this build, or wipe the data directory \
                  and run the previous one"
@@ -209,7 +212,7 @@ pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
             18 => store::downgrade_to_18(&db).map_err(Into::into),
             17 => store::downgrade_to_17(&db).map_err(Into::into),
             _ => Err(anyhow!(
-                "only --downgrade-schema 20, 19, 18 or 17 is supported"
+                "only --downgrade-schema 22, 20, 19, 18 or 17 is supported"
             )),
         };
         return Some(
@@ -247,7 +250,7 @@ pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
                 "{} damaged ballot bodies",
                 problems.len()
             );
-            println!("hub.db: every ballot body holds its package");
+            println!("hub.db: every ballot body holds its package and matches its file");
             Ok(())
         })());
     }

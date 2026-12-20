@@ -21,8 +21,8 @@ use wardens_protocol::tally::{CommitmentSums, ExclusionSet, counted_set};
 use wardens_protocol::wire::AdmissionError;
 
 /// The body store of `conn`'s file, as the hub opens it.
-fn bs(conn: &rusqlite::Connection) -> wardens_hub::bodies::SqliteBodies {
-    wardens_hub::bodies::SqliteBodies::open(std::path::Path::new(conn.path().unwrap())).unwrap()
+fn bs(conn: &rusqlite::Connection) -> wardens_hub::bodies::FileBodies {
+    wardens_hub::bodies::FileBodies::of(conn)
 }
 
 fn tmpdir(name: &str) -> PathBuf {
@@ -1860,7 +1860,7 @@ async fn a_writer_job_hold_counts_its_forced_checkpoint() {
 #[test]
 fn schema_23_bodies_have_a_unique_body_hash() {
     let dir = tmpdir("schema_23_body_hash");
-    let conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
     let (eid, other) = ([5u8; 32], [6u8; 32]);
     ready_election(&conn, eid, [1; 32]);
     ready_election(&conn, other, [1; 32]);
@@ -1917,8 +1917,11 @@ fn schema_23_bodies_have_a_unique_body_hash() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(listed, [(eid.to_vec(), hash.to_vec())]);
+    // The writer unlinks the file after the commit.
+    let files = bs(&conn);
+    assert_eq!(hub_store::drain_unlinks(&mut conn, &files).unwrap(), 1);
     assert_eq!(
-        wardens_hub::bodies::BodyStore::read(&bs(&conn), &eid, &hash).unwrap(),
+        wardens_hub::bodies::BodyStore::read(&files, &eid, &hash).unwrap(),
         wardens_hub::bodies::BodyRead::Missing
     );
 }

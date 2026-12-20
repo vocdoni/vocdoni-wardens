@@ -692,15 +692,15 @@ fn migration_22_to_23_is_refused_with_a_live_election_and_leaves_the_file() {
     }
 }
 
-/// Each body of an ended election gets its address from its parts, its bytes unchanged; the
-/// election keeps its proofs (no purge), and one created afterwards will purge.
+/// Each body of an ended election gets its address from its parts and its file, its bytes
+/// unchanged; the election keeps its proofs (no purge), and one created afterwards will purge.
 #[test]
 fn migration_computes_body_hash_and_keeps_bytes() {
     let bodies = [body_of(1), body_of(2), body_of(3)];
     let (path, ids) = v22_with_bodies("v22_hashes", "finished", &bodies);
     let conn = hub_store::open(&path).unwrap();
     assert_eq!(version(&path), 23);
-    let store = wardens_hub::bodies::SqliteBodies::open(&path).unwrap();
+    let store = wardens_hub::bodies::FileBodies::open(&path);
     for (id, bytes) in ids.iter().zip(&bodies) {
         let hash: Vec<u8> = conn
             .query_row(
@@ -766,4 +766,380 @@ fn migration_refuses_two_equal_bodies_naming_them() {
     assert_eq!(version(&path), 22);
     let c = Connection::open(&path).unwrap();
     assert!(!has_table(&c, "body_unlinks"), "nothing of 23 was created");
+}
+
+/// A copy of the schema 22 fixture (`fixtures/hub-v22.db`: one verified election finished by the
+/// previous release with a re-vote, one exclusion and two batches) as `<dir>/hub.db`, and its
+/// sidecar.
+fn v22_fixture(name: &str) -> (PathBuf, Value) {
+    let dir = tmpdir(name);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fixtures.join("hub-v22.db"), dir.join("hub.db")).unwrap();
+    let side = std::fs::read_to_string(fixtures.join("hub-v22.json")).unwrap();
+    (dir, serde_json::from_str(&side).unwrap())
+}
+
+fn fixture_eid(side: &Value) -> [u8; 32] {
+    wardens_protocol::wire::parse_hex32(side["election_id"].as_str().unwrap()).unwrap()
+}
+
+/// Each body's bytes from its parts, by id, as schema 22 keeps them.
+fn parts_by_id(c: &Connection) -> std::collections::BTreeMap<i64, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::<i64, Vec<u8>>::new();
+    let mut stmt = c
+        .prepare("SELECT id, bytes FROM ballot_body_parts ORDER BY id")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        .unwrap();
+    for r in rows {
+        let (id, b) = r.unwrap();
+        out.entry(id / 4096).or_default().extend_from_slice(&b);
+    }
+    out
+}
+
+/// Every schema object's type, name and text, sorted.
+fn schema_text(c: &Connection) -> Vec<(String, String, Option<String>)> {
+    c.prepare(
+        "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2",
+    )
+    .unwrap()
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// Inline log rows as a schema 19 hub wrote them, appended to batch 1 of the fixture: one with
+/// its voter row and proof, one with its voter row only, one with neither. Returns each one's
+/// position and body bytes.
+fn log_inline_rows(path: &Path, eid: &[u8; 32]) -> Vec<(i64, Vec<u8>)> {
+    let c = Connection::open(path).unwrap();
+    let mut out = Vec::new();
+    for (pos, voters, proof) in [(2i64, true, true), (3, true, false), (4, false, false)] {
+        let seed = pos as u8;
+        let env = wardens_protocol::package::BallotEnvelope {
+            version: wardens_protocol::package::ENVELOPE_VERSION,
+            package: vec![seed; 400],
+            voter_pk: if voters { vec![seed; 4] } else { vec![] },
+            voter_sig: if voters { vec![seed; 8] } else { vec![] },
+            validity_proof: proof.then(|| vec![seed ^ 0x55; 64]),
+            csp_sig: None,
+        };
+        c.execute(
+            "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id,
+                 nonce, cast_at, bytes) VALUES (?1, 1, ?2, ?3, ?3, ?3, 10, ?4)",
+            params![eid.as_slice(), pos, [seed; 32].as_slice(), env.package],
+        )
+        .unwrap();
+        if voters {
+            c.execute(
+                "INSERT INTO log_voters VALUES (?1, 1, ?2, ?3, ?4, NULL)",
+                params![eid.as_slice(), pos, env.voter_pk, env.voter_sig],
+            )
+            .unwrap();
+        }
+        if let Some(p) = &env.validity_proof {
+            c.execute(
+                "INSERT INTO log_proofs VALUES (?1, 1, ?2, ?3)",
+                params![eid.as_slice(), pos, p],
+            )
+            .unwrap();
+        }
+        out.push((pos, wardens_protocol::body::body_bytes(&env).unwrap()));
+    }
+    out
+}
+
+/// The body file bytes of each logged package of `eid`, by `(batch, position)`.
+fn logged_files(c: &Connection, eid: &[u8; 32]) -> std::collections::BTreeMap<(u32, u32), Vec<u8>> {
+    let files = wardens_hub::bodies::FileBodies::of(c);
+    let mut out = std::collections::BTreeMap::new();
+    for n in 0..2u32 {
+        let hashes = hub_store::batch_body_hashes(c, eid, n).unwrap();
+        for (pos, h) in (0u32..).zip(hashes) {
+            match wardens_hub::bodies::BodyStore::read(&files, eid, &h).unwrap() {
+                wardens_hub::bodies::BodyRead::Present(b) => {
+                    assert_eq!(wardens_protocol::body::body_hash(&b), h);
+                    out.insert((n, pos), b);
+                }
+                other => panic!("{n}/{pos}: {other:?}"),
+            }
+        }
+    }
+    out
+}
+
+/// SPEC.md "Rollback": bodies in parts and packages logged inline (with `log_voters` and
+/// `log_proofs`) move to files a chunk a transaction, a cut move resumes, and at the end hub.db
+/// holds no body byte and every file what the rows held.
+#[test]
+fn migration_moves_terminal_bodies_inline_rows_and_log_proofs_to_files_resumably() {
+    let (dir, side) = v22_fixture("v22_move");
+    let path = dir.join("hub.db");
+    let eid = fixture_eid(&side);
+    let inline = log_inline_rows(&path, &eid);
+    let parts = parts_by_id(&Connection::open(&path).unwrap());
+    assert_eq!(parts.len(), 4);
+    // One body a transaction, one transaction: the open stops after the first body.
+    let conn = hub_store::open_upgrading(&path, 1, Some(1)).unwrap();
+    assert_eq!(version(&path), 23);
+    assert_eq!(hub_store::pending_files(&conn).unwrap().0, 3);
+    assert_eq!(hub_store::pending_files(&conn).unwrap().1, 3);
+    drop(conn);
+    let conn = hub_store::open_upgrading(&path, 1, Some(4)).unwrap();
+    assert_eq!(hub_store::pending_files(&conn).unwrap().0, 0);
+    assert_eq!(
+        hub_store::pending_files(&conn).unwrap().1,
+        2,
+        "one inline row moved"
+    );
+    drop(conn);
+    let conn = hub_store::open(&path).unwrap();
+    assert!(!has_table(&conn, "ballot_body_parts"));
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        count("SELECT count(*) FROM log_packages WHERE body_id IS NULL OR length(bytes) > 0"),
+        0
+    );
+    assert_eq!(count("SELECT count(*) FROM log_voters"), 0);
+    assert_eq!(count("SELECT count(*) FROM log_proofs"), 0);
+    let files = logged_files(&conn, &eid);
+    let ids: Vec<i64> = conn
+        .prepare("SELECT body_id FROM log_packages ORDER BY batch_no, position")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for ((n, pos), id) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)].into_iter().zip(&ids) {
+        assert_eq!(files[&(n, pos)], parts[id], "{n}/{pos}");
+    }
+    for (pos, bytes) in &inline {
+        assert_eq!(&files[&(1, *pos as u32)], bytes, "inline {pos}");
+    }
+    let fb = wardens_hub::bodies::FileBodies::of(&conn);
+    assert_eq!(
+        hub_store::check_files(&conn, &fb, None, false, &|| false).unwrap(),
+        Vec::<String>::new()
+    );
+    assert!(fb.tmp_files().unwrap().is_empty());
+}
+
+/// P5: the stored freeze certificate and acks of the protocol 12 freeze are re-encoded with no
+/// `proofs_root`: they decode and the certificate verifies under `freeze-ack-sums`.
+#[test]
+fn migration_reencodes_freezes_without_proofs_root() {
+    let (dir, side) = v22_fixture("v22_freezes");
+    let path = dir.join("hub.db");
+    let eid = fixture_eid(&side);
+    let conn = hub_store::open(&path).unwrap();
+    let cert = hub_store::freeze_certificate(&conn, &eid).unwrap().unwrap();
+    assert_eq!(cert.freeze.proofs_root, None);
+    let list: Vec<String> = side["trusted_wardens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let trusted = wardens_sdk_trusted(&list.join("\n"));
+    let params = hub_store::load_election(&conn, &eid)
+        .unwrap()
+        .unwrap()
+        .params;
+    cert.verify(&params, &trusted).unwrap();
+    let acks = hub_store::freeze_acks(&conn, &eid).unwrap();
+    assert_eq!(acks.len(), 3);
+    for a in &acks {
+        assert_eq!(a.freeze, cert.freeze);
+        a.verify(&params, &trusted).unwrap();
+    }
+    assert_eq!(
+        hub_store::stored_freeze(&conn, &eid).unwrap().unwrap(),
+        cert.freeze
+    );
+}
+
+/// The trusted list of a warden list's text.
+fn wardens_sdk_trusted(text: &str) -> wardens_protocol::params::TrustedWardens {
+    let list = wardens_protocol::params::parse_warden_list(text).unwrap();
+    wardens_protocol::params::TrustedWardens::from_public_keys(list.into_iter().map(|(pk, _)| pk))
+        .unwrap()
+}
+
+/// The fixture's re-encoded freeze keeps its triggers: no update or delete of the freeze, its
+/// acks or its certificate goes through after the migration.
+#[test]
+fn migration_leaves_the_freeze_triggers_in_place() {
+    let (dir, _) = v22_fixture("v22_freeze_triggers");
+    let conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    for sql in [
+        "UPDATE freeze_acks SET ack = x'00'",
+        "DELETE FROM freeze_acks",
+        "UPDATE freezes SET certificate = NULL",
+        "UPDATE freezes SET proofs_root = zeroblob(32)",
+        "DELETE FROM freezes",
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "{sql}");
+    }
+    for t in [
+        "freezes_set_once",
+        "freeze_acks_immutable",
+        "freeze_acks_no_delete",
+    ] {
+        assert!(has_table(&conn, t), "{t}");
+    }
+}
+
+/// SPEC.md "Retention": an election that was terminal before the migration keeps every proof
+/// through the purge (`proof_purge = 0`), so the downgrade can give every byte back.
+#[test]
+fn migration_does_not_purge_proofs_of_earlier_elections() {
+    let (dir, side) = v22_fixture("v22_no_purge");
+    let path = dir.join("hub.db");
+    let eid = fixture_eid(&side);
+    let mut conn = hub_store::open(&path).unwrap();
+    conn.execute("UPDATE elections SET purged_at = NULL", [])
+        .unwrap();
+    let files = wardens_hub::bodies::FileBodies::of(&conn);
+    while !hub_store::purge_step_with(&mut conn, &files, &eid, 1).unwrap() {}
+    hub_store::drain_unlinks(&mut conn, &files).unwrap();
+    let purged: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM ballot_bodies WHERE proof_purged = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(purged, 0);
+    let bodies = logged_files(&conn, &eid);
+    assert_eq!(bodies.len(), 4, "superseded and excluded proofs included");
+    assert!(files.files(Some(&eid)).unwrap().iter().all(|f| !f.env));
+}
+
+/// `--downgrade-schema 22` gives back the schema 22 file: every body's bytes in its parts, the
+/// freezes in their protocol 12 encoding, the schema text byte for byte; the body files go, and
+/// the next open migrates again. An election created at 23 refuses it.
+#[test]
+fn downgrade_23_to_22_restores_every_byte() {
+    let (dir, side) = v22_fixture("v22_downgrade");
+    let path = dir.join("hub.db");
+    let eid = fixture_eid(&side);
+    let (parts, freezes, schema) = {
+        let c = Connection::open(&path).unwrap();
+        let freezes: Vec<(Vec<u8>, Option<Vec<u8>>)> = c
+            .prepare(
+                "SELECT ack, NULL FROM freeze_acks UNION ALL SELECT certificate, NULL FROM freezes
+                 ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (parts_by_id(&c), freezes, schema_text(&c))
+    };
+    let conn = hub_store::open(&path).unwrap();
+    let served = logged_files(&conn, &eid);
+    drop(conn);
+    hub_store::downgrade_to_22(&path, 1).unwrap();
+    assert_eq!(version(&path), 22);
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(parts_by_id(&c), parts, "every body's bytes");
+    let after: Vec<(Vec<u8>, Option<Vec<u8>>)> = c
+        .prepare(
+            "SELECT ack, NULL FROM freeze_acks UNION ALL SELECT certificate, NULL FROM freezes
+             ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(after, freezes, "the freezes as protocol 12 encoded them");
+    assert_eq!(schema_text(&c), schema, "the schema 22 text");
+    drop(c);
+    assert!(!dir.join("bodies").exists(), "the body files are gone");
+    let conn = hub_store::open(&path).unwrap();
+    assert_eq!(logged_files(&conn, &eid), served, "and again at 23");
+    // An election created at 23 may have lost proofs: no way back.
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
+         VALUES (?1, x'00', x'00', 'finished', 0)",
+        [[0x23u8; 32].as_slice()],
+    )
+    .unwrap();
+    drop(conn);
+    let e = hub_store::downgrade_to_22(&path, 1).expect_err("refused");
+    assert!(e.to_string().contains("created at schema 23"), "{e}");
+    assert_eq!(version(&path), 23);
+}
+
+/// `--check-upgrade` on the schema 22 fixture reports the body bytes the upgrade moves to files
+/// and the free space it needs, and changes nothing.
+#[test]
+fn check_upgrade_reports_bytes_and_space() {
+    let (dir, _) = v22_fixture("v22_check");
+    let path = dir.join("hub.db");
+    let before = std::fs::read(&path).unwrap();
+    let total: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT sum(len) FROM ballot_bodies", [], |r| r.get(0))
+        .unwrap();
+    let c = hub_store::check_upgrade(&path).unwrap();
+    assert_eq!((c.version, c.to_files), (22, total as u64), "{c}");
+    assert_eq!(
+        c.needed,
+        (2u64 << 30) + hub_store::MOVE_CHUNK_BYTES + total as u64
+    );
+    assert!(!c.refused(), "{c}");
+    let text = c.to_string();
+    assert!(
+        text.contains(&format!("moves {total} bytes of ballot bodies into files"))
+            && text.contains(&format!("{} needed", c.needed)),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the file is unchanged"
+    );
+}
+
+/// AC17 hub half: the fixture election migrates and the hub serves it: both batches with their
+/// body addresses, each body from the body route, and its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_v22_fixture_migrates_and_serves_its_batches() {
+    use wardens_protocol::wire::{BatchResponse, ResultResponse, routes};
+    let (dir, side) = v22_fixture("v22_serves");
+    let eid = fixture_eid(&side);
+    let hub = start_hub(hub_config(&dir, 3)).await;
+    let http = Http::new(hub.addr);
+    let mut n = 0;
+    for b in 0..2u32 {
+        let r: BatchResponse = http.get_ok(&routes::batch(&eid, b)).await;
+        assert_eq!(r.envelopes.len(), r.body_hashes.len());
+        for (env, h) in r.envelopes.iter().zip(&r.body_hashes) {
+            let (status, bytes) = http.get(&routes::body(&eid, h)).await;
+            assert_eq!(status, 200);
+            assert_eq!(wardens_protocol::body::body_hash(&bytes), *h);
+            // The batch route serves the envelope without its proof, which is in the body.
+            let mut opened =
+                wardens_protocol::body::open_body(&bytes, h, None, usize::MAX).unwrap();
+            assert!(opened.validity_proof.take().is_some());
+            assert_eq!(opened, *env);
+            n += 1;
+        }
+    }
+    assert_eq!(n, 4);
+    let r: ResultResponse = http.get_ok(&routes::result(&eid)).await;
+    let tally: Vec<u64> = side["tally"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(r.result.unwrap().tally, tally);
+    hub.kill().await;
 }

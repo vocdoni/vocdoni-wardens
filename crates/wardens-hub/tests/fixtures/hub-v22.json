@@ -1,0 +1,12 @@
+{
+  "election_id": "dd4e0176f46eabe7c9e4b915141bfc9739408a35fc3052b735cc25e1ab3b2764",
+  "tally": [
+    2,
+    1
+  ],
+  "trusted_wardens": [
+    "bebd47beee52f8d116a00011110c76c793ea1e01bef5e2e321e579aeb57b950f warden-1",
+    "bb33368d7749a15e867a7ec52b8cb5e27c33de5ce8fee6ca380a60e2717aafcf warden-2",
+    "1ed86caabd29e827c5a2b22b65b30ac0ae7e8a467c087ce20619cdc957196ae3 warden-3"
+  ]
+}
