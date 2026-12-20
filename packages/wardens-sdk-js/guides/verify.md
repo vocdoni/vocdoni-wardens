@@ -29,7 +29,7 @@ console.log(report.verdict, report.state, report.tally);
 | `consistency`, `partials`, `excludedCount` | What the check found about the sums and the exclusions |
 | `checkKind` | `full`, `fullWithProofs` or `light` |
 | `ballotProofsChecked` | Whether every ballot proof was checked |
-| `bodiesBoundByFreeze` | Whether the freeze binds the counted bodies; `false` for a protocol 12 election, which also adds `BODIES_NOT_BOUND_BY_FREEZE` (`'bodies not bound by the freeze'`) to `warnings` |
+| `bodiesBoundByFreeze` | Whether the freeze binds the counted bodies; `false` for an election frozen before protocol 14, which also adds `BODIES_NOT_BOUND_BY_FREEZE` (`'bodies not bound by the freeze'`) to `warnings` |
 | `warnings` | What the verdict does not cover, such as `BALLOT_PROOFS_NOT_CHECKED` (`'ballot proofs not checked'`) |
 | `receipt` | The fate of the package you asked about; read it only when the verdict is `verified` |
 | `trustSource`, `trustListSha256` | Which list the check used, and its fingerprint |

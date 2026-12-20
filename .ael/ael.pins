@@ -5,7 +5,7 @@
         "crates::wardens-hub::tests::cors::write_routes_carry_cors_headers_for_the_write_origin_only": {
           "file": "crates/wardens-hub/tests/cors.rs",
           "signature_hash": "5770350db1e876006bce09fcb68bf9bce50f7c956b84155c500996fc378796fb",
-          "body_hash": "c5eda8fe0c5c92c3dd828c758f21daeb1b2d3b40eac2845db616a64f364ced5c"
+          "body_hash": "45208844c686ac3181894dd84c57bc0395a5dc7d54ab4f4c95139ec72071aa54"
         },
         "crates::wardens-hub::tests::cors::write_routes_without_the_flag_carry_no_cors_headers": {
           "file": "crates/wardens-hub/tests/cors.rs",

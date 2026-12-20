@@ -27,12 +27,13 @@ use zeroize::Zeroizing;
 use crate::blind::{RING_MAIN, RING_PRE, RingValues, unmasked_terminal, with_ring_disabled};
 use crate::circuit::{ElectionCircuit, ProveError, Proved, VerifyError, budgets};
 use crate::config::{
-    BALLOT_PROFILE, Challenge, Config, MIN_PROVEN_LDR_BITS, MIN_TABLE_HEIGHT, NUM_RANDOM_CODEWORDS,
-    ProverConfig, PublicConfig, Val, config_with_codewords, fri_parameters,
+    BALLOT_PROFILE, Challenge, Config, LEGACY_BALLOT_PROFILE, MIN_PROVEN_LDR_BITS,
+    MIN_TABLE_HEIGHT, NUM_RANDOM_CODEWORDS, ProverConfig, PublicConfig, Val, config_with_codewords,
+    fri_parameters,
 };
 use crate::groups::with_disabled;
 use crate::ring::{CHUNK, CHUNKS, Ntt, STAGES, b_hat, b0_hat, inverse_rows, lift, stage_cuts, val};
-use crate::security::{bounds, measured_instance_at};
+use crate::security::{Mca, bounds, measured_instance_at, proven};
 use crate::stark::{self, StarkError};
 use crate::tables::ballot::{BAL_RANGE, BAL_UNIQ, BUS_BALLOT, ballot_trace, fill_trace};
 use crate::tables::ntt::{NTT_RANGE, NTT_SEND, NTT_STAGE, NttAir, ntt_trace};
@@ -41,7 +42,7 @@ use crate::tables::prod::{
 };
 use crate::tables::range::{RANGE_TABLE, RANGE_WIDTH, RangeAir};
 use crate::tables::{Table, fill_ring};
-use crate::wire::{MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
+use crate::wire::{LEGACY_PROOF_VERSION, MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
 use crate::witness::WitnessError;
 
 const VOTES: [u64; 8] = [3, 1, 0, 2, 3, 3, 0, 1];
@@ -485,13 +486,14 @@ fn weight_other_than_the_package_header_is_refused() {
     );
 }
 
-/// Proof bytes of the earlier ballot statements are refused by their version byte.
+/// Proof bytes of the earlier ballot statements, and of the legacy profile for an election of
+/// the current suite, are refused by their version byte.
 #[test]
 fn old_proof_versions_are_refused() {
     let c = case(3, 2);
     let cfg = ProverConfig::from_os().unwrap();
     let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
-    for v in [0x16, 0xA5, 0xB4] {
+    for v in [0x16, 0xA5, 0xB4, LEGACY_PROOF_VERSION] {
         let mut old = bytes.clone();
         old[0] = v;
         assert!(matches!(decode_proof(&old), Err(WireError::Version(x)) if x == v));
@@ -808,6 +810,15 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
         "{label}: conjectured {conj}"
     );
     assert!(ldr >= MIN_PROVEN_LDR_BITS, "{label}: proven {ldr}");
+    for mca in [Mca::Bchks25, Mca::Bchks25Literal] {
+        let older = proven(&fri.security_regime(), &fri.grinding_sites(), &i, mca);
+        eprintln!("{label}: proven under {mca:?} {:.2}", older.weakest);
+        assert!(
+            older.weakest >= MIN_PROVEN_LDR_BITS,
+            "{label}: proven under {mca:?} {}",
+            older.weakest
+        );
+    }
     assert!(
         i.air.num_quotient_chunks <= 1 << lb,
         "{label}: {} chunks",
@@ -823,7 +834,10 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
 fn security_report_meets_thresholds() {
     for (nu, theta) in [(5u8, 3u8), (16, 9)] {
         let c = case(nu, theta);
-        let chunks = report(&c.f.policy, &format!("P16x4 nu={nu} theta={theta} L=2"));
+        let chunks = report(
+            &c.f.policy,
+            &format!("{} nu={nu} theta={theta} L=2", BALLOT_PROFILE.name),
+        );
         let proof = c
             .circuit
             .prove(&ProverConfig::from_os().unwrap(), &c.pkg, &c.w, WEIGHT);
@@ -847,7 +861,10 @@ fn security_report_meets_thresholds() {
         };
         let f = fixture(16, 16, m, max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
-        report(&f.policy, &format!("P16x4 nu=16 theta=16 n={n} L={lanes}"));
+        report(
+            &f.policy,
+            &format!("{} nu=16 theta=16 n={n} L={lanes}", BALLOT_PROFILE.name),
+        );
     }
 }
 
@@ -875,6 +892,7 @@ fn ring_has_all_four_tables() {
     ));
     // Two opening points per table (`ζ`, `ζg`: lookups always open both).
     let budget = 2 * (BALLOT_PROFILE.num_queries + 2 * 2);
+    assert_eq!(budget, 70);
     for (t, &h) in tables.iter().zip(&c.circuit.cached.statement.heights) {
         assert!(h >= MIN_TABLE_HEIGHT && h >= budget, "{h}");
         use p3_air::BaseAir;
@@ -885,6 +903,22 @@ fn ring_has_all_four_tables() {
         );
     }
     assert_eq!(NUM_RANDOM_CODEWORDS, 2);
+    // The masked combined codeword has `2 * tallest` unknowns; FRI reveals the final
+    // polynomial and `arity - 1` siblings per query and round, for either ballot profile.
+    let tallest = *c.circuit.cached.statement.heights.iter().max().unwrap();
+    for p in [BALLOT_PROFILE, LEGACY_BALLOT_PROFILE] {
+        let bits = (2 * tallest).ilog2() as usize - p.log_final_poly_len;
+        let per_query = (bits / p.max_log_arity) * ((1 << p.max_log_arity) - 1)
+            + (1 << (bits % p.max_log_arity))
+            - 1;
+        let revealed = (1 << p.log_final_poly_len) + p.num_queries * per_query;
+        assert!(
+            revealed <= 2 * tallest,
+            "{}: {revealed} > {}",
+            p.name,
+            2 * tallest
+        );
+    }
     let check = |circuit: &ElectionCircuit, masked: bool| {
         let cfg = ProverConfig::from_os().unwrap();
         let Proved { proof, traces } = circuit.prove_parts(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();

@@ -1,5 +1,5 @@
 //! D6.5 custody intake in the order store -> ack -> open, and D6.7 `BatchCommitted`. A
-//! protocol 13 offer names each package by digest and body address; it is acked only from bodies
+//! protocol 14 offer names each package by digest and body address; it is acked only from bodies
 //! this warden verified (the verified set, `record.rs`), fetched on the offer when missing.
 use std::time::Instant;
 

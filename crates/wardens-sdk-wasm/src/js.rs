@@ -148,7 +148,7 @@ export interface Report {
   countedCount: number | null;
   checkKind: CheckKind;
   ballotProofsChecked: boolean;
-  /** The freeze binds the counted bodies; `false` for a protocol 12 freeze. */
+  /** The freeze binds the counted bodies; `false` for a freeze from before protocol 14. */
   bodiesBoundByFreeze: boolean | null;
   /** What the verdict does not cover, e.g. "ballot proofs not checked". */
   warnings: string[];

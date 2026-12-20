@@ -374,6 +374,36 @@ where
 
 // ---------------------------------------------------------------- HTTP
 
+/// Sends `req`, sending it again (up to 3 times) when the connection broke before any response:
+/// an EPIPE or reset while the body was written means the hub did not take the request.
+async fn send(req: reqwest::RequestBuilder) -> reqwest::Response {
+    for _ in 0..2 {
+        match req.try_clone().expect("buffered body").send().await {
+            Ok(r) => return r,
+            Err(e) if connection_broke(&e) => continue,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    req.send().await.unwrap()
+}
+
+fn connection_broke(e: &reqwest::Error) -> bool {
+    let mut src: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(s) = src {
+        if let Some(io) = s.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::{
+                BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof,
+            };
+            return matches!(
+                io.kind(),
+                BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof
+            );
+        }
+        src = s.source();
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct Http {
     client: reqwest::Client,
@@ -411,10 +441,8 @@ impl Http {
             .client
             .post(format!("{}{path}", self.base))
             .header("content-type", "application/octet-stream")
-            .body(body)
-            .send()
-            .await
-            .unwrap();
+            .body(body);
+        let r = send(r).await;
         let s = r.status().as_u16();
         (s, r.bytes().await.unwrap().to_vec())
     }
@@ -430,10 +458,8 @@ impl Http {
             .post(format!("{}{path}", self.base))
             .header("content-type", "application/octet-stream")
             .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
-            .body(body)
-            .send()
-            .await
-            .unwrap();
+            .body(body);
+        let r = send(r).await;
         let s = r.status().as_u16();
         let ra = r
             .headers()

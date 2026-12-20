@@ -21,7 +21,7 @@ use crate::{Digest, ElectionId, WardenId};
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election. Clients send it
 /// with every ballot submission in [`PROTOCOL_HEADER`].
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 /// HTTP header of `POST /v1/elections` and `POST /v1/elections/{id}/batches` holding
 /// [`PROTOCOL_VERSION`] in decimal: a request without it, or with another value, is refused
 /// before its body is read.
@@ -900,7 +900,7 @@ pub struct FreezeSummary {
     pub ready_indices: Vec<u8>,
     pub counted_set_digest: Digest,
     pub sums_digest: Digest,
-    /// `None` for a freeze made under protocol 12, which has no request form now.
+    /// `None` for a freeze made before protocol 14, which has no request form now.
     pub proofs_root: Option<Digest>,
 }
 
@@ -917,7 +917,7 @@ impl FreezeSummary {
     }
 
     /// The request, given the Ready of each index in `ready_indices`, in that order; `None` for
-    /// other indices or a protocol 12 summary.
+    /// other indices or a summary from before protocol 14.
     pub fn with_readys(self, readys: Vec<Ready>) -> Option<FreezeRequest> {
         let same = readys.len() == self.ready_indices.len()
             && readys
@@ -948,7 +948,7 @@ pub struct SumsResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CountedProofResponse {
     pub proof: CountedProof,
-    /// `None` for an absent package or an election frozen under protocol 12.
+    /// `None` for an absent package or an election frozen before protocol 14.
     pub body: Option<CountedBody>,
 }
 

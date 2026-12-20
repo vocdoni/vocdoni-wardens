@@ -121,7 +121,7 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let (ex, census, csp) = (&n.ex, hex32(&n.census.eid()), hex32(&n.csp.eid()));
 
     let info = ex.ok("/info", "/info").await;
-    assert_eq!(info["protocolVersion"], 13);
+    assert_eq!(info["protocolVersion"], 14);
     assert_eq!(info["envelopeVersion"], 2);
     assert_eq!(info["hubSchemaVersion"], 23);
     assert_eq!(

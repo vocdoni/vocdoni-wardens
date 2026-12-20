@@ -50,11 +50,14 @@ witness for which it is not the package's commitment (`prover_refuses_a_witness_
 and every warden's `check_share` opens the proven commitment to the proven share
 (`wardens_open_the_proven_commitment`). The statement has no Keccak and no SHAKE.
 
-Proof bytes: `PROOF_VERSION (0xB5, the P16x4 profile) || postcard(BatchProof)`. The size cap
+Proof bytes: `PROOF_VERSION (0xB6, the P64x4 profile) || postcard(BatchProof)`. The size cap
 applies before decoding; trailing or missing bytes and any other version are rejected. The
 bytes `0x01` to `0x06`, `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused
-(`old_proof_versions_are_refused`). Bytes that are not the decoded proof's own encoding (postcard
-accepts overlong varints) are rejected too (`WireError::NonCanonical`).
+(`old_proof_versions_are_refused`). `LEGACY_PROOF_VERSION (0xB5, the P16x4 profile)` is verified
+only for an election whose `ballot_rules` name the legacy suite, and never proved. Every
+commitment, of the batch and of each FRI round, is a cap of exactly 32 digests (one at 0xB5;
+`WireError::Cap`). Bytes that are not the decoded proof's own encoding (postcard accepts overlong
+varints) are rejected too (`WireError::NonCanonical`).
 
 Verification, in order: refuse an eligibility weight outside `[1, max_weight]`; public values from the
 package, the weight and the policy, the package digest computed there (§Public values); decode the

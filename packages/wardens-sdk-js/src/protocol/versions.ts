@@ -10,10 +10,10 @@ export interface ProtocolVersions {
 }
 
 export const PROTOCOL_VERSIONS: Readonly<ProtocolVersions> = Object.freeze({
-  protocol: 13,
+  protocol: 14,
   params: 5,
   package: 8,
   envelope: 2,
   policy: 3,
-  proofSuite: Object.freeze([0xb5, 0xc5]) as readonly [number, number],
+  proofSuite: Object.freeze([0xb6, 0xc5]) as readonly [number, number],
 });

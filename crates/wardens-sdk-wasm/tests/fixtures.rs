@@ -2,8 +2,8 @@
 //! in-memory fixture served as a transcript, checked with its test complaints and fake ballot
 //! proofs; the recorded ones come from a real hub and wardens
 //! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without their ballot proofs, and are
-//! checked with the real verifiers: `verified-v12.*` from protocol 12, served as the upgraded hub
-//! serves it (`common::upgrade_protocol_12`), and `verified.*` from protocol 13.
+//! checked with the real verifiers: `legacy-p16x4.*` from protocol 12, served as the upgraded hub
+//! serves it (`common::upgrade_protocol_12`), and `verified.*` from protocol 14.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use common::{Election, election, forge_partial, hub_routes, shifted_sums, warden_sk};
-use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
+use wardens_ballot::params::{
+    LEGACY_PROOF_SUITES, MAX_POLICY_LEN, PROOF_SUITE, StarkElectionParams,
+};
 use wardens_ballot::testing::DigestBoundProof;
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::Fp;
@@ -103,28 +105,41 @@ struct Verified {
     trusted: String,
 }
 
+fn recorded(transcript: Transcript, json: &str) -> Verified {
+    let meta: serde_json::Value = serde_json::from_str(json).unwrap();
+    let s = |k: &str| meta[k].as_str().unwrap().to_string();
+    Verified {
+        transcript,
+        id: s("electionId"),
+        params_hex: s("paramsHex"),
+        tally: (meta["tally"].as_array().unwrap().iter())
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect(),
+        counted: s("counted"),
+        superseded: s("superseded"),
+        trusted: s("trusted"),
+    }
+}
+
+/// The election recorded at the current protocol and ballot profile.
 fn verified() -> &'static Verified {
     static V: OnceLock<Verified> = OnceLock::new();
     V.get_or_init(|| {
-        let bytes = include_bytes!("fixtures/verified-v12.transcript");
-        let meta: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/verified-v12.json")).unwrap();
-        let s = |k: &str| meta[k].as_str().unwrap().to_string();
-        Verified {
-            transcript: {
-                let mut t = Transcript::decode(bytes).unwrap();
-                common::upgrade_protocol_12(&mut t);
-                t
-            },
-            id: s("electionId"),
-            params_hex: s("paramsHex"),
-            tally: (meta["tally"].as_array().unwrap().iter())
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect(),
-            counted: s("counted"),
-            superseded: s("superseded"),
-            trusted: s("trusted"),
-        }
+        recorded(
+            Transcript::decode(include_bytes!("fixtures/verified.transcript")).unwrap(),
+            include_str!("fixtures/verified.json"),
+        )
+    })
+}
+
+/// The election recorded at protocol 12 under the P16x4 suite (`0xB5`), served as the upgraded
+/// hub serves it.
+fn legacy() -> &'static Verified {
+    static V: OnceLock<Verified> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut t = Transcript::decode(include_bytes!("fixtures/legacy-p16x4.transcript")).unwrap();
+        common::upgrade_protocol_12(&mut t);
+        recorded(t, include_str!("fixtures/legacy-p16x4.json"))
     })
 }
 
@@ -299,7 +314,7 @@ async fn hub_error_text_in_the_report_is_capped() {
 
 #[tokio::test]
 async fn a_verified_transcript_verifies_with_the_sdk_tally() {
-    let v = verified();
+    let v = legacy();
     let eid = id_bytes(&v.id);
     let trusted = wardens_sdk::parse_trusted_wardens(&v.trusted).unwrap();
     let replay = HubClient::replay(v.transcript.clone());
@@ -323,23 +338,16 @@ async fn a_verified_transcript_verifies_with_the_sdk_tally() {
     assert_eq!((got.final_for_voter, got.counted), (Some(false), false));
 }
 
-/// The transcript recorded at protocol 13: its freeze binds the counted bodies, so the only
+/// The transcript recorded at protocol 14: its freeze binds the counted bodies, so the only
 /// warning is the proofs not checked, and the receipts answer as the legacy one's do.
 #[tokio::test]
-async fn a_protocol_13_transcript_verifies_bound_by_its_freeze() {
-    let meta: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/verified.json")).unwrap();
-    let s = |k: &str| meta[k].as_str().unwrap().to_string();
-    let t = Transcript::decode(include_bytes!("fixtures/verified.transcript")).unwrap();
-    let (id, trusted) = (s("electionId"), s("trusted"));
-    let tally: Vec<String> = (meta["tally"].as_array().unwrap().iter())
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
-    let replay = HubClient::replay(t.clone());
-    let list = wardens_sdk::parse_trusted_wardens(&trusted).unwrap();
+async fn a_protocol_14_transcript_verifies_bound_by_its_freeze() {
+    let v = verified();
+    let replay = HubClient::replay(v.transcript.clone());
+    let list = wardens_sdk::parse_trusted_wardens(&v.trusted).unwrap();
     let sdk = verify_verified_election(
         &replay,
-        &id_bytes(&id),
+        &id_bytes(&v.id),
         &list,
         &WardensComplaintVerifier,
         None,
@@ -349,17 +357,47 @@ async fn a_protocol_13_transcript_verifies_bound_by_its_freeze() {
     assert!(sdk.bodies_bound_by_freeze);
     assert_eq!(
         sdk.tally.iter().map(u64::to_string).collect::<Vec<_>>(),
-        tally
+        v.tally
     );
-    let r = run(&t, &id, &trusted, false, Some(&s("counted"))).await;
+    let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
     assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
-    assert_eq!(r.tally, Some(tally));
+    assert_eq!(r.tally, Some(v.tally.clone()));
     assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
     assert_eq!(r.bodies_bound_by_freeze, Some(true));
     assert!(r.receipt.unwrap().counted);
-    let r = run(&t, &id, &trusted, false, Some(&s("superseded"))).await;
+    let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.superseded)).await;
     let got = r.receipt.unwrap();
     assert_eq!((got.final_for_voter, got.counted), (Some(false), false));
+}
+
+/// An election recorded under the P16x4 suite still verifies in full, with its tally and
+/// receipt.
+#[tokio::test]
+async fn a_p16x4_election_still_verifies_after_stage_2() {
+    let v = legacy();
+    let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    assert_eq!(r.tally, Some(v.tally.clone()));
+    assert!(r.receipt.unwrap().counted);
+}
+
+/// With ballot proofs asked, the policy of either suite registers with the auditing validator
+/// (`StarkValidator::new` would refuse the legacy one); the recordings hold no ballot proof, so
+/// the run then stops on the first missing one.
+#[tokio::test]
+async fn either_ballot_suite_registers_for_an_audit() {
+    for (v, suite) in [
+        (verified(), PROOF_SUITE),
+        (legacy(), LEGACY_PROOF_SUITES[0]),
+    ] {
+        let policy = &v.transcript.responses[&routes::policy(&id_bytes(&v.id))].1;
+        assert_eq!(StarkElectionParams::decode(policy).unwrap().suite(), suite);
+        let r = run(&v.transcript, &v.id, &v.trusted, true, None).await;
+        assert_eq!(r.check_kind, CheckKind::FullWithProofs, "{r:?}");
+        let error = r.error.clone().unwrap_or_default();
+        assert!(!error.starts_with("policy:"), "{suite:02x?}: {r:?}");
+        assert_ne!(r.verdict, Verdict::Verified, "{r:?}");
+    }
 }
 
 /// One partial altered: re-signed by its warden in the memory election (the aggregate no longer
@@ -400,7 +438,7 @@ async fn one_altered_partial_is_refuted() {
 /// the policy is not read.
 #[tokio::test]
 async fn a_missing_policy_with_proofs_asked_is_incomplete() {
-    let v = verified();
+    let v = legacy();
     let mut t = v.transcript.clone();
     let policy = routes::policy(&id_bytes(&v.id));
     for missing in [None, Some(not_found())] {
@@ -434,7 +472,7 @@ async fn a_missing_policy_with_proofs_asked_is_incomplete() {
 /// are refuted; unusable bytes give no verdict.
 #[tokio::test]
 async fn the_policy_must_bind_the_params() {
-    let v = verified();
+    let v = legacy();
     let path = routes::policy(&id_bytes(&v.id));
     let honest = StarkElectionParams::decode(&v.transcript.responses[&path].1).unwrap();
     let mut wardens = honest.wardens.clone();
@@ -717,7 +755,7 @@ async fn a_receipt_pins_the_params() {
         );
     }
 
-    let v = verified();
+    let v = legacy();
     let vb = v.transcript.encode().unwrap();
     let r = verify_election_bytes(
         &vb,

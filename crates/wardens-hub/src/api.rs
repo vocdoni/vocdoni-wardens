@@ -1493,7 +1493,7 @@ async fn get_sums(State(app): State<AppState>, Path(id): Path<String>) -> ApiRes
 }
 
 /// Membership of a package digest in the frozen counted set, or its absence; a member of a
-/// protocol 13 freeze comes with its body's address and proofs path.
+/// protocol 14 freeze comes with its body's address and proofs path.
 async fn get_counted(
     State(app): State<AppState>,
     Path((id, digest)): Path<(String, String)>,

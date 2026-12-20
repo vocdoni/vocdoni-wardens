@@ -152,7 +152,7 @@ finish them with the previous build or wipe the data directory (`wardens-hub --c
 (hub) and 17 (warden) do not go back: the downgrade commands for them are not provided and refuse.
 The previous hub release cannot open schema 22; older steps are in
 [versions](SPEC.md#132-signals-timeouts-and-versions). Never replace a warden's `warden.db`. The
-hub, every warden, the SDKs and the web apps speak protocol 12 together. Upgrade only while no
+hub, every warden, the SDKs and the web apps speak protocol 14 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
 Before a hub rollout, run `wardens-hub --check-upgrade --data-dir ...` (stopped) to see the
@@ -422,7 +422,7 @@ receipts are unsigned. `verify` checks the ballot proof of every counted package
 from the body route and bound by the freeze's `proofs_root`; `--no-proofs` skips that and the
 report says so. A counted body the hub no longer serves gives `incomplete` with `errorCode`
 `body_missing` (2), and a body other than the one the freeze bound `refuted` with `substituted`
-(1). `bodiesBoundByFreeze` is `false` for an election frozen before protocol 13, whose bodies
+(1). `bodiesBoundByFreeze` is `false` for an election frozen before protocol 14, whose bodies
 the freeze does not bind. The CLI has no command
 to create elections, vote or issue credentials: use the SDKs.
 

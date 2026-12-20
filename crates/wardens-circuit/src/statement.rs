@@ -24,6 +24,8 @@ pub enum CircuitError {
     Stark(#[from] StarkError),
     #[error("another policy is registered for this election")]
     Conflict,
+    #[error("the election's proof suite is not accepted here")]
+    Suite,
 }
 
 /// Tables in instance order and their heights.

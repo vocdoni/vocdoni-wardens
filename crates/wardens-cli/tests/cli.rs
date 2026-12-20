@@ -59,12 +59,12 @@ async fn verified() -> Fixture {
 /// route) before it is served.
 async fn verified_with(edit: impl FnOnce(&mut Transcript, String)) -> Fixture {
     let mut t = Transcript::decode(include_bytes!(
-        "../../wardens-sdk-wasm/tests/fixtures/verified-v12.transcript"
+        "../../wardens-sdk-wasm/tests/fixtures/legacy-p16x4.transcript"
     ))
     .unwrap();
     upgrade_protocol_12(&mut t);
     let meta: serde_json::Value = serde_json::from_str(include_str!(
-        "../../wardens-sdk-wasm/tests/fixtures/verified-v12.json"
+        "../../wardens-sdk-wasm/tests/fixtures/legacy-p16x4.json"
     ))
     .unwrap();
     let get = |k: &str| meta[k].as_str().unwrap().to_string();
@@ -160,7 +160,7 @@ async fn verify_election_checks_the_ballot_proofs_unless_told_not_to() {
     );
 }
 
-/// AC17: an election frozen before protocol 13 verifies, and the report says its bodies are not
+/// AC17: an election frozen before protocol 14 verifies, and the report says its bodies are not
 /// bound by the freeze; with its proofs asked for, a counted body the hub does not serve gives
 /// `incomplete` `body_missing` (exit 2), never `refuted`.
 #[tokio::test]

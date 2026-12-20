@@ -40,8 +40,8 @@ pub struct Freeze {
     pub counted_set_digest: Digest,
     /// [`CommitmentSums::digest`] of the counted set.
     pub sums_digest: Digest,
-    /// [`ProofsTree::root`] of the counted set's bodies; `None` only in a protocol 12 freeze,
-    /// which is verified and never created again.
+    /// [`ProofsTree::root`] of the counted set's bodies; `None` only in a freeze from before
+    /// protocol 14, which is verified and never created again.
     pub proofs_root: Option<Digest>,
 }
 
@@ -90,7 +90,7 @@ pub struct FreezeAck {
 }
 
 impl FreezeAck {
-    /// Refuses a freeze without a proofs root: no warden signs a protocol 12 freeze again.
+    /// Refuses a freeze without a proofs root: no warden signs a freeze without one again.
     pub fn create<R: CryptoRng + ?Sized>(
         freeze: Freeze,
         index: u8,

@@ -272,8 +272,9 @@ async fn kill_closes_every_warden_socket() {
 async fn session_of_another_protocol_version_is_refused_with_a_clear_error() {
     let dir = tmpdir("session_protocol");
     let hub = start_hub(hub_config(&dir, 1)).await;
-    // An older version and a newer one are both refused.
-    for protocol in [4, wardens_protocol::wire::PROTOCOL_VERSION + 1] {
+    // An older version, the previous one (13) and a newer one are all refused.
+    let ours = wardens_protocol::wire::PROTOCOL_VERSION;
+    for protocol in [4, ours - 1, ours + 1] {
         refused_protocol(hub.addr, protocol).await;
     }
     hub.kill().await;

@@ -394,7 +394,7 @@ pub async fn verify_group(
         Err(e) => return GroupReport::error(e),
     };
     // Each shard's policy is registered in it once bound to the shard's params.
-    let (complaints, validator) = (WardensComplaintVerifier, StarkValidator::new());
+    let (complaints, validator) = (WardensComplaintVerifier, StarkValidator::auditing());
     let validator: Option<&dyn PolicyValidator> = check_ballot_proofs.then_some(&validator);
     let opts = GroupOptions {
         parallel: parallel.max(1),

@@ -718,3 +718,160 @@ mod shapes {
         }
     }
 }
+
+/// Earlier elections' P16x4 proofs (`tests/fixtures/p16x4.*`, a ν = 5, 8-field ballot recorded
+/// before the P64x4 profile): only the auditing validator takes their suite, and no prover
+/// makes one.
+mod legacy {
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use wardens_ballot::params::{
+        LEGACY_PROOF_SUITES, PROOF_SUITE, StarkElectionParams, rules_digest_for,
+    };
+    use wardens_ballot::testing::fixture;
+    use wardens_ballot::validator::{PolicyValidator, policy_of};
+    use wardens_circuit::circuit::{ElectionCircuit, ProveError, VerifyError};
+    use wardens_circuit::config::ProverConfig;
+    use wardens_circuit::statement::CircuitError;
+    use wardens_circuit::validator::StarkValidator;
+    use wardens_circuit::wire::{LEGACY_PROOF_VERSION, PROOF_VERSION, WireError};
+    use wardens_protocol::package::{Package, parse_package};
+    use wardens_protocol::params::ElectionParams;
+    use wardens_protocol::validator::{BallotValidator, ValidityError};
+
+    use super::mode;
+
+    /// The fixture ballot's census weight.
+    const WEIGHT: u64 = 1;
+
+    struct Recorded {
+        policy: StarkElectionParams,
+        package: Package,
+        proof: &'static [u8],
+    }
+
+    fn recorded() -> Recorded {
+        let params =
+            ElectionParams::decode_canonical(include_bytes!("fixtures/p16x4.params")).unwrap();
+        let policy = policy_of(&params, include_bytes!("fixtures/p16x4.policy")).unwrap();
+        let package = parse_package(&params, include_bytes!("fixtures/p16x4.package")).unwrap();
+        Recorded {
+            policy,
+            package,
+            proof: include_bytes!("fixtures/p16x4.proof"),
+        }
+    }
+
+    /// `policy` with its params' `ballot_rules` under `suite`.
+    fn under(policy: &StarkElectionParams, suite: [u8; 2]) -> StarkElectionParams {
+        let mut w = policy.wardens.clone();
+        w.ballot_rules = rules_digest_for(suite, &policy.mode, policy.max_weight, policy.packing());
+        StarkElectionParams::new(w, policy.mode, policy.max_weight).unwrap()
+    }
+
+    #[test]
+    fn a_legacy_suite_policy_is_refused_by_new_and_registered_by_auditing() {
+        let r = recorded();
+        assert_eq!(r.policy.suite(), LEGACY_PROOF_SUITES[0]);
+        let daemon = StarkValidator::new();
+        let res = daemon.register(r.policy.clone());
+        assert!(matches!(res, Err(CircuitError::Suite)), "{res:?}");
+        let res = PolicyValidator::register(&daemon, &r.policy);
+        assert!(matches!(res, Err(ValidityError::Invalid(_))), "{res:?}");
+        assert!(daemon.is_empty() && daemon.serves(&r.policy.wardens).is_err());
+        let current = under(&r.policy, PROOF_SUITE);
+        daemon.register(current.clone()).unwrap();
+        assert_eq!(daemon.serves(&current.wardens), Ok(()));
+
+        let auditor = StarkValidator::auditing();
+        auditor.register(r.policy.clone()).unwrap();
+        assert_eq!(auditor.serves(&r.policy.wardens), Ok(()));
+        assert_eq!(auditor.max_weight(&r.policy.wardens), Some(WEIGHT));
+        let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
+        auditor.register(f.policy.clone()).unwrap();
+        assert_eq!(auditor.len(), 2);
+    }
+
+    #[test]
+    fn the_p16x4_fixture_verifies_under_auditing_and_fails_under_new() {
+        let r = recorded();
+        assert_eq!(r.proof[0], LEGACY_PROOF_VERSION);
+        let auditor = StarkValidator::auditing();
+        auditor.register(r.policy.clone()).unwrap();
+        let check =
+            |v: &StarkValidator, p: &ElectionParams| v.check(p, &r.package, WEIGHT, Some(r.proof));
+        assert_eq!(check(&auditor, &r.policy.wardens), Ok(()));
+        let mut tampered = r.proof.to_vec();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 1;
+        let res = auditor.check(&r.policy.wardens, &r.package, WEIGHT, Some(&tampered));
+        assert!(matches!(res, Err(ValidityError::Invalid(_))), "{res:?}");
+
+        let daemon = StarkValidator::new();
+        assert!(daemon.register(r.policy.clone()).is_err());
+        assert!(check(&daemon, &r.policy.wardens).is_err(), "unregistered");
+        let current = under(&r.policy, PROOF_SUITE);
+        daemon.register(current.clone()).unwrap();
+        for p in [&r.policy.wardens, &current.wardens] {
+            match check(&daemon, p) {
+                Err(ValidityError::Invalid(_)) => {}
+                other => panic!("accepted under new: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_0xb5_proof_verifies_for_a_legacy_suite_and_is_refused_for_a_new_election() {
+        let r = recorded();
+        let legacy = ElectionCircuit::new(r.policy.clone()).unwrap();
+        legacy.verify(&r.package, WEIGHT, r.proof).unwrap();
+        let current = ElectionCircuit::new(under(&r.policy, PROOF_SUITE)).unwrap();
+        let res = current.verify(&r.package, WEIGHT, r.proof);
+        assert!(
+            matches!(
+                res,
+                Err(VerifyError::Wire(WireError::Version(LEGACY_PROOF_VERSION)))
+            ),
+            "{res:?}"
+        );
+        // Relabelled, its one-digest caps are refused before verification.
+        let mut relabelled = r.proof.to_vec();
+        relabelled[0] = PROOF_VERSION;
+        let res = current.verify(&r.package, WEIGHT, &relabelled);
+        assert!(
+            matches!(res, Err(VerifyError::Wire(WireError::Cap(1)))),
+            "{res:?}"
+        );
+        let res = legacy.verify(&r.package, WEIGHT, &relabelled);
+        assert!(
+            matches!(
+                res,
+                Err(VerifyError::Wire(WireError::Version(PROOF_VERSION)))
+            ),
+            "{res:?}"
+        );
+    }
+
+    /// A circuit of a legacy suite refuses to prove before any witness work; the current one
+    /// makes `PROOF_VERSION` proofs only.
+    #[test]
+    fn the_prover_never_makes_a_0xb5_proof() {
+        let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
+        let (_, pkg, w) = f.ballot(0, &[1, 2], 1, &mut StdRng::seed_from_u64(1));
+        let cfg = ProverConfig::from_os().unwrap();
+        let legacy = ElectionCircuit::new(under(&f.policy, LEGACY_PROOF_SUITES[0])).unwrap();
+        let res = legacy.prove(&cfg, &pkg, &w, 1);
+        assert!(matches!(res, Err(ProveError::LegacySuite)), "{res:?}");
+        let current = ElectionCircuit::new(f.policy.clone()).unwrap();
+        let bytes = current.prove(&cfg, &pkg, &w, 1).unwrap();
+        assert_eq!(bytes[0], PROOF_VERSION);
+        let res = legacy.verify(&pkg, 1, &bytes);
+        assert!(
+            matches!(
+                res,
+                Err(VerifyError::Wire(WireError::Version(PROOF_VERSION)))
+            ),
+            "{res:?}"
+        );
+    }
+}

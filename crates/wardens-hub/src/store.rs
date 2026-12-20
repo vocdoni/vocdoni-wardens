@@ -3468,7 +3468,7 @@ pub fn has_freeze(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreE
 }
 
 /// Stores the freeze of the frozen exclusion set once: the counted-set digest, the counted
-/// set's commitment sums, its Merkle tree and, at protocol 13, its proofs tree and root.
+/// set's commitment sums, its Merkle tree and, at protocol 14, its proofs tree and root.
 /// Idempotent: the log and `X` are immutable by then, so a recomputation after a crash gives the
 /// same values, and a second call keeps the first.
 pub fn insert_freeze(
@@ -3627,7 +3627,7 @@ fn tree_reader<'c>(
 }
 
 /// The body of counted package `digest` at leaf `position` and its proofs path, for a freeze
-/// with a proofs root; `None` for a protocol 12 freeze.
+/// with a proofs root; `None` for a freeze from before protocol 14.
 pub fn counted_body(
     conn: &Connection,
     eid: &ElectionId,
@@ -3737,7 +3737,7 @@ pub fn freeze_summary(
 }
 
 /// The freeze request every warden gets: the stored freeze with the frozen Ready messages;
-/// `None` before the freeze, or for one stored under protocol 12, which is never requested.
+/// `None` before the freeze, or for one stored before protocol 14, which is never requested.
 pub fn freeze_request(
     conn: &Connection,
     eid: &ElectionId,

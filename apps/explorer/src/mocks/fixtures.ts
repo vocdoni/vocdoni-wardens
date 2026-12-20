@@ -83,7 +83,7 @@ export interface MockElection {
   servedCountedCount?: number
   /** The hub serves other params than the signed ones, which only a check's digest tells apart. */
   servesOtherParams?: boolean
-  /** Frozen at protocol 12: the freeze does not bind the counted bodies. */
+  /** Frozen before protocol 14: the freeze does not bind the counted bodies. */
   legacyFreeze?: boolean
 }
 

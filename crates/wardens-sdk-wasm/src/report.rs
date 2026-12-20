@@ -14,7 +14,7 @@ pub const BALLOT_PROOFS_NOT_CHECKED: &str = "ballot proofs not checked";
 /// counted set (superseded, excluded) are not checked, and the hub may have deleted them.
 pub const PROOFS_COUNTED_ONLY: &str = "proofs checked for the counted set only";
 
-/// The warning of a check of an election frozen under protocol 12: its freeze binds no body.
+/// The warning of a check of an election frozen before protocol 14: its freeze binds no body.
 pub const BODIES_NOT_BOUND: &str = "bodies not bound by the freeze";
 
 /// The `error` of a [`ReportCode::ReceiptParamsMismatch`] report.
@@ -133,7 +133,7 @@ pub struct Report {
     /// Every counted ballot proof was checked against the bound policy, and passed.
     pub ballot_proofs_checked: bool,
     /// The freeze certificate binds the counted bodies (`proofs_root`); `false` for an election
-    /// frozen under protocol 12. `null` without a verified full check.
+    /// frozen before protocol 14. `null` without a verified full check.
     pub bodies_bound_by_freeze: Option<bool>,
     /// What a verdict does not cover, e.g. [`BALLOT_PROOFS_NOT_CHECKED`].
     pub warnings: Vec<String>,

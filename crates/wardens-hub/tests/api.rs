@@ -2008,7 +2008,7 @@ async fn counted_route_carries_body_hash_and_a_verifying_proofs_path() {
     assert_eq!(info.state, ElectionState::Finished);
     let f: FreezeResponse = c.http.get_ok(&routes::freeze(&eid)).await;
     let summary = f.summary.unwrap();
-    let root = summary.proofs_root.expect("a protocol 13 freeze");
+    let root = summary.proofs_root.expect("a protocol 14 freeze");
     let b: BatchResponse = c.http.get_ok(&routes::batch(&eid, 0)).await;
     for e in &envs {
         let d = org.digest(e);

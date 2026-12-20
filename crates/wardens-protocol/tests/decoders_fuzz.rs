@@ -188,10 +188,10 @@ fn canonical_length_u32_max_is_rejected_before_reading() {
     );
 }
 
-/// The protocol 13 messages and responses round-trip, and refuse trailing bytes, a padded
+/// The protocol 14 messages and responses round-trip, and refuse trailing bytes, a padded
 /// varint and a count of u32::MAX without allocating it.
 #[test]
-fn protocol_13_messages_decode_strictly() {
+fn protocol_14_messages_decode_strictly() {
     use wardens_protocol::counted::{CountedProof, LeafPath};
     let path = LeafPath {
         position: 3,

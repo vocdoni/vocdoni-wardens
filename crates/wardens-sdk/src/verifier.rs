@@ -68,7 +68,7 @@ pub struct ElectionData {
 #[derive(Clone, Debug)]
 pub struct TallyEvidence {
     /// The freeze request: the Ready messages whose lists make the exclusion set. Its
-    /// `proofs_root` is not read when the certificate has none (a protocol 12 freeze).
+    /// `proofs_root` is not read when the certificate has none (a freeze from before protocol 14).
     pub request: Option<FreezeRequest>,
     /// Complaint proofs held in memory by `(index, package digest)`: one valid one per
     /// excluded package is enough.
@@ -102,7 +102,7 @@ pub struct VerifiedOutcome {
     pub partials: usize,
     pub state: ElectionState,
     /// The freeze certificate binds the counted bodies (`proofs_root`); `false` for an election
-    /// frozen under protocol 12, whose bodies are read by the addresses the hub lists.
+    /// frozen before protocol 14, whose bodies are read by the addresses the hub lists.
     pub bodies_bound_by_freeze: bool,
 }
 
@@ -1061,8 +1061,8 @@ async fn fetch_freeze(
             }
             let readys =
                 futures_util::future::try_join_all(ix.iter().map(|&i| client.ready(id, i))).await?;
-            // A protocol 12 summary has no proofs root: the certificate's absence of one decides,
-            // and the request's is then not read (`check::requested_freeze`).
+            // A summary from before protocol 14 has no proofs root: the certificate's absence of
+            // one decides, and the request's is then not read (`check::requested_freeze`).
             let summary = FreezeSummary {
                 proofs_root: Some(summary.proofs_root.unwrap_or_default()),
                 ..summary

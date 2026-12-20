@@ -307,7 +307,7 @@ CREATE TRIGGER IF NOT EXISTS tally_output_no_delete BEFORE DELETE ON tally_outpu
 BEGIN SELECT RAISE(ABORT, 'tally_output is append-only'); END;
 "#;
 
-/// What schema 18 adds to 17 (protocol 13): each package's body address, and the verified set's
+/// What schema 18 adds to 17 (protocol 14): each package's body address, and the verified set's
 /// body, verification time and announced position. A body goes with the last `validated` row
 /// referencing it unless a package does; `downgrade_to_17` undoes it.
 pub const NODE_SCHEMA_18: &str = r#"

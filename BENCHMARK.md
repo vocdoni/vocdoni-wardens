@@ -7,17 +7,20 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 
 | What | Result |
 |---|---|
-| Largest end-to-end election | 1,000,000 voters, 1,100,073 ballots (10 % revotes), ν = 5, unverified: 35.5 min of submission (517 ballots/s on average), result 300 s after the close, full audit of the 131 GB log in 126 s, tally correct |
-| What limited it | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
-| Distributed test network | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); the hub caps ingest at about 200 ballots/s whatever the CPU, and with the ingest queue a client waits 2 s instead of 16 s but the rate drops to about 100/s |
-| Largest at ν = 16 | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
-| Ballot proof, native, one thread | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
-| Ballot proof, WASM (Node) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
-| Ballot proof size and verify | 582 to 959 KB over the grid, 2.3 to 3.7 ms to verify; the widest policy the circuit accepts (20-bit values, 62-bit cost range, ν = θ = 16) reaches 1.82 MB, under half of `MAX_PROOF_BYTES` |
+| Verified election on a LAN cluster | 100,000 voters, ~109.7k ballots, every ballot with its STARK, ν = 5: submitted in ~12 min, logged in 42 min (~43 ballots/s end to end, ~67/s while logging), `Finished` 44.5 s after the close, tally exact; full audit with every proof 104 s (76 GB); hard-kill round (20k voters) finished `Consistent` with 0 errors |
+| What limits verified ingest | the hub's bandwidth: each warden receives every proof (~2.8 GB/min per warden), which saturates 1 GbE |
+| Largest end-to-end election (unverified, historical) | 1,000,000 voters, 1,100,073 ballots (10 % revotes), ν = 5, unverified: 35.5 min of submission (517 ballots/s on average), result 300 s after the close, full audit of the 131 GB log in 126 s, tally correct |
+| What limited it (unverified, historical) | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
+| Distributed test network (unverified, historical) | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); the hub caps ingest at about 200 ballots/s whatever the CPU, and with the ingest queue a client waits 2 s instead of 16 s but the rate drops to about 100/s |
+| Largest at ν = 16 (unverified, historical) | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
+| Ballot proof, profile P64x4 (current) | ν = 5, 8 fields: 434.2 KB median (438.1 KB max), 371 ms median to prove on one thread, 1.69 ms to verify; ν = 16, 16 fields: 470.3 KB, 1.09 s, 2.17 ms (Intel i9-14900K, [Ballot STARK, profile P64x4](#ballot-stark-profile-p64x4)) |
+| Ballot proof, native, one thread (P16x4) | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
+| Ballot proof, WASM (Node, P16x4) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
+| Ballot proof size and verify (P16x4) | 582 to 959 KB over the grid, 2.3 to 3.7 ms to verify; the widest policy the circuit accepts (20-bit values, 62-bit cost range, ν = θ = 16) reaches 1.82 MB, under half of `MAX_PROOF_BYTES` |
 | Admission at the hub | 0.10 ms per envelope without a proof (0.14 ms with a CSP credential), 2.4 ms with one; 5,800 proved envelopes/s on 32 threads |
-| Verified end to end | largest 20,000 voters at ν = 5; 97 proofs/s on 32 threads (about 6 per physical core), 27/s at ν = 16; verified ingest about 110 ballots/s with one batch in flight |
+| Verified, single machine | largest 20,000 voters at ν = 5; 97 proofs/s on 32 threads (about 6 per physical core), 27/s at ν = 16; verified ingest about 110 ballots/s with one batch in flight |
 | Warden tally | 1.44 ms of CPU per counted ballot per warden; 0.30 ms of wall time per counted ballot with five wardens on 32 threads (5 minutes at 10^6) |
-| Receipt check | light: 220 KB and 3 ms at ν = 5 at any size; full: about 64 KB per ballot (verified), the unverified audit 119 KB per ballot at 1.1 GB/s |
+| Receipt check | light: 220 KB and 3 ms at ν = 5 at any size; full: about 64 KB per ballot (verified), the unverified audit 119 KB per ballot at 1.1 GB/s (unverified, historical); verified LAN audit with every proof 104 s for 76 GB |
 | Complaint proof | 0.89 s on one thread, 0.18 s on 16; 2.44 MB; 30 ms cold verify, 8 ms cached |
 
 Download and disk figures were measured with version 7 packages; a version 8 public package is
@@ -95,6 +98,42 @@ xychart-beta
 A package costs `0.73·ν` ms to build (one opening and one ML-KEM encapsulation per warden), and
 each warden's custody check is one `check_share`, 0.73 ms, whatever ν and the lane count. The
 aggregate check and the commitment sums are negligible next to them.
+
+## Ballot STARK, profile P64x4
+
+New elections prove under P64x4 (blowup 64, 4-to-1 folding, caps of 32 digests, SPEC.md "STARK
+security"); the grids below were measured with P16x4, the profile of earlier elections. The
+shipped profile has 31 queries and query, commit and batch proof of work of 20, 8 and 19 bits: at
+least 104.96 proven bits under DKT26, 100.78 under BCHKS25 at its proof's proximity parameter and
+100.13 under BCHKS25 read literally (weakest round, `security_bound_holds_on_supported_shapes`,
+worst of its 27 shapes; summed over the rounds, a union bound, BCHKS25 gives 98.88 and 98.38).
+
+Measured on an Intel Core i9-14900K (one P-core thread pinned with `taskset`): approval fixtures
+(`fixture <dir> 5 3 8 light`, `fixture <dir> 16 9 16 light`), `examples/native <dir> 6` and
+`examples/verify <dir> 3` for 8 rounds, so 40 warm proofs and 24 verifications per cell. Proof
+sizes vary with the salts and proof-of-work witnesses.
+
+| ν / θ, fields | Proof median / max | Prove, 1 thread: median (p90, max) | Verify |
+|---|---|---|---|
+| 5 / 3, 8 | 434,177 / 438,146 B | 371 ms (452, 636) | 1.69 ms |
+| 16 / 9, 16 | 470,283 / 475,436 B | 1,085 ms (1,134, 1,266) | 2.17 ms |
+
+The profile was chosen among these candidates, measured round robin in one earlier session on the
+same host with other jobs running (40 warm proofs per cell). The proven columns are DKT26 /
+BCHKS25 at its proof's `m` / BCHKS25 read literally; the literal figures of the first four rows
+are over the two binding shapes only.
+
+| Profile (queries, query / commit / batch PoW bits) | Proven | ν = 5: proof median / max | ν = 5: prove median (mean, p90) | ν = 5: verify | ν = 16: proof median / max | ν = 16: prove median | ν = 16: verify |
+|---|---|---|---|---|---|---|---|
+| start (28, 20 / 6 / 18) | 100.77 / 97.77 / 95.7 | 396,567 / 400,535 B | 381 ms (386, 437) | 1.62 ms | 429,160 / 432,760 B | 1,136 ms | 2.15 ms |
+| (28, 21 / 9 / 21) | 102.55 / 100.15 / 97.6 | 396,791 / 399,831 B | 515 ms (548, 713) | 1.62 ms | 429,192 / 432,760 B | 1,232 ms | 2.12 ms |
+| (29, 20 / 8 / 19) | 103.01 / 100.55 / 97.7 | 408,805 / 413,414 B | 375 ms (385, 457) | 1.65 ms | 442,441 / 446,698 B | 1,160 ms | 2.17 ms |
+| (30, 17 / 8 / 19) | 102.87 / 100.33 / 97.5 | 421,715 / 424,756 B | 357 ms (365, 407) | 1.71 ms | 456,058 / 460,347 B | 1,113 ms | 2.22 ms |
+| **shipped** (31, 20 / 8 / 19) | 104.96 / 100.78 / 100.13 | 434,865 / 439,170 B | 371 ms (387, 459) | 1.74 ms | 469,963 / 473,996 B | 1,148 ms | 2.25 ms |
+
+Only the shipped profile clears 100 bits under all three accountings. It costs about 38 KB per
+proof over the starting profile (72 % of a P16x4 proof instead of 67 %) and keeps its prove time;
+28 queries with more proof of work would keep the size but widen the prove-time tail.
 
 ## Ballot STARK, native
 
@@ -443,7 +482,67 @@ the same way (one thread per 8 envelopes, `MIN_CHUNK`, at most the core count), 
 threads on such a batch. A CSP credential adds 0.034 ms per envelope. Building and proving the 512
 ballots took 5.5 s on 32 threads (93 proved ballots per second).
 
-## End to end, verified (real proofs)
+## Verified elections on a LAN cluster
+
+Elections are always verified now: every ballot carries a ballot STARK. Setup: one hub and three
+wardens on a 32-core machine, two wardens on an 8-core machine, 1 GbE LAN; ν = 5, θ = 3, q = 4;
+layout `yesno:8` (8 fields, values 0 or 1); each proof is about 592 KB and each envelope about
+660 KB. Two runs, one each.
+
+### 100,000 voters
+
+| Step | Result |
+|---|---|
+| Ballots | about 109.7k: 100,000 voters, about 9k revotes, 1,517 bad packages (one warden's ciphertext corrupted under an honest proof) |
+| Submission (clients, 5 shards on 3 hosts) | all 202 requests in about 12 min, about 150 ballots/s accepted |
+| Logging (hub to wardens' custody) | about 56 batches/min of about 72 ballots (the 48 MiB byte cap), about 67 ballots/s; about 2.8 GB/min pushed to each warden |
+| First submit to empty queue | 42 min (about 43 ballots/s end to end), 1,424 batches |
+| Bad packages | 1,517 rejected at admission (warden NACK and complaint proof); 0 excluded at the freeze |
+| Close to exclusion frozen / `Finished` | 2.0 s / 44.5 s; all 5 partials within the grace; `Consistent` |
+| Tally | exact (99,514 counted) |
+| Full audit with every ballot proof checked | 104 s, 76 GB downloaded, about 1,034 ballots/s, 799 CPU-s |
+| Full receipt check / light receipt | 35 s and 12 GB / 10 to 25 ms |
+| Hub disk after `Finished` | 67 GB (audit core including proofs, about 610 KB per ballot); the wardens held about 6 GB each and purged it |
+| Errors | 0 `ERROR`, 0 panic on the hub and the wardens |
+
+Proving the ballots (the load driver, native, 32 cores) before and after the prover deadlock fix
+(PR #45):
+
+| Prover | Proofs/s | CPU-s per proof | Deadlocks |
+|---|---|---|---|
+| Before the fix | 22.3 | 1.35 | 3 in about 66k proofs |
+| After the fix | 48.8 | 0.16 | none |
+
+A batch holds about 72 ballots because 72 envelopes of about 660 KB fill the 48 MiB cap
+(`MAX_BATCH_BYTES`), against 512 to 768 ballots per batch without proofs.
+
+### Hard-kill round
+
+20,000 voters (about 22k ballots with revotes and 291 bad packages), same cluster and shape, real
+ballot STARKs built beforehand, fixed prover. Faults were SIGKILLs, each restarted with the same
+command: the hub at +20 s and +93 s of submission, warden 4 for 30 s, wardens 4 and 5 together for
+60 s (3 wardens left, under q: no custody possible), and the hub 2 s into `Tallying`.
+
+| | Result |
+|---|---|
+| Clients | all ballots answered, 0 failed requests, 30 transport retries |
+| Hub restarts | healthy 0.2 to 0.4 s after each start |
+| Queue | drained 11 min after submission started (including the 60 s custody outage), 285 batches |
+| Bad packages | rejected at admission; one was logged and excluded at the freeze by its complaint proof |
+| Result | `Finished` 12 s after the close, `Consistent`, 5 partials, tally exact (19,902 counted) |
+| Full audit with every ballot proof | ok, 16 s |
+| Errors | 0 `ERROR`, 0 panic on the hub and all wardens |
+
+### What limits verified ingest
+
+Logging runs at about 67 ballots/s, well under the 150/s the hub accepts, and the cause is
+bandwidth: the hub pushes every envelope, proof included, to every warden, so each warden receives
+about 2.8 GB/min and the 1 GbE link to the remote wardens saturates, while the CPU is not the
+limit (a proof costs 0.16 CPU-s to make and 2.4 ms to verify). The next step, planned, is
+digest-only custody: wardens hold digests of the ballots and the bodies are fetched before the
+round, so the proofs leave the logging path. No figure is promised for it.
+
+## End to end, verified (real proofs, one machine)
 
 `crates/wardens-e2e-verified/tests/bench.rs`: a hub and ν warden nodes in one process, each with its
 `StarkValidator` and the real complaint verifier; 1,000 voters of weight 1, 8 fields (values 0 to
@@ -488,7 +587,11 @@ election of 10^6 voters would need about 3 hours of proving alone (an extrapolat
 real election the voters' devices do. Verified admission ran at about 105 to 113 ballots per second
 with one batch of 50 in flight; each warden verifies every proof again in its custody check.
 
-## End to end, unverified
+## End to end (unverified, historical)
+
+Elections are now always verified, so the figures from here to "Hub storage per ballot" ran
+without ballot proofs and describe an election mode that no longer exists; they are kept as
+history. The verified figures are in "Verified elections on a LAN cluster" above.
 
 ### `wardens-sim run`, processes mode
 
@@ -608,7 +711,7 @@ million-voter ν = 16 election would take over 4 hours of submission on one mach
 extrapolation. With each warden on its own machine and disk, the hub's 17 ms of CPU per ballot
 (about 60 ballots per second for each core it can use) sets the ceiling.
 
-## Stress: parallel elections and faults
+## Stress: parallel elections and faults (unverified, historical)
 
 `wardens-sim stress`: one cluster of warden processes and one hub, K elections at once (committee of
 election `e` is wardens `e, e+1, ...` modulo N), ballots built first on 16 threads, then submitted
@@ -763,7 +866,7 @@ over the cores: during the close the machine ran 25 of 32 threads busy, so the c
 here. A warden on its own 16-core machine would need about 1.44 ms × 10^6 / 16 ≈ 90 s at 10^6 if
 its tally used every core, an estimate.
 
-## End to end on a distributed test network
+## End to end on a distributed test network (unverified, historical)
 
 The same election code, run the way it is deployed: one hub and five wardens, each in its own
 container (24 vCPU, network-attached SSD volume, private network between them), and two client
@@ -974,7 +1077,8 @@ leaves of a WITHOUT ROWID tree, about five pages rebalanced per ballot).
 
 ## Conclusions
 
-Bottlenecks, in the order a growing election meets them:
+Bottlenecks, in the order a growing election meets them (items 1 to 3 measured on unverified
+elections, historical; verified ingest is limited by bandwidth, see above):
 
 1. **One election's ingest pipeline.** The hub handles one election's batches one at a time, and
    every warden must check, store and sign each batch before the next goes out, so one election

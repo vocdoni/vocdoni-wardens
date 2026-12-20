@@ -519,7 +519,8 @@ fn wire_is_strict() {
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
     // The ballot versions and the reserved complaint bytes.
-    for version in [wardens_circuit::wire::PROOF_VERSION, 0x16, 0x63, 0x64, 0xC4] {
+    use wardens_circuit::wire::{LEGACY_PROOF_VERSION, PROOF_VERSION};
+    for version in [PROOF_VERSION, LEGACY_PROOF_VERSION, 0x16, 0x63, 0x64, 0xC4] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -539,6 +540,49 @@ fn wire_is_strict() {
         verify_public(p, &big),
         Err(ComplaintError::Wire("over the size cap"))
     ));
+}
+
+/// Each commitment, of the batch and of every FRI round, re-encoded as its own digest followed
+/// by 1 or 31 more (p3 reads only the first) is refused by the decoder.
+#[test]
+fn a_commitment_with_extra_cap_digests_is_refused() {
+    type Proof = p3_batch_stark::BatchProof<wardens_circuit::config::Config>;
+    type Cap = p3_batch_stark::config::Commitment<wardens_circuit::config::Config>;
+    let (p, proof) = proved();
+    let honest = decode_proof(proof).unwrap();
+    let rounds = honest.opening_proof.1.commit_phase_commits.len();
+    let mut slots: Vec<fn(&mut Proof) -> &mut Cap> = vec![
+        |p| &mut p.commitments.main,
+        |p| &mut p.commitments.quotient_chunks,
+        |p| p.commitments.random.as_mut().unwrap(),
+    ];
+    if honest.commitments.permutation.is_some() {
+        slots.push(|p| p.commitments.permutation.as_mut().unwrap());
+    }
+    slots.extend((0..rounds).map(|k| -> fn(&mut Proof) -> &mut Cap {
+        match k {
+            0 => |p| &mut p.opening_proof.1.commit_phase_commits[0],
+            _ => |p| p.opening_proof.1.commit_phase_commits.last_mut().unwrap(),
+        }
+    }));
+    for (i, slot) in slots.iter().enumerate() {
+        for extra in [1, 31] {
+            let mut padded = decode_proof(proof).unwrap();
+            let cap = slot(&mut padded);
+            let mut digests = cap.roots().to_vec();
+            digests.extend(std::iter::repeat_n([7u8; 32], extra));
+            *cap = Cap::new(digests);
+            let bytes = encode_proof(&padded).unwrap();
+            assert!(
+                matches!(
+                    decode_proof(&bytes),
+                    Err(ComplaintError::Wire("a commitment is not a one-digest cap"))
+                ),
+                "slot {i}, {extra} extra"
+            );
+            assert!(verify_public(p, &bytes).is_err());
+        }
+    }
 }
 
 /// A valid proof relabelled with a reserved complaint version, `0x64` or `0xC4` (batch PoW 1).
@@ -644,6 +688,36 @@ fn terminals_are_masked() {
     for (i, (published, own)) in with_disabled(&[BLIND_RING], proved).into_iter().enumerate() {
         assert_eq!(published, own, "table {i} without the ring");
     }
+}
+
+/// The complaint profile keeps commit PoW 0 and one-digest commitments (cap height 0) while the
+/// ballot profile grinds and caps, so `COMPLAINT_PROOF_VERSION` and SPEC §11's complaint figures
+/// stay.
+#[test]
+fn complaint_profile_keeps_commit_pow_0_and_cap_0() {
+    let p = public_config().profile();
+    assert_eq!(
+        (
+            p.name,
+            p.log_blowup,
+            p.num_queries,
+            p.commit_pow_bits,
+            p.cap_height
+        ),
+        ("P16", 4, COMPLAINT_NUM_QUERIES, 0, 0)
+    );
+    let proof = decode_proof(&proved().1).unwrap();
+    let (c, fri) = (&proof.commitments, &proof.opening_proof.1);
+    let caps = [
+        Some(&c.main),
+        c.permutation.as_ref(),
+        Some(&c.quotient_chunks),
+    ];
+    let caps = caps.into_iter().chain([c.random.as_ref()]).flatten();
+    for cap in caps.chain(&fri.commit_phase_commits) {
+        assert_eq!(cap.num_roots(), 1);
+    }
+    assert!(fri.commit_pow_witnesses.iter().all(|w| *w == Val::ZERO));
 }
 
 /// The complaint profile's 45 queries and 14-bit batch PoW give 100 proven list-decoding bits

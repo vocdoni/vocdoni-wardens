@@ -1026,7 +1026,7 @@ pub fn election_routes(
 
 // ------------------------------------------------------------------ protocol 12 transcripts
 
-/// The protocol 12 encodings of the responses protocol 13 changed.
+/// The protocol 12 encodings of the responses protocol 14 changed.
 mod v12 {
     use serde::{Deserialize, Serialize};
     use wardens_crypto::Digest;
@@ -1105,11 +1105,11 @@ mod v12 {
     }
 }
 
-/// A transcript recorded from a protocol 12 hub, re-encoded as a protocol 13 hub serves the same
+/// A transcript recorded from a protocol 12 hub, re-encoded as a protocol 14 hub serves the same
 /// election after its upgrade (plan P5): batches without proofs, with each body's address (and
 /// route, for a proof the recording holds; `GET /batches/{n}` from its packages route, as the two
 /// are one now), the freeze without `proofs_root`, the counted route without a body. A response
-/// that already decodes under protocol 13 is kept as it is.
+/// that already decodes under protocol 14 is kept as it is.
 pub fn upgrade_protocol_12(t: &mut wardens_sdk::Transcript) {
     use wardens_protocol::freeze::{FreezeAck, FreezeCertificate};
     use wardens_protocol::wire::{

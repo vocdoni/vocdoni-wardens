@@ -588,14 +588,16 @@ does not re-encode to the same bytes, such as a padded varint.
 
 | Constant | Value | Where | What it versions |
 |---|---|---|---|
-| `PROTOCOL_VERSION` | 13 | `wardens_protocol::wire` | Hub and warden sessions and wire types, and the `wardens-protocol` header of every election creation and ballot submission; 12 removes the report-based tally's messages and carries the ballot policy in `CreateElection`; 13 makes the custody offer digest-only (package digests, body hashes and the member's own ciphertexts), adds body announcements (`EnvelopesAvailable`, `EnvelopesChecked`, `BodiesMissing`), the fetch token of `SessionAccepted`, body hashes in batch responses and `proofs_root` in the freeze |
+| `PROTOCOL_VERSION` | 14 | `wardens_protocol::wire` | Hub and warden sessions and wire types, and the `wardens-protocol` header of every election creation and ballot submission; 12 removed the report-based tally's messages and carries the ballot policy in `CreateElection`; 13 carries ballot proofs of profile P64x4 (`PROOF_VERSION` `0xB6`); 14 makes the custody offer digest-only (package digests, body hashes and the member's own ciphertexts), adds body announcements (`EnvelopesAvailable`, `EnvelopesChecked`, `BodiesMissing`), the fetch token of `SessionAccepted`, body hashes in batch responses and `proofs_root` in the freeze |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
 | `PACKAGE_VERSION` | 8 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at`, in its full and its public form |
 | `ENVELOPE_VERSION` | 2 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`); `package` is the full form when submitted |
 | `PROFILE_ID` | `0x01` | `wardens_crypto::lattice` | The lattice profile (`profile_bytes`, 40 bytes) |
-| `PROOF_VERSION` | `0xB5` | `wardens_circuit::wire` | The ballot STARK proof (FRI profile P16x4). `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused |
+| `PROOF_VERSION` | `0xB6` | `wardens_circuit::wire` | The ballot STARK proof (FRI profile P64x4). `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused |
+| `LEGACY_PROOF_VERSION` | `0xB5` | `wardens_circuit::wire` | The ballot STARK proof of earlier elections (FRI profile P16x4): verified for an election of the legacy suite only, never proved, refused at submission |
 | `COMPLAINT_PROOF_VERSION` | `0xC5` | `wardens_complaint::proof` | The complaint proof (45 queries, 14-bit batch PoW). `0x63`, `0x64` and `0xC4` are reserved, never reused |
-| `PROOF_SUITE` | `[0xB5, 0xC5]` | `wardens_ballot::params` | Both proof versions, inside `ballot_rules` |
+| `PROOF_SUITE` | `[0xB6, 0xC5]` | `wardens_ballot::params` | Both proof versions, inside `ballot_rules` |
+| `LEGACY_PROOF_SUITES` | `[[0xB5, 0xC5]]` | `wardens_ballot::params` | Suites of earlier elections: their `ballot_rules` still validate, and only an auditing validator (`StarkValidator::auditing`) registers them |
 | `RULES_ENCODING_VERSION` | `0x02` | `wardens_ballot::params` | The `ballot_rules` input |
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
@@ -638,7 +640,7 @@ stored election, signature and proof.
 |---|---|
 | Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer`, `election-metadata` (an election description's nonce), `gate-invitations` (a gate invitation list), `group-roll`, `group-id`, `group-shard`, `group-manifest`, `group-common` and `group-result` ([Election groups](#54-election-groups)), `body` (a ballot body's address), `proofs-leaf` and `proofs-node` (the proofs tree a freeze binds, [Admission rules](#71-admission-rules)) |
 | Hash, local or prover only | `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
-| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-proofs`, `freeze-ack-sums` (protocol 12 freezes, verified only), `partial-aggregate`, `abstain`, `csp-credential`, `gate/invitations`, `organizer-request/group`, `organizer-request/group-amend`, `organizer-request/group-result` |
+| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-proofs`, `freeze-ack-sums` (freezes before protocol 14, verified only), `partial-aggregate`, `abstain`, `csp-credential`, `gate/invitations`, `organizer-request/group`, `organizer-request/group-amend`, `organizer-request/group-result` |
 | Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums), `offer-check` (a warden's cache key of an envelope checked inside an offer) |
 
 ### 4.3 Ballot package
@@ -1347,7 +1349,7 @@ repaired by restoring the data directory, within the rules of [Secrets and
 backups](#154-secrets-and-backups).
 
 **Submission.** `POST /v1/elections/{id}/batches` carries a `SubmitBatch` of 1 to `max_batch`
-envelopes and the header `wardens-protocol: 13`; without it, or with another value, it is refused
+envelopes and the header `wardens-protocol: 14`; without it, or with another value, it is refused
 400 `ProtocolVersion` before the body is read, so a client that expects another answer stores
 nothing. The hub then checks, cheapest first: the election takes ballots now (`ready`, no
 organizer close, `start <= now < end`), the election's and the hub's queue caps from counts it
@@ -1545,7 +1547,7 @@ before an election is created at
 not finished its move into files or while any election was created at 23 (its proofs may be
 purged; roll forward instead); otherwise it copies every body file back into parts, 64 MiB a
 transaction (resumable), and its last transaction re-encodes the stored freezes and their acks to
-protocol 12 (no `proofs_root`) and drops what schema 23 added; the body directory goes last.
+protocol 13 (no `proofs_root`) and drops what schema 23 added; the body directory goes last.
 `warden downgrade-schema 17` is refused while an election is live, and drops each package's
 `body_hash` and the verified set's columns. Schema 22 does not go back: `--downgrade-schema 21`
 (hub) and `warden downgrade-schema 16` are not provided and refuse with that message, since every
@@ -1612,7 +1614,7 @@ proofs are added here.
 - A freeze binds `proofs_root`, the root of a Merkle tree with the counted tree's shape and leaf
   order whose leaf for each counted package is `H("proofs-leaf", pkg_digest || body_hash)` (inner
   nodes `proofs-node`, `wardens_protocol::proofs`); its acks are signed under `freeze-ack-proofs`
-  (`freeze-ack-sums` body, then the root, 197 bytes). A freeze made under protocol 12 has no root
+  (`freeze-ack-sums` body, then the root, 197 bytes). A freeze made before protocol 14 has no root
   and verifies under `freeze-ack-sums`; no warden signs one again.
 
 ### 7.2 Verified tally
@@ -1936,7 +1938,7 @@ once every other check passed, so a refutation comes first. A 503 is read again 
 fetch, never a missing body. `fetch_verified_election_data` with ballot proofs keeps each proof the
 hub still serves, from a body that must hold the envelope its batch serves; offline, a counted
 package held without its proof is `BodyMissing`, and `proofs_root` is recomputed from the held
-bodies. An election frozen under protocol 12, whose certificate has no `proofs_root` and verifies
+bodies. An election frozen before protocol 14, whose certificate has no `proofs_root` and verifies
 under `freeze-ack-sums`, takes the legacy path: its counted bodies are read by the listed
 addresses and their proofs checked the same way, with no root to compare, and the report says the
 bodies are not bound by the freeze (`bodiesBoundByFreeze: false`). A verifier that skips the proofs (a cost
@@ -2041,7 +2043,9 @@ check stays the reference.
 - Ballot validity, unless the verifier passes a `BallotValidator` (see [Verification](#726-verification)).
 - The proof systems. A false complaint censors one ballot, and the tally soundness argument starts
   from valid ballot proofs, so both rest on the injected proof systems: for the ballot STARK at
-  least 100.18 proven (list-decoding) and 104.96 conjectured classical bits for one proof, for the
+  least 104.96 proven bits under DKT26 and 100.13 under BCHKS25 (list-decoding, weakest round) and
+  104.96 conjectured classical bits for one proof (100.18 under DKT26 for an earlier election's
+  P16x4 proof, [STARK security](#11-stark-security)), for the
   complaint proof 100.48 and 107.06, which is not a 128-bit claim (see [Security
   contract](#151-security-contract)). The complaint witness is the warden's
   KEM seed, proved on statements a voter chooses, so the prover MUST be zero-knowledge per proof
@@ -2238,6 +2242,10 @@ ballot mode and `max_weight`. The organizer-signed params carry its rules as `ba
   (`PolicyError::Lanes`); 64 approval fields at `N = 10^6` take 22.
 - The wardens params must be version 5 (the lattice profile). `validate` refuses any other
   version (`PolicyError::ParamsVersion`).
+- Inside these bounds the tallest table has 512 rows (T_ntt from ν = 15). The security test
+  covers the shapes that set the tallest table, the widest batch and the most constraints, and
+  at each the ballot proof keeps at least 100 proven bits under the DKT26 accounting and under
+  BCHKS25 in both its readings ([STARK security](#11-stark-security)).
 
 ### 8.5 Packing
 
@@ -2269,13 +2277,15 @@ Here it is `wardens_ballot::params::ballot_rules(mode, max_weight, voter_cap)`:
 
 ```
 ballot_rules = BLAKE3 derive_key("vocdoni-wardens-stark v1 ballot rules",
-    0x02 || 0xB5 0xC5 || n || min_value, max_value, max_value_sum, min_value_sum,
+    0x02 || 0xB6 0xC5 || n || min_value, max_value, max_value_sum, min_value_sum,
     max_weight (u64 LE) || e || flags || B || k || L || profile (40 bytes))
 ```
 
-`0x02` is the rules encoding version. `0xB5 0xC5` are the version bytes of the ballot and
+`0x02` is the rules encoding version. `0xB6 0xC5` are the version bytes of the ballot and
 complaint proofs (`PROOF_SUITE`; each crate asserts its own at compile time), so the digest also
-names the statements and the FRI profile the election needs. `flags` packs `unique_values`,
+names the statements and the FRI profile the election needs. Earlier elections carry the same
+digest over `0xB5 0xC5` (`LEGACY_PROOF_SUITES`); the policy takes its suite from the digest its
+params carry, and the verifier picks the proof version and FRI profile from that suite. `flags` packs `unique_values`,
 `cost_from_weight` and `weighted` in bits 0 to 2; `B`, `k` and `L` are the [packing](#85-packing).
 `profile` is `wardens_crypto::lattice::profile_bytes`: the profile id, `d`, `n`, `m`, the bound,
 `σ` and the digest of the sampler table, so a verifier only serves elections under the lattice
@@ -2283,7 +2293,10 @@ profile it was built with. The params themselves are not in the digest, which th
 organizer signs it with the rest of the params in `CreateElection`, so an election has one set of
 rules: a policy whose rules hash to anything else fails `validate` (`PolicyError::BallotRules`),
 and `StarkValidator` refuses every ballot of params whose `ballot_rules` is not its registered
-policy's.
+policy's. The hub, the wardens and the daemons use `StarkValidator::new`, which registers a policy of
+the current `PROOF_SUITE` only, so no new election takes P16x4 proofs; the SDK verifier, the WASM
+verifier and the CLI use `StarkValidator::auditing`, which also registers `LEGACY_PROOF_SUITES` and
+so still checks earlier elections.
 
 ### 8.7 Eligibility and election setup order
 
@@ -2631,16 +2644,19 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
 - Proof system. Plonky3 0.8.0 (`=0.8.0`): `p3-batch-stark` (vendored, with the quotient-degree
   cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md`) with `p3-lookup` LogUp, Goldilocks
   with its quadratic extension, AIR constraint degree at most 3 (the packed LogUp fraction
-  constraints reach 4, within the quotient chunks of `log_blowup = 4`). The FRI parameters are
-  fixed in the code (see "FRI profile"), not chosen by a proof or a policy.
+  constraints reach 4, within the quotient chunks of `log_blowup = 4` and of the ballot's 6). The
+  FRI parameters are fixed in the code (see "FRI profile"), not chosen by a proof or a policy.
 - Zero knowledge. Hiding FRI PCS (two random codewords) and a hiding Merkle MMCS over BLAKE3
   with salted leaves. The Fiat-Shamir challenger is BLAKE3 as well. Proving salts and blinding
   come from OS entropy (`getrandom`, `crypto.getRandomValues` in the browser), hedged: each seed is
   `BLAKE3` under the tag `stark-hedge` of 32 fresh OS bytes and a mix, which for the ballot prover
   is `h_secret("ballot-hedge", seeds || Shamir coefficients || package digest)`, so a broken OS RNG
   alone cannot repeat salts across two statements. Proving fails if entropy is missing; a fixed
-  seed exists only in tests. Every table is at least 128 rows, more than the hiding budget at 46
-  queries needs (100).
+  seed exists only in tests. Every table is at least 128 rows, more than the hiding budget at 31
+  queries needs (`2 · (31 + 2 · 2) = 70`; the legacy profile's 46 queries need 100). On the
+  combined codeword FRI reveals the 16 final coefficients and `arity − 1` siblings per query and
+  round: 233 values at the smallest statement (256 rows, rounds of arity 4, 4, 2), 338 under the
+  legacy profile, against the random codeword's 512 unknowns (`ring_has_all_four_tables`).
 - Blind ring over the lookup terminals. A LogUp proof publishes each table's running sum, and
   that sum could leak the private values sent on a bus. Every table therefore sends a fresh random
   pair to the next table in a ring and receives one from the previous table. Each published sum
@@ -2649,23 +2665,48 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   only while the LogUp combiner `β` lies outside the base field (it does except with probability
   about 2^-64): the prover replays the transcript and proves again with fresh randomness if it
   does not, and the verifier rejects such a proof (STATEMENT.md §BLIND).
-- Soundness. Two numbers matter. The conjectured figure assumes the proximity-gap conjecture
-  for Reed-Solomon codes and is what deployed STARKs quote; the proven figure rests only on
-  published list-decoding theorems and is much lower. Both count the proof-of-work grinding bits.
-  Plonky3's security module computes both on the real batch (all four tables, LogUp fingerprint
-  included, with the degree and quotient chunks measured on the setup's packed lookups), and a unit
-  test fails below 100 conjectured or 100 proven bits, at twenty shapes up to 16 wardens, 24 lanes
-  and 64 fields. The ballot proof has 100.18 to 100.62 proven bits (list-decoding regime, bound by
-  the low-degree test) and 104.96 to 106.44 conjectured (bound by the LogUp term). These are
-  individual-proof classical estimates.
-- FRI profiles. The ballot proof uses P16x4: blow-up 16 (`log_blowup = 4`), 46 queries, a 16-bit
-  proof of work on the queries (the prover grinds about 2^16 hashes), a 16-bit proof of work on
-  the batch combination, none on the commit phase, 4-to-1 folding (`max_log_arity = 2`) and a final
-  polynomial of 16 coefficients (`log_final_poly_len = 4`). The complaint proof uses P16 (binary
-  folding) with 45 queries, the same 16-bit query proof of work and a 14-bit batch proof of work.
-  Neither reaches 128 bits.
-- 100 proven bits. The ballot proof has at least 100.18 proven and 104.96 conjectured bits, the
-  complaint proof 100.48 and 107.06. Every exclusion and the ballot validity behind the tally rest
+- Soundness. The conjectured figure assumes the proximity-gap conjecture for Reed-Solomon codes
+  and is what deployed STARKs quote. The proven figure uses the list-decoding (Johnson) regime
+  and a correlated-agreement theorem that counts the exceptional folding and batching challenges,
+  under three accountings. DKT26 (Dao, Kominers, Thaler, ePrint 2026/2056, Theorem 5.12 with
+  Appendix B.1–B.2, a 2026 preprint) counts `8·n·(m + 1/2)^3 / (3ρ)` per degree of the curve;
+  it is what Plonky3's security module charges. BCHKS25 (Ben-Sasson, Carmon, Haböck, Kopparty,
+  Saraf, ePrint 2025/2055, Theorems 4.2 and 4.6 for curves, 1.5 for lines) counts
+  `(2(m + 1/2)^5 + 3(m + 1/2)·γ·ρ)·n / (3ρ^1.5) + (m + 1/2)/√ρ`, read two ways: at the `m` its
+  proof (§3.2) and Theorem 1.5 need, `√ρ/(2η)`, and literally, at the `m = ⌈√ρ/η⌉` Theorems 4.2
+  and 4.6 print (twice as large, `η` the distance below the Johnson radius). Each proven figure is the weakest round: the minimum over
+  the ALI, DEEP, FRI query, FRI commit (per folding round), batch-combination, LogUp and collision
+  terms, each with the grinding placed before its challenge; the union bound over every term and
+  every folding round is lower. `crates/wardens-circuit/src/security.rs` computes all three on the real
+  batch (all four tables, LogUp fingerprint included, with the degree and quotient chunks measured
+  on the setup's packed lookups), its DKT26 figure checked against Plonky3's, and a unit test
+  (`security_bound_holds_on_supported_shapes`) fails below 100 conjectured bits or below 100
+  proven bits under any of the three, at 27 shapes up to 16 wardens, 24 lanes and 64 fields, and
+  fails if one query fewer still passes. The ballot proof has 104.96 to 106.11 proven bits under
+  DKT26 (bound by the LogUp or the FRI query term; union bound 102.91 to 103.96), 100.78 to 101.96
+  under BCHKS25 at its proof's `m` (bound by the FRI commit or batch term; union bound 98.88 to
+  100.08) and 100.13 to 100.15 under BCHKS25 read literally (bound by the FRI query or commit
+  term; union bound 98.38 to 99.12), and 104.96 to 106.44 conjectured (bound by the LogUp term).
+  Without its 20 bits of grinding the literal reading's query term would give about 80 bits.
+  These are individual-proof classical estimates.
+- FRI profiles. The ballot proof uses P64x4: blow-up 64 (`log_blowup = 6`), 31 queries, a 20-bit
+  proof of work on the queries (the prover grinds about 2^20 hashes), a 19-bit proof of work on
+  the batch combination, an 8-bit one on each commit-phase round, 4-to-1 folding
+  (`max_log_arity = 2`), a final polynomial of 16 coefficients (`log_final_poly_len = 4`) and
+  Merkle caps of height 5: every commitment is 32 digests and openings stop 5 levels below the root.
+  The shortest committed tree has more than 5 levels, so every cap holds exactly 32 digests and
+  the decoder refuses any other count (`WireError::Cap`), as p3 reads only the digests it indexes.
+  Earlier elections' proofs (`0xB5`) use P16x4: blow-up 16, 46 queries, 16-bit query and batch
+  proofs of work, none on the commit phase, the same folding and final polynomial, one-digest
+  commitments; they keep 100.18 to 100.62 proven bits under DKT26 (97.77 and 94.70 under the two
+  BCHKS25 readings) and are
+  verified, never made. The
+  complaint proof uses P16 (binary folding) with 45 queries, the same 16-bit query proof of
+  work, a 14-bit batch proof of work, no commit-phase proof of work and one-digest commitments.
+  None reaches 128 bits.
+- 100 proven bits. The ballot proof has at least 104.96 proven bits under DKT26, 100.78 and
+  100.13 under the two BCHKS25 readings (weakest round; 98.88 and 98.38 summed over the rounds) and
+  104.96 conjectured; the complaint proof 100.48 (DKT26 only) and 107.06. Every exclusion and the ballot validity behind the tally rest
   on these figures.
 - Constant time. The STARK provers (ballot and complaint) are not claimed constant time: the
   ballot prover's range histogram is indexed by the coefficients of `r`, and trace generation
@@ -2696,7 +2737,7 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   (version byte, exact framing, the canonical encoding only), reads the instance count before it
   builds any instance, and may build at most `DECODE_MEMORY_PER_BYTE` (3) bytes of memory per proof
   byte (`WireError::DecodeMemory`), for ballot and complaint proofs alike; honest proofs need 1.1 to
-  1.5. The validator never panics (it also catches unwinds), and library crates forbid `unsafe` and
+  1.5 (1.44 for a P64x4 ballot proof). The validator never panics (it also catches unwinds), and library crates forbid `unsafe` and
   never `unwrap` untrusted bytes.
 - No Poseidon. Nothing uses Poseidon or Poseidon2. Upstream `p3-goldilocks` 0.8.0 pulls in
   `p3-poseidon1/2` unconditionally, so it is vendored with only those files removed. A test fails
@@ -2947,7 +2988,7 @@ timers of [Binaries and the ballot policy](#133-binaries-and-the-ballot-policy).
 `--admission-wait-ms`, `--max-queued-ballots`,
 `--max-queued-bytes`, `--max-queue-bytes-total` and `--max-queued-per-voter` ([Ingest
 queue](#65-ingest-queue)); `--max-queued-batches`, `--batch-queue-wait-ms` and
-`--max-batch-waiters` are accepted and ignored with a warning, for one release. Protocol 13
+`--max-batch-waiters` are accepted and ignored with a warning, for one release. Protocol 14
 fixes the body announcements' bounds (`wardens_protocol::wire`): the hub announces at most
 `ANNOUNCE_WINDOW` (16,384, four times `MAX_BATCH_PACKAGES`) unlogged rows per election, at most
 1,024 items per `EnvelopesAvailable` (`MAX_ANNOUNCE_ITEMS`) and a warden reports at most 1,024
@@ -3025,7 +3066,7 @@ older binary refuses a newer file; 22 does not go back (`--downgrade-schema 21` 
 `--downgrade-schema 17` an 18 file to 17, each refusing any other version, the last refused while
 any envelope is queued. No backup is
 restored for it ([Secrets and backups](#154-secrets-and-backups)). A new hub database uses 16 KiB
-pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (13), the params version (5), the package version
+pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (14), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
@@ -3493,9 +3534,9 @@ signature, which the hub stores and wardens do not).
 Until the terminal state the hub also holds `1,088·ν` bytes of private ciphertexts per logged or
 held package (5.4 GB at ν = 5 for 10^6 voters) and each warden 1,088 bytes of its own.
 Wardens store the public packages and their own ciphertexts only. The hub stores every envelope (package, voter key and signature,
-and the CSP signature in CSP mode) and every ballot proof: about 0.6 MB
-more per ballot at ν = 5 and 8 fields ([Measured numbers](#143-measured-numbers)), about ten times
-the package. Disk use per ballot measured before every election was verified is under [History](#144-history).
+and the CSP signature in CSP mode) and every ballot proof: about 0.4 MB
+more per ballot at ν = 5 and 8 fields with P64x4 (0.6 MB with the P16x4 proofs of earlier
+elections, [Measured numbers](#143-measured-numbers)), about eight times the package. Disk use per ballot measured before every election was verified is under [History](#144-history).
 
 A custody offer to one member carries, per package, its digest, its body hash and that member's
 1,088-byte ciphertext, about 1,154 bytes whatever ν: 1,185 KB for 1,024 packages and 4.7 MB at
@@ -3552,7 +3593,10 @@ and after the close; [README.md](README.md#running-the-simulator) gives the comm
 AMD Ryzen 9 9950X3D (16 cores, 32 threads), rustc 1.99.1, release build, Node 22 (V8, simd128) for
 WASM. The proving and verifying rows run on one thread; the ballot rows use the `bench` fixture of
 `scripts/wasm-bench.sh` at `n` 8 (`L` 2), warm medians of three Node processes (BENCHMARK.md). The
-ballot proof uses the P16x4 profile ([STARK security](#11-stark-security)).
+ballot rows were measured with the P16x4 profile of earlier elections ([STARK
+security](#11-stark-security)); a P64x4 proof at 5 / 3 and 8 fields is about 434 KB, 72 % of the
+P16x4 one, and takes about 371 ms to prove on one thread of an Intel i9-14900K (1.09 s at 16 / 9
+and 16 fields), with 1.7 to 2.2 ms to verify (BENCHMARK.md "Ballot STARK, profile P64x4").
 
 | ν / θ | Native prove | WASM prove | WASM memory | Proof | Native verify |
 |---|---|---|---|---|---|
@@ -3701,8 +3745,11 @@ Every claim below is conditional. Where an assumption fails, the claim does not 
 - **ML-KEM decryption failure.** An honest ciphertext fails to decapsulate with probability about
   2^-164.8, so "an honest ciphertext is never malformed" is not claimed. That probability, per
   ciphertext, is part of the honest-ballot exclusion budget.
-- **Proof systems.** The ballot STARK reports at least 100.18 proven (list-decoding) and 104.96
-  conjectured classical bits for one proof at every supported shape, the complaint proof 100.48 and
+- **Proof systems.** The ballot STARK reports at least 104.96 proven bits under DKT26 (a 2026
+  preprint), 100.13 under BCHKS25 read literally (both list-decoding, weakest round, grinding
+  included) and 104.96
+  conjectured classical bits for one proof at every supported shape (100.18 proven under DKT26 for
+  the P16x4 proofs of earlier elections), the complaint proof 100.48 (DKT26) and
   107.06. These are not 128-bit system claims, and they do not compose without loss over millions
   of ballots.
 - **Election parameters.** The organizer's signature over `canonical(params)` anchors the

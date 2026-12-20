@@ -172,17 +172,18 @@ fn election_state_db_strings_round_trip() {
 }
 
 #[test]
-fn protocol_version_is_13() {
-    // 13: digest-only custody offers, body announcements and `proofs_root` in the freeze.
-    assert_eq!(PROTOCOL_VERSION, 13);
+fn protocol_version_is_14() {
+    // 14: digest-only custody offers, body announcements and `proofs_root` in the freeze.
+    assert_eq!(PROTOCOL_VERSION, 14);
 }
 
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // 12 carried every envelope and proof in the custody offer; 1 to 11 were used before.
+    // 13 carried every envelope and proof in the custody offer, with P64x4 ballot proofs
+    // (`0xB6`); 1 to 12 were used before.
     assert_eq!(wardens_protocol::wire::PROTOCOL_HEADER, "wardens-protocol");
-    for old in 1..=12u16 {
+    for old in 1..=13u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }

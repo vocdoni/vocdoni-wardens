@@ -22,11 +22,16 @@ fn invalid(why: &str) -> ValidityError {
     ValidityError::Invalid(why.into())
 }
 
-/// `params` are the registered policy's: its `ballot_rules`, its wardens params and its packing.
+/// `params` are the registered policy's: a suite in `suites`, its `ballot_rules`, its wardens
+/// params and its packing.
 pub fn matches_policy(
     policy: &StarkElectionParams,
     params: &ElectionParams,
+    suites: &[[u8; 2]],
 ) -> Result<(), ValidityError> {
+    if !suites.contains(&policy.suite()) {
+        return Err(invalid("the election's proof suite is not accepted here"));
+    }
     if params.ballot_rules != policy.rules_digest() {
         return Err(invalid(
             "election ballot_rules are not the registered policy's rules",

@@ -221,7 +221,7 @@ pub(super) fn migrate_22_to_23(tx: &rusqlite::Transaction<'_>) -> Result<(), Hub
     Ok(())
 }
 
-/// The protocol 12 form of a stored freeze, ack and certificate: no `proofs_root`.
+/// The protocol 12 and 13 form of a stored freeze, ack and certificate: no `proofs_root`.
 mod v12 {
     use serde::{Deserialize, Serialize};
     use wardens_protocol::{Digest, ElectionId};
@@ -322,8 +322,8 @@ CREATE TRIGGER IF NOT EXISTS freeze_acks_no_delete BEFORE DELETE ON freeze_acks
 BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
 "#;
 
-/// Stored freeze certificates and acks to protocol 13's encoding (`up`, `proofs_root` None) or
-/// back to protocol 12's (refused for a freeze with a root), with their triggers lifted for this
+/// Stored freeze certificates and acks to protocol 14's encoding (`up`, `proofs_root` None) or
+/// back to protocol 13's (refused for a freeze with a root), with their triggers lifted for this
 /// transaction only, as the warden's migration to 17 does with its cached messages.
 fn reencode_freezes(tx: &rusqlite::Transaction<'_>, up: bool) -> Result<(), HubStoreError> {
     use wardens_protocol::wire::encode;
@@ -2043,7 +2043,7 @@ ALTER TABLE elections DROP COLUMN proof_purge;
 
 /// `wardens-hub --downgrade-schema 22`, refused before the upgrade's move ends or once an
 /// election was created at 23: bodies back into parts, `chunk` bytes a transaction (resumable),
-/// then freezes to protocol 12 and schema 23 dropped; the body files go last.
+/// then freezes to protocol 13 and schema 23 dropped; the body files go last.
 pub fn downgrade_to_22(path: &std::path::Path, chunk: u64) -> Result<(), HubStoreError> {
     let _lock = super::lock_data_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
     let mut conn = Connection::open(path)?;

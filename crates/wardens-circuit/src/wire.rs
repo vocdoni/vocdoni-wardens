@@ -1,24 +1,29 @@
 //! Proof wire format and size caps: `PROOF_VERSION || postcard(BatchProof)`. Decoding checks the
-//! size cap first and rejects trailing or missing bytes and non-canonical encodings.
+//! size cap first and rejects trailing or missing bytes, non-canonical encodings and commitments
+//! that are not caps of the profile's size.
 
 use p3_batch_stark::config::Commitment;
 use p3_batch_stark::{BatchCommitments, BatchProof};
+use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE};
 
 use crate::bounded::{self, BoundedError};
-use crate::config::Config;
+use crate::config::{BALLOT_PROFILE, Config, LEGACY_BALLOT_PROFILE};
 
-/// The lattice ballot statement under the P16x4 profile. The bytes `0x01` to `0x06`,
+/// The lattice ballot statement under the P64x4 profile. The bytes `0x01` to `0x06`,
 /// `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused; a proof with any other version
-/// gets `WireError::Version`.
-pub const PROOF_VERSION: u8 = 0xB5;
+/// than the one asked for gets `WireError::Version`.
+pub const PROOF_VERSION: u8 = 0xB6;
+/// The same statement under the P16x4 profile, of earlier elections: verified, never made.
+pub const LEGACY_PROOF_VERSION: u8 = 0xB5;
 /// At least twice the largest honest proof (`largest_honest_proofs_fit_the_cap`); the protocol's
 /// admission cap is the same constant.
 pub const MAX_PROOF_BYTES: usize = wardens_protocol::wire::MAX_PROOF_BYTES;
 /// Memory the decoder may build per proof byte (SPEC.md "Untrusted input"). Honest proofs need
 /// about 1.5; without the bound a crafted proof makes postcard build about 24.
 pub const DECODE_MEMORY_PER_BYTE: usize = 3;
-// The ballot rules digest names this version.
-const _: () = assert!(PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[0]);
+// The ballot rules digest names these versions.
+const _: () =
+    assert!(PROOF_VERSION == PROOF_SUITE[0] && LEGACY_PROOF_VERSION == LEGACY_PROOF_SUITES[0][0]);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {
@@ -38,9 +43,47 @@ pub enum WireError {
     InstanceCount(usize),
     #[error("proof would decode to more than {DECODE_MEMORY_PER_BYTE} bytes of memory per byte")]
     DecodeMemory,
+    #[error("a commitment is a cap of {0} digests, not the profile's")]
+    Cap(usize),
 }
 
-/// Encodes `p` as `PROOF_VERSION || postcard(p)`.
+/// Digests in every commitment of a proof of `version`: `2^cap_height` of its profile.
+const fn cap_digests(version: u8) -> Option<usize> {
+    match version {
+        PROOF_VERSION => Some(1 << BALLOT_PROFILE.cap_height),
+        LEGACY_PROOF_VERSION => Some(1 << LEGACY_BALLOT_PROFILE.cap_height),
+        _ => None,
+    }
+}
+
+/// Every commitment of the batch is a cap of exactly `digests` digests. p3 indexes a cap and
+/// ignores digests past the profile's, so without this one proof would have many encodings.
+fn check_batch_caps(
+    c: &BatchCommitments<Commitment<Config>>,
+    digests: usize,
+) -> Result<(), WireError> {
+    let caps = [
+        Some(&c.main),
+        c.permutation.as_ref(),
+        Some(&c.quotient_chunks),
+    ];
+    check_caps(
+        caps.into_iter().chain([c.random.as_ref()]).flatten(),
+        digests,
+    )
+}
+
+fn check_caps<'a>(
+    caps: impl IntoIterator<Item = &'a Commitment<Config>>,
+    digests: usize,
+) -> Result<(), WireError> {
+    match caps.into_iter().find(|c| c.num_roots() != digests) {
+        Some(c) => Err(WireError::Cap(c.num_roots())),
+        None => Ok(()),
+    }
+}
+
+/// Encodes `p` as `PROOF_VERSION || postcard(p)`; there is no encoder for the legacy version.
 pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, WireError> {
     let body = postcard::to_allocvec(p).map_err(WireError::Postcard)?;
     let mut out = vec![PROOF_VERSION];
@@ -51,35 +94,46 @@ pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
-/// The body after the size cap and the version byte.
-fn body(bytes: &[u8]) -> Result<&[u8], WireError> {
+/// The body after the size cap and the version byte, which must be `version`, and the cap size
+/// of that version.
+fn body(bytes: &[u8], version: u8) -> Result<(&[u8], usize), WireError> {
     if bytes.len() > MAX_PROOF_BYTES {
         return Err(WireError::TooLarge(bytes.len()));
     }
-    let (&version, body) = bytes.split_first().ok_or(WireError::Truncated)?;
-    if version != PROOF_VERSION {
-        return Err(WireError::Version(version));
+    let (&v, body) = bytes.split_first().ok_or(WireError::Truncated)?;
+    match cap_digests(v) {
+        Some(digests) if v == version => Ok((body, digests)),
+        _ => Err(WireError::Version(v)),
     }
-    Ok(body)
 }
 
-/// [`decode_proof`] for a statement of `instances` tables. The instance count is read right after
-/// the commitments and checked before any instance is built: empty instances are the cheapest
-/// bytes for a crafted proof to make the decoder allocate.
-pub fn decode_proof_for(bytes: &[u8], instances: usize) -> Result<BatchProof<Config>, WireError> {
-    let body = body(bytes)?;
-    let (_, rest): (BatchCommitments<Commitment<Config>>, _) =
+/// [`decode_proof_as`] for a statement of `instances` tables. The commitments' caps and the
+/// instance count, read right after them, are checked before any instance is built: empty
+/// instances are the cheapest bytes for a crafted proof to make the decoder allocate.
+pub fn decode_proof_for(
+    bytes: &[u8],
+    instances: usize,
+    version: u8,
+) -> Result<BatchProof<Config>, WireError> {
+    let (body, digests) = body(bytes, version)?;
+    let (commitments, rest): (BatchCommitments<Commitment<Config>>, _) =
         postcard::take_from_bytes(body).map_err(WireError::Postcard)?;
+    check_batch_caps(&commitments, digests)?;
     let (n, _): (usize, _) = postcard::take_from_bytes(rest).map_err(WireError::Postcard)?;
     if n != instances {
         return Err(WireError::InstanceCount(n));
     }
-    decode_proof(bytes)
+    decode_proof_as(bytes, version)
 }
 
-/// Decodes untrusted proof bytes.
+/// Decodes untrusted proof bytes of the current version.
 pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
-    let body = body(bytes)?;
+    decode_proof_as(bytes, PROOF_VERSION)
+}
+
+/// Decodes untrusted proof bytes of `version`, [`PROOF_VERSION`] or [`LEGACY_PROOF_VERSION`].
+pub fn decode_proof_as(bytes: &[u8], version: u8) -> Result<BatchProof<Config>, WireError> {
+    let (body, digests) = body(bytes, version)?;
     let (proof, remainder) = take_proof_body(body).map_err(|e| match e {
         BoundedError::Budget => WireError::DecodeMemory,
         BoundedError::Postcard(e) => WireError::Postcard(e),
@@ -90,7 +144,15 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
     if !is_canonical_length(&proof, body) {
         return Err(WireError::NonCanonical);
     }
+    check_proof_caps(&proof, digests)?;
     Ok(proof)
+}
+
+/// Every commitment of `p`, of the batch and of every FRI round, is a cap of exactly `digests`
+/// digests (`2^cap_height` of the profile it was proved under).
+pub fn check_proof_caps(p: &BatchProof<Config>, digests: usize) -> Result<(), WireError> {
+    check_batch_caps(&p.commitments, digests)?;
+    check_caps(&p.opening_proof.1.commit_phase_commits, digests)
 }
 
 /// postcard-decodes a proof from the front of `body`, refusing before it is built any proof that
@@ -332,18 +394,106 @@ mod tests {
         assert!(decoded > 0);
     }
 
+    /// The reserved version bytes, two never used and the legacy one, which only
+    /// [`decode_proof_as`] with that version takes.
     #[test]
     fn wrong_version_is_rejected() {
         let f = fixture();
-        // The reserved version bytes and two never used.
         let earlier = [
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15, 0x16, 0xA5, 0xB4,
         ];
-        for v in earlier.into_iter().chain([0, 0xff]) {
+        for v in earlier.into_iter().chain([0, 0xff, LEGACY_PROOF_VERSION]) {
             let mut bytes = f.bytes.clone();
             bytes[0] = v;
             assert!(matches!(decode_proof(&bytes), Err(WireError::Version(x)) if x == v));
+            let res = decode_proof_for(&bytes, f.airs.len(), PROOF_VERSION);
+            assert!(matches!(res, Err(WireError::Version(x)) if x == v));
         }
+        for v in [0xB4, LEGACY_PROOF_VERSION, 0xB7] {
+            assert!(matches!(
+                decode_proof_as(&f.bytes, v),
+                Err(WireError::Version(x)) if x == PROOF_VERSION
+            ));
+        }
+    }
+
+    /// The smallest table the statement allows (`MIN_TABLE_HEIGHT` rows) gives the shortest
+    /// trees, the last FRI round's included: p3 keeps a cap of 32 digests in each.
+    #[test]
+    fn p3_accepts_cap_height_5_on_the_shortest_tree() {
+        let f = fixture();
+        assert_eq!(f.heights, [crate::config::MIN_TABLE_HEIGHT; 2]);
+        let p = decode_proof(&f.bytes).unwrap();
+        let c = &p.commitments;
+        let fri = &p.opening_proof.1.commit_phase_commits;
+        let caps = [
+            Some(&c.main),
+            c.permutation.as_ref(),
+            Some(&c.quotient_chunks),
+        ];
+        let caps: Vec<_> = caps
+            .into_iter()
+            .chain([c.random.as_ref()])
+            .flatten()
+            .collect();
+        assert!(
+            caps.len() >= 3 && !fri.is_empty(),
+            "{} {}",
+            caps.len(),
+            fri.len()
+        );
+        for cap in caps.into_iter().chain(fri) {
+            assert_eq!(cap.num_roots(), 32);
+        }
+        assert!(matches!(f.check(&f.bytes), Ok(Ok(()))));
+    }
+
+    /// Each commitment, of the batch and of every FRI round, as a cap of 1, 16 or 64 digests is
+    /// refused by both decoders before verification; a proof labelled legacy, whose caps must
+    /// be one digest, is refused for its caps of 32.
+    #[test]
+    fn a_commitment_that_is_not_a_32_digest_cap_is_refused() {
+        type Edit = fn(&mut BatchProof<Config>, Commitment<Config>);
+        let f = fixture();
+        let honest = decode_proof(&f.bytes).unwrap();
+        let rounds = honest.opening_proof.1.commit_phase_commits.len();
+        let mut edits: Vec<Edit> = vec![
+            |p, c| p.commitments.main = c,
+            |p, c| p.commitments.quotient_chunks = c,
+            |p, c| p.commitments.random = Some(c),
+            |p, c| p.commitments.permutation = Some(c),
+        ];
+        edits.extend((0..rounds).map(|k| -> Edit {
+            match k {
+                0 => |p, c| p.opening_proof.1.commit_phase_commits[0] = c,
+                1 => |p, c| p.opening_proof.1.commit_phase_commits[1] = c,
+                _ => |p, c| *p.opening_proof.1.commit_phase_commits.last_mut().unwrap() = c,
+            }
+        }));
+        for (i, edit) in edits.iter().enumerate() {
+            for n in [1, 16, 64] {
+                let mut p = decode_proof(&f.bytes).unwrap();
+                edit(&mut p, Commitment::<Config>::new(vec![[7u8; 32]; n]));
+                let bytes = encode_proof(&p).unwrap();
+                let res = decode_proof(&bytes).err();
+                assert!(
+                    matches!(res, Some(WireError::Cap(x)) if x == n),
+                    "{i}/{n}: {res:?}"
+                );
+                let res = decode_proof_for(&bytes, f.airs.len(), PROOF_VERSION).err();
+                assert!(
+                    matches!(res, Some(WireError::Cap(x)) if x == n),
+                    "{i}/{n}: {res:?}"
+                );
+                f.assert_rejected(&bytes, &format!("edit {i} at {n} digests"));
+            }
+        }
+        let mut legacy = f.bytes.clone();
+        legacy[0] = LEGACY_PROOF_VERSION;
+        let res = decode_proof_as(&legacy, LEGACY_PROOF_VERSION).err();
+        assert!(matches!(res, Some(WireError::Cap(32))), "{res:?}");
+        let res = decode_proof_for(&legacy, f.airs.len(), LEGACY_PROOF_VERSION).err();
+        assert!(matches!(res, Some(WireError::Cap(32))), "{res:?}");
     }
 
     #[test]

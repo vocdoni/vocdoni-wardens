@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(super::sig::GATE_INVITATIONS, "gate/invitations");
     }
 
-    /// The protocol 13 tags hubs, wardens and verifiers share keep their strings.
+    /// The protocol 14 tags hubs, wardens and verifiers share keep their strings.
     #[test]
     fn body_and_proofs_tags_are_pinned() {
         assert_eq!(super::hash::BODY, "body");

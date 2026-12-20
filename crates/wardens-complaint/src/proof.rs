@@ -452,7 +452,7 @@ pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, ComplaintError> {
 }
 
 /// Strict decoding: size cap first, then the version, no trailing bytes, the proof's own
-/// encoding.
+/// encoding, one digest per commitment (p3 ignores the digests past the profile's cap).
 pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ComplaintError> {
     if bytes.len() > MAX_COMPLAINT_PROOF_BYTES {
         return Err(ComplaintError::Wire("over the size cap"));
@@ -470,6 +470,10 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ComplaintError> 
                 != Ok(true)
             {
                 return Err(ComplaintError::Wire("non-canonical encoding"));
+            }
+            let digests = 1 << public_config().profile().cap_height;
+            if wardens_circuit::wire::check_proof_caps(&proof, digests).is_err() {
+                return Err(ComplaintError::Wire("a commitment is not a one-digest cap"));
             }
             Ok(proof)
         }

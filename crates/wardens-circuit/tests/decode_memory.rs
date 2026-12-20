@@ -6,14 +6,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use p3_batch_stark::BatchProof;
+use p3_batch_stark::config::Commitment;
 use p3_field::PrimeCharacteristicRing;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use wardens_ballot::mode::BallotMode;
 use wardens_ballot::testing::fixture;
+use wardens_circuit::bounded;
 use wardens_circuit::circuit::ElectionCircuit;
-use wardens_circuit::config::ProverConfig;
-use wardens_circuit::config::Val;
+use wardens_circuit::config::{Config, ProverConfig, Val};
 use wardens_circuit::wire::{
     DECODE_MEMORY_PER_BYTE, MAX_PROOF_BYTES, PROOF_VERSION, decode_proof, encode_proof,
 };
@@ -81,6 +83,18 @@ fn instances(honest: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// The honest proof with its main commitment widened to the largest cap (a power of two of
+/// 32-byte digests) that fits under the size cap.
+fn wide_cap(honest: &[u8]) -> Vec<u8> {
+    let mut p = decode_proof(honest).unwrap();
+    let room = MAX_PROOF_BYTES - honest.len() - 8;
+    let n = 1usize << (room / 32).ilog2();
+    p.commitments.main = Commitment::<Config>::new(vec![[3u8; 32]; n]);
+    let bytes = encode_proof(&p).unwrap();
+    assert!(bytes.len() > MAX_PROOF_BYTES / 2, "{}", bytes.len());
+    bytes
+}
+
 /// The decode's peak RSS growth in bytes and whether it decoded, from a child process.
 fn peak_of(dir: &Path, name: &str, bytes: &[u8]) -> (usize, bool) {
     let file = dir.join(name);
@@ -127,6 +141,41 @@ fn crafted_proofs_decode_in_bounded_memory() {
         bytes.len()
     );
     assert!(peak <= 4 * MAX_PROOF_BYTES, "at_budget: peak +{peak}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An honest proof's commitments are caps of 32 digests; the decoder charges it at most half its
+/// per-byte budget. A proof whose cap fills the size cap decodes within the bound and is refused.
+#[test]
+fn decode_memory_stays_under_the_bound_with_caps() {
+    let honest = honest_proof();
+    let p = decode_proof(&honest).unwrap();
+    assert_eq!(p.commitments.main.num_roots(), 32);
+    let body = &honest[1..];
+    let (_, rest, charged) =
+        bounded::take_from_bytes::<BatchProof<Config>>(body, usize::MAX).unwrap();
+    assert!(rest.is_empty());
+    let per_byte = charged as f64 / body.len() as f64;
+    eprintln!(
+        "honest: {} bytes, charged {charged} ({per_byte:.2} per byte)",
+        body.len()
+    );
+    assert!(
+        2.0 * per_byte <= DECODE_MEMORY_PER_BYTE as f64,
+        "{per_byte:.2}"
+    );
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("decode_memory_caps_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bytes = wide_cap(&honest);
+    let (peak, ok) = peak_of(&dir, "wide_cap", &bytes);
+    eprintln!(
+        "wide_cap: {} bytes, peak +{peak}, decoded {ok}",
+        bytes.len()
+    );
+    assert!(!ok, "a 2^k-digest cap decoded");
+    assert!(peak <= 4 * MAX_PROOF_BYTES, "wide_cap: peak +{peak}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

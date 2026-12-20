@@ -58,7 +58,7 @@ pub async fn verify_election(
                 receipt_hex,
                 expected_params_hex,
             };
-            let validator = StarkValidator::new();
+            let validator = StarkValidator::auditing();
             let checkers = Checkers {
                 complaints: &WardensComplaintVerifier,
                 validator: &validator,
@@ -90,7 +90,7 @@ pub async fn verify_election_bytes(
     receipt_hex: Option<&str>,
     expected_params_hex: Option<&str>,
 ) -> Report {
-    let validator = StarkValidator::new();
+    let validator = StarkValidator::auditing();
     let checkers = Checkers {
         complaints: &WardensComplaintVerifier,
         validator: &validator,

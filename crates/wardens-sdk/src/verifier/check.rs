@@ -415,7 +415,7 @@ impl<'a> Stream<'a> {
         self.tally.validator
     }
 
-    /// The root the freeze certificate binds; `None` for a protocol 12 freeze (SPEC.md
+    /// The root the freeze certificate binds; `None` for a freeze from before protocol 14 (SPEC.md
     /// "Verification").
     pub fn proofs_root(&self) -> Option<Digest> {
         self.tally.certificate.and_then(|c| c.freeze.proofs_root)
@@ -636,8 +636,8 @@ pub(super) fn proofs_root_of(pairs: impl IntoIterator<Item = (Digest, Digest)>) 
     ProofsTree::new(pairs).root()
 }
 
-/// The freeze `req` asks for: a protocol 12 certificate has no proofs root, and then the
-/// request's is not read (`fetch_freeze` builds it from a summary without one).
+/// The freeze `req` asks for: a certificate from before protocol 14 has no proofs root, and then
+/// the request's is not read (`fetch_freeze` builds it from a summary without one).
 pub(super) fn requested_freeze(req: &FreezeRequest, cert: &FreezeCertificate) -> Freeze {
     Freeze {
         proofs_root: cert.freeze.proofs_root.and(Some(req.proofs_root)),

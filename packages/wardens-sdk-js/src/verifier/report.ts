@@ -104,8 +104,8 @@ export const NO_BALLOT_POLICY = 'no_ballot_policy';
 export const BALLOT_PROOFS_NOT_CHECKED = 'ballot proofs not checked';
 
 /**
- * The warning of a check on a protocol 12 freeze, which does not bind the counted bodies: the
- * bodies' validity rests on the hub (`bodiesBoundByFreeze` is `false`).
+ * The warning of a check on a freeze from before protocol 14, which does not bind the counted
+ * bodies: the bodies' validity rests on the hub (`bodiesBoundByFreeze` is `false`).
  */
 export const BODIES_NOT_BOUND_BY_FREEZE = 'bodies not bound by the freeze';
 

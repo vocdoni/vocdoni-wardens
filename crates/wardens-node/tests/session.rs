@@ -110,6 +110,17 @@ impl FakeWsHub {
     }
 }
 
+impl FakeWsHub {
+    /// Accepts the next warden connection without the handshake.
+    async fn accept_raw(&self) -> Ws {
+        let tcp = timeout(WAIT, self.sessions.lock().await.recv())
+            .await
+            .expect("warden connected")
+            .unwrap();
+        tokio_tungstenite::accept_async(tcp).await.unwrap()
+    }
+}
+
 async fn send(ws: &mut Ws, id: u64, msg: HubToWarden) {
     let bytes = encode(&Frame { id, msg }).unwrap();
     ws.send(Message::Binary(bytes.into())).await.unwrap();
@@ -277,6 +288,39 @@ async fn session_authenticates_and_answers_pushes_with_the_push_id() {
     assert_eq!(r.msg, WardenToHub::ElectionKey(key), "stored key re-sent");
     handle.shutdown().await;
     assert!(closed(&mut ws).await, "shutdown closes the session");
+}
+
+/// A hub challenging at another protocol, the previous one (13) among them, gets no
+/// `SessionAuth`: the warden closes the socket and tries again later.
+#[tokio::test]
+async fn a_hub_of_another_protocol_gets_no_session_auth() {
+    let (hub, handle) = start("session_old_protocol").await;
+    for protocol in [13, wardens_protocol::wire::PROTOCOL_VERSION + 1] {
+        let mut ws = hub.accept_raw().await;
+        let challenge = [0x5A; 32];
+        send(
+            &mut ws,
+            0,
+            HubToWarden::Challenge {
+                challenge,
+                protocol,
+            },
+        )
+        .await;
+        loop {
+            match timeout(WAIT, ws.next()).await.expect("closed in time") {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Binary(b))) => {
+                    panic!("answered a protocol {protocol} hub: {b:?}")
+                }
+                Some(Ok(_)) => continue,
+            }
+        }
+    }
+    // A hub of its own protocol is still accepted.
+    let (_ws, id) = hub.accept().await;
+    assert_eq!(id, handle.warden_id);
+    handle.kill().await;
 }
 
 #[tokio::test]

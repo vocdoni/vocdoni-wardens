@@ -36,18 +36,36 @@ pub struct FriProfile {
     pub log_blowup: usize,
     pub num_queries: usize,
     pub query_pow_bits: usize,
+    pub commit_pow_bits: usize,
+    /// Each Merkle commitment is a cap of `2^cap_height` digests.
+    pub cap_height: usize,
     pub log_final_poly_len: usize,
     pub max_log_arity: usize,
 }
 
-/// The ballot proof's profile: blowup 16 and 4-to-1 folding to 16 coefficients. `num_queries`
-/// is the smallest count passing `security_bound_holds_on_supported_shapes` (proven >=
-/// `MIN_PROVEN_LDR_BITS`).
+/// The ballot proof's profile: blowup 64, 4-to-1 folding to 16 coefficients, commit-phase
+/// grinding and caps of 32 digests. Queries and grinding are the cheapest passing
+/// `security_bound_holds_on_supported_shapes` (proven >= `MIN_PROVEN_LDR_BITS` under DKT26 and
+/// BCHKS25, at its proof's and at its statements' `m`).
+pub const P64X4: FriProfile = FriProfile {
+    name: "P64x4",
+    log_blowup: 6,
+    num_queries: 31,
+    query_pow_bits: 20,
+    commit_pow_bits: 8,
+    cap_height: 5,
+    log_final_poly_len: 4,
+    max_log_arity: 2,
+};
+
+/// The ballot profile of earlier elections (`LEGACY_PROOF_VERSION`), verification only.
 pub const P16X4: FriProfile = FriProfile {
     name: "P16x4",
     log_blowup: 4,
     num_queries: 46,
     query_pow_bits: 16,
+    commit_pow_bits: 0,
+    cap_height: 0,
     log_final_poly_len: 4,
     max_log_arity: 2,
 };
@@ -59,38 +77,42 @@ pub const P16: FriProfile = FriProfile {
     log_blowup: 4,
     num_queries: 22,
     query_pow_bits: 16,
+    commit_pow_bits: 0,
+    cap_height: 0,
     log_final_poly_len: 0,
     max_log_arity: 1,
 };
 
-pub const BALLOT_PROFILE: FriProfile = P16X4;
+pub const BALLOT_PROFILE: FriProfile = P64X4;
+pub const LEGACY_BALLOT_PROFILE: FriProfile = P16X4;
 /// Name, blowup and query count of P16, the profile of the `*_with_batch_pow` configs.
 pub const PROFILE: &str = P16.name;
 pub const LOG_BLOWUP: usize = P16.log_blowup;
 pub const NUM_QUERIES: usize = P16.num_queries;
 /// The ballot proof's batch PoW: it lifts the batched-openings term, which binds the proven
 /// bound and no query can raise.
-pub const BATCH_POW_BITS: usize = 16;
-pub const COMMIT_POW_BITS: usize = 0;
+pub const BALLOT_BATCH_POW_BITS: usize = 19;
+pub const LEGACY_BALLOT_BATCH_POW_BITS: usize = 16;
 /// The ballot proof's proven list-decoding floor (SPEC.md "STARK security").
 #[cfg(test)]
 pub(crate) const MIN_PROVEN_LDR_BITS: f64 = 100.0;
 
 // p3-challenger asserts `bits < usize::BITS`, which is 32 in the browser (wasm32).
 const _: () = assert!(
-    P16X4.query_pow_bits < 32
+    P64X4.query_pow_bits < 32
+        && P64X4.commit_pow_bits < 32
+        && P16X4.query_pow_bits < 32
         && P16.query_pow_bits < 32
-        && BATCH_POW_BITS < 32
-        && COMMIT_POW_BITS < 32
+        && BALLOT_BATCH_POW_BITS < 32
+        && LEGACY_BALLOT_BATCH_POW_BITS < 32
 );
 
 /// p3-fri 0.8.0 rejects fewer than `Challenge::DIMENSION` random codewords.
 pub const NUM_RANDOM_CODEWORDS: usize = 2;
 pub const SALT_ELEMS: usize = 2;
-/// The hiding budget needs `height >= 2 * (queries + 2 * opening points)` per table: 100 for
-/// the ballot's 46 queries. With 4-to-1 folding each query also opens 3 sibling values of the
-/// combined codeword; the random codewords mask them (about 376 equations on 512 unknowns at
-/// 128 rows).
+/// Per table the hiding budget needs `height >= 2 * (queries + 2 * opening points)`. On the
+/// combined codeword FRI reveals `16 + queries * sum(arity - 1)` values against the random
+/// codeword's `2 * tallest` unknowns (`ring_has_all_four_tables` checks both).
 pub const MIN_TABLE_HEIGHT: usize = 128;
 
 /// Seed of the public setup config. Preprocessed traces are public and the verifier must
@@ -115,7 +137,12 @@ pub(crate) fn hedge(mix: &[u8; 32], domain: u8) -> Result<[u8; 32], ConfigError>
 
 /// The ballot proof's FRI parameters.
 pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
-    fri_parameters_of(BALLOT_PROFILE, mmcs, BATCH_POW_BITS)
+    fri_parameters_of(BALLOT_PROFILE, mmcs, BALLOT_BATCH_POW_BITS)
+}
+
+/// The legacy ballot proof's FRI parameters.
+pub const fn legacy_fri_parameters<M>(mmcs: M) -> FriParameters<M> {
+    fri_parameters_of(LEGACY_BALLOT_PROFILE, mmcs, LEGACY_BALLOT_BATCH_POW_BITS)
 }
 
 /// P16's FRI parameters with another batch PoW, for statements taller than the ballot's (the
@@ -149,7 +176,7 @@ pub const fn fri_parameters_of<M>(
         max_log_arity: p.max_log_arity,
         num_queries: p.num_queries,
         batch_proof_of_work_bits: batch_pow_bits,
-        commit_proof_of_work_bits: COMMIT_POW_BITS,
+        commit_proof_of_work_bits: p.commit_pow_bits,
         query_proof_of_work_bits: p.query_pow_bits,
         mmcs,
     }
@@ -165,7 +192,7 @@ fn config_from_seeds(
     let mmcs = Mmcs::new(
         FieldHash::new(Blake3),
         Compress::new(Blake3),
-        0,
+        profile.cap_height,
         StdRng::from_seed(mmcs_seed),
     );
     let fri = fri_parameters_of(profile, ChallengeMmcs::new(mmcs.clone()), batch_pow_bits);
@@ -242,15 +269,15 @@ impl ProverConfig {
         Self::build(self.profile, self.batch_pow, self.codewords, seeds)
     }
 
-    /// The ballot profile, seeded from OS randomness.
+    /// The ballot profile, seeded from OS randomness. No prover config has the legacy one.
     pub fn from_os() -> Result<Self, ConfigError> {
-        Self::new(BALLOT_PROFILE, BATCH_POW_BITS, None)
+        Self::new(BALLOT_PROFILE, BALLOT_BATCH_POW_BITS, None)
     }
 
     /// `from_os` with each seed hedged with `mix`, so a broken OS RNG alone cannot give two
     /// statements over a long-lived secret the same salts.
     pub fn hedged(mix: &[u8; 32]) -> Result<Self, ConfigError> {
-        Self::new(BALLOT_PROFILE, BATCH_POW_BITS, Some(mix))
+        Self::new(BALLOT_PROFILE, BALLOT_BATCH_POW_BITS, Some(mix))
     }
 
     /// P16 with batch PoW `B`; the verifier must use `PublicConfig::with_batch_pow::<B>`.
@@ -283,7 +310,7 @@ impl ProverConfig {
         t[31] = 1;
         Self::build(
             BALLOT_PROFILE,
-            BATCH_POW_BITS,
+            BALLOT_BATCH_POW_BITS,
             NUM_RANDOM_CODEWORDS,
             Zeroizing::new([s, t]),
         )
@@ -308,7 +335,12 @@ impl PublicConfig {
 
     /// The ballot profile's public config.
     pub fn new() -> Self {
-        Self::of(BALLOT_PROFILE, BATCH_POW_BITS)
+        Self::of(BALLOT_PROFILE, BALLOT_BATCH_POW_BITS)
+    }
+
+    /// The legacy ballot profile's public config, which verifies earlier elections' proofs.
+    pub fn legacy_ballot() -> Self {
+        Self::of(LEGACY_BALLOT_PROFILE, LEGACY_BALLOT_BATCH_POW_BITS)
     }
 
     /// The public config of a statement proved with `ProverConfig::from_os_with_batch_pow::<B>`.
@@ -331,6 +363,10 @@ impl PublicConfig {
     pub const fn log_blowup(&self) -> usize {
         self.1.log_blowup
     }
+
+    pub const fn profile(&self) -> FriProfile {
+        self.1
+    }
 }
 
 impl Default for PublicConfig {
@@ -345,7 +381,7 @@ impl Default for PublicConfig {
 pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
     ProverConfig::build(
         BALLOT_PROFILE,
-        BATCH_POW_BITS,
+        BALLOT_BATCH_POW_BITS,
         n,
         Zeroizing::new([[3; 32], [4; 32]]),
     )
@@ -368,7 +404,7 @@ mod tests {
 
     use super::*;
     use crate::circuit::{ElectionCircuit, VerifyError};
-    use crate::security::{Instance, bounds, measured_instance_at};
+    use crate::security::{Instance, Mca, bounds, measured_instance_at, proven};
     use crate::stark::StarkError;
     use crate::statement::{CircuitError, Statement};
     use crate::wire::{decode_proof, encode_proof};
@@ -447,9 +483,9 @@ mod tests {
         }
     }
 
-    /// The measured instance of the statement's setup: degree and quotient chunks from the AIRs
-    /// and the lookups the setup packed.
-    fn instance(nu: u8, theta: u8, n: u8, max_weight: u64, lanes: u8) -> Instance {
+    /// The measured instances of the statement's setup at the ballot and the legacy profile's
+    /// blowup: degree and quotient chunks from the AIRs and the lookups the setup packed.
+    fn instance(nu: u8, theta: u8, n: u8, max_weight: u64, lanes: u8) -> [Instance; 2] {
         instance_of(nu, theta, mode(n), max_weight, 4, lanes)
     }
 
@@ -460,16 +496,18 @@ mod tests {
         max_weight: u64,
         census: u32,
         lanes: u8,
-    ) -> Instance {
+    ) -> [Instance; 2] {
         let f = fixture_with_census(nu, theta, mode, max_weight, census as usize, census, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
         let s = ElectionCircuit::setup(&f.policy, f.matrix.clone()).unwrap();
         let st = &s.statement;
         assert_eq!(st.tables.len(), 4, "the batch has four tables");
-        let lb = BALLOT_PROFILE.log_blowup;
-        let i = measured_instance_at(&st.tables, &st.heights, &s.pd.common.lookups, lb);
-        assert!(i.air.num_quotient_chunks <= 1 << lb);
-        i
+        [BALLOT_PROFILE, LEGACY_BALLOT_PROFILE].map(|p| {
+            let lb = p.log_blowup;
+            let i = measured_instance_at(&st.tables, &st.heights, &s.pd.common.lookups, lb);
+            assert!(i.air.num_quotient_chunks <= 1 << lb);
+            i
+        })
     }
 
     /// Shapes beyond the supported ones are refused before any statement exists: ν = 17, a
@@ -495,23 +533,19 @@ mod tests {
         assert_eq!(res.err(), Some(PolicyError::UniqueFields));
     }
 
+    /// In `Mca` order, so `MCAS[mca as usize] == mca`.
+    const MCAS: [Mca; 3] = [Mca::Dkt26, Mca::Bchks25, Mca::Bchks25Literal];
+
     fn passes(conj: f64, ldr: f64) -> bool {
         conj >= 100.0 && ldr >= MIN_PROVEN_LDR_BITS
     }
 
-    /// Conjectured >= 100 bits and the profile's proven list-decoding floor on the real
-    /// tables, LogUp fingerprint term included; one query fewer fails at some shape.
+    /// Conjectured >= 100 bits and the proven floor on the real tables, LogUp term included, at
+    /// all 27 shapes; one query fewer fails at some shape. The ballot profile clears the floor
+    /// under all three MCA accountings, the legacy one (verification only) under DKT26.
     #[test]
     fn security_bound_holds_on_supported_shapes() {
-        let name = BALLOT_PROFILE.name;
-        let fri = fri_parameters(());
-        let (regime, grinding) = (fri.security_regime(), fri.grinding_sites());
-        let fewer = FriRegime {
-            num_queries: BALLOT_PROFILE.num_queries - 1,
-            ..regime
-        };
-        let mut fewer_fails = false;
-        let mut cases: Vec<(String, Instance)> = SHAPES
+        let mut cases: Vec<(String, [Instance; 2])> = SHAPES
             .iter()
             .map(|&(nu, theta, n, w, l)| {
                 (format!("{nu}/{theta}/n{n}"), instance(nu, theta, n, w, l))
@@ -521,34 +555,89 @@ mod tests {
             let label = format!("wide{k}/n{}/e{}", m.num_fields, m.cost_exponent);
             cases.push((label, instance_of(16, 16, m, w, census, lanes)));
         }
-        for (label, i) in cases {
-            let (conj, ldr, conj_by, ldr_by, logup) = bounds(&regime, &grinding, &i);
+        assert_eq!(cases.len(), 27);
+        let profiles = [
+            (BALLOT_PROFILE, fri_parameters(()), &MCAS[..]),
+            (
+                LEGACY_BALLOT_PROFILE,
+                legacy_fri_parameters(()),
+                &[Mca::Dkt26][..],
+            ),
+        ];
+        for (k, (profile, fri, required)) in profiles.into_iter().enumerate() {
+            let name = profile.name;
+            let (regime, grinding) = (fri.security_regime(), fri.grinding_sites());
+            let fewer = FriRegime {
+                num_queries: profile.num_queries - 1,
+                ..regime
+            };
+            let mut fewer_fails = false;
+            let (mut min_conj, mut worst) = (f64::MAX, [(f64::MAX, f64::MAX); 3]);
+            for (label, i) in &cases {
+                let i = &i[k];
+                let (conj, ldr, conj_by, _, logup) = bounds(&regime, &grinding, i);
+                let acc = MCAS.map(|mca| proven(&regime, &grinding, i, mca));
+                assert!(
+                    (acc[0].weakest - ldr).abs() < 1e-9,
+                    "{name} {label}: DKT26 {} differs from p3-security {ldr}",
+                    acc[0].weakest
+                );
+                eprintln!(
+                    "{name} {label}: conj {conj:.2} (binding {conj_by}), proven DKT26 {:.2} \
+                     (m {}, {}; summed {:.2}), BCHKS25 {:.2} (m {}, {}; summed {:.2}), literal \
+                     {:.2} (m {}, {}; summed {:.2}), logup {logup:.2}; {} constraints, {} \
+                     batched, 2^{} rows",
+                    acc[0].weakest,
+                    acc[0].m,
+                    acc[0].binding,
+                    acc[0].summed,
+                    acc[1].weakest,
+                    acc[1].m,
+                    acc[1].binding,
+                    acc[1].summed,
+                    acc[2].weakest,
+                    acc[2].m,
+                    acc[2].binding,
+                    acc[2].summed,
+                    i.air.num_constraints,
+                    i.shape.num_batched_functions,
+                    i.shape.log_trace_length - 1,
+                );
+                assert!(conj >= 100.0, "{name} {label}: conjectured {conj}");
+                assert!(
+                    i.shape.log_trace_length <= 10,
+                    "{label}: a table above 512 rows"
+                );
+                for (w, a) in worst.iter_mut().zip(&acc) {
+                    *w = (w.0.min(a.weakest), w.1.min(a.summed));
+                }
+                for &mca in required {
+                    let p = acc[mca as usize].weakest;
+                    assert!(
+                        p >= MIN_PROVEN_LDR_BITS,
+                        "{name} {label}: proven {p} < {MIN_PROVEN_LDR_BITS} under {mca:?}"
+                    );
+                }
+                min_conj = min_conj.min(conj);
+                let (conj, ..) = bounds(&fewer, &grinding, i);
+                fewer_fails |= (required.iter())
+                    .any(|&mca| !passes(conj, proven(&fewer, &grinding, i, mca).weakest));
+            }
             eprintln!(
-                "{name} {label}: conj {conj:.2} (binding {conj_by}), \
-                 proven ldr {ldr:.2} (binding {ldr_by}), logup {logup:.2}; {} constraints, \
-                 {} batched, 2^{} rows, {} interactions of width <= {}",
-                i.air.num_constraints,
-                i.shape.num_batched_functions,
-                i.shape.log_trace_length - 1,
-                i.logup.num_interactions,
-                i.logup.max_message_width,
+                "{name}: worst conjectured {min_conj:.2}; worst proven DKT26 {:.2} (summed {:.2}), \
+                 BCHKS25 {:.2} (summed {:.2}), literal {:.2} (summed {:.2})",
+                worst[0].0, worst[0].1, worst[1].0, worst[1].1, worst[2].0, worst[2].1
             );
-            assert!(conj >= 100.0, "{name} {label}: conjectured {conj}");
             assert!(
-                ldr >= MIN_PROVEN_LDR_BITS,
-                "{name} {label}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
+                fewer_fails,
+                "{name}: {} queries also pass",
+                profile.num_queries - 1
             );
-            let (conj, ldr, ..) = bounds(&fewer, &grinding, &i);
-            fewer_fails |= !passes(conj, ldr);
         }
-        assert!(
-            fewer_fails,
-            "{name}: {} queries also pass",
-            BALLOT_PROFILE.num_queries - 1
-        );
     }
 
-    /// The ballot profile P16x4 and P16 (the `*_with_batch_pow` configs) are pinned.
+    /// The ballot profile P64x4, the legacy P16x4 and P16 (the `*_with_batch_pow` configs) are
+    /// pinned, with each config's cap height.
     #[test]
     fn profile_constants_match_fri_parameters() {
         let shape = |fri: &FriParameters<()>| {
@@ -565,18 +654,35 @@ mod tests {
         let fri = fri_parameters(());
         assert_eq!(
             (BALLOT_PROFILE.name, shape(&fri), MIN_PROVEN_LDR_BITS),
-            ("P16x4", (4, 46, 16, 16, 0, 4, 2), 100.0)
+            ("P64x4", (6, 31, 20, 19, 8, 4, 2), 100.0)
+        );
+        assert_eq!(
+            (
+                LEGACY_BALLOT_PROFILE.name,
+                shape(&legacy_fri_parameters(()))
+            ),
+            ("P16x4", (4, 46, 16, 16, 0, 4, 2))
         );
         assert_eq!(
             (PROFILE, shape(&fri_parameters_with((), 2))),
             ("P16", (4, 22, 16, 2, 0, 0, 1))
         );
-        assert_eq!(PublicConfig::new().log_blowup(), 4);
-        assert_eq!(PublicConfig::with_batch_pow::<2>().log_blowup(), LOG_BLOWUP);
+        let caps = [
+            PublicConfig::new(),
+            PublicConfig::legacy_ballot(),
+            PublicConfig::with_batch_pow::<2>(),
+        ]
+        .map(|c| (c.log_blowup(), c.profile().cap_height));
+        assert_eq!(caps, [(6, 5), (4, 0), (LOG_BLOWUP, 0)]);
         assert_eq!(
             fri.grinding_sites().batch_combination,
-            BATCH_POW_BITS,
+            BALLOT_BATCH_POW_BITS,
             "the batch PoW reaches the security composite"
+        );
+        assert_eq!(
+            fri.security_regime().commit_pow_bits,
+            8,
+            "the commit PoW reaches the FRI regime"
         );
     }
 
@@ -601,8 +707,8 @@ mod tests {
         assert!(passes(&ch, ground.as_canonical_u64()));
     }
 
-    /// A proof whose FRI query or batch PoW witness is replaced by another value (above 2^32)
-    /// is refused; at a zero difficulty only the zero witness is accepted.
+    /// A proof whose FRI query, batch or commit PoW witness is replaced by another value (above
+    /// 2^32) is refused; at a zero difficulty only the zero witness is accepted.
     #[test]
     fn tampered_pow_witness_is_refused() {
         let m = BallotMode {
@@ -620,9 +726,10 @@ mod tests {
         let bytes = c.prove(&cfg, &pkg, &w, 3).unwrap();
         c.verify(&pkg, 3, &bytes).unwrap();
         let shift = Val::from_u64(1 << 32);
-        let tampers: [fn(&mut BatchProof<Config>, Val); 2] = [
+        let tampers: [fn(&mut BatchProof<Config>, Val); 3] = [
             |p, d| p.opening_proof.1.query_pow_witness += d,
             |p, d| p.opening_proof.1.batch_pow_witness += d,
+            |p, d| p.opening_proof.1.commit_pow_witnesses[0] += d,
         ];
         for tamper in tampers {
             let mut p = decode_proof(&bytes).unwrap();

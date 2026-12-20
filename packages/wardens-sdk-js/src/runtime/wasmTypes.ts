@@ -39,7 +39,10 @@ export interface Report {
   countedCount: number | null;
   checkKind: CheckKind;
   ballotProofsChecked: boolean;
-  /** The freeze binds the counted bodies; `false` for a protocol 12 freeze, `null` when not read. */
+  /**
+   * The freeze binds the counted bodies; `false` for a freeze from before protocol 14, `null` when
+   * not read.
+   */
   bodiesBoundByFreeze: boolean | null;
   /** What the verdict does not cover, e.g. "ballot proofs not checked" (`BALLOT_PROOFS_NOT_CHECKED`). */
   warnings: string[];
