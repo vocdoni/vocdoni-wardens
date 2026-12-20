@@ -213,6 +213,12 @@ pub fn group_rules(mode: &BallotMode, max_weight: u64) -> Result<Vec<u8>, SdkErr
     Ok(out)
 }
 
+/// The ballot mode of [`group_rules`] bytes; `None` when they are not that encoding.
+pub fn group_mode(rules: &[u8]) -> Option<BallotMode> {
+    let mode = rules.get(..rules.len().checked_sub(8)?)?;
+    wardens_protocol::wire::decode(mode).ok()
+}
+
 /// What a watcher saw a shard do before `end − 60 s` (`wardens-cli watch group`): it was
 /// closing or later, or served a final manifest, a result or partials.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,7 +405,8 @@ pub struct GroupOutcome {
     #[serde(with = "hex32_serde")]
     pub manifest_digest: Digest,
     pub status: GroupStatus,
-    /// Per field, over the covered shards (all of them unless `Incomplete`).
+    /// Per field, over the covered shards (all of them unless `Incomplete`), each shard's lane
+    /// tally decoded with its own packing first.
     pub totals: Vec<u128>,
     pub shards: Vec<ShardOutcome>,
     pub warnings: Vec<GroupWarning>,
@@ -784,15 +791,16 @@ impl Ctx<'_> {
             .filter_map(|o| open_result(&o.object, self.m, &self.digest).ok())
             .collect();
         // The description is read against the policy, so the policy comes first.
-        let checked = match self.policy(client, &params, original).await {
-            Ok(policy) => self.description(client, index, t, &policy).await,
-            Err(f) => Err(f),
+        let fault = |f| match f {
+            Fault::Fetch(e) => gap(Gap::Unavailable).because(e),
+            Fault::Shard(f) => invalid(f),
         };
-        if let Err(f) = checked {
-            return match f {
-                Fault::Fetch(e) => gap(Gap::Unavailable).because(e),
-                Fault::Shard(f) => invalid(f),
-            };
+        let policy = match self.policy(client, &params, original).await {
+            Ok(p) => p,
+            Err(f) => return fault(f),
+        };
+        if let Err(f) = self.description(client, index, t, &policy).await {
+            return fault(f);
         }
         let early_at = params.end.saturating_sub(EARLY_CLOSE_SLACK);
         let served_early = info
@@ -822,7 +830,7 @@ impl Ctx<'_> {
             }
             Ok(Err(VerifyError::NotVerifiable(_))) => gap(Gap::Unfinished),
             Ok(Err(e)) => invalid(ShardFault::Verify(e.to_string())),
-            Ok(Ok(c)) => self.covered(index, t, c),
+            Ok(Ok(c)) => self.covered(index, t, c, &policy),
         };
         r.signed = signed;
         if (served_early || watched_early) && r.is_covered() {
@@ -832,8 +840,14 @@ impl Ctx<'_> {
     }
 
     /// A checked election: `Failed(Inconsistent)` is failed; a finished one is covered once
-    /// its census fits the hash rule.
-    fn covered(&self, index: u16, t: &Target, c: CheckedElection) -> ShardResult {
+    /// its census fits the hash rule and its tally decodes with `policy`'s packing.
+    fn covered(
+        &self,
+        index: u16,
+        t: &Target,
+        c: CheckedElection,
+        policy: &StarkElectionParams,
+    ) -> ShardResult {
         let mut r = ShardResult::uncovered(index, t.election_id, t.attempt, Gap::Unfinished);
         r.state = Some(c.outcome.state);
         r.counts = [c.logged, c.voters, c.counted, c.longest_gap];
@@ -860,14 +874,22 @@ impl Ctx<'_> {
                 .collect();
             r.prefixes.sort_unstable();
         }
-        r.reason = None;
-        r.covered = Some(judge::Covered {
-            log_head: c.log_head,
-            manifest_head: c.manifest_head,
-            counted_digest: c.counted_digest,
-            tally: c.outcome.tally,
-            consistency: c.outcome.consistency,
-        });
+        let covered = judge::Covered::decoded(
+            c.log_head,
+            c.manifest_head,
+            c.counted_digest,
+            c.outcome.tally,
+            c.outcome.consistency,
+            &policy.packing(),
+            policy.mode.num_fields,
+        );
+        match covered {
+            Ok(covered) => {
+                r.reason = None;
+                r.covered = Some(covered);
+            }
+            Err(e) => r.reason = Some(Gap::Invalid(ShardFault::Verify(format!("tally: {e}")))),
+        }
         r
     }
 
@@ -911,11 +933,7 @@ impl Ctx<'_> {
             .map_err(|e| Fault::Fetch(e.to_string()))?
             .ok_or_else(|| shard("no policy served"))?;
         let policy = rt::cpu(|| policy_of(params, &bytes)).map_err(|e| shard(&e.to_string()))?;
-        let rules =
-            group_rules(&policy.mode, policy.max_weight).map_err(|e| shard(&e.to_string()))?;
-        if original && rules != self.m.common.policy {
-            return Err(shard("the ballot mode or weight bound is not the group's"));
-        }
+        policy_fits(self.m, &policy, original).map_err(Fault::Shard)?;
         if let Some(v) = self.opts.validator {
             v.register(&policy).map_err(|e| shard(&e.to_string()))?;
         }
@@ -926,6 +944,24 @@ impl Ctx<'_> {
 enum Fault {
     Fetch(String),
     Shard(ShardFault),
+}
+
+/// Every attempt's fields are summed with the others', so a rerun keeps the group's mode too;
+/// an original attempt also keeps the group's weight bound.
+fn policy_fits(
+    m: &GroupManifest,
+    policy: &StarkElectionParams,
+    original: bool,
+) -> Result<(), ShardFault> {
+    let shard = |s: &str| ShardFault::Policy(s.into());
+    if group_mode(&m.common.policy) != Some(policy.mode) {
+        return Err(shard("the ballot mode is not the group's"));
+    }
+    let rules = group_rules(&policy.mode, policy.max_weight).map_err(|e| shard(&e.to_string()))?;
+    if original && rules != m.common.policy {
+        return Err(shard("the weight bound is not the group's"));
+    }
+    Ok(())
 }
 
 /// A replaced election as its hub serves it.
@@ -1255,6 +1291,58 @@ mod tests {
         );
         assert!(cause_fits(&early, Some(&seen(finished, true, true, true))).is_err());
         assert!(cause_fits(&early, Some(&seen(finished, true, false, true))).is_err());
+    }
+
+    /// Every attempt's fields are summed, so a rerun with another mode is `Invalid(Policy)`;
+    /// only an original attempt must keep the weight bound.
+    #[test]
+    fn every_attempt_keeps_the_groups_mode() {
+        let mut params = ElectionParams {
+            version: wardens_protocol::params::PARAMS_VERSION,
+            election_id: [1; 32],
+            organizer_nonce: [2; 32],
+            nu: 3,
+            theta: 2,
+            quorum_q: 2,
+            num_fields: 2,
+            max_value: 1,
+            start: 10,
+            end: 20,
+            flags: wardens_protocol::params::FLAG_VERIFIED,
+            organizer_pk: Vec::new(),
+            eligibility: wardens_protocol::params::Eligibility::Census {
+                root: [0; 32],
+                size: 1_000,
+            },
+            ballot_rules: [0; 32],
+            committee: Vec::new(),
+        };
+        let policy = wardens_ballot::testing::test_policy(&mut params);
+        let mut m = manifest(0x10);
+        m.common.policy = group_rules(&policy.mode, policy.max_weight).unwrap();
+        assert_eq!(policy_fits(&m, &policy, true), Ok(()));
+        assert_eq!(policy_fits(&m, &policy, false), Ok(()));
+        m.common.policy = group_rules(&policy.mode, policy.max_weight - 1).unwrap();
+        assert!(matches!(
+            policy_fits(&m, &policy, true),
+            Err(ShardFault::Policy(_))
+        ));
+        assert_eq!(
+            policy_fits(&m, &policy, false),
+            Ok(()),
+            "a rerun's own bound"
+        );
+        let mut other = policy.mode;
+        other.max_value_sum = 1;
+        m.common.policy = group_rules(&other, policy.max_weight).unwrap();
+        for original in [true, false] {
+            assert!(matches!(
+                policy_fits(&m, &policy, original),
+                Err(ShardFault::Policy(_))
+            ));
+        }
+        assert_eq!(group_mode(&m.common.policy), Some(other));
+        assert_eq!(group_mode(&[1]), None);
     }
 
     #[test]

@@ -259,7 +259,7 @@ async fn verified_tally_and_voter_receipts() {
     eprintln!("verified election with ballot audit in {:?}", t.elapsed());
     assert_eq!(out.state, ElectionState::Finished);
     assert_eq!(out.tally, tally);
-    // The hub finishes on the θ-th valid aggregate; more only when they arrived at once.
+    // The hub waits after the θ-th valid aggregate for the others, up to `partial_grace`.
     let consistency = match out.partials {
         3 => Consistency::NoCrossCheck,
         4 | 5 => Consistency::Consistent,

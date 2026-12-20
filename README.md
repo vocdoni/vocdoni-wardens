@@ -144,7 +144,7 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 replaces it; never replace a warden or its database while an election it serves is live
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
 to 21 to schema 22 on start (19 to 20 moves queued and held ballots into bodies, a progress line
-per 64 MiB; 22 adds the policy table and drops the report-based tally's rows), and this
+per 64 MiB; 22 adds the policy table and drops the report-based tally's one table, `exclusion_reports`), and this
 warden a schema 14 to 16 one to 17. Both refuse to start, naming the first election and their
 count, while the file holds an election that is not finished or one without the verified flag:
 finish them with the previous build or wipe the data directory (`wardens-hub --check-upgrade` and
@@ -193,7 +193,9 @@ warden vacuum --data-dir $D/w1              # no election may still hold a seed;
 Each needs free space of twice the file. `GET /explorer/v1/metrics` reports per batch the phase
 times and per warden the time each custody offer waited and took to write, and the hub logs a
 summary every minute. Timers worth knowing at scale: `--nack-grace-secs` (10) bounds the
-wait for slower wardens after a custody quorum, and `--close-guard-secs` (300) / `--close-guard-floor` (20 ballots/s)
+wait for slower wardens after a custody quorum, `--partial-grace-secs` (60) the wait after the
+θ-th partial for the other connected wardens, whose partials cross-check the tally, and
+`--close-guard-secs` (300) / `--close-guard-floor` (20 ballots/s)
 start refusing ballots near the end that could not be logged before the close drain ends.
 
 ## Production binaries and the ballot policy

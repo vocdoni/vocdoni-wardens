@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use common::*;
 use wardens_crypto::os_rng;
 use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress};
-use wardens_protocol::params::FLAG_VERIFIED;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
@@ -43,7 +42,6 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
         });
     }
     let mut org = Org::new(5, &ElectionSpec::new(4, 2, 2, 1, 2));
-    org.params.flags |= FLAG_VERIFIED;
     c.ready(&mut org).await;
     let eid = org.eid();
     let _: wardens_protocol::wire::CloseResponse =
@@ -127,7 +125,6 @@ async fn closed(
         });
     }
     let mut org = Org::new(6, &ElectionSpec::new(4, 2, 2, 1, 2));
-    org.params.flags |= FLAG_VERIFIED;
     c.ready(&mut org).await;
     let eid = org.eid();
     let _: wardens_protocol::wire::CloseResponse =

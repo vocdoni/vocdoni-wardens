@@ -115,10 +115,10 @@ CREATE TABLE IF NOT EXISTS tally_exclusion (
     excluded         BLOB NOT NULL                -- postcard Vec<Digest>
 ) STRICT;
 
--- The warden's own exclusion report (verified elections: its Ready), re-sent unchanged.
+-- The warden's Ready, re-sent unchanged.
 CREATE TABLE IF NOT EXISTS exclusion_report (
     election_id BLOB PRIMARY KEY,
-    message     BLOB NOT NULL                     -- postcard WardenToHub::ExclusionReport or ::Ready
+    message     BLOB NOT NULL                     -- postcard WardenToHub::Ready
 ) STRICT;
 
 -- D7.8 publication: exactly one signed PartialResult or Abstain per election.
@@ -294,6 +294,21 @@ CREATE TRIGGER IF NOT EXISTS election_policies_written_once BEFORE UPDATE ON ele
 BEGIN SELECT RAISE(ABORT, 'a ballot policy is written once'); END;
 "#;
 
+/// Run by the 14-16 to 17 migration only: the cached outgoing messages hold protocol 11 variant
+/// indices (a stored Ready would decode as another message). Every election of a migrated file
+/// is terminal, so none is sent again; the append-only triggers come back as they were.
+const DROP_CACHED_MESSAGES_17: &str = r#"
+DELETE FROM exclusion_report;
+DROP TRIGGER freeze_ack_no_delete;
+DELETE FROM freeze_ack;
+CREATE TRIGGER IF NOT EXISTS freeze_ack_no_delete BEFORE DELETE ON freeze_ack
+BEGIN SELECT RAISE(ABORT, 'freeze_ack is append-only'); END;
+DROP TRIGGER tally_output_no_delete;
+DELETE FROM tally_output;
+CREATE TRIGGER IF NOT EXISTS tally_output_no_delete BEFORE DELETE ON tally_output
+BEGIN SELECT RAISE(ABORT, 'tally_output is append-only'); END;
+"#;
+
 /// Schema version kept in `PRAGMA user_version`. Versions 14 to 16 are migrated on open unless
 /// [`upgrade_refusal`] names an election; any other is refused.
 pub const NODE_SCHEMA_VERSION: i64 = 17;
@@ -346,6 +361,19 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, StoreError> 
 /// version, or a refusal, leaves the file as it is. The own ciphertexts of elections already
 /// destroyed are deleted before it is used (idempotent).
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
+    // A refused file stays byte for byte as it was, its WAL too: checked read-only, before any
+    // pragma, since closing a read-write connection checkpoints a hard-killed warden's WAL.
+    if path.exists() {
+        let ro = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: i64 = ro.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if (14..NODE_SCHEMA_VERSION).contains(&version)
+            && let Some(why) = upgrade_refusal(&ro)?
+        {
+            return Err(StoreError::Schema(format!(
+                "schema {version} to {NODE_SCHEMA_VERSION} refused: {why}"
+            )));
+        }
+    }
     let mut conn = Connection::open(path)?;
     // Takes effect only on a new file, before WAL; `vacuum` switches an older one.
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
@@ -370,7 +398,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         14..=16 => {
-            // Before any change: the refused file stays byte for byte as it was.
+            // Checked again under the write lock: the file may have changed since.
             if let Some(why) = upgrade_refusal(&tx)? {
                 return Err(StoreError::Schema(format!(
                     "schema {version} to {NODE_SCHEMA_VERSION} refused: {why}"
@@ -383,6 +411,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
                 tx.execute_batch(NODE_SCHEMA_16)?;
             }
             tx.execute_batch(NODE_SCHEMA_17)?;
+            tx.execute_batch(DROP_CACHED_MESSAGES_17)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         v => {

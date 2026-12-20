@@ -99,6 +99,7 @@ pub fn fast_timeouts() -> HubTimeouts {
         ceremony_timeout: Duration::from_secs(60),
         report_timeout: Duration::from_secs(60),
         tally_deadline: Duration::from_secs(120),
+        partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(100),
         auth_timeout: Duration::from_secs(30),
         ready_deadline: Duration::from_secs(60),

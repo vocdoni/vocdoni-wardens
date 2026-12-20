@@ -90,6 +90,9 @@ pub struct HubTimeouts {
     /// covers the acks and the wardens' re-decapsulation of the counted set. It never runs past
     /// `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first.
     pub tally_deadline: Duration,
+    /// Least wait after the theta-th valid partial for the other connected members, so later
+    /// partials cross-check the result (SPEC.md "Election states").
+    pub partial_grace: Duration,
     /// Scheduler period.
     pub tick: Duration,
     /// Deadline for the warden's `SessionAuth`.
@@ -127,6 +130,7 @@ impl Default for HubTimeouts {
             report_timeout: Duration::from_secs(30),
             ready_deadline: Duration::from_secs(1800),
             tally_deadline: Duration::from_secs(3600),
+            partial_grace: Duration::from_secs(60),
             tick: Duration::from_secs(1),
             auth_timeout: Duration::from_secs(10),
             transfer_idle: Duration::from_secs(60),

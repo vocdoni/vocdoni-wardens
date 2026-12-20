@@ -635,7 +635,7 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreErro
 }
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`: a new file gets every schema
-/// text, a version 16 to 20 file is migrated in the transaction that reads its version and a
+/// text, a version 16 to 21 file is migrated in the transaction that reads its version and a
 /// version 16 to 19 file then moves its envelopes into bodies ([`move_into_bodies`]); any other
 /// version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {

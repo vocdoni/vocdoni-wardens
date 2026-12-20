@@ -609,11 +609,16 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     })
     .await?;
     census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e))?;
+    // Register, insert and compensation are one section: a concurrent create of the same
+    // election committing between a failed insert and its unregister would stay unregistered.
+    let creating = app.creating.lock().await;
     if app.dead.is_dead() {
         return Err(unavailable());
     }
-    app.validator
-        .register(&policy)
+    // Registering builds the election circuit (matrix expansion and STARK setup).
+    let validator = app.validator.clone();
+    blocking(move || validator.register(&policy))
+        .await?
         .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
     let CreateElection {
         params,
@@ -640,6 +645,7 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         }
         return Err(e.into());
     }
+    drop(creating);
     tracing::info!(election = %wire::hex32(&eid), nu = params.nu, "election created: KeyCeremony");
     spawn_worker(app.clone(), eid);
     if let Some(push) = sessions::EncodedPush::new(&HubToWarden::KeyCeremonyRequest {

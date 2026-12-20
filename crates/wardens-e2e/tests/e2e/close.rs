@@ -26,6 +26,7 @@ async fn ac_e03_close_by_organizer_and_by_scheduler() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),
+                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
                 ready_deadline: Duration::from_secs(60),

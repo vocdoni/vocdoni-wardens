@@ -108,7 +108,7 @@ pub fn unpurged(conn: &Connection) -> Result<Vec<ElectionId>, HubStoreError> {
 }
 
 /// The purge, in order: `(statement, rows per transaction, Finished only)`, about 64 MiB a
-/// transaction at most. A Failed election keeps its Readys, reports, refused partials and warden
+/// transaction at most. A Failed election keeps its Readys, refused partials and warden
 /// flags: they show why it failed.
 const PURGE: [(&str, u32, bool); 8] = [
     (

@@ -336,8 +336,9 @@ counted set, it decapsulates each one again, adds up the shares per field and th
 vectors, and publishes the aggregate `(S_i, R_i)`: its *partial*. If even one counted package is
 missing or does not open, it MUST publish an *abstain* instead. A sum over fewer packages would be
 wrong, so the warden sits out. The hub computes the commitment sums of the counted set itself and
-MUST refuse any partial that does not open them (see [the aggregate check](#61-aggregate-check)). When the
-hub has θ valid partials it interpolates the tally from
+MUST refuse any partial that does not open them (see [the aggregate check](#61-aggregate-check)). After the
+θ-th valid partial the hub waits, up to `partial_grace` ([Election states](#24-election-states)), for the other
+connected wardens' partials, so the cross-check below runs; then it interpolates the tally from
 the θ sums with the lowest warden indices. With more than θ sums stored by then it checks that the extra ones lie
 on the same polynomial and marks the result `Consistent`. With exactly θ there is no other point to
 compare against, and the result is marked `NoCrossCheck`. If the sums disagree, no tally is
@@ -397,6 +398,7 @@ configured or extended, runs past it. The timers are hub flags:
 | `nack_grace` | 10 s | After a custody quorum, the longest wait for connected wardens that have not answered, so a slow warden's NACK counts; a batch commits as soon as all have answered, and a warden silent for `silent_batches` (3) batches in a row is not waited for until it answers in time |
 | `reconnect_grace` | 30 s | Close: a disconnected warden counts as down this long after its last message. Admission: a warden disconnected for less than this may still ack the offer in flight |
 | `progress_stall` | 60 s | Close: progress keeps a warden waited for only if its count went down within this |
+| `partial_grace` | 60 s | After the θ-th valid partial the hub finishes as soon as every committee member has a stored partial, abstain or refused partial, or has been disconnected for longer than `reconnect_grace` (after a hub restart every member counts as connected for that long); otherwise at the θ-th's time plus the larger of `partial_grace` and twice the time from the close (`TallyStart`) to the θ-th partial, never past the tally deadline. The later partials run the cross-check behind `Inconsistent` (`Consistent` instead of `NoCrossCheck`). The θ-th's time is stored, so a restarted hub resumes the wait. The hub logs the grace used, the members waited for and the partial count |
 | `tally_deadline` | 1 h | From entering `Closing` until a result exists, never past `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first. A close request that waits for held packages enters `Closing` later, so the result can come up to twice this after the request. It bounds the wardens' re-opening of the counted set ([Lattice code](#142-lattice-code)), the acks and the aggregate checks; it SHOULD stay above `ready_deadline` plus that time. The organizer can extend it, up to `MAX_TALLY_DEADLINE` (24 h) |
 
 The hub does not check the SHOULDs above; the operator sets the timers consistently.
@@ -565,8 +567,8 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `GROUP_VERSION` | 1 | `wardens_protocol::group` | The group manifest and the rerun amendment ([Election groups](#54-election-groups)) |
-| `HUB_SCHEMA_VERSION` | 22 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of shard descriptions (`v: 4`) and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`), drops the report-based tally's tables and columns and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
-| `NODE_SCHEMA_VERSION` | 17 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`); 17 stores each election's ballot policy (`election_policies`) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
+| `HUB_SCHEMA_VERSION` | 22 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of shard descriptions (`v: 4`) and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`), drops the report-based tally's table (`exclusion_reports`) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
+| `NODE_SCHEMA_VERSION` | 17 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`); 17 stores each election's ballot policy (`election_policies`), drops the cached outgoing messages (`exclusion_report`, `freeze_ack`, `tally_output`, in protocol 11 encodings; every election of a migrated file is terminal) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED` |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
 a version 16 to 21 file to 22 and the warden a version 14 to 16 file to 17, each in the transaction
@@ -996,9 +998,11 @@ the other shards summed.
    follow, makes the shard `Invalid(Amendment)`. At a URL: the params must fit
    the manifest entry (original) or the amendment (rerun) and the common params
    (`check_shard_params`), the hub must hold a manifest byte-equal to the pinned one, the
-   description must be a valid v4 one naming this group, index, `S` and attempt, and a verified
-   shard's policy must read (through the caller's `PolicyReader`) to the group's policy on an
-   original attempt. Any mismatch is `Invalid`; a fetch error is `Unavailable`.
+   description must be a valid v4 one of the shard's policy naming this group, index, `S` and
+   attempt, and the shard's served policy must bind its signed params and carry the group's
+   ballot mode on every attempt (attempts are summed field by field) and, on an original
+   attempt, the group's weight bound. Any mismatch is `Invalid`; a fetch error is
+   `Unavailable`.
 5. `verify_election_with` runs on the election (ballot proofs too when asked). `Finished` with a
    census that fits the hash rule (every entry's `shard_of` is the index, else
    `Invalid(Partition)`) is covered; `Failed(_)` is `Failed`; not closed yet is `Unfinished`; a
@@ -1009,10 +1013,12 @@ the other shards summed.
    prefixes are merged k-way; equal prefixes are compared in full on a fresh download that must
    match the shard's census root and size (else it counts as shared), and an overlap makes both
    shards `Invalid(Overlap)`.
-7. `totals` sums the covered tallies per field in u128. `Complete` needs every shard covered and
-   every covered one `Consistent`; with a covered `NoCrossCheck` shard the outcome is
-   `CompleteUnchecked`; otherwise `Incomplete` names every shard not covered with its census size
-   (`voters_not_covered`) and `totals` is a partial sum, which the CLI and explorer label as such.
+7. `totals` sums, per field, the covered shards' tallies, each decoded with its own shard's
+   packing, in u128 (lane sums of two shards cannot be added: a field's sum may carry out of its
+   slot). `Complete` needs every shard covered; a `NoCrossCheck` shard counts, since every
+   ballot in it is proven; otherwise `Incomplete` names every shard not covered with its census
+   size (`voters_not_covered`) and `totals` is a partial sum, which the CLI and explorer label as
+   such.
    Warnings: `SmallShard` under 1,000 counted ballots, and under the hash rule `TurnoutOutlier`
    for a shard whose turnout is more than 6σ (binomial) from the median shard turnout.
 8. The transcript is computed in every case; only a complete outcome's is signable, and the
@@ -1745,10 +1751,11 @@ digest, signed under the tag `partial-aggregate`; the signed body covers `S_i`,
 computes the commitment sums of its own counted set, once per election, and checks each partial in
 this order: the signature, the stored manifest head and exclusion digest, its own counted-set digest
 against the certified one, then the opening with its own count ([aggregate check](#61-aggregate-check)). A partial that fails is recorded in
-`rejected_partials` with its reason and counts as absent. The hub finishes as soon as θ valid
-aggregates are in: an aggregate that opens the commitment sum needs no other to cross-check it, so
-the result is `NoCrossCheck` unless more arrived at once. Every θ valid aggregates give the same
-tally. A certified counted set that is empty needs no aggregate. An abstain carries no aggregate,
+`rejected_partials` with its reason and counts as absent. An aggregate that opens the commitment
+sum needs no other to give the tally, but the hub waits after the θ-th valid aggregate for the other
+connected wardens' (`partial_grace`), so the cross-check behind `Inconsistent` runs: the result is
+`Consistent` with more than θ, `NoCrossCheck` with exactly θ. Every θ valid aggregates give the
+same tally. A certified counted set that is empty needs no aggregate. An abstain carries no aggregate,
 and it is not a zero share.
 
 #### 7.2.6 Verification
@@ -1788,7 +1795,8 @@ choice, `--no-proofs` in the CLI, [Command-line verifier](#136-command-line-veri
 so in its report, and then ballot validity rests on the wardens' checks: every custody
 certificate and the freeze certificate hold at least one honest warden that ran the validator, as
 long as fewer than q wardens are dishonest. A terminal election migrated from before the policy
-table has no stored policy, so its proofs are reported as not checked.
+table has no stored policy, so its proofs cannot be checked: the audit gives `incomplete` unless
+proofs are skipped.
 
 #### 7.2.7 Voter check
 
@@ -2299,7 +2307,7 @@ in three batches with two revotes, every warden with its own `StarkValidator`. S
 envelopes are refused at admission first: another voter's proof, no proof, a flipped proof bit, a
 valid proof for a weight other than the census weight, a voter outside the census and a bad voter
 signature. It then checks a freeze with all five Ready messages and four acks, the checked
-aggregates (the tally finishes on the θ-th), `verify_verified_election`, `Counted` for every
+aggregates (the hub waits after the θ-th for the others), `verify_verified_election`, `Counted` for every
 voter's last receipt, `NotCounted(Superseded)` for the overwritten ones and `NotFound` for a
 random digest, each with the SDK's ballot audit, which a mirror's altered ballot proof fails.
 Further runs cover: ν = 16, θ = 9 with weights and revotes; all ten θ-subsets of the five
@@ -2780,7 +2788,8 @@ it has once ready: the read or the write origins, none for the session. A ready 
 `{"status":"ok"}`. Meanwhile the hub logs the step at `info` every 10 s with its rows done, rate
 and time left. A start-up that fails stops listening, waits at most 5 s for open requests and
 exits non-zero with its own error, its data directory unlocked. The hub's timeouts are flags:
-`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs` and `--tally-deadline-secs`, with the close
+`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs` and
+`--partial-grace-secs`, with the close
 timers of [Binaries and the ballot policy](#133-binaries-and-the-ballot-policy). The ingest queue has `--max-batch`, `--batch-fill`,
 `--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
 `--admission-wait-ms`, `--max-queued-ballots`,
@@ -3138,7 +3147,9 @@ wardens-cli watch group     --hub URL --group ID --manifest-digest HEX [--interv
 `verify election` and `verify group` check every ballot proof by default, against the policy the hub
 serves for the election (checked against the signed params first); `--no-proofs` skips that, and
 the report says plainly that ballot proofs were not checked. An election with no stored policy (a
-terminal one migrated from before the policy table) is reported the same way. The browser
+terminal one migrated from before the policy table, or a hub that withholds it) gives
+`incomplete` unless `--no-proofs`, since otherwise the hub under audit would choose whether its
+proofs are checked. The browser
 verifier keeps proof checking optional, for its cost, and says so when it skips it.
 The receipt file is `{"electionId", "pkgDigest", "paramsHex"}`; `--code` takes a
 [verification code](#46-verification-code), resolved against the hub's params first. The report goes to stdout as JSON,
@@ -3147,8 +3158,8 @@ counted), 1 for `refuted`, 3 for a verified check whose receipt is not counted, 
 else, so a script can tell a bad hub from a failed run and a counted ballot from one that is not.
 `verify group` reads the manifest with the pinned digest from `--hub` and runs
 [the verification of a group](#verification-of-a-group); it prints `{verdict, error,
-trustedListSha256, outcome}` with `verdict` `complete` (exit 0), `complete_unchecked` (3),
-`incomplete` (1) or `error` (2): a manifest that does not verify or is not the pinned one, an
+trustedListSha256, outcome}` with `verdict` `complete` (exit 0), `incomplete` (1) or
+`error` (2): a manifest that does not verify or is not the pinned one, an
 unreadable input. An `incomplete` outcome's `totals` are a partial sum. `watch group` polls every
 shard until `end − 60 s` and prints the observations `verify group --observations` takes. `--dev`
 accepts `http` hub URLs on loopback hosts.

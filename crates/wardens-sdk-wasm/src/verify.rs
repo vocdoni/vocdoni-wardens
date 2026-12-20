@@ -394,12 +394,15 @@ async fn election(
                 opts.validator = Some(checkers.validator as &dyn BallotValidator);
                 with_proofs = true;
             }
-            // An election finished before policies were stored has none to check against.
+            // No policy to check against (an election finished before policies were stored, or
+            // a hub that withholds it): no verdict; `--no-proofs` audits the rest.
             Ok(false) => {
-                r.check_kind = CheckKind::Full;
-                r.warnings.push(format!(
-                    "{BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election"
-                ));
+                return r.stop(
+                    Verdict::Incomplete,
+                    format!(
+                        "{BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election"
+                    ),
+                );
             }
             Err((verdict, e)) => return r.stop(verdict, e),
         }

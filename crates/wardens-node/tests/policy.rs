@@ -141,3 +141,42 @@ async fn the_purge_deletes_the_policy_and_unregisters_it() {
     assert_eq!(h.count("SELECT COUNT(*) FROM election_policies"), 0);
     assert!(!validator.is_registered(&eid));
 }
+
+/// A ceremony that fails after registering the policy and before the election row (here the
+/// seed write) unregisters it, so no policy outlives its failed ceremony until a restart.
+#[tokio::test]
+async fn a_ceremony_that_fails_after_registering_unregisters_the_policy() {
+    use std::sync::Arc;
+    let mut h = Harness::new(
+        "policy_failed_ceremony",
+        election(&[0, 1, 2], 2, 2, 1, 3, 56),
+    );
+    let validator = Arc::new(wardens_ballot::testing::DigestBoundProof::new());
+    let proofs = proofs_with(
+        &h.dir,
+        &h.e,
+        validator.clone(),
+        Arc::new(wardens_protocol::complaint_testing::TagComplaintProver),
+    );
+    h.node = wardens_node::Node::open(
+        &h.dir,
+        warden_sk(0),
+        h.hub.clone(),
+        trusted_all(),
+        test_timeouts(),
+        proofs,
+    )
+    .unwrap();
+    let eid = h.e.eid();
+    // A directory where the seed's temporary file goes: the seed write fails.
+    let tmp =
+        (h.dir.join("secrets")).join(format!("{}.seed.tmp", wardens_protocol::wire::hex32(&eid)));
+    std::fs::create_dir(&tmp).unwrap();
+    let (code, detail) = refused(h.node.handle_push(h.e.ceremony_request()).await);
+    assert_eq!(code, ErrorCode::Internal, "{detail}");
+    assert!(!validator.is_registered(&eid));
+    std::fs::remove_dir(&tmp).unwrap();
+    nothing_keyed(&h, "seed write failed");
+    h.ready().await;
+    assert!(validator.is_registered(&eid));
+}

@@ -338,11 +338,11 @@ async fn one_altered_partial_is_refuted() {
     assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
 }
 
-/// Ballot proofs asked of an election whose hub serves no policy (one finished before policies
-/// were stored): the rest is checked and the report says, never silently, that the proofs were
-/// not. Without proofs the policy is not read.
+/// Ballot proofs asked of an election whose hub serves no policy: no verdict, never a silent
+/// skip, since the hub under audit would choose whether its proofs are checked. Without proofs
+/// the policy is not read.
 #[tokio::test]
-async fn a_missing_policy_leaves_the_proofs_unchecked_and_says_so() {
+async fn a_missing_policy_with_proofs_asked_is_incomplete() {
     let v = verified();
     let mut t = v.transcript.clone();
     let policy = routes::policy(&id_bytes(&v.id));
@@ -352,14 +352,14 @@ async fn a_missing_policy_leaves_the_proofs_unchecked_and_says_so() {
             Some(nf) => t.responses.insert(policy.clone(), nf),
         };
         let r = run(&t, &v.id, &v.trusted, true, None).await;
-        assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
         assert_eq!(
             (r.check_kind, r.ballot_proofs_checked),
-            (CheckKind::Full, false)
+            (CheckKind::FullWithProofs, false)
         );
-        assert_eq!(r.warnings.len(), 1);
-        assert!(r.warnings[0].starts_with(BALLOT_PROOFS_NOT_CHECKED));
-        assert!(r.warnings[0].contains("no ballot policy"));
+        let error = r.error.unwrap();
+        assert!(error.starts_with(BALLOT_PROOFS_NOT_CHECKED), "{error}");
+        assert!(error.contains("no ballot policy"), "{error}");
         let r = run(&t, &v.id, &v.trusted, false, None).await;
         assert_eq!(r.verdict, Verdict::Verified);
         assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);

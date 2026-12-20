@@ -104,8 +104,8 @@ fn verify_election_args(f: &Fixture, trusted: &str, extra: &[&str]) -> Vec<Strin
     a
 }
 
-/// AC7: ballot proofs are checked by default; `--no-proofs` skips them and the report says so,
-/// as it does when the hub serves no policy (an election finished before policies were stored).
+/// AC7: ballot proofs are checked by default; `--no-proofs` skips them and the report says so.
+/// A hub that serves no policy gives no verdict unless `--no-proofs`.
 #[tokio::test]
 async fn verify_election_checks_the_ballot_proofs_unless_told_not_to() {
     let f = verified().await;
@@ -134,11 +134,21 @@ async fn verify_election_checks_the_ballot_proofs_unless_told_not_to() {
     let id: [u8; 32] = unhex(&f.id).try_into().unwrap();
     let bare = verified_with(|t, _| drop(t.responses.remove(&routes::policy(&id)))).await;
     let (code, r) = cli(verify_election_args(&bare, &trusted, &[])).await;
-    assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (2, Some("incomplete")),
+        "{r}"
+    );
     assert_eq!(r["ballotProofsChecked"], false);
-    let warning = r["warnings"][0].as_str().unwrap();
-    assert!(warning.starts_with("ballot proofs not checked"), "{r}");
-    assert!(warning.contains("no ballot policy"), "{r}");
+    let error = r["error"].as_str().unwrap();
+    assert!(error.starts_with("ballot proofs not checked"), "{r}");
+    assert!(error.contains("no ballot policy"), "{r}");
+    let (code, r) = cli(verify_election_args(&bare, &trusted, &["--no-proofs"])).await;
+    assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
+    assert_eq!(
+        r["warnings"],
+        serde_json::json!(["ballot proofs not checked"])
+    );
 }
 
 /// A trusted list without the committee does not verify the election.

@@ -3225,8 +3225,31 @@ impl Worker {
         if partials.len() < usize::from(self.params.theta) {
             return Ok(());
         }
-        // The ballot proofs put every share on one polynomial and each partial opens its
-        // commitment sum: the election finishes on the theta-th, the later ones cross-check it.
+        let now = now_ms();
+        let reached = match self.theta_reached_at {
+            Some(t) => t,
+            None => {
+                // Recovered after a restart: the theta-th partial is in, the stamp is not.
+                match self
+                    .app
+                    .db
+                    .write(move |c| store::set_theta_reached(c, &eid, now))
+                    .await
+                {
+                    Ok(t) => {
+                        self.theta_reached_at = t;
+                        t.unwrap_or(now)
+                    }
+                    Err(e) => return self.db_failed("theta stamp", &e),
+                }
+            }
+        };
+        if !self
+            .partial_grace_over(now, reached, partials.len())
+            .await?
+        {
+            return Ok(());
+        }
         match crate::tally::compute_result(&self.params, &partials) {
             Ok(result) => {
                 let started = Instant::now();
@@ -3251,6 +3274,48 @@ impl Worker {
             }
             Err(reason) => self.fail(reason).await,
         }
+    }
+
+    /// Theta partials in since `reached`: whether to finish now. Later partials run the
+    /// cross-check behind `Inconsistent`, so members still connected are waited for up to the
+    /// `partial_grace` bound of SPEC.md "Election states".
+    async fn partial_grace_over(
+        &self,
+        now: i64,
+        reached: i64,
+        partials: usize,
+    ) -> Result<bool, Stop> {
+        let eid = self.eid;
+        let answered = match self
+            .app
+            .db
+            .read(move |c| store::tally_answers(c, &eid))
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                self.db_failed("load tally answers", &e)?;
+                return Ok(false);
+            }
+        };
+        let t = self.app.config.timeouts;
+        let waited: Vec<u8> = (1..=self.params.nu)
+            .filter(|i| !answered.contains(i))
+            .filter(|i| {
+                (self.params.member(*i))
+                    .is_some_and(|m| self.app.sessions.connected_within(m, t.reconnect_grace))
+            })
+            .collect();
+        let closing_at = self.closing_at.unwrap_or(reached);
+        let grace = ms(t.partial_grace).max(reached.saturating_sub(closing_at).saturating_mul(2));
+        let until = reached
+            .saturating_add(grace)
+            .min(self.tally_deadline(closing_at));
+        if !waited.is_empty() && now < until {
+            return Ok(false);
+        }
+        tracing::info!(election = %self.eid_hex(), grace_ms = grace, waited_for = ?waited, partials, "partial grace over: finishing");
+        Ok(true)
     }
 
     /// A verified election whose certified counted set is empty: a zero tally, no partial
