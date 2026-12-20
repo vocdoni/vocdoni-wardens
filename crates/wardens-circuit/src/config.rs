@@ -46,13 +46,13 @@ pub struct FriProfile {
 /// The ballot proof's profile: blowup 64, 4-to-1 folding to 16 coefficients, commit-phase
 /// grinding and caps of 32 digests. Queries and grinding are the cheapest passing
 /// `security_bound_holds_on_supported_shapes` (proven >= `MIN_PROVEN_LDR_BITS` under DKT26 and
-/// BCHKS25).
+/// BCHKS25, at its proof's and at its statements' `m`).
 pub const P64X4: FriProfile = FriProfile {
     name: "P64x4",
     log_blowup: 6,
-    num_queries: 28,
-    query_pow_bits: 21,
-    commit_pow_bits: 9,
+    num_queries: 31,
+    query_pow_bits: 20,
+    commit_pow_bits: 8,
     cap_height: 5,
     log_final_poly_len: 4,
     max_log_arity: 2,
@@ -91,7 +91,7 @@ pub const LOG_BLOWUP: usize = P16.log_blowup;
 pub const NUM_QUERIES: usize = P16.num_queries;
 /// The ballot proof's batch PoW: it lifts the batched-openings term, which binds the proven
 /// bound and no query can raise.
-pub const BALLOT_BATCH_POW_BITS: usize = 21;
+pub const BALLOT_BATCH_POW_BITS: usize = 19;
 pub const LEGACY_BALLOT_BATCH_POW_BITS: usize = 16;
 /// The ballot proof's proven list-decoding floor (SPEC.md "STARK security").
 #[cfg(test)]
@@ -533,13 +533,16 @@ mod tests {
         assert_eq!(res.err(), Some(PolicyError::UniqueFields));
     }
 
+    /// In `Mca` order, so `MCAS[mca as usize] == mca`.
+    const MCAS: [Mca; 3] = [Mca::Dkt26, Mca::Bchks25, Mca::Bchks25Literal];
+
     fn passes(conj: f64, ldr: f64) -> bool {
         conj >= 100.0 && ldr >= MIN_PROVEN_LDR_BITS
     }
 
     /// Conjectured >= 100 bits and the proven floor on the real tables, LogUp term included, at
     /// all 27 shapes; one query fewer fails at some shape. The ballot profile clears the floor
-    /// under both MCA theorems, the legacy one (verification only) under DKT26.
+    /// under all three MCA accountings, the legacy one (verification only) under DKT26.
     #[test]
     fn security_bound_holds_on_supported_shapes() {
         let mut cases: Vec<(String, [Instance; 2])> = SHAPES
@@ -554,11 +557,7 @@ mod tests {
         }
         assert_eq!(cases.len(), 27);
         let profiles = [
-            (
-                BALLOT_PROFILE,
-                fri_parameters(()),
-                &[Mca::Dkt26, Mca::Bchks25][..],
-            ),
+            (BALLOT_PROFILE, fri_parameters(()), &MCAS[..]),
             (
                 LEGACY_BALLOT_PROFILE,
                 legacy_fri_parameters(()),
@@ -573,11 +572,11 @@ mod tests {
                 ..regime
             };
             let mut fewer_fails = false;
-            let (mut min_conj, mut worst) = (f64::MAX, [(f64::MAX, f64::MAX); 2]);
+            let (mut min_conj, mut worst) = (f64::MAX, [(f64::MAX, f64::MAX); 3]);
             for (label, i) in &cases {
                 let i = &i[k];
                 let (conj, ldr, conj_by, _, logup) = bounds(&regime, &grinding, i);
-                let acc = [Mca::Dkt26, Mca::Bchks25].map(|mca| proven(&regime, &grinding, i, mca));
+                let acc = MCAS.map(|mca| proven(&regime, &grinding, i, mca));
                 assert!(
                     (acc[0].weakest - ldr).abs() < 1e-9,
                     "{name} {label}: DKT26 {} differs from p3-security {ldr}",
@@ -585,8 +584,9 @@ mod tests {
                 );
                 eprintln!(
                     "{name} {label}: conj {conj:.2} (binding {conj_by}), proven DKT26 {:.2} \
-                     (m {}, {}; summed {:.2}), BCHKS25 {:.2} (m {}, {}; summed {:.2}), logup \
-                     {logup:.2}; {} constraints, {} batched, 2^{} rows",
+                     (m {}, {}; summed {:.2}), BCHKS25 {:.2} (m {}, {}; summed {:.2}), literal \
+                     {:.2} (m {}, {}; summed {:.2}), logup {logup:.2}; {} constraints, {} \
+                     batched, 2^{} rows",
                     acc[0].weakest,
                     acc[0].m,
                     acc[0].binding,
@@ -595,6 +595,10 @@ mod tests {
                     acc[1].m,
                     acc[1].binding,
                     acc[1].summed,
+                    acc[2].weakest,
+                    acc[2].m,
+                    acc[2].binding,
+                    acc[2].summed,
                     i.air.num_constraints,
                     i.shape.num_batched_functions,
                     i.shape.log_trace_length - 1,
@@ -621,8 +625,8 @@ mod tests {
             }
             eprintln!(
                 "{name}: worst conjectured {min_conj:.2}; worst proven DKT26 {:.2} (summed {:.2}), \
-                 BCHKS25 {:.2} (summed {:.2})",
-                worst[0].0, worst[0].1, worst[1].0, worst[1].1
+                 BCHKS25 {:.2} (summed {:.2}), literal {:.2} (summed {:.2})",
+                worst[0].0, worst[0].1, worst[1].0, worst[1].1, worst[2].0, worst[2].1
             );
             assert!(
                 fewer_fails,
@@ -650,7 +654,7 @@ mod tests {
         let fri = fri_parameters(());
         assert_eq!(
             (BALLOT_PROFILE.name, shape(&fri), MIN_PROVEN_LDR_BITS),
-            ("P64x4", (6, 28, 21, 21, 9, 4, 2), 100.0)
+            ("P64x4", (6, 31, 20, 19, 8, 4, 2), 100.0)
         );
         assert_eq!(
             (
@@ -677,7 +681,7 @@ mod tests {
         );
         assert_eq!(
             fri.security_regime().commit_pow_bits,
-            9,
+            8,
             "the commit PoW reaches the FRI regime"
         );
     }

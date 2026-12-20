@@ -9,7 +9,6 @@ use p3_lookup::{InteractionSymbolicBuilder, LogUpGadget, Lookups};
 use p3_security::fri::{FriRegime, ldr_candidates, query_phase_error};
 use p3_security::grinding::boost;
 use p3_security::logup::{self, LogUpAir};
-use p3_security::proximity::{alpha_ldr_m, gamma_ldr_m, list_size_ldr_m};
 use p3_security::stark::{conjectured_security_report, proven_security_report};
 use p3_security::{GrindingSites, InstanceShape, SecurityAssumption, StarkAirParams, air, deep};
 
@@ -153,12 +152,15 @@ pub enum Mca {
     /// charges: `C = 8 n t^3 / (3 rho)`.
     Dkt26,
     /// BCHKS25 (ePrint 2025/2055) Theorems 4.2 and 4.6 (curves of degree M, M times this):
-    /// `a = (2 t^5 + 3 t gamma rho) n / (3 rho^1.5) + t / sqrt(rho)`.
+    /// `a = (2 t^5 + 3 t gamma rho) n / (3 rho^1.5) + t / sqrt(rho)`, at the `m` of its proof.
     Bchks25,
+    /// [`Mca::Bchks25`] at the theorems' printed `m = ceil(sqrt(rho) / eta)`, twice the `m` its
+    /// proof (Section 3.2, the D_X bound) and Theorem 1.5 need.
+    Bchks25Literal,
 }
 
 /// One proven accounting of a statement: the weakest round (the figure SPEC calls proven) and
-/// the union bound over every round, each at its best `m`.
+/// the union bound over every round, each at its best `m` (the one the MCA count is taken at).
 #[derive(Clone, Copy, Debug)]
 pub struct Proven {
     pub m: usize,
@@ -167,28 +169,22 @@ pub struct Proven {
     pub summed: f64,
 }
 
-/// `log2` of the exceptional challenges per degree of the line or curve, for a code of
-/// polynomials of degree below `2^log_degree` on `2^(log_degree + log_blowup)` points.
-fn exceptional_log2(mca: Mca, log_degree: usize, log_blowup: usize, m: usize) -> f64 {
+/// `log2` of the exceptional challenges per degree of the line or curve at proximity parameter
+/// `m` and distance `gamma`, for polynomials of degree below `2^log_degree` on `n` points.
+fn exceptional_log2(mca: Mca, log_degree: usize, log_blowup: usize, m: usize, gamma: f64) -> f64 {
     if log_degree == 0 {
         return f64::INFINITY;
     }
-    match mca {
-        Mca::Dkt26 => {
-            128.0 - SecurityAssumption::prox_gaps_error_jb_at_m(log_degree, log_blowup, 128, 2, m)
-        }
-        Mca::Bchks25 => {
-            let n = ((log_degree + log_blowup) as f64).exp2();
-            // The paper's rho is k/n for degree <= k. Theorems 4.2/4.6 print m = ceil(sqrt(rho)
-            // / eta); their proof (Section 3.2, the D_X bound) and Theorem 1.5 need only
-            // m >= sqrt(rho) / (2 eta), which gamma = 1 - alpha_ldr_m meets.
-            let rho = ((log_degree as f64).exp2() - 1.0) / n;
-            let (t, gamma) = (m as f64 + 0.5, gamma_ldr_m(log_blowup, m));
-            let a = (2.0 * t.powi(5) + 3.0 * t * gamma * rho) / (3.0 * rho.powf(1.5)) * n
-                + t / rho.sqrt();
-            a.log2()
-        }
+    if mca == Mca::Dkt26 {
+        return 128.0
+            - SecurityAssumption::prox_gaps_error_jb_at_m(log_degree, log_blowup, 128, 2, m);
     }
+    let n = ((log_degree + log_blowup) as f64).exp2();
+    // The paper's rho is k/n for degree <= k, below the nominal rate the agreement uses.
+    let rho = ((log_degree as f64).exp2() - 1.0) / n;
+    let t = m as f64 + 0.5;
+    let a = (2.0 * t.powi(5) + 3.0 * t * gamma * rho) / (3.0 * rho.powf(1.5)) * n + t / rho.sqrt();
+    a.log2()
 }
 
 /// The proven list-decoding bound under `mca`, with the terms and grinding of
@@ -197,16 +193,19 @@ fn exceptional_log2(mca: Mca, log_degree: usize, log_blowup: usize, m: usize) ->
 pub fn proven(regime: &FriRegime, grinding: &GrindingSites, i: &Instance, mca: Mca) -> Proven {
     let (air_p, shape, lb) = (&i.air, &i.shape, regime.log_blowup);
     let q = shape.modulus_bits as f64;
+    let sqrt_rho = (-(lb as f64) / 2.0).exp2();
     let logup = logup::security_term(&i.logup, shape, grinding).map(|t| t.bits.bits());
     let arity = (1usize << regime.max_log_arity) as f64;
     let rounds = (shape
         .log_trace_length
         .saturating_sub(regime.log_final_poly_len))
     .div_ceil(regime.max_log_arity.max(1)) as f64;
-    let at = |m: usize| {
-        let list = list_size_ldr_m(lb, m);
-        let c = exceptional_log2(mca, shape.log_trace_length, lb, m);
-        let alpha = alpha_ldr_m(lb, m);
+    // Agreement `alpha = (1 + 1/(2h)) sqrt(rho)` and list size `(h + 1/2) / sqrt(rho)`; the
+    // MCA count is taken at `m = h`, or at `2h` for the literal statements (eta = sqrt(rho)/2h).
+    let at = |h: f64, m: usize| {
+        let alpha = (1.0 + 0.5 / h) * sqrt_rho;
+        let list = (h + 0.5) / sqrt_rho;
+        let c = exceptional_log2(mca, shape.log_trace_length, lb, m, 1.0 - alpha);
         let commit = q - c - (arity - 1.0).log2() + regime.commit_pow_bits as f64;
         let batch = (shape.num_batched_functions >= 2).then(|| {
             q - c - (shape.num_batched_functions as f64 - 1.0).log2()
@@ -244,9 +243,13 @@ pub fn proven(regime: &FriRegime, grinding: &GrindingSites, i: &Instance, mca: M
             .sum();
         (m, weakest, binding, -error.log2())
     };
-    let all: Vec<_> = (ldr_candidates(regime, air_p, shape).into_iter())
-        .map(|(m, _)| at(m))
+    let ms: Vec<usize> = (ldr_candidates(regime, air_p, shape).into_iter())
+        .map(|(m, _)| m)
         .collect();
+    let all: Vec<_> = match (mca, ms.last()) {
+        (Mca::Bchks25Literal, Some(&top)) => (3..=2 * top).map(|m| at(m as f64 / 2.0, m)).collect(),
+        _ => ms.iter().map(|&m| at(m as f64, m)).collect(),
+    };
     let best = all.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1));
     let summed = all.iter().map(|a| a.3).fold(0.0, f64::max);
     best.map_or(

@@ -810,21 +810,15 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
         "{label}: conjectured {conj}"
     );
     assert!(ldr >= MIN_PROVEN_LDR_BITS, "{label}: proven {ldr}");
-    let older = proven(
-        &fri.security_regime(),
-        &fri.grinding_sites(),
-        &i,
-        Mca::Bchks25,
-    );
-    eprintln!(
-        "{label}: proven under BCHKS25 {:.2} (summed {:.2})",
-        older.weakest, older.summed
-    );
-    assert!(
-        older.weakest >= MIN_PROVEN_LDR_BITS,
-        "{label}: proven under BCHKS25 {}",
-        older.weakest
-    );
+    for mca in [Mca::Bchks25, Mca::Bchks25Literal] {
+        let older = proven(&fri.security_regime(), &fri.grinding_sites(), &i, mca);
+        eprintln!("{label}: proven under {mca:?} {:.2}", older.weakest);
+        assert!(
+            older.weakest >= MIN_PROVEN_LDR_BITS,
+            "{label}: proven under {mca:?} {}",
+            older.weakest
+        );
+    }
     assert!(
         i.air.num_quotient_chunks <= 1 << lb,
         "{label}: {} chunks",
@@ -898,7 +892,7 @@ fn ring_has_all_four_tables() {
     ));
     // Two opening points per table (`ζ`, `ζg`: lookups always open both).
     let budget = 2 * (BALLOT_PROFILE.num_queries + 2 * 2);
-    assert_eq!(budget, 64);
+    assert_eq!(budget, 70);
     for (t, &h) in tables.iter().zip(&c.circuit.cached.statement.heights) {
         assert!(h >= MIN_TABLE_HEIGHT && h >= budget, "{h}");
         use p3_air::BaseAir;
