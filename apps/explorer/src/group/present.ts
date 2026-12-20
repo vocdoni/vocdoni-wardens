@@ -9,19 +9,31 @@ export interface ShardRow {
   size: number
   state: ElectionDetail['state'] | null
   ballots: number | null
-  /** `null` before the group's end (the hub embargoes it) or without a tally. */
+  /** The packed lanes; `null` before the group's end (the hub embargoes it) or without a tally. */
   tally: string[] | null
+  /** `tally` per ballot field, decoded with the shard's own policy; `null` when it cannot be. */
+  fields: string[] | null
   /** Why the row is incomplete, for the reader. */
   note: string | null
 }
 
-/** The sum of the tallies the hubs served, per field: hub-reported, never a result until `verify group` says complete. */
+/**
+ * The sum per ballot field of the tallies the hubs served, each decoded with its shard's policy
+ * (shards can pack differently, so lanes never add up): hub-reported, never a result until
+ * `verify group` says complete.
+ */
 export const servedSum = (rows: readonly ShardRow[]): { totals: bigint[]; shards: number } => {
-  const withTally = rows.filter((r) => r.tally !== null)
-  const width = Math.max(0, ...withTally.map((r) => r.tally!.length))
+  const decoded = rows.filter((r) => r.fields !== null)
+  const width = Math.max(0, ...decoded.map((r) => r.fields!.length))
   const totals = Array.from({ length: width }, () => 0n)
-  for (const r of withTally) r.tally!.forEach((v, i) => (totals[i] += BigInt(v)))
-  return { totals, shards: withTally.length }
+  for (const r of decoded) r.fields!.forEach((v, i) => (totals[i] += BigInt(v)))
+  return { totals, shards: decoded.length }
+}
+
+/** `verify group`'s per-field totals, from its outcome; `null` when it has none. */
+export const groupTotals = (outcome: unknown): string[] | null => {
+  const totals = (outcome as { totals?: unknown } | null)?.totals
+  return Array.isArray(totals) ? totals.map(String) : null
 }
 
 /** The shard row of `group`'s shard `index` from what its hub served. */
@@ -31,6 +43,7 @@ export const shardRow = (
   detail: ElectionDetail | null,
   result: ResultDetail | null,
   note: string | null,
+  fields: string[] | null = null,
 ): ShardRow => {
   const now = group.current[index]
   return {
@@ -42,6 +55,7 @@ export const shardRow = (
     state: detail?.state ?? null,
     ballots: detail ? detail.ballotCount : null,
     tally: result?.tally ?? null,
+    fields: result?.tally ? fields : null,
     note: now ? note : 'its reruns fork: no election to read',
   }
 }

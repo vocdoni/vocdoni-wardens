@@ -30,10 +30,3 @@ export const ElectionStateTag = ({ state, failure }: { state: ElectionState; fai
     </Tag.Root>
   )
 }
-
-/** Verified elections carry ballot validity proofs; stock ones do not. */
-export const ModeTag = ({ verified }: { verified: boolean }) => (
-  <Tag.Root colorPalette={verified ? 'purple' : 'gray'} variant={verified ? 'subtle' : 'outline'}>
-    <Tag.Label>{verified ? 'Verified mode' : 'Stock'}</Tag.Label>
-  </Tag.Root>
-)

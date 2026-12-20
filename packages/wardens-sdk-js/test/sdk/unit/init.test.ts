@@ -22,7 +22,7 @@ describe('init()', () => {
     await sdk.init();
     expect(urls).toEqual([`${HUB}/explorer/v1/info`]);
     expect(sdk.isInitialized()).toBe(true);
-    expect(sdk.hubInfo).toMatchObject({ protocolVersion: 11, envelopeVersion: 2 });
+    expect(sdk.hubInfo).toMatchObject({ protocolVersion: 12, envelopeVersion: 2 });
     expect(sdk.trust).toEqual({ source: 'user', count: 2, sha256: null });
   });
 
@@ -43,7 +43,7 @@ describe('init()', () => {
       verifyHub: false,
     });
     await expect(lax.init()).resolves.toBeUndefined();
-    expect(WardensSDK.protocol).toMatchObject({ protocol: 11, envelope: 2 });
+    expect(WardensSDK.protocol).toMatchObject({ protocol: 12, envelope: 2 });
   });
 
   it('checks the list syntax, with no fallback, and may be retried after a failure', async () => {
@@ -83,7 +83,7 @@ describe('init()', () => {
       sdk.checkReceipt({ electionId: ID_A, pkgDigest: ID_B, paramsHex: 'aa' })
     ).rejects.toBeInstanceOf(NotInitializedError);
     expect(() => sdk.hubInfo).toThrow(NotInitializedError);
-    await expect(sdk.api.info()).resolves.toMatchObject({ hubSchemaVersion: 16 });
+    await expect(sdk.api.info()).resolves.toMatchObject({ hubSchemaVersion: 22 });
     // The anchor rule comes after init: without a list the run still needs init first.
     const bare = new WardensSDK({ hubUrl: HUB, fetch: hubAt().fetchImpl });
     await expect(bare.verifyElection(ID_A)).rejects.toBeInstanceOf(NotInitializedError);

@@ -3148,7 +3148,7 @@ wardens-cli watch group     --hub URL --group ID --manifest-digest HEX [--interv
 serves for the election (checked against the signed params first); `--no-proofs` skips that, and
 the report says plainly that ballot proofs were not checked. An election with no stored policy (a
 terminal one migrated from before the policy table, or a hub that withholds it) gives
-`incomplete` unless `--no-proofs`, since otherwise the hub under audit would choose whether its
+`incomplete` with `errorCode: "no_ballot_policy"` unless `--no-proofs`, since otherwise the hub under audit would choose whether its
 proofs are checked. The browser
 verifier keeps proof checking optional, for its cost, and says so when it skips it.
 The receipt file is `{"electionId", "pkgDigest", "paramsHex"}`; `--code` takes a

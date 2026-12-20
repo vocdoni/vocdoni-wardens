@@ -1677,11 +1677,95 @@ async fn without_an_organizer_list_no_election_is_created() {
     }
 }
 
+/// R46: the leading params are read with the organizer key's fixed length and at most `MAX_NU`
+/// committee members, so oversized ones below the body cap are refused before they are decoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_params_fields_are_refused_from_their_lengths() {
+    let c = Cluster::start("api_params_prefix", 3, |_| {}).await;
+    let mut org = Org::new(48, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let honest = org.create();
+    let mut long_key = honest.clone();
+    long_key.params.organizer_pk = vec![7; 32 << 20];
+    let mut big_committee = honest.clone();
+    big_committee.params.committee = vec![[7; 32]; 1 << 20];
+    for (body, field) in [(long_key, "organizer key"), (big_committee, "committee")] {
+        let bytes = encode(&body).unwrap();
+        assert!(bytes.len() > 32 << 20 && bytes.len() < MAX_BODY_BYTES);
+        let (s, b) = c.http.post(routes::ELECTIONS, bytes).await;
+        let e = decode::<ApiError>(&b).unwrap();
+        assert_eq!(
+            (s, e.code),
+            (400, ErrorCode::BadRequest),
+            "{field}: {}",
+            e.detail
+        );
+        assert!(e.detail.contains(field), "{}", e.detail);
+    }
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &honest).await;
+    c.kill().await;
+}
+
+/// The fake validator, counting the policies registered with it.
+struct CountsRegister(wardens_ballot::testing::DigestBoundProof, Arc<AtomicUsize>);
+
+impl wardens_protocol::validator::BallotValidator for CountsRegister {
+    fn check(
+        &self,
+        params: &wardens_protocol::params::ElectionParams,
+        package: &wardens_protocol::package::Package,
+        weight: u64,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.check(params, package, weight, proof)
+    }
+
+    fn serves(
+        &self,
+        params: &wardens_protocol::params::ElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.serves(params)
+    }
+
+    fn max_weight(&self, params: &wardens_protocol::params::ElectionParams) -> Option<u64> {
+        self.0.max_weight(params)
+    }
+
+    fn check_census(
+        &self,
+        params: &wardens_protocol::params::ElectionParams,
+        census: &[wardens_protocol::params::CensusEntry],
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.check_census(params, census)
+    }
+}
+
+impl wardens_ballot::validator::PolicyValidator for CountsRegister {
+    fn register(
+        &self,
+        policy: &wardens_ballot::params::StarkElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.register(policy)
+    }
+
+    fn unregister(&self, election_id: &wardens_protocol::ElectionId) {
+        self.0.unregister(election_id)
+    }
+}
+
+/// R44: the caps are checked before the election's circuit is set up, so a create over them
+/// never registers a policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_elections_are_capped_per_organizer_and_per_hub() {
-    let c = Cluster::start("api_live_caps", 3, |cfg| {
+    let registered = Arc::new(AtomicUsize::new(0));
+    let counter = registered.clone();
+    let c = Cluster::start("api_live_caps", 3, move |cfg| {
         cfg.max_live_elections_per_organizer = 1;
         cfg.max_live_elections = 2;
+        cfg.validator = Arc::new(CountsRegister(
+            wardens_ballot::testing::DigestBoundProof::new(),
+            counter.clone(),
+        ));
     })
     .await;
     let spec = ElectionSpec::new(3, 2, 2, 1, 3);
@@ -1704,6 +1788,7 @@ async fn live_elections_are_capped_per_organizer_and_per_hub() {
         let (s, _) = c.http.get(&routes::election(&eid)).await;
         assert_eq!(s, 404);
     }
+    assert_eq!(registered.load(Ordering::SeqCst), 2);
     c.kill().await;
 }
 

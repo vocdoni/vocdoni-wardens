@@ -39,7 +39,6 @@ export interface VoterContext {
 export interface KeySetJson {
   electionId: string;
   paramsHex: string;
-  verified: boolean;
   csp: boolean;
   keySetDigest: string;
 }

@@ -107,15 +107,16 @@ const sdkFor = (list: string | undefined) => {
         hubUrl: call.hubUrl,
         electionId: call.electionId,
         paramsDigest: null,
-        verifiedElection: null,
         manifestHead: null,
         state: null,
         tally: null,
         consistency: null,
         excludedCount: null,
         partials: null,
+        countedCount: null,
         checkKind: call.kind === 'checkReceipt' ? 'light' : 'full',
         ballotProofsChecked: false,
+        warnings: [],
         receipt: null,
         trustSource: call.trustSource,
         trustListSha256:
@@ -166,7 +167,7 @@ describe('the trust table through the facade', () => {
   ])('%s list', async (_name, list, init, verify, selfCheck, light) => {
     const { sdk } = sdkFor(list);
     // api.* runs whatever the list, before init too.
-    await expect(sdk.api.info()).resolves.toMatchObject({ protocolVersion: 11 });
+    await expect(sdk.api.info()).resolves.toMatchObject({ protocolVersion: 12 });
     const initialized = await sdk.init().then(
       () => 'ok',
       (err: unknown) => (err instanceof TrustAnchorError ? err.reason : 'other')

@@ -6,13 +6,13 @@ import type { Hex, UnixSeconds } from '../types';
 /** One ballot to build (SDK spec §5). */
 export interface BallotConfig {
   electionId: Hex;
-  /** One value per ballot field of the election (stock: fields; verified: the mode's fields). */
+  /** One value per field of the election's ballot mode (`encodeAnswers` gives them for a layout). */
   votes: readonly (bigint | number)[];
   /** CSP elections: the 3,381-byte credential. */
   credential?: Uint8Array | Hex;
-  /** Verified census elections: the voter's census weight; default: read from the served census. */
+  /** Census elections: the voter's census weight; default: read from the served census. */
   weight?: bigint | number;
-  /** Verified elections: the policy bytes; default: fetched from the hub. */
+  /** The election's policy bytes; default: fetched from the hub. Checked against the params. */
   policy?: Uint8Array;
   /** Pin the election: refuse params whose canonical bytes or organizer key differ. */
   expectedParamsHex?: Hex;
@@ -59,7 +59,7 @@ export interface BuiltBallot {
   weight: bigint;
   /** postcard BallotEnvelope with the full-form package: holds the private delivery ciphertexts. */
   envelope: Uint8Array;
-  /** 0 for a stock election. */
+  /** Size of the ballot's validity proof. */
   proofBytes: number;
   receipt: Receipt;
 }

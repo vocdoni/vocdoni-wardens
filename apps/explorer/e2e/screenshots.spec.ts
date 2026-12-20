@@ -7,14 +7,14 @@ import path from 'node:path'
 import { MOCK_HUBS, mockElection, mockReceipt, mockReceiptCode, mockTrustedList, pkgDigestAt } from '../src/mocks/fixtures'
 
 const DIR = process.env.SCREENSHOT_DIR ?? path.join('test-results', 'screens')
-const [stock, verified] = MOCK_HUBS
-const stockMain = mockElection(stock, 'main')
-const verifiedMain = mockElection(verified, 'main')
-const board = mockElection(stock, 'board')
+const [main, second] = MOCK_HUBS
+const census = mockElection(main, 'main')
+const secondMain = mockElection(second, 'main')
+const board = mockElection(main, 'board')
 
 const VIEWPORTS = { desktop: { width: 1440, height: 900 }, mobile: { width: 390, height: 844 } }
 
-const useHubAndList = async (page: Page, hub: typeof stock, withList: boolean) => {
+const useHubAndList = async (page: Page, hub: typeof main, withList: boolean) => {
   await page.addInitScript(
     ({ url, text, withList: store }) => {
       localStorage.setItem('wardens-explorer.hubUrl', url)
@@ -33,7 +33,7 @@ const useHubAndList = async (page: Page, hub: typeof stock, withList: boolean) =
 
 interface Shot {
   name: string
-  hub: typeof stock
+  hub: typeof main
   path: string
   list?: boolean
   act?: (page: Page) => Promise<void>
@@ -44,69 +44,79 @@ const verify = async (page: Page, button: RegExp) => {
   await page.getByTestId('verification-report').waitFor()
 }
 
+const VERIFY = /Verify this election|Verify again/
+const election = (key: string, hub = main) => `/elections/${mockElection(hub, key).electionId}`
+
 const SHOTS: Shot[] = [
-  { name: 'dashboard', hub: stock, path: '/' },
-  { name: 'dashboard-verified-hub', hub: verified, path: '/' },
-  { name: 'elections', hub: stock, path: '/elections' },
-  { name: 'elections-failed', hub: stock, path: '/elections?state=failed' },
-  { name: 'election-stock', hub: stock, path: `/elections/${stockMain.electionId}` },
+  { name: 'dashboard', hub: main, path: '/' },
+  { name: 'dashboard-second-hub', hub: second, path: '/' },
+  { name: 'elections', hub: main, path: '/elections' },
+  { name: 'elections-failed', hub: main, path: '/elections?state=failed' },
+  { name: 'election-census', hub: main, path: `/elections/${census.electionId}?check=manual` },
+  { name: 'election-census-verdict', hub: main, path: `/elections/${census.electionId}?check=manual`, act: (page) => verify(page, VERIFY) },
   {
-    name: 'election-verified-verdict',
-    hub: verified,
-    path: `/elections/${verifiedMain.electionId}`,
-    act: (page) => verify(page, /Verify this election|Verify again/),
+    name: 'election-census-proofs',
+    hub: main,
+    path: `/elections/${census.electionId}?check=manual`,
+    act: async (page) => {
+      await page.locator('label').filter({ hasText: 'Check every ballot proof' }).click()
+      await verify(page, VERIFY)
+    },
   },
   {
     name: 'election-self-consistency',
-    hub: stock,
-    path: `/elections/${stockMain.electionId}`,
+    hub: main,
+    path: `/elections/${census.electionId}?check=manual`,
     list: false,
     act: (page) => verify(page, /Run a self-consistency check/),
   },
+  { name: 'election-refuted', hub: main, path: election('tampered'), act: (page) => verify(page, VERIFY) },
+  { name: 'election-failed-verified', hub: main, path: election('inconsistent'), act: (page) => verify(page, VERIFY) },
+  { name: 'election-too-large', hub: main, path: election('huge') },
+  { name: 'election-open', hub: second, path: election('open', second) },
   {
-    name: 'election-refuted',
-    hub: stock,
-    path: `/elections/${mockElection(stock, 'tampered').electionId}`,
-    act: (page) => verify(page, /Verify this election|Verify again/),
+    name: 'election-no-policy-proofs',
+    hub: second,
+    path: `${election('lost-policy', second)}?check=manual`,
+    act: async (page) => {
+      await page.locator('label').filter({ hasText: 'Check every ballot proof' }).click()
+      await verify(page, VERIFY)
+    },
   },
-  {
-    name: 'election-failed-verified',
-    hub: stock,
-    path: `/elections/${mockElection(stock, 'inconsistent').electionId}`,
-    act: (page) => verify(page, /Verify this election|Verify again/),
-  },
-  { name: 'election-too-large', hub: stock, path: `/elections/${mockElection(stock, 'huge').electionId}` },
-  { name: 'election-open', hub: verified, path: `/elections/${mockElection(verified, 'open').electionId}` },
-  { name: 'batch', hub: verified, path: `/elections/${verifiedMain.electionId}/batches/0` },
-  { name: 'ballot-superseded', hub: verified, path: `/elections/${verifiedMain.electionId}/ballots/${pkgDigestAt(verifiedMain, [0, 2])}` },
+  { name: 'batch', hub: second, path: `/elections/${secondMain.electionId}/batches/0` },
+  { name: 'ballot-superseded', hub: second, path: `/elections/${secondMain.electionId}/ballots/${pkgDigestAt(secondMain, [0, 2])}` },
   {
     name: 'verify-receipt',
-    hub: verified,
+    hub: second,
     path: '/verify',
     act: async (page) => {
-      await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(verifiedMain, [2, 1]), null, 2))
+      await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(secondMain, [2, 1]), null, 2))
       await page.getByRole('button', { name: 'Check this code' }).click()
       await page.getByRole('button', { name: 'Run the light check' }).click()
       await page.getByTestId('verification-report').waitFor()
     },
   },
-  { name: 'verify-code', hub: verified, path: `/verify#${mockReceiptCode(verifiedMain, [2, 1])}` },
-  { name: 'wardens', hub: stock, path: '/wardens' },
-  { name: 'warden', hub: stock, path: `/wardens/${stock.wardens[0].wardenId}` },
-  { name: 'how-it-works', hub: stock, path: '/how-it-works' },
-  { name: 'election-questions', hub: stock, path: `/elections/${board.electionId}` },
-  { name: 'election-questions-checked', hub: stock, path: `/elections/${board.electionId}`, act: (page) => verify(page, /Verify this election|Verify again/) },
-  { name: 'election-participation', hub: stock, path: `/elections/${board.electionId}?tab=participation` },
-  { name: 'election-committee', hub: verified, path: `/elections/${verifiedMain.electionId}?tab=committee` },
-  { name: 'election-log', hub: verified, path: `/elections/${verifiedMain.electionId}?tab=log` },
-  { name: 'election-technical', hub: verified, path: `/elections/${verifiedMain.electionId}?tab=technical` },
-  { name: 'election-broken-totals', hub: stock, path: `/elections/${mockElection(stock, 'broken-totals').electionId}` },
-  { name: 'election-description-mismatch', hub: stock, path: `/elections/${mockElection(stock, 'forged-description').electionId}` },
-  { name: 'search', hub: stock, path: `/search?q=${stockMain.electionId}` },
-  { name: 'not-found', hub: stock, path: '/nowhere' },
+  { name: 'verify-code', hub: second, path: `/verify#${mockReceiptCode(secondMain, [2, 1])}` },
+  { name: 'wardens', hub: main, path: '/wardens' },
+  { name: 'warden', hub: main, path: `/wardens/${main.wardens[0].wardenId}` },
+  { name: 'how-it-works', hub: main, path: '/how-it-works' },
+  { name: 'election-single', hub: main, path: `${election('board')}?check=manual` },
+  { name: 'election-single-checked', hub: main, path: election('board'), act: (page) => verify(page, VERIFY) },
+  { name: 'election-multiple', hub: main, path: `${election('projects')}?check=manual` },
+  { name: 'election-ranked', hub: main, path: `${election('days')}?check=manual` },
+  { name: 'election-yesno', hub: main, path: `${election('motions')}?check=manual` },
+  { name: 'election-yesno-technical', hub: main, path: `${election('motions')}?tab=technical&check=manual` },
+  { name: 'election-participation', hub: main, path: `/elections/${board.electionId}?tab=participation` },
+  { name: 'election-committee', hub: second, path: `/elections/${secondMain.electionId}?tab=committee` },
+  { name: 'election-log', hub: second, path: `/elections/${secondMain.electionId}?tab=log` },
+  { name: 'election-technical', hub: main, path: `/elections/${census.electionId}?tab=technical&check=manual` },
+  { name: 'election-broken-totals', hub: main, path: election('broken-totals') },
+  { name: 'election-description-mismatch', hub: main, path: election('forged-description') },
+  { name: 'search', hub: main, path: `/search?q=${census.electionId}` },
+  { name: 'not-found', hub: main, path: '/nowhere' },
   {
     name: 'hub-menu',
-    hub: stock,
+    hub: main,
     path: '/',
     act: async (page) => {
       await page.getByRole('button', { name: /Hub settings/ }).click()
@@ -115,7 +125,7 @@ const SHOTS: Shot[] = [
   },
   {
     name: 'hub-unreachable',
-    hub: { ...stock, url: 'http://localhost:8799' },
+    hub: { ...main, url: 'http://localhost:8799' },
     path: '/',
     list: false,
     act: (page) => page.getByText('Hub unreachable').first().waitFor(),

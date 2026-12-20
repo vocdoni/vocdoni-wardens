@@ -14,8 +14,17 @@ describe('PhaseList', () => {
     expect(steps[1].getAttribute('aria-current')).toBe('step')
   })
 
+  it('names the proof as a step of its own, with a note while it runs', () => {
+    renderUi(<PhaseList phases={phasesFor(false)} current='proving' detail={<span data-testid='note'>working</span>} />)
+    const steps = [...screen.getByTestId('phase-list').querySelectorAll('li')]
+    expect(steps.map((s) => s.getAttribute('data-phase'))).toEqual(['rules', 'proving', 'sending'])
+    expect(steps[1].textContent).toMatch(/^Sealing your ballot and proving it follows the rules…/)
+    expect(steps[1].contains(screen.getByTestId('note'))).toBe(true)
+    expect(steps[0].getAttribute('data-state')).toBe('done')
+  })
+
   it('promises no robot check to a browser that already holds its pass', () => {
-    renderUi(<PhaseList phases={phasesFor(false)} current='sealing' />)
+    renderUi(<PhaseList phases={phasesFor(false)} current='rules' />)
     expect(screen.getByTestId('phase-list').textContent).not.toMatch(/robot/)
   })
 })

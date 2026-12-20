@@ -3,11 +3,12 @@
  * the same tests run against the mock hubs and the scripted verifier.
  */
 import { expect, test } from '@playwright/test'
-import { HUBS, MOCK, STOCK, VERIFIED, verifiedReceipt } from './env'
+import { countedReceipt, HUB, LAYOUTS, MOCK, SECOND } from './env'
 import {
   batchLinks,
   closeHubMenu,
   decodedTallyIn,
+  openCensusElection,
   openElection,
   openHubMenu,
   openTab,
@@ -26,34 +27,28 @@ const SELF_CONSISTENCY = "Consistent with this hub's own warden list (not an ind
 test.use({ viewport: { width: 1440, height: 900 } })
 
 test.describe('browsing', () => {
-  for (const hub of HUBS) {
-    test(`dashboard of the ${hub.name} hub`, async ({ page }) => {
-      await page.goto('/')
-      await switchHub(page, hub)
-      await expect(page.getByLabel('Hub figures')).toContainText('Elections')
-      await expect(page.getByLabel('Hub figures')).toContainText(/\d+ online of \d+/)
-      await expect(page.getByText(hub.verified ? 'Verified mode' : 'Stock', { exact: true }).first()).toBeVisible()
-      await expect(page.getByRole('table', { name: 'Elections' }).getByRole('link').first()).toBeVisible()
-      await expect(page.getByRole('list', { name: 'Wardens' }).getByRole('listitem').first()).toBeVisible()
-      await expect(page.getByText('reported by the hub').first()).toBeVisible()
-    })
-  }
-
-  test('hub switching changes the data, survives a reload, and ignores the page address', async ({ page }) => {
+  test('dashboard of the hub', async ({ page }) => {
     await page.goto('/')
-    await switchHub(page, STOCK)
-    await expect(page.getByText('Stock', { exact: true }).first()).toBeVisible()
-    await switchHub(page, VERIFIED)
-    await expect(page.getByText('Verified mode', { exact: true }).first()).toBeVisible()
+    await switchHub(page, HUB)
+    await expect(page.getByLabel('Hub figures')).toContainText('Elections')
+    await expect(page.getByLabel('Hub figures')).toContainText(/\d+ online of \d+/)
+    await expect(page.getByRole('table', { name: 'Elections' }).getByRole('link').first()).toBeVisible()
+    await expect(page.getByRole('list', { name: 'Wardens' }).getByRole('listitem').first()).toBeVisible()
+    await expect(page.getByText('reported by the hub').first()).toBeVisible()
+    await expect(page.getByRole('main')).not.toContainText(/stock|verified mode|not proven/i)
+  })
 
-    await page.goto(`/?hub=${encodeURIComponent(STOCK.url)}&HUB_URL=${encodeURIComponent(STOCK.url)}`)
-    await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(VERIFIED.url)
+  test('the page address does not switch the hub', async ({ page }) => {
+    await page.goto('/')
+    await switchHub(page, HUB)
+    await page.goto(`/?hub=${encodeURIComponent('http://localhost:1')}&HUB_URL=${encodeURIComponent('http://localhost:1')}`)
+    await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(HUB.url)
     await closeHubMenu(page)
   })
 
   test('election list filters by state and opens an election with params, committee and batches', async ({ page }) => {
     await page.goto('/elections')
-    await switchHub(page, VERIFIED)
+    await switchHub(page, HUB)
     await page.getByRole('group', { name: 'Filter by state' }).getByRole('button', { name: /^Finished/ }).click()
     await expect(page).toHaveURL(/state=finished/)
     const rows = page.getByRole('table', { name: 'Elections' }).getByRole('row')
@@ -61,13 +56,14 @@ test.describe('browsing', () => {
 
     const id = await openElection(page)
     await expect(page.locator(`[title="${id}"]`).first()).toBeVisible()
-    await expect(page.getByText('Verified mode', { exact: true }).first()).toBeVisible()
     // Every step is done for a finished election, with or without the hub's times.
     await expect(page.getByTestId('election-timeline').locator('[data-status="done"]')).toHaveCount(5)
     await openTab(page, 'Committee')
     await expect(page.getByTestId('committee-grid-cell')).toHaveCount(3)
     await openTab(page, 'Log')
     await expect(page.getByRole('table', { name: 'Batches' }).getByRole('link').first()).toHaveText('Batch 0')
+
+    await openCensusElection(page)
     await openTab(page, 'Technical')
     await expect(page).toHaveURL(/tab=technical/)
     await expect(page.getByText('Tally threshold (θ)')).toBeVisible()
@@ -76,8 +72,8 @@ test.describe('browsing', () => {
 
   test('a batch lists its ballots, and a revote shows as superseded', async ({ page }) => {
     await page.goto('/')
-    await switchHub(page, VERIFIED)
-    const id = await openElection(page)
+    await switchHub(page, HUB)
+    const id = await openCensusElection(page)
     const batches = await (await batchLinks(page)).count()
     expect(batches).toBeGreaterThan(0)
 
@@ -94,10 +90,10 @@ test.describe('browsing', () => {
         found = true
       }
     }
-    expect(found, 'the demo election has one revote, so one logged ballot is superseded').toBe(true)
+    expect(found, 'the census election has one revote, so one logged ballot is superseded').toBe(true)
 
     await expect(page).toHaveURL(/\/ballots\/[0-9a-f]{64}$/)
-    const replaced = VERIFIED.revote?.first
+    const replaced = HUB.revote?.first
     if (replaced) await expect(page).toHaveURL(new RegExp(`/elections/${id}/ballots/${replaced}$`))
     await expect(page.getByTestId('ballot-status')).toHaveAttribute('data-status', 'logged')
     await expect(page.getByTestId('ballot-status')).toContainText('Superseded')
@@ -105,55 +101,79 @@ test.describe('browsing', () => {
     await expect(page.getByText('Reported by the hub').first()).toBeVisible()
   })
 
-  for (const hub of HUBS) {
-    test(`result of the ${hub.name} hub's finished election`, async ({ page }) => {
+  test('result of a finished election without a description: its fields, decoded from the lanes', async ({ page }) => {
+    await page.goto('/')
+    await switchHub(page, HUB)
+    await openCensusElection(page)
+    // The hub's own word is what this test reads: the page would otherwise check a small election unasked.
+    await withoutAutoCheck(page)
+    const tally = await tallyIn(page, 'Tally reported by the hub')
+    expect(tally.length).toBeGreaterThan(0)
+    for (const value of tally) expect(value).toMatch(/^(0|[1-9][0-9]*)$/)
+    await expect(page.getByTestId('result-block')).toHaveCount(1)
+    await expect(page.getByTestId('result-block')).not.toContainText(/stock|not proven/i)
+    await expect(page.getByTestId('ballots-proven')).toContainText('Every ballot proves that it follows the ballot rules')
+
+    // The tally is shown in its ballot fields, decoded from the packed lanes with the hub's
+    // policy, and named as the hub's word (ruling R38).
+    const shown = await decodedTallyIn(page, 'Tally reported by the hub', 'Packed lanes reported by the hub')
+    expect(shown.fields).toEqual(tally)
+    expect(shown.authenticated).toBe(false)
+    if (HUB.tally) expect(shown.lanes).toEqual(HUB.tally)
+    if (HUB.fieldTally) expect(shown.fields).toEqual(HUB.fieldTally)
+    await expect(page.getByText(/Decoded from the packed lanes with the policy this hub serves/)).toBeVisible()
+    await openTab(page, 'Technical')
+    await expect(page.getByRole('table', { name: 'Partial sums per warden' })).toContainText('Sums per packed lane')
+
+    // The parameters show the ballot of the policy, and the signed numbers as its packing.
+    const mode = page.getByTestId('ballot-mode')
+    await expect(mode.getByTestId('ballot-fields')).toHaveText(String(shown.fields.length))
+    await expect(mode.getByTestId('packed-lanes')).toHaveText(String(shown.lanes.length))
+    await expect(mode).toContainText('Value per field')
+    await expect(mode).toContainText('Lane maximum')
+    await expect(mode.getByTestId('max-weight')).toHaveText(/^[1-9][0-9,]*$/)
+    await expect(mode.getByRole('list', { name: 'Ballot rules' }).getByRole('listitem').first()).toBeVisible()
+    await expect(mode.getByTestId('ballot-layout')).toHaveCount(0)
+  })
+
+  for (const run of LAYOUTS) {
+    test(`results of a ${run.layout} ${run.eligibility} election, read per its layout`, async ({ page }) => {
       await page.goto('/')
-      await switchHub(page, hub)
-      const id = await openElection(page)
-      if (hub.electionId) expect(id).toBe(hub.electionId)
-      // The hub's own word is what this test reads: the page would otherwise check a small election unasked.
-      await withoutAutoCheck(page)
-      const tally = await tallyIn(page, 'Tally reported by the hub')
-      expect(tally.length).toBeGreaterThan(0)
-      for (const value of tally) expect(value).toMatch(/^(0|[1-9][0-9]*)$/)
-      await expect(page.getByTestId('result-block')).toHaveCount(1)
-      const partials = page.getByRole('table', { name: 'Partial sums per warden' })
-      if (!hub.verified) {
-        if (hub.tally) expect(tally).toEqual(hub.tally)
-        await expect(page.getByTestId('tally-decoded')).toHaveCount(0)
-        await expect(page.getByTestId('result-block')).toContainText('Ballots are not proven valid in this election')
-        await openTab(page, 'Technical')
-        await expect(partials.getByRole('row').nth(1)).toBeVisible()
-        await expect(page.getByText('Maximum value per field')).toBeVisible()
-        return
+      await switchHub(page, HUB)
+      await page.goto(`/elections/${run.electionId}?check=manual`)
+      await expect(page.getByTestId('election-title')).toHaveAttribute('data-titled', 'true')
+      const result = page.getByTestId('layout-result')
+      await expect(result).toHaveAttribute('data-kind', run.layout)
+      await expect(result).toHaveAttribute('data-consistent', 'true')
+      const expected = run.fieldTally.map(Number)
+      const numbers = (texts: string[]) => texts.map((t) => Number(t.replace(/[^0-9]/g, '')))
+      if (run.layout === 'yesno') {
+        const counted = Number(((await page.getByTestId('counted-line').textContent()) ?? '').replace(/[^0-9]/g, ''))
+        expect(numbers(await result.getByTestId('statement-yes').allTextContents())).toEqual(expected)
+        expect(numbers(await result.getByTestId('statement-not-approved').allTextContents())).toEqual(expected.map((v) => counted - v))
+        await expect(result.getByRole('columnheader', { name: 'Did not approve' }).first()).toBeVisible()
+        await expect(result.getByRole('columnheader', { name: /^No$/ })).toHaveCount(0)
+      } else {
+        const values = numbers(await result.getByTestId('result-bars-value').allTextContents())
+        // A ranking is listed by points, best first: compare as sets of totals.
+        expect([...values].sort((a, b) => a - b)).toEqual([...expected].sort((a, b) => a - b))
+        if (run.layout === 'ranked') {
+          await expect(result.getByTestId('points-help')).toContainText('Borda count')
+          await expect(result.getByTestId('result-bars-share')).toHaveCount(0)
+        }
+        if (run.layout === 'single') await expect(result.getByTestId('layout-rule')).toContainText('One choice')
       }
-      await expect(page.getByTestId('result-block')).not.toContainText('Ballots are not proven valid')
-
-      // A verified election's tally is shown in its ballot fields, decoded from the packed lanes
-      // with the hub's policy, and named as the hub's word (ruling R38).
-      const shown = await decodedTallyIn(page, 'Tally reported by the hub', 'Packed lanes reported by the hub')
-      expect(shown.fields).toEqual(tally)
-      expect(shown.authenticated).toBe(false)
-      if (hub.tally) expect(shown.lanes).toEqual(hub.tally)
-      if (hub.fieldTally) expect(shown.fields).toEqual(hub.fieldTally)
-      await expect(page.getByText(/Decoded from the packed lanes with the policy this hub serves/)).toBeVisible()
       await openTab(page, 'Technical')
-      await expect(partials).toContainText('Sums per packed lane')
-
-      // The parameters show the ballot of the policy, and the signed numbers as its packing.
       const mode = page.getByTestId('ballot-mode')
-      await expect(mode.getByTestId('ballot-fields')).toHaveText(String(shown.fields.length))
-      await expect(mode.getByTestId('packed-lanes')).toHaveText(String(shown.lanes.length))
-      await expect(mode).toContainText('Value per field')
-      await expect(mode).toContainText('Lane maximum')
-      await expect(mode.getByRole('list', { name: 'Ballot rules' }).getByRole('listitem').first()).toBeVisible()
-      await expect(page.getByText('Maximum value per field')).toHaveCount(0)
+      await expect(mode.getByTestId('ballot-layout')).toHaveAttribute('data-kind', run.layout)
+      await expect(mode.getByTestId('ballot-fields')).toHaveText(String(expected.length))
+      await expect(mode.getByTestId('max-weight')).toHaveText('1')
     })
   }
 
   test('search finds an election and a ballot, and explains what it cannot look up', async ({ page }) => {
     await page.goto('/')
-    await switchHub(page, VERIFIED)
+    await switchHub(page, HUB)
     const id = await openElection(page)
     await (await batchLinks(page)).first().click()
     const digest = await page.getByTestId('ballot-row').first().getByRole('link').getAttribute('href')
@@ -189,7 +209,7 @@ test.describe('browsing', () => {
 
   test('not found: unknown pages, elections and ballots', async ({ page }) => {
     await page.goto('/')
-    await switchHub(page, STOCK)
+    await switchHub(page, HUB)
     await page.goto('/no/such/page')
     await expect(page.getByText('Page not found')).toBeVisible()
     await page.goto(`/elections/${'0'.repeat(64)}`)
@@ -206,79 +226,81 @@ test.describe('browsing', () => {
 })
 
 test.describe('verification', () => {
-  for (const hub of HUBS) {
-    test(`trust-list setup and in-browser verification of the ${hub.name} hub reach "verified"`, async ({ page, request }) => {
-      test.skip(!hub.trustedListUrl, `set ${hub.name.toUpperCase()}_TRUSTED_URL`)
-      await page.goto('/')
-      await switchHub(page, hub)
-      const list = await trustedListText(page, request, hub)
-      await pasteTrustedList(page, list)
-      await openElection(page)
-      await withoutAutoCheck(page)
+  test('trust-list setup and in-browser verification reach "verified", and say the ballot proofs were not checked', async ({ page, request }) => {
+    test.skip(!HUB.trustedListUrl, 'set TRUSTED_URL')
+    await page.goto('/')
+    await switchHub(page, HUB)
+    const list = await trustedListText(page, request, HUB)
+    await pasteTrustedList(page, list)
+    await openCensusElection(page)
+    await withoutAutoCheck(page)
 
-      // The source and SHA-256 of the list are on screen before the run.
-      await expect(page.getByRole('main').getByTestId('trust-summary')).toHaveAttribute('data-trust-source', 'user')
-      const sha = await page.getByRole('main').getByTestId('trust-sha256').textContent()
-      expect(sha).toMatch(/^[0-9a-f]{64}$/)
-      await expect(page.getByTestId('verification-plan')).toContainText(/The check reads \d+ sealed ballots?/)
+    // The source and SHA-256 of the list are on screen before the run.
+    await expect(page.getByRole('main').getByTestId('trust-summary')).toHaveAttribute('data-trust-source', 'user')
+    const sha = await page.getByRole('main').getByTestId('trust-sha256').textContent()
+    expect(sha).toMatch(/^[0-9a-f]{64}$/)
+    await expect(page.getByTestId('verification-plan')).toContainText(/The check reads \d+ sealed ballots?/)
+    // What checking the proofs would add is said before anything runs.
+    await expect(page.getByTestId('proof-cost')).toContainText(/more to download and .+ of work in this browser/)
 
-      const reported = await tallyIn(page, 'Tally reported by the hub')
-      await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
-      const badge = await runVerification(page)
-      await expect(badge).toHaveText('The count is correct')
-      await expect(page.getByTestId('verification-report')).toHaveAttribute('data-verdict', 'verified')
-      // The check marks the one result block: it never draws the totals a second time.
-      await expect(page.getByTestId('result-block')).toHaveCount(1)
-      await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'checked')
-      await expect(page.getByTestId('result-mark')).toContainText(
-        'checked by your browser: these totals are the sum of the counted ballots'
-      )
-      await expect(page.getByTestId('check-match')).toContainText('matches the published results')
-      await expect(page.getByLabel('Tally reported by the hub')).toHaveCount(0)
-      const checked = await tallyIn(page, 'Tally computed by the check')
-      expect(checked).toEqual(reported)
-      if (hub.verified) {
-        // The check's tally is decoded with the policy bound to the params it authenticated.
-        const proven = await decodedTallyIn(page, 'Tally computed by the check', 'Packed lanes computed by the check')
-        expect(proven.authenticated).toBe(true)
-        expect(proven.fields).toEqual(checked)
-        if (hub.tally) expect(proven.lanes).toEqual(hub.tally)
-        if (hub.fieldTally) expect(checked).toEqual(hub.fieldTally)
-      } else if (hub.tally) expect(checked).toEqual(hub.tally)
-      await expect(page.getByTestId('check-match')).toHaveAttribute('data-match', 'true')
-      await expect(page.getByTestId('verification-report')).toContainText(
-        hub.verified ? 'ballot validity rests on the wardens' : 'Not covered: whether each ballot followed the ballot rules'
-      )
+    const reported = await tallyIn(page, 'Tally reported by the hub')
+    await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
+    const badge = await runVerification(page)
+    await expect(badge).toHaveText('The count is correct')
+    await expect(page.getByTestId('verification-report')).toHaveAttribute('data-verdict', 'verified')
+    // The check marks the one result block: it never draws the totals a second time.
+    await expect(page.getByTestId('result-block')).toHaveCount(1)
+    await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'checked')
+    await expect(page.getByTestId('result-mark')).toContainText(
+      'checked by your browser: these totals are the sum of the counted ballots'
+    )
+    await expect(page.getByTestId('check-match')).toContainText('matches the published results')
+    await expect(page.getByLabel('Tally reported by the hub')).toHaveCount(0)
+    const checked = await tallyIn(page, 'Tally computed by the check')
+    expect(checked).toEqual(reported)
+    // The check's tally is decoded with the policy bound to the params it authenticated.
+    const proven = await decodedTallyIn(page, 'Tally computed by the check', 'Packed lanes computed by the check')
+    expect(proven.authenticated).toBe(true)
+    expect(proven.fields).toEqual(checked)
+    if (HUB.tally) expect(proven.lanes).toEqual(HUB.tally)
+    if (HUB.fieldTally) expect(checked).toEqual(HUB.fieldTally)
+    await expect(page.getByTestId('check-match')).toHaveAttribute('data-match', 'true')
+    // A run without the ballot proofs says so (AC13).
+    await expect(page.getByTestId('verdict-caveat')).toContainText('Ballot proofs not checked')
+    await expect(page.getByTestId('verification-report')).toContainText('Whole election')
 
-      // A verdict belongs to its run: another trust anchor, or another hub, removes it.
-      await useNoList(page)
-      await expect(page.getByTestId('verification-report')).toHaveCount(0)
-      await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
-      await expect(page.getByRole('button', { name: 'Run a self-consistency check' })).toBeVisible()
-    })
-  }
+    // A verdict belongs to its run: another trust anchor removes it.
+    await useNoList(page)
+    await expect(page.getByTestId('verification-report')).toHaveCount(0)
+    await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
+    await expect(page.getByRole('button', { name: 'Run a self-consistency check' })).toBeVisible()
+  })
 
   test('the proof option belongs to the question: ticking it clears the verdict, and proofs verify', async ({ page, request }) => {
-    test.skip(!VERIFIED.trustedListUrl, 'set VERIFIED_TRUSTED_URL')
+    test.skip(!HUB.trustedListUrl, 'set TRUSTED_URL')
     await page.goto('/')
-    await switchHub(page, VERIFIED)
-    await pasteTrustedList(page, await trustedListText(page, request, VERIFIED))
-    await openElection(page)
+    await switchHub(page, HUB)
+    await pasteTrustedList(page, await trustedListText(page, request, HUB))
+    await openCensusElection(page)
     await expect(await runVerification(page)).toHaveText('The count is correct')
 
     await toggleProofs(page)
     await expect(page.getByTestId('verification-report')).toHaveCount(0)
     await expect(await runVerification(page)).toHaveText('The count is correct')
     await expect(page.getByTestId('verification-report')).toContainText('Whole election, every ballot proof')
+    await expect(page.getByTestId('verdict-caveat')).toHaveCount(0)
+    await expect(page.getByTestId('verification-report')).not.toContainText(/proofs not checked/i)
 
-    // Leaving for the other hub and coming back does not bring the verdict back.
-    await switchHub(page, STOCK)
-    await expect(page.getByTestId('verification-report')).toHaveCount(0)
+    // Leaving for another hub and coming back does not bring the verdict back.
+    if (SECOND) {
+      await switchHub(page, SECOND)
+      await expect(page.getByTestId('verification-report')).toHaveCount(0)
+    }
   })
 
   test('without a trusted list, a pass is only a self-consistency label in the warning colour', async ({ page }) => {
     await page.goto('/')
-    await switchHub(page, STOCK)
+    await switchHub(page, HUB)
     await useNoList(page)
     await openElection(page)
     await expect(page.getByText('No trusted wardens list for this hub')).toBeVisible()
@@ -300,13 +322,13 @@ test.describe('verification', () => {
 
   test('the operator-supplied list is labelled as such and verifies', async ({ page }) => {
     await page.goto('/')
-    await switchHub(page, VERIFIED)
+    await switchHub(page, HUB)
     const menu = await openHubMenu(page)
     const summary = menu.getByTestId('trust-summary')
     await expect(summary).not.toHaveAttribute('data-trust-status', 'loading')
     const useConfig = menu.getByRole('button', { name: 'Use the operator’s list' })
     if ((await summary.getAttribute('data-trust-source')) !== 'config') {
-      test.skip(!(await useConfig.isVisible()), 'this explorer presets no trusted list for the verified hub')
+      test.skip(!(await useConfig.isVisible()), 'this explorer presets no trusted list for the hub')
       await useConfig.click()
     }
     await expect(summary).toHaveAttribute('data-trust-source', 'config')
@@ -321,12 +343,12 @@ test.describe('verification', () => {
 
 test.describe('receipt check', () => {
   test('the receipt file runs the light check and shows the ballot as counted', async ({ page, request }) => {
-    const receipt = verifiedReceipt()
-    test.skip(!receipt || !VERIFIED.trustedListUrl, 'set VERIFIED_RECEIPT_FILE and VERIFIED_TRUSTED_URL')
+    const receipt = countedReceipt()
+    test.skip(!receipt || !HUB.trustedListUrl, 'set RECEIPT_FILE and TRUSTED_URL')
     const { electionId, pkgDigest } = JSON.parse(receipt!) as { electionId: string; pkgDigest: string }
     await page.goto('/')
-    await switchHub(page, VERIFIED)
-    await pasteTrustedList(page, await trustedListText(page, request, VERIFIED))
+    await switchHub(page, HUB)
+    await pasteTrustedList(page, await trustedListText(page, request, HUB))
 
     await page.goto('/verify')
     await expect(page.getByText(/sees which ballot is looked up/)).toBeVisible()
@@ -350,11 +372,11 @@ test.describe('receipt check', () => {
     await expect(page.getByTestId('receipt-fate')).toHaveAttribute('data-counted', 'true')
   })
 
-  test('a digest alone gives the hub’s report and the full check, not the light one', async ({ page, request }) => {
-    test.skip(!STOCK.trustedListUrl, 'set STOCK_TRUSTED_URL')
+  test('a digest alone gives the hub’s report and the full check; the light one needs the code', async ({ page, request }) => {
+    test.skip(!HUB.trustedListUrl, 'set TRUSTED_URL')
     await page.goto('/')
-    await switchHub(page, STOCK)
-    await pasteTrustedList(page, await trustedListText(page, request, STOCK))
+    await switchHub(page, HUB)
+    await pasteTrustedList(page, await trustedListText(page, request, HUB))
     const id = await openElection(page)
     await (await batchLinks(page)).first().click()
     await page.getByTestId('ballot-row').first().getByRole('link').click()
@@ -369,8 +391,9 @@ test.describe('receipt check', () => {
     await expect(steps.nth(0)).toContainText('Sent')
     await expect(steps.nth(1)).toContainText(/Stored by the wardens and logged.*in batch \d+/)
     await expect(steps.nth(2)).toContainText(/ounted/)
-    // A stock election has one check, so the light one is not offered at all.
-    await expect(page.getByTestId('light-check')).toHaveCount(0)
+    // A digest carries no settings the voter saw, so the light check cannot run on it.
+    await expect(page.getByRole('button', { name: 'Run the light check' })).toBeDisabled()
+    await expect(page.getByTestId('light-blocked')).toContainText('needs your verification code or receipt file')
     await expect(page.getByTestId('full-check')).toContainText('Recount the whole election')
 
     await page.getByRole('button', { name: 'Run the full check' }).click()

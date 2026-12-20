@@ -157,7 +157,7 @@ export class ElectionVerifier implements VerifierService {
   }
 
   /**
-   * The light check of a verified election: counted, or proven not in the counted set, for the
+   * The light check of an election: counted, or proven not in the counted set, for the
    * params the receipt holds. Needs a trusted list; the hub sees which receipt is asked for.
    */
   async checkReceipt(receipt: Receipt | string, options: CallOptions = {}): Promise<Report> {
@@ -188,7 +188,7 @@ export class ElectionVerifier implements VerifierService {
   }
 
   /**
-   * The hub's policy of a verified election, strictly decoded in WASM: the ballot's fields and
+   * The hub's policy of the election, strictly decoded in WASM: the ballot's fields and
    * rules. It is the hub's word until its `paramsDigest` equals one you trust.
    */
   async describePolicy(electionId: Hex, options: CallOptions = {}): Promise<BallotPolicy | null> {
@@ -198,7 +198,7 @@ export class ElectionVerifier implements VerifierService {
   }
 
   /**
-   * The per-field sums of a verified election's lane tally, decoded in WASM with the hub's
+   * The per-field sums of an election's lane tally, decoded in WASM with the hub's
    * policy. With `paramsDigest` (a verified report's), a policy of other params throws
    * `VerificationError`; without it the result is `authenticated: false`.
    */

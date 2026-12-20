@@ -1,5 +1,5 @@
 import { Box, Button, Flex, Grid, Link, Stack, Text, Textarea } from '@chakra-ui/react'
-import { describeError, ModeTag, Notice, PageHeader, PageSection, QueryError, Term, hubHost, useHub } from '@vocdoni/wardens-ui'
+import { describeError, Notice, PageHeader, PageSection, QueryError, Term, hubHost, useHub } from '@vocdoni/wardens-ui'
 import { useCallback, useMemo, useRef } from 'react'
 import { LuArrowRight, LuUpload } from 'react-icons/lu'
 import { Link as RouterLink, useLocation, useNavigate } from 'react-router'
@@ -88,7 +88,6 @@ const VerifyReceiptPage = () => {
     })
   }
 
-  const verified = election.data?.verified
   const selfCheck = resolved.status === 'none'
   const running = state.status === 'running'
   const lightBlocked = selfCheck
@@ -96,8 +95,6 @@ const VerifyReceiptPage = () => {
     : !pinned
       ? 'The light check needs your verification code or receipt file: it holds the election settings you saw when you voted.'
       : undefined
-  // A stock election has no light check, so its one check is offered alone.
-  const lightOffered = verified !== false
   const title = metadata.status === 'ok' ? metadata.doc.metadata.title : undefined
 
   return (
@@ -202,7 +199,6 @@ const VerifyReceiptPage = () => {
                       {electionName(target.electionId, title)} <LuArrowRight />
                     </RouterLink>
                   </Link>
-                  <ModeTag verified={election.data.verified} />
                   <Box w='full' data-testid='receipt-election-tell'>
                     <ElectionTell election={election.data} />
                   </Box>
@@ -225,10 +221,9 @@ const VerifyReceiptPage = () => {
               ) : (
                 <Grid
                   gap={4}
-                  templateColumns={{ base: 'minmax(0, 1fr)', lg: lightOffered ? 'minmax(0, 1fr) minmax(0, 1fr)' : 'minmax(0, 1fr)' }}
+                  templateColumns={{ base: 'minmax(0, 1fr)', lg: 'minmax(0, 1fr) minmax(0, 1fr)' }}
                 >
-                  {lightOffered && (
-                    <Box border='1px solid' borderColor='border' borderRadius='md' p={4} data-testid='light-check'>
+                  <Box border='1px solid' borderColor='border' borderRadius='md' p={4} data-testid='light-check'>
                       <Text fontWeight='bold'>
                         Quick answer: is it counted?{' '}
                         <Text as='span' fontSize='xs' fontWeight='normal' color='fg.muted'>
@@ -248,8 +243,7 @@ const VerifyReceiptPage = () => {
                           {lightBlocked}
                         </Text>
                       )}
-                    </Box>
-                  )}
+                  </Box>
                   <Box border='1px solid' borderColor='border' borderRadius='md' p={4} data-testid='full-check'>
                     <Text fontWeight='bold'>
                       Recount the whole election{' '}

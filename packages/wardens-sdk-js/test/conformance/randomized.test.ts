@@ -1,6 +1,6 @@
 /**
- * Randomized outputs (SDK spec §11, conformance 3): election drafts, signatures, and stock,
- * CSP and verified ballots built by the SDK with real keys and fresh randomness. The suite only
+ * Randomized outputs (SDK spec §11, conformance 3): election drafts, signatures, and proven
+ * census and CSP ballots built by the SDK with real keys and fresh randomness. The suite only
  * writes them to $WARDENS_CONFORMANCE_OUT; `check-js` (Rust) verifies each one.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -92,24 +92,20 @@ describe.each(SHAPES)('%s', (shape: ShapeName) => {
         trustedList: c.trustedList,
         paramsHex: draft.paramsHex,
         censusHex: bytesToHex(draft.census),
-        policyHex: draft.policy ? bytesToHex(draft.policy.bytes) : null,
+        policyHex: bytesToHex(draft.policy.bytes),
         describe: expectedJson(draft),
       });
 
       hub.state.censusLength = draft.census.length;
-      const created = await make(v.now).organizer.submitElection(draft, {
-        installPolicy: hub.installPolicy,
-        policyTimeoutMs: 5_000,
-      });
+      const created = await make(v.now).organizer.submitElection(draft);
       await make(v.now + 700).organizer.closeElection(created.electionId);
       await make(v.now + 700).organizer.extendTallyDeadline(created.electionId, v.now + 4_000);
       await organizer.destroy();
     }
   );
 
-  // Stock ballots are cheap, so two voters; a verified ballot carries a STARK proof, so one.
-  const voters = v.verified ? [3] : [1, 2];
-  it.each(voters)('builds and sends a ballot of voter %i', async index => {
+  // A ballot carries a STARK proof, so one voter.
+  it.each([3])('builds and sends a ballot of voter %i', async index => {
     const voter = c.voters[index];
     const key = await LocalSigner.fromSeed(voter.seedHex, { runtime });
     const signer = recording(key, voter.pkHex, voter.seedHex);
@@ -129,7 +125,7 @@ describe.each(SHAPES)('%s', (shape: ShapeName) => {
     const result = await env.voter.castBallot(
       {
         electionId: v.electionId,
-        votes: v.verified ? [1, 2, 0] : [3, 4],
+        votes: [1, 2, 0],
         credential: v.credentials?.[index].credentialHex,
       },
       {

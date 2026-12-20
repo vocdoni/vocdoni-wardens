@@ -1,7 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { atLeast, openVoterKey, ROBOT_STEP_MS, waitStored } from './vote'
+import { atLeast, castAnswers, openVoterKey, ROBOT_STEP_MS, sealFailure, waitStored } from './vote'
 
 vi.mock('@vocdoni/wardens-sdk', () => ({
+  WasmError: class WasmError extends Error {
+    constructor(
+      readonly reason: string,
+      message: string
+    ) {
+      super(message)
+    }
+  },
+  encodeAnswers: () => Promise.resolve([0n, 1n]),
+  encodeReceiptCode: () => Promise.resolve('CODE'),
+  hexToBytes: () => new Uint8Array(),
   GateClient: class {
     challenge = () => Promise.resolve({})
     requestCredential = () => Promise.resolve(new Uint8Array([1, 2]))
@@ -9,11 +20,11 @@ vi.mock('@vocdoni/wardens-sdk', () => ({
   solveChallenge: () => Promise.resolve({}),
   bytesToHex: () => '0102',
 }))
-const waitForBallotStatus = vi.hoisted(() => vi.fn())
+const { waitForBallotStatus, castBallot } = vi.hoisted(() => ({ waitForBallotStatus: vi.fn(), castBallot: vi.fn() }))
 vi.mock('~sdk/signers', () => ({
   newDemoKey: () => Promise.resolve({ seed: 'aa', publicKey: 'pk' }),
   voterIdOf: () => Promise.resolve('voter'),
-  withSigningSdk: (_hub: string, _anchor: unknown, _seed: string, use: (sdk: unknown) => unknown) => use({ waitForBallotStatus }),
+  withSigningSdk: (_hub: string, _anchor: unknown, _seed: string, use: (sdk: unknown) => unknown) => use({ waitForBallotStatus, castBallot }),
 }))
 
 describe('the robot check step', () => {
@@ -55,5 +66,31 @@ describe('waiting for the wardens', () => {
     expect(waitForBallotStatus).toHaveBeenLastCalledWith('e1', 'dd', {})
     await waitStored({ ...args, timeoutMs: 5_000 })
     expect(waitForBallotStatus).toHaveBeenLastCalledWith('e1', 'dd', { timeoutMs: 5_000 })
+  })
+})
+
+describe('sealing a ballot', () => {
+  const args = { hubUrl: 'http://hub', anchor: { text: '', source: 'config' as const }, electionId: 'e1', paramsHex: '00', doc: {} as never, answer: [1], seed: 'aa' }
+
+  it('shows the SDK’s stages as reading the rules, proving and sending', async () => {
+    castBallot.mockImplementation(async (_config: unknown, options: { onProgress: (p: { stage: string }) => void }) => {
+      for (const stage of ['key-set', 'policy', 'weight', 'building', 'proving', 'signing', 'submitting']) options.onProgress({ stage })
+      return { receipt: {}, pkgDigest: 'dd' }
+    })
+    const phases: string[] = []
+    expect(await castAnswers({ ...args, onPhase: (p) => phases.push(p) })).toEqual({ code: 'CODE', pkgDigest: 'dd' })
+    expect(phases.filter((p, i) => p !== phases[i - 1])).toEqual(['rules', 'proving', 'sending'])
+    expect(castBallot.mock.calls[0][0]).toMatchObject({ electionId: 'e1', votes: [0n, 1n], expectedParamsHex: '00' })
+  })
+
+  it('tells a device that could not prove from code that did not load, also behind a cause', async () => {
+    const { WasmError } = await import('@vocdoni/wardens-sdk')
+    expect(sealFailure(new WasmError('trap', 'unreachable'))).toBe('device')
+    expect(sealFailure(new WasmError('worker', 'the worker ended'))).toBe('device')
+    expect(sealFailure(new WasmError('load', 'HTTP 503'))).toBe('load')
+    expect(sealFailure(new WasmError('integrity', 'pin'))).toBe('load')
+    expect(sealFailure(new Error('wrapped', { cause: new WasmError('trap', 'out of memory') }))).toBe('device')
+    expect(sealFailure(new Error('refused'))).toBeUndefined()
+    expect(sealFailure('text')).toBeUndefined()
   })
 })

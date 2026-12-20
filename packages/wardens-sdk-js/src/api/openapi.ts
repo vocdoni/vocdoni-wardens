@@ -524,7 +524,7 @@ export interface components {
       pruned: boolean;
       /**
        * Format: int64
-       * @description Packages held in quarantine now (verified elections).
+       * @description Packages held in quarantine now.
        */
       quarantinedCount: number;
       /**
@@ -539,7 +539,7 @@ export interface components {
       timeline: components['schemas']['TimelineStep'][];
     };
     /**
-     * @description The group an election's stored v2 description claims (SPEC.md "Election groups").
+     * @description The group an election's stored shard (v4) description claims (SPEC.md "Election groups").
      *     `manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that
      *     lists the election; readers still compare it with the digest they pinned.
      */
@@ -591,8 +591,6 @@ export interface components {
        *     (`GET /elections/{electionId}/metadata`) before trusting it.
        */
       title: string | null;
-      /** @description The params' verified flag (ballot and complaint proofs). */
-      verified: boolean;
       /**
        * Format: int64
        * @description Distinct voters in the log.
@@ -647,7 +645,7 @@ export interface components {
      * @enum {string}
      */
     Failure: 'ceremony_timeout' | 'tally_timeout' | 'inconsistent';
-    /** @description The freeze of a verified election. */
+    /** @description The election's freeze: the exclusion set and counted set a quorum of wardens certified. */
     FreezeView: {
       /** @description Committee indices whose freeze acks are stored. */
       ackIndices: number[];
@@ -754,11 +752,9 @@ export interface components {
       /**
        * Format: int32
        * @description The hub-warden session protocol version.
-       * @example 11
+       * @example 12
        */
       protocolVersion: number;
-      /** @description This hub has a ballot validator, so it serves verified elections only. */
-      verified: boolean;
       /**
        * Format: int32
        * @description Registered wardens.

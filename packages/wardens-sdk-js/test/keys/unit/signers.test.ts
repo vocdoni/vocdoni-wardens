@@ -24,7 +24,7 @@ import {
   extendRequest,
   publicPackage,
   signingMessage,
-  stockParams,
+  censusParams,
   voterIdOf,
 } from '../../helpers/signRequests';
 import { REAL, REAL_WASM, REAL_WORKER } from '../../helpers/runtimeEnv';
@@ -69,13 +69,13 @@ describe.skipIf(!REAL)('signers on the real WASM', () => {
     runtimes = [];
   });
 
-  // An organizer, a voter, their stock election and one request of each purpose.
+  // An organizer, a voter, their election and one request of each purpose.
   const setup = async () => {
     const runtime = make();
     const organizer = await LocalSigner.generate({ runtime });
     const voter = await LocalSigner.generate({ runtime });
     const voterPk = await voter.getPublicKey();
-    const params = await stockParams(await organizer.getPublicKey(), voterPk);
+    const params = await censusParams(await organizer.getPublicKey(), voterPk);
     const id = params.slice(1, 33);
     const voterId = voterIdOf(voterPk);
     const castAt = BigInt(Math.floor(Date.now() / 1000));

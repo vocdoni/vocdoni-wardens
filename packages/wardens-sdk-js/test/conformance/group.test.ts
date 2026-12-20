@@ -1,7 +1,7 @@
 /**
  * The group vectors of `wardens-sdk` (`tests/group_vectors.rs` writes
  * `test/fixtures/group-vectors.json`), reproduced through the shipped WASM: the manifest's roll,
- * group id and digest, the shard rule, an amendment, a transcript, and the v2 descriptions each
+ * group id and digest, the shard rule, an amendment, a transcript, and the v4 descriptions each
  * reader accepts or refuses alike (S2 AC1, AC2).
  */
 import { readFileSync } from 'node:fs';
@@ -24,7 +24,7 @@ interface Vectors {
   };
   amend: { canonicalHex: string };
   transcript: { manifestDigest: string; records: unknown[]; digest: string };
-  metadataV2: { name: string; doc: string; ok: boolean }[];
+  metadataV4: { name: string; doc: string; ok: boolean }[];
 }
 
 const v = JSON.parse(
@@ -79,8 +79,8 @@ describe.skipIf(!REAL)('group vectors', () => {
     ).toBe(v.transcript.digest);
   });
 
-  it('accepts and refuses the v2 descriptions as Rust does', async () => {
-    for (const d of v.metadataV2) {
+  it('accepts and refuses the v4 descriptions as Rust does', async () => {
+    for (const d of v.metadataV4) {
       const ok = await metadataLayout(new TextEncoder().encode(d.doc), { runtime }).then(
         () => true,
         () => false

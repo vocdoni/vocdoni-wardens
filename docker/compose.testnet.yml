@@ -1,10 +1,10 @@
-# A whole test network with throwaway keys: stock hub (8700) + 3 wardens, verified hub (8701) +
-# 3 wardens, explorer (8080), voting app (8090) and the stock hub's gate (8095, mail to an outbox);
-# host ports from STOCK_HUB_PORT, VERIFIED_HUB_PORT, EXPLORER_PORT, VOTINGAPP_PORT and GATE_PORT.
-# `--allow-any-organizer` is for this network only.
+# A whole test network with throwaway keys: the hub (8700) and its 3 wardens, the explorer (8080),
+# the voting app (8090) and the hub's gate (8095, mail to an outbox); host ports from HUB_PORT,
+# EXPLORER_PORT, VOTINGAPP_PORT and GATE_PORT. Every election is verified: its ballot policy comes
+# with the create request. `--allow-any-organizer` is for this network only.
 #   docker compose -f docker/compose.testnet.yml up -d --wait
-# PUBLIC_HOST (default localhost) is the address a browser on another machine uses for the hubs,
-# the apps and the trusted lists.
+# PUBLIC_HOST (default localhost) is the address a browser on another machine uses for the hub,
+# the apps and the trusted list.
 # Profile `e2e` holds the end-to-end runs that docker/e2e.sh drives.
 x-image: &image
   image: ${WARDENS_IMAGE:-wardens}
@@ -12,20 +12,11 @@ x-image: &image
 
 x-warden: &warden
   <<: *image
-  entrypoint: ["/bin/sh", "-c", 'exec "$$WARDEN_BIN" "$$@"', "--"]
-  volumes: [net:/net, trusted:/trusted:ro, policies:/policies]
-  restart: unless-stopped
-
-x-hub: &hub
-  <<: *image
-  volumes: [net:/net, policies:/policies]
-  healthcheck:
-    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8700/v1/health"]
-    interval: 2s
-    timeout: 3s
-    retries: 30
+  entrypoint: [warden]
+  volumes: [net:/net, trusted:/trusted:ro]
   depends_on:
     init: { condition: service_completed_successfully }
+    hub: { condition: service_healthy }
   restart: unless-stopped
 
 x-e2e: &e2e
@@ -39,84 +30,38 @@ services:
     entrypoint: [testnet-init]
     volumes: [net:/net, trusted:/trusted]
 
-  hub-stock:
-    <<: *hub
+  hub:
+    <<: *image
     entrypoint: [wardens-hub]
     command:
       - --listen=0.0.0.0:8700
-      - --data-dir=/net/hub-stock
-      - --registry=/net/registry-stock.txt
+      - --data-dir=/net/hub
+      - --registry=/net/registry.txt
       - --allow-any-organizer
       - --cors-origin=*
       - --cors-write-origin=*
-    ports: ["${STOCK_HUB_PORT:-8700}:8700"]
-
-  hub-verified:
-    <<: *hub
-    entrypoint: [wardens-hub-verified]
-    command:
-      - --listen=0.0.0.0:8701
-      - --data-dir=/net/hub-verified
-      - --registry=/net/registry-verified.txt
-      - --allow-any-organizer
-      - --policy-dir=/policies
-      - --policy-rescan-secs=2
-      - --cors-origin=*
-      - --cors-write-origin=*
+    volumes: [net:/net]
+    ports: ["${HUB_PORT:-8700}:8700"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8701/v1/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8700/v1/health"]
       interval: 2s
       timeout: 3s
       retries: 30
-    ports: ["${VERIFIED_HUB_PORT:-8701}:8701"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+    restart: unless-stopped
 
   warden-1:
     <<: *warden
-    command: [run, --data-dir=/net/w1, --hub=http://hub-stock:8700, --trusted=/trusted/stock.txt]
-    environment: { WARDEN_BIN: warden }
-    depends_on:
-      init: { condition: service_completed_successfully }
-      hub-stock: { condition: service_healthy }
+    command: [run, --data-dir=/net/w1, --hub=http://hub:8700, --trusted=/trusted/hub.txt]
 
   warden-2:
     <<: *warden
-    command: [run, --data-dir=/net/w2, --hub=http://hub-stock:8700, --trusted=/trusted/stock.txt]
-    environment: { WARDEN_BIN: warden }
-    depends_on:
-      init: { condition: service_completed_successfully }
-      hub-stock: { condition: service_healthy }
+    command: [run, --data-dir=/net/w2, --hub=http://hub:8700, --trusted=/trusted/hub.txt]
 
   warden-3:
     <<: *warden
-    command: [run, --data-dir=/net/w3, --hub=http://hub-stock:8700, --trusted=/trusted/stock.txt]
-    environment: { WARDEN_BIN: warden }
-    depends_on:
-      init: { condition: service_completed_successfully }
-      hub-stock: { condition: service_healthy }
-
-  warden-4:
-    <<: *warden
-    command: [run, --data-dir=/net/w4, --hub=http://hub-verified:8701, --trusted=/trusted/verified.txt, --policy-dir=/policies, --policy-rescan-secs=2]
-    environment: { WARDEN_BIN: warden-verified }
-    depends_on:
-      init: { condition: service_completed_successfully }
-      hub-verified: { condition: service_healthy }
-
-  warden-5:
-    <<: *warden
-    command: [run, --data-dir=/net/w5, --hub=http://hub-verified:8701, --trusted=/trusted/verified.txt, --policy-dir=/policies, --policy-rescan-secs=2]
-    environment: { WARDEN_BIN: warden-verified }
-    depends_on:
-      init: { condition: service_completed_successfully }
-      hub-verified: { condition: service_healthy }
-
-  warden-6:
-    <<: *warden
-    command: [run, --data-dir=/net/w6, --hub=http://hub-verified:8701, --trusted=/trusted/verified.txt, --policy-dir=/policies, --policy-rescan-secs=2]
-    environment: { WARDEN_BIN: warden-verified }
-    depends_on:
-      init: { condition: service_completed_successfully }
-      hub-verified: { condition: service_healthy }
+    command: [run, --data-dir=/net/w3, --hub=http://hub:8700, --trusted=/trusted/hub.txt]
 
   explorer:
     image: ${EXPLORER_IMAGE:-wardens-explorer}
@@ -124,24 +69,23 @@ services:
     environment:
       # URLs the browser follows, not the containers: PUBLIC_HOST is the address the browser reaches
       # this machine by (an IP or a name) when it is not the one running the network.
-      EXPLORER_HUB_URL: http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}
-      EXPLORER_HUBS: "Stock hub=http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}/trusted/stock.txt,Verified hub=http://${PUBLIC_HOST:-localhost}:${VERIFIED_HUB_PORT:-8701}|http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}/trusted/verified.txt"
+      EXPLORER_HUB_URL: http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}
+      EXPLORER_HUBS: "Test hub=http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}/trusted/hub.txt"
     volumes: [trusted:/trusted:ro]
     ports: ["${EXPLORER_PORT:-8080}:8080"]
     depends_on:
-      hub-stock: { condition: service_healthy }
-      hub-verified: { condition: service_healthy }
+      hub: { condition: service_healthy }
     restart: unless-stopped
 
-  # Invitation mail and open-mode credentials for the stock hub. Mail goes to the gate-outbox
+  # Invitation mail and open-mode credentials for the hub. Mail goes to the gate-outbox
   # volume, links included: tests only.
   gate:
     <<: *image
     entrypoint: [wardens-gate]
     command:
       - --listen=0.0.0.0:8095
-      - --hub=http://hub-stock:8700
-      - --public-hub=http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}
+      - --hub=http://hub:8700
+      - --public-hub=http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}
       - --vote-url=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
       - --cors-origin=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
       - --data-dir=/data/gate
@@ -159,24 +103,23 @@ services:
       timeout: 3s
       retries: 30
     depends_on:
-      hub-stock: { condition: service_healthy }
+      hub: { condition: service_healthy }
     restart: unless-stopped
 
-  # Creates stock elections and casts ballots on the stock hub, for something to see in the explorer.
-  # It serves the same trusted lists as the explorer, from the same volume.
+  # Creates elections and casts proven ballots on the hub, for something to see in the explorer.
+  # It serves the same trusted list as the explorer, from the same volume.
   votingapp:
     image: ${VOTINGAPP_IMAGE:-wardens-votingapp}
     build: { context: .., dockerfile: docker/webapp.Dockerfile, args: { APP: votingapp } }
     environment:
-      VOTINGAPP_HUB_URL: http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}
-      VOTINGAPP_HUBS: "Stock hub=http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/stock.txt,Verified hub=http://${PUBLIC_HOST:-localhost}:${VERIFIED_HUB_PORT:-8701}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/verified.txt"
+      VOTINGAPP_HUB_URL: http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}
+      VOTINGAPP_HUBS: "Test hub=http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/hub.txt"
       VOTINGAPP_EXPLORER_URL: http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}
       VOTINGAPP_GATE_URL: http://${PUBLIC_HOST:-localhost}:${GATE_PORT:-8095}
     volumes: [trusted:/trusted:ro]
     ports: ["${VOTINGAPP_PORT:-8090}:8080"]
     depends_on:
-      hub-stock: { condition: service_healthy }
-      hub-verified: { condition: service_healthy }
+      hub: { condition: service_healthy }
     restart: unless-stopped
 
   # The native verifier for the SDK e2e's parity step: both images are bookworm, so the binary runs
@@ -187,8 +130,8 @@ services:
     entrypoint: [cp, /usr/local/bin/wardens-cli, /data/]
     volumes: [e2e-bin:/data]
 
-  # The SDK e2e (packages/wardens-sdk-js/test/e2e): installs policies in the shared volume as uid
-  # 10001, serves its browser voter's page from this container and writes its results to e2e-out.
+  # The SDK e2e (packages/wardens-sdk-js/test/e2e): proves every ballot in WASM, serves its browser
+  # voter's page from this container and writes its results to e2e-out (uid 10001).
   e2e-check:
     <<: *e2e
     hostname: e2e-check
@@ -197,23 +140,18 @@ services:
     command:
       - >-
         node_modules/.bin/vitest run --config vitest.e2e.config.ts test/e2e/network.test.ts
-        && for hub in stock verified; do
-        (set -a && . /e2e-out/hub-$$hub.env && node_modules/.bin/vitest run --config vitest.e2e.config.ts test/e2e/hub.test.ts)
-        || exit 1; done
+        && (set -a && . /e2e-out/hub.env && node_modules/.bin/vitest run --config vitest.e2e.config.ts test/e2e/hub.test.ts)
     environment:
       WARDENS_E2E: "1"
-      STOCK_HUB_URL: http://hub-stock:8700
-      VERIFIED_HUB_URL: http://hub-verified:8701
+      HUB_URL: http://hub:8700
       TRUSTED_DIR: /trusted
-      POLICY_DIR: /policies
       E2E_OUT: /e2e-out
       WARDENS_CLI: /e2e-bin/wardens-cli
       EXPLORER_URL: http://explorer:8080
-    volumes: [trusted:/trusted:ro, policies:/policies, e2e-out:/e2e-out, e2e-bin:/e2e-bin:ro]
+    volumes: [trusted:/trusted:ro, e2e-out:/e2e-out, e2e-bin:/e2e-bin:ro]
     depends_on:
       e2e-cli: { condition: service_completed_successfully }
-      hub-stock: { condition: service_healthy }
-      hub-verified: { condition: service_healthy }
+      hub: { condition: service_healthy }
       explorer: { condition: service_healthy }
 
   # The explorer's Playwright suite. Host networking, so the browser reaches the hubs and the
@@ -227,17 +165,15 @@ services:
       CI: ${CI:-}
       E2E_STRICT: "1"
       EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
-      STOCK_HUB_URL: http://localhost:${STOCK_HUB_PORT:-8700}
-      VERIFIED_HUB_URL: http://localhost:${VERIFIED_HUB_PORT:-8701}
-      STOCK_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt
-      VERIFIED_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt
+      HUB_URL: http://localhost:${HUB_PORT:-8700}
+      TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/hub.txt
       E2E_DEMO_FILE: /e2e-out/demo.json
-      VERIFIED_RECEIPT_FILE: /e2e-out/receipt-verified.json
+      RECEIPT_FILE: /e2e-out/receipt.json
       E2E_OUTPUT_DIR: /e2e-out/playwright
     volumes: [e2e-out:/e2e-out]
 
   # The gate's three access modes through the SDK (test/e2e/gate.test.ts). It runs after the
-  # explorer suite, which reads the newest finished stock election, and reads the outbox read-only.
+  # explorer suite, which reads the newest finished election, and reads the outbox read-only.
   e2e-gate:
     <<: *e2e
     working_dir: /work/packages/wardens-sdk-js
@@ -245,7 +181,7 @@ services:
       [node_modules/.bin/vitest, run, --config, vitest.e2e.config.ts, test/e2e/gate.test.ts]
     environment:
       WARDENS_E2E: "1"
-      STOCK_HUB_URL: http://hub-stock:8700
+      HUB_URL: http://hub:8700
       TRUSTED_DIR: /trusted
       GATE_URL: http://gate:8095
       GATE_OUTBOX: /outbox
@@ -265,7 +201,7 @@ services:
       E2E_STRICT: "1"
       VOTINGAPP_URL: http://localhost:${VOTINGAPP_PORT:-8090}
       EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
-      STOCK_HUB_URL: http://localhost:${STOCK_HUB_PORT:-8700}
+      HUB_URL: http://localhost:${HUB_PORT:-8700}
       GATE_URL: http://localhost:${GATE_PORT:-8095}
       GATE_OUTBOX: /outbox
       VOTINGAPP_ELECTIONS_FILE: /e2e-out/votingapp-elections.json
@@ -286,12 +222,10 @@ services:
       CI: ${CI:-}
       E2E_STRICT: "1"
       EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
-      STOCK_HUB_URL: http://localhost:${STOCK_HUB_PORT:-8700}
-      VERIFIED_HUB_URL: http://localhost:${VERIFIED_HUB_PORT:-8701}
-      STOCK_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt
-      VERIFIED_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt
+      HUB_URL: http://localhost:${HUB_PORT:-8700}
+      TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/hub.txt
       E2E_DEMO_FILE: /e2e-out/demo.json
-      VERIFIED_RECEIPT_FILE: /e2e-out/receipt-verified.json
+      RECEIPT_FILE: /e2e-out/receipt.json
       E2E_DESCRIBED_FILE: /e2e-out/votingapp-elections.json
       E2E_OUTPUT_DIR: /e2e-out/playwright-described
     volumes: [e2e-out:/e2e-out]
@@ -299,7 +233,6 @@ services:
 volumes:
   net:
   trusted:
-  policies:
   e2e-out:
   e2e-bin:
   gate-data:

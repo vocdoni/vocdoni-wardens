@@ -1,24 +1,16 @@
-import { Box, Heading, Skeleton, Stack, Table, Text } from '@chakra-ui/react'
-import type { ElectionDetail } from '@vocdoni/wardens-sdk'
+import { Box, Skeleton, Stack, Table, Text } from '@chakra-ui/react'
+import { VerificationError, type ElectionDetail } from '@vocdoni/wardens-sdk'
 import { count, Gauge, Notice, QueryError, ResultBars, useHub } from '@vocdoni/wardens-ui'
 import type { Description } from '~api/description'
-import { useDecodedTally, useResult } from '~api/hooks'
+import { useDecodedTally, useFieldTally, useResult } from '~api/hooks'
 import { useResultCheck } from '~api/useResultCheck'
-import { Detail, Plain } from '~components/help/Plain'
+import { Plain } from '~components/help/Plain'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
 import { hubQuery } from '~config/hubParam'
 import { defaultHub } from '~sdk/defaultHub'
 import { ResultCheck } from './ResultCheck'
-import {
-  BASIC_VOTE,
-  DESCRIPTION_MISMATCH,
-  fieldRows,
-  NOT_PROVEN,
-  OPEN_MODE_NOTE,
-  questionViews,
-  TOTALS_DO_NOT_ADD_UP,
-  type QuestionView,
-} from '~lib/results'
+import { ballotView } from '~lib/answers'
+import { DESCRIPTION_MISMATCH, fieldRows, OPEN_MODE_NOTE, resultView, TOTALS_DO_NOT_ADD_UP, type ResultView } from '~lib/results'
 
 /** Exact values, never bars or shares: for totals that do not add up and for unnamed fields. */
 const RawTable = ({ title, rows }: { title: string; rows: { label: string; value: string }[] }) => (
@@ -26,7 +18,7 @@ const RawTable = ({ title, rows }: { title: string; rows: { label: string; value
     <Table.Root size='sm' variant='outline' aria-label={title} data-testid='raw-results'>
       <Table.Header>
         <Table.Row>
-          <Table.ColumnHeader>Option</Table.ColumnHeader>
+          <Table.ColumnHeader>Line</Table.ColumnHeader>
           <Table.ColumnHeader textAlign='end'>Published total</Table.ColumnHeader>
         </Table.Row>
       </Table.Header>
@@ -44,40 +36,29 @@ const RawTable = ({ title, rows }: { title: string; rows: { label: string; value
   </Table.ScrollArea>
 )
 
-export const QuestionResult = ({ view, index, total }: { view: QuestionView; index: number; total: number }) => (
-  <Box as='section' data-testid='question-result' data-consistent={view.consistent || undefined}>
-    {total > 1 && (
-      <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
-        Question <Text as='span' fontFamily='mono'>{index + 1}</Text>
+/** One layout's result: how to read it in a sentence, then bars, or exact numbers when it does not add up. */
+export const LayoutResultView = ({ title, view }: { title: string; view: ResultView }) => (
+  <Box as='section' aria-label={title} data-testid='question-result' data-layout={view.kind} data-consistent={view.consistent || undefined}>
+    {view.note && (
+      <Text fontSize='sm' color='fg.muted' data-testid='result-note'>
+        {view.note}
       </Text>
     )}
-    <Heading as='h3' size='lg' overflowWrap='anywhere'>
-      {view.title}
-    </Heading>
-    {view.type === 'ranked' && view.consistent && (
-      <Text fontSize='sm' color='fg.muted' mt={1}>
-        Ranked question: each ballot gives its first choice the most points and its last choice none. Points are not votes.
-      </Text>
-    )}
-    {view.type === 'multiple' && view.consistent && (
-      <Text fontSize='sm' color='fg.muted' mt={1}>
-        Voters could choose several options, so the percentages are of the ballots and may add up to more than 100%.
-      </Text>
-    )}
-    <Box mt={3}>
+    <Box mt={view.note ? 3 : 0}>
       {view.consistent ? (
         <ResultBars
           rows={view.rows}
-          title={view.title}
+          title={title}
           unit={view.unit}
           total={view.total}
           showShares={view.showShares}
           leaderLabel={view.leaderLabel}
+          rowLabel={view.rowLabel}
         />
       ) : (
         <Stack gap={3}>
           <Notice status='warning'>{TOTALS_DO_NOT_ADD_UP}</Notice>
-          <RawTable title={view.title} rows={view.raw} />
+          <RawTable title={title} rows={view.raw} />
         </Stack>
       )}
     </Box>
@@ -89,7 +70,7 @@ interface Props {
   description: Description | undefined
 }
 
-/** The published result by question, with turnout and what the numbers do and do not prove. */
+/** The published result read by the vote's layout, with turnout and what the page checked. */
 export const ResultsBlock = ({ election, description }: Props) => {
   const { hubUrl } = useHub()
   const q = useResult(election.electionId)
@@ -99,9 +80,14 @@ export const ResultsBlock = ({ election, description }: Props) => {
   const check = useResultCheck(election.electionId, final ? published : undefined)
   // A check that computed other totals shows its own: the page says the service published others.
   const tally = check?.status === 'done' && check.outcome.kind === 'differs' ? check.outcome.tally : published
-  // A hub before schema 17 has no counted number; it has no descriptions either.
-  const counted = q.data?.countedCount ?? election.voterCount
-  const decoded = useDecodedTally(doc, election.paramsHex, tally, counted)
+  // After a check the count is the one it rebuilt. A hub before schema 17 has no counted number; it has no descriptions either.
+  const outcome = check?.status === 'done' ? check.outcome : undefined
+  const passed = outcome && (outcome.kind === 'checked' || outcome.kind === 'self' || outcome.kind === 'differs') ? outcome : undefined
+  const counted = passed?.counted ?? q.data?.countedCount ?? election.voterCount
+  // Checked totals are read only with a description of the params the check authenticated.
+  const decoded = useDecodedTally(doc, tally, counted, passed?.paramsDigest ?? undefined)
+  const mismatch = decoded.error instanceof VerificationError && decoded.error.reason === 'params_mismatch'
+  const fields = useFieldTally(election.electionId, tally, !doc)
   const eligibility = election.params.eligibility
 
   if (q.isError) return <QueryError error={q.error} onRetry={() => void q.refetch()} />
@@ -141,14 +127,22 @@ export const ResultsBlock = ({ election, description }: Props) => {
         </Text>
       )}
 
-      {doc ? (
+      {doc && mismatch ? (
+        <Stack gap={3}>
+          <Box data-testid='params-mismatch'>
+            <Notice status='error' title='The description does not match the checked vote'>
+              The voting service sent this vote’s description with other settings than the ones this page checked, so the
+              checked totals are not read per option here.
+            </Notice>
+          </Box>
+          <RawTable title='Checked totals' rows={fieldRows(tally, 'Checked number')} />
+        </Stack>
+      ) : doc ? (
         decoded.data ? (
-          questionViews(doc.metadata, decoded.data, { final, counted }).map((view, i, all) => (
-            <QuestionResult key={i} view={view} index={i} total={all.length} />
-          ))
+          <LayoutResultView title={doc.metadata.title} view={resultView(ballotView(doc), decoded.data, { final, counted })} />
         ) : decoded.isError ? (
           <Notice status='error' title='The result could not be read'>
-            The published totals do not fit this vote’s questions.
+            The published totals do not fit this vote’s ballot.
           </Notice>
         ) : (
           <Skeleton height='160px' />
@@ -156,24 +150,15 @@ export const ResultsBlock = ({ election, description }: Props) => {
       ) : (
         <Stack gap={3}>
           {description?.status === 'mismatch' && <Notice status='warning'>{DESCRIPTION_MISMATCH}</Notice>}
-          <RawTable title='Published totals' rows={fieldRows(tally)} />
+          {fields.isLoading ? (
+            <Skeleton height='120px' />
+          ) : (
+            <RawTable title='Published totals' rows={fields.data ? fieldRows(fields.data) : fieldRows(tally, 'Published number')} />
+          )}
         </Stack>
       )}
 
-      <Stack gap={2}>
-        {!election.verified && (
-          <Notice status='warning' title={BASIC_VOTE}>
-            <span data-testid='stock-notice'>{NOT_PROVEN}</span>
-            <Detail summary='What this means'>
-              This is a <Plain id='basic'>basic vote</Plain>. Ballots are sealed, so nobody can look inside one, and in a basic vote
-              nothing proves that each ballot was filled in by the rules. This app always fills them in correctly, but a person who
-              is allowed to vote and uses a modified app could send a ballot worth more than one vote. Outsiders cannot. For a
-              decision that someone might dispute, do not rely on a basic vote.
-            </Detail>
-          </Notice>
-        )}
-        {doc?.metadata.access === 'open' && <Notice status='neutral'>{OPEN_MODE_NOTE}</Notice>}
-      </Stack>
+      {doc?.metadata.access === 'open' && <Notice status='neutral'>{OPEN_MODE_NOTE}</Notice>}
     </Stack>
   )
 }

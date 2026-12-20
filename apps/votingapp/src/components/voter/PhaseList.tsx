@@ -1,16 +1,17 @@
 import { Box, Flex, Text } from '@chakra-ui/react'
+import type { ReactNode } from 'react'
 import { LuCheck } from 'react-icons/lu'
 import { PHASE_LABELS, type VotePhase } from '~sdk/vote'
 
-/** What happens while a vote is sent, step by step; the current one carries `aria-current`. */
-export const PhaseList = ({ phases, current }: { phases: readonly VotePhase[]; current: VotePhase }) => {
+/** What happens while a vote is sent, step by step; the current one carries `aria-current` and `detail`. */
+export const PhaseList = ({ phases, current, detail }: { phases: readonly VotePhase[]; current: VotePhase; detail?: ReactNode }) => {
   const at = phases.indexOf(current)
   return (
     <Box as='ol' listStyleType='none' m={0} p={0} data-testid='phase-list'>
       {phases.map((phase, i) => {
         const state = i < at ? 'done' : i === at ? 'now' : 'next'
         return (
-          <Flex as='li' key={phase} align='center' gap={3} py={2.5} data-state={state} aria-current={state === 'now' ? 'step' : undefined}>
+          <Flex as='li' key={phase} align={state === 'now' && detail ? 'flex-start' : 'center'} gap={3} data-phase={phase} py={2.5} data-state={state} aria-current={state === 'now' ? 'step' : undefined}>
             <Box
               as='span'
               aria-hidden
@@ -41,6 +42,7 @@ export const PhaseList = ({ phases, current }: { phases: readonly VotePhase[]; c
                   done
                 </Text>
               )}
+              {state === 'now' && detail}
             </Text>
           </Flex>
         )

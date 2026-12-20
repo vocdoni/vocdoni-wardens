@@ -1,6 +1,6 @@
 import type { Group } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
-import { digestOrigin, servedSum, shardOfElection, shardRow, siteHub } from './present'
+import { digestOrigin, groupTotals, servedSum, shardOfElection, shardRow, siteHub } from './present'
 
 const id = (c: string) => c.repeat(64)
 const group: Group = {
@@ -29,16 +29,26 @@ const group: Group = {
 }
 
 describe('group presentation', () => {
-  it('sums only the tallies served, as hub-reported totals', () => {
+  it('sums the served tallies per field, each decoded with its own policy, as hub-reported totals', () => {
     const rows = [
-      shardRow(group, 0, null, { tally: ['3', '18446744073709551615'] } as never, null),
-      shardRow(group, 1, null, null, 'result embargoed until the end'),
-      shardRow(group, 2, null, { tally: ['1', '1'] } as never, null),
+      // Shard 0 packs its fields two to a lane, shard 2 one to a lane: only the fields add up.
+      shardRow(group, 0, null, { tally: ['3145731'] } as never, null, ['3', '18446744073709551615']),
+      shardRow(group, 1, null, null, 'result embargoed until the end', ['9', '9']),
+      shardRow(group, 2, null, { tally: ['1', '1'] } as never, null, ['1', '1']),
+      // Served lanes its policy does not decode: not in the sum.
+      shardRow(group, 0, null, { tally: ['7'] } as never, null, null),
     ]
+    expect(rows[1].fields).toBeNull()
     expect(servedSum(rows)).toEqual({ totals: [4n, 18446744073709551616n], shards: 2 })
     expect(rows[1].url).toBe('https://r1.example')
     expect(rows[1].attempt).toBe(1)
     expect(rows[2].note).toMatch(/fork/)
+  })
+
+  it('reads the per-field totals of a group report', () => {
+    expect(groupTotals({ totals: [12, '18446744073709551616'] })).toEqual(['12', '18446744073709551616'])
+    expect(groupTotals(null)).toBeNull()
+    expect(groupTotals({})).toBeNull()
   })
 
   it('finds a receipt election among the current shard elections only', () => {

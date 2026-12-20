@@ -45,7 +45,8 @@ USER root
 RUN rm -f /etc/nginx/conf.d/default.conf
 COPY docker/webapp/default.conf /etc/nginx/conf.d/default.conf
 RUN sed -i 's/listen 80;/listen 8080;/' /etc/nginx/conf.d/default.conf \
-    && grep -q 'listen 8080;' /etc/nginx/conf.d/default.conf
+    && grep -q 'listen 8080;' /etc/nginx/conf.d/default.conf \
+    && touch /etc/nginx/csp.conf && chown 101:101 /etc/nginx/csp.conf
 COPY --from=web /src/apps/${APP}/dist /usr/share/nginx/html
 COPY docker/webapp/runtime-config.sh /docker-entrypoint.d/40-runtime-config.sh
 # Mounted at /trusted (served at /trusted/*.txt); owned by 10001 so the testnet init, which also

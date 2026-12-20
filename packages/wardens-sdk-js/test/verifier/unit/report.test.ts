@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { RECEIPT_PARAMS_MISMATCH, isReceiptParamsMismatch, type Report } from '../../../src';
+import {
+  NO_BALLOT_POLICY,
+  RECEIPT_PARAMS_MISMATCH,
+  isNoBallotPolicy,
+  isReceiptParamsMismatch,
+  type Report,
+} from '../../../src';
 import { parseProgress, parseReport, type ReportContext } from '../../../src/verifier/report';
 import type { Runtime } from '../../../src/runtime/runtime';
 import { realRuntime } from '../../helpers/organizerHub';
@@ -49,15 +55,16 @@ const specReport = {
   hubUrl: null,
   electionId: hex('aa'),
   paramsDigest: hex('11'),
-  verifiedElection: false,
   manifestHead: hex('22'),
   state: 'finished',
   tally: ['3', '76861433640456465'],
   consistency: 'noCrossCheck',
   excludedCount: 0,
   partials: 3,
+  countedCount: 7,
   checkKind: 'full',
   ballotProofsChecked: false,
+  warnings: ['ballot proofs not checked'],
   receipt: {
     pkgDigest: hex('00'),
     logged: false,
@@ -140,11 +147,50 @@ describe('the report contract with the wasm crate', () => {
       'errorCode'
     );
 
+    // A verified run without its proofs says so even when the module did not.
+    expect(parseReport({ ...specReport, warnings: [] }, context).warnings).toEqual([
+      'ballot proofs not checked',
+    ]);
+    expect(
+      parseReport({ ...specReport, verdict: 'refuted', warnings: [] }, context).warnings
+    ).toEqual([]);
+
     const long = parseReport(
       { ...specReport, verdict: 'incomplete', error: 'é'.repeat(5000) },
       context
     );
     expect(long.error).toBe('é'.repeat(2048));
+  });
+
+  it('reads a proof-checking run on an election without a ballot policy by its code', () => {
+    const noPolicy = parseReport(
+      {
+        ...specReport,
+        verdict: 'incomplete',
+        checkKind: 'fullWithProofs',
+        tally: null,
+        countedCount: null,
+        warnings: [],
+        receipt: null,
+        error: 'ballot proofs not checked: the hub serves no ballot policy for this election',
+        errorCode: NO_BALLOT_POLICY,
+      },
+      { ...context, checkKind: 'fullWithProofs', receipt: null }
+    );
+    expect(noPolicy).toMatchObject({ verdict: 'incomplete', errorCode: 'no_ballot_policy' });
+    expect(isNoBallotPolicy(noPolicy)).toBe(true);
+    // The code, not the text, decides; and only on an incomplete run.
+    expect(isNoBallotPolicy({ ...noPolicy, errorCode: null })).toBe(false);
+    expect(isNoBallotPolicy({ ...noPolicy, verdict: 'refuted' })).toBe(false);
+    expect(isReceiptParamsMismatch(noPolicy)).toBe(false);
+  });
+
+  it('carries the size of the counted set the check rebuilt', () => {
+    expect(parseReport(specReport, context).countedCount).toBe(7);
+    expect(parseReport({ ...specReport, countedCount: null }, context).countedCount).toBeNull();
+    expect(parseReport({ ...specReport, countedCount: -1 }, context).error).toContain(
+      'countedCount'
+    );
   });
 });
 
@@ -183,7 +229,7 @@ describe.skipIf(!REAL)('the report of the real verifier', () => {
     const counted = await run(VERIFIED.counted, true);
     expect(counted).toMatchObject({
       verdict: 'verified',
-      verifiedElection: true,
+      warnings: ['ballot proofs not checked'],
       state: 'finished',
       tally: ['13'],
       checkKind: 'full',
@@ -191,6 +237,7 @@ describe.skipIf(!REAL)('the report of the real verifier', () => {
       receipt: { counted: true, finalForVoter: true, logged: true, pinned: true, batchNo: 1 },
     });
     expect(typeof counted.partials).toBe('number');
+    expect(counted.countedCount).toBeGreaterThan(0);
     const superseded = await run(VERIFIED.superseded, false);
     expect(superseded).toMatchObject({
       verdict: 'verified',

@@ -5,8 +5,8 @@
 # suite (one vote per access mode) and the explorer's project on those votes, and removes the
 # network and its volumes. Exits with the first failing step's status.
 #
-#   EXPLORER_PORT, STOCK_HUB_PORT, VERIFIED_HUB_PORT, VOTINGAPP_PORT, GATE_PORT
-#                   host ports (default 8080, 8700, 8701, 8090, 8095)
+#   EXPLORER_PORT, HUB_PORT, VOTINGAPP_PORT, GATE_PORT
+#                   host ports (default 8080, 8700, 8090, 8095)
 #   E2E_OUT_DIR     where the results, the Playwright report and, on failure, the logs are copied
 #                   (default ./e2e-out)
 #   E2E_CACHE=gha   build with the GitHub Actions cache (CI)

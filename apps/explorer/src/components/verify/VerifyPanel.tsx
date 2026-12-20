@@ -1,14 +1,14 @@
 import { Box, Button, Checkbox, Stack, Text } from '@chakra-ui/react'
-import { bytes, Notice, PageSection, Term } from '@vocdoni/wardens-ui'
+import { bytes, Notice, PageSection, plural, Term } from '@vocdoni/wardens-ui'
 import { LuShieldCheck } from 'react-icons/lu'
 import { ReportView } from '~components/verify/ReportView'
 import { PlanNote, RunProgress, TrustBlock } from '~components/verify/RunParts'
 import type { ElectionDetail } from '~types/api'
-import { SELF_CONSISTENCY_LABEL } from '~verify/present'
+import { proofCost, roughly, SELF_CONSISTENCY_LABEL } from '~verify/present'
 import { AUTO_CHECK_MAX_BYTES, type ElectionCheck } from '~verify/useElectionCheck'
 
 interface Props {
-  election: Pick<ElectionDetail, 'verified' | 'state'>
+  election: Pick<ElectionDetail, 'state' | 'ballotCount'>
   check: ElectionCheck
   /** Whether the finished check's totals are the hub's; `undefined` until both are known. */
   matchesPublished?: boolean
@@ -22,6 +22,8 @@ export const VerifyPanel = ({ election, check, matchesPublished }: Props) => {
   const { state, plan, selfCheck } = check
   const running = state.status === 'running'
   const blocked = plan ? !plan.allowed : false
+  const ballots = plan?.ballotCount ?? election.ballotCount
+  const cost = proofCost(ballots)
   return (
     <PageSection
       title='Check it yourself'
@@ -35,18 +37,18 @@ export const VerifyPanel = ({ election, check, matchesPublished }: Props) => {
           </Text>
         )}
         <TrustBlock />
-        {election.verified && (
-          <Checkbox.Root checked={check.checkBallotProofs} disabled={running} onCheckedChange={(e) => check.setWantProofs(e.checked === true)}>
-            <Checkbox.HiddenInput />
-            <Checkbox.Control />
-            <Checkbox.Label>
-              Check every ballot proof
-              <Text as='span' display='block' fontSize='xs' color='fg.muted' fontWeight='normal'>
-                Slower. Without it, ballot validity rests on the wardens, who check each proof on admission.
-              </Text>
-            </Checkbox.Label>
-          </Checkbox.Root>
-        )}
+        <Checkbox.Root checked={check.checkBallotProofs} disabled={running} onCheckedChange={(e) => check.setWantProofs(e.checked === true)}>
+          <Checkbox.HiddenInput />
+          <Checkbox.Control />
+          <Checkbox.Label>
+            Check every ballot proof
+            <Text as='span' display='block' fontSize='xs' color='fg.muted' fontWeight='normal' data-testid='proof-cost'>
+              Optional. For {plural(ballots, 'ballot')}: about {bytes(cost.bytes)} more to download and {roughly(cost.ms)} of
+              work in this browser. Without it, ballot validity rests on the hub and the wardens, who check each proof
+              when a ballot arrives.
+            </Text>
+          </Checkbox.Label>
+        </Checkbox.Root>
         {plan && <PlanNote plan={plan} />}
         {check.automatic && (
           <Text fontSize='sm' color='fg.muted' data-testid='auto-check'>

@@ -42,13 +42,14 @@ if (report.verdict === 'complete') {
 }
 ```
 
-`complete_unchecked` means every shard is covered but at least one unverified shard was tallied
-from exactly θ partial sums (`no_cross_check`). A faulty, failed, unfinished or unreachable shard
+The outcome's totals are per-field sums: each shard's lane tally is decoded with that shard's
+policy first. Without `checkBallotProofs` the report's `warnings` say the ballot proofs were not
+checked. A faulty, failed, unfinished or unreachable shard
 is reported with its census size; only a manifest that does not verify or is not the pinned one
 is an `error`. The native `wardens-cli verify group` runs the same check.
 
 ## Descriptions
 
-A shard's description is version 2: `buildMetadata` writes `v: 2` when the draft has `group`
+A shard's description is version 4: `buildMetadata` writes `v: 4` when the draft has `group`
 (`{ id, shard, shards, attempt }`). An app shows a shard's group label only once a manifest with
 the pinned digest lists the election; until then the election "claims a group (unverified)".

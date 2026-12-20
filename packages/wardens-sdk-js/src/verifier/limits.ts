@@ -2,6 +2,10 @@
 export const MAX_BALLOTS = 100_000;
 /** The same limit when every ballot proof is checked. */
 export const MAX_BALLOTS_WITH_PROOFS = 2_000;
+/** About what one ballot proof adds to a proof-checking download; the served sizes leave it out. */
+export const PROOF_BYTES_PER_BALLOT = 600_000;
+/** About what checking one ballot proof takes in the shipped wasm on a desktop; a phone is slower. */
+export const PROOF_MS_PER_BALLOT = 9;
 
 /** What a whole-election check will cost, read from the JSON API before it starts. */
 export interface VerificationPlan {
@@ -13,7 +17,7 @@ export interface VerificationPlan {
   maxBallots: number;
   /** False when the election is over the limit; the check must then run natively. */
   allowed: boolean;
-  /** Expected download in bytes, estimated from the first batch; `null` when unknown. */
+  /** Expected download in bytes, estimated from the first batch, proofs included when checked; `null` when unknown. */
   estimatedBytes: number | null;
   /** The command that runs the same check natively. */
   cliCommand: string;

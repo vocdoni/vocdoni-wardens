@@ -4,8 +4,7 @@ import {
   InvalidInputError,
   LocalSigner,
   SignerError,
-  VerificationError,
-  WaitTimeoutError,
+  PROTOCOL_VERSIONS,
   type WardensSigner,
 } from '../../../src';
 import {
@@ -27,8 +26,10 @@ import {
   harness,
   keys,
   mutate,
+  policyOfBody,
   realRuntime,
   redundantPaths,
+  varint,
   wardenId,
   wardenSet,
   watchedSigner,
@@ -72,7 +73,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
     });
     return { hub, h };
   };
-  const config = (shape: (typeof SHAPES)[number] = 'stock census') =>
+  const config = (shape: (typeof SHAPES)[number] = 'census') =>
     electionConfig(shape, set.committee, cspPublicKey);
   const draft = async (h: Harness, shape: (typeof SHAPES)[number]) => {
     const prepared = await h.organizer.prepareElection(config(shape));
@@ -80,19 +81,17 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
     return prepared;
   };
 
-  it.each(SHAPES)('creates a %s election: snapshot, sign, POST', async shape => {
+  it.each(SHAPES)('creates a %s election: snapshot, sign, POST with the policy', async shape => {
     const { hub, h } = setup();
     const events: string[] = [];
     const prepared = await draft(h, shape);
     expect(prepared.electionId).toBe(prepared.params.electionId);
-    expect(prepared.policy !== null).toBe(shape.startsWith('verified'));
-    if (shape.endsWith('csp')) expect([...prepared.census]).toEqual([0]);
+    // Bit 1, verified, is always set.
+    expect(prepared.params.flags & 2).toBe(2);
+    expect(prepared.policy.bytes.length).toBeGreaterThan(0);
+    if (shape === 'csp') expect([...prepared.census]).toEqual([0]);
 
     const created = await h.organizer.submitElection(prepared, {
-      installPolicy: async p => {
-        events.push('install');
-        await hub.installPolicy(p);
-      },
       onProgress: stage => events.push(stage),
     });
     expect(created).toEqual({
@@ -101,14 +100,15 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
       paramsHex: prepared.paramsHex,
       state: 'key_ceremony',
     });
+    const [post] = h.hub.posts();
     expect(h.hub.posts()).toHaveLength(1);
-    const verified = shape.startsWith('verified');
-    expect(events).toEqual(
-      verified
-        ? ['policy-install', 'install', 'policy-wait', 'warden-delay', 'signing', 'submitting']
-        : ['signing', 'submitting']
-    );
-    expect(h.time.state.sleeps).toEqual(verified ? [10_000] : []);
+    expect(h.hub.requests).toHaveLength(1);
+    // The policy travels last in CreateElection, under the protocol header.
+    expect(policyOfBody(post.body)).toEqual(prepared.policy.bytes);
+    expect(post.headers.get('wardens-protocol')).toBe(String(PROTOCOL_VERSIONS.protocol));
+    expect(hub.state.policies.get(prepared.electionId)).toEqual(prepared.policy.bytes);
+    expect(events).toEqual(['signing', 'submitting']);
+    expect(h.time.state.sleeps).toEqual([]);
   });
 
   it('takes the default committee from the hub: connected trusted wardens, ascending, first nu', async () => {
@@ -116,7 +116,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
     const stranger = { pk: new Uint8Array(32).fill(9), name: 'stranger', connected: true };
     hub.state.wardens = [...set.wardens.map((w, i) => ({ ...w, connected: i !== 1 })), stranger];
     const prepared = await h.organizer.prepareElection(
-      electionConfig('stock census', undefined, cspPublicKey)
+      electionConfig('census', undefined, cspPublicKey)
     );
     const expected = set.wardens
       .filter((_, i) => i !== 1)
@@ -127,88 +127,37 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
     expect(h.hub.requests.map(r => `${r.method} ${r.path}`)).toEqual(['GET /v1/wardens']);
   });
 
-  it('installs the policy, polls until the hub serves the same bytes, waits, then POSTs', async () => {
-    const events: string[] = [];
-    let polls = 0;
-    const { hub, h } = setup(req => {
-      events.push(`${req.method} ${req.path.split('/').pop()}`);
-      if (req.path.endsWith('/policy') && ++polls < 3)
-        return { status: 404, body: apiError('NotFound') };
-      return undefined;
-    });
-    const watched = watchedSigner(signer, events);
-    h.ctx.signer = () => watched.signer;
-    const prepared = await draft(h, 'verified census');
-    events.length = 0;
-    const sleep = h.ctx.sleep;
-    h.ctx.sleep = (ms, signal) => {
-      events.push(`sleep ${ms}`);
-      return sleep?.(ms, signal) ?? Promise.resolve();
-    };
-    await h.organizer.submitElection(prepared, {
-      installPolicy: async p => {
-        events.push('install');
-        expect(p.fileName).toBe(`${prepared.electionId}.policy`);
-        expect(p.bytes).toEqual(prepared.policy?.bytes);
-        p.bytes[0] ^= 1; // the hook's copy: the snapshot keeps its own
-        await hub.installPolicy({ ...p, bytes: prepared.policy?.bytes as Uint8Array });
-      },
-    });
-    expect(events).toEqual([
-      'install',
-      'GET policy',
-      'sleep 1000',
-      'GET policy',
-      'sleep 1000',
-      'GET policy',
-      'sleep 10000',
-      'sign:create-election',
-      'POST elections',
-    ]);
-  });
-
-  it('refuses a served policy of other bytes at once, before the signer', async () => {
-    const watched = watchedSigner(signer);
-    const { hub, h } = setup(undefined, { signer: watched.signer });
-    const prepared = await draft(h, 'verified census');
-    const bytes = prepared.policy?.bytes as Uint8Array;
-    const err = await failure(
-      h.organizer.submitElection(prepared, {
-        installPolicy: p => hub.installPolicy({ ...p, bytes: flipped(bytes) }),
-      })
-    );
-    expect(err).toBeInstanceOf(VerificationError);
-    expect(err).toMatchObject({ reason: 'policy_mismatch' });
-    expect(h.hub.requests.map(r => r.path.split('/').pop())).toEqual(['policy']);
-    expect(watched.requests).toHaveLength(0);
-  });
-
-  it('gives up on a policy the hub never serves', async () => {
+  it('refuses, before signing, a ballot mode whose packing exceeds 24 lanes', async () => {
     const watched = watchedSigner(signer);
     const { h } = setup(undefined, { signer: watched.signer });
-    const prepared = await draft(h, 'verified census');
-    const err = await failure(h.organizer.submitElection(prepared, { policyTimeoutMs: 3_500 }));
-    expect(err).toBeInstanceOf(WaitTimeoutError);
-    expect(err).toMatchObject({ what: 'policy', waitedMs: 3_500 });
-    expect(h.hub.posts()).toHaveLength(0);
+    // 64 fields of a value up to 2^20 at weight 2^20: far more than 24 lanes of packing.
+    const wide = {
+      ...MODE,
+      numFields: 64,
+      maxValue: 1n << 20n,
+      maxValueSum: 64n << 20n,
+    };
+    const err = await failure(
+      h.organizer.createElection({ ...config(), ballot: { mode: wide, maxWeight: 1n << 20n } })
+    );
+    expect(err).toBeInstanceOf(InvalidInputError);
+    expect(err).toMatchObject({ reason: 'ballot' });
     expect(watched.requests).toHaveLength(0);
+    expect(h.hub.posts()).toHaveLength(0);
   });
 
   describe('the snapshot', () => {
-    it('refuses each redundant field of a saved draft, alone, before the hook and the signer', async () => {
+    it('refuses each redundant field of a saved draft, alone, before any stage and the signer', async () => {
       const watched = watchedSigner(signer);
       const { h } = setup(undefined, { signer: watched.signer });
-      const prepared = await draft(h, 'verified census');
+      const prepared = await draft(h, 'census');
       const paths = redundantPaths(prepared);
       expect(paths.length).toBeGreaterThanOrEqual(20);
       let hooks = 0;
       for (const path of paths) {
         const err = await failure(
           h.organizer.submitElection(mutate(prepared, path), {
-            installPolicy: () => {
-              hooks++;
-              return Promise.resolve();
-            },
+            onProgress: () => void hooks++,
           })
         );
         expect(err, path).toBeInstanceOf(InvalidInputError);
@@ -224,12 +173,12 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
     it('refuses changed authoritative bytes and another organizer', async () => {
       const watched = watchedSigner(signer);
       const { h } = setup(undefined, { signer: watched.signer });
-      const prepared = await draft(h, 'verified census');
-      const policy = prepared.policy as NonNullable<PreparedElection['policy']>;
+      const prepared = await draft(h, 'census');
+      const { policy } = prepared;
       const cases: [string, PreparedElection, string][] = [
         ['census', { ...prepared, census: flipped(prepared.census) }, 'census'],
         ['policy', { ...prepared, policy: { ...policy, bytes: flipped(policy.bytes) } }, 'policy'],
-        ['no policy', { ...prepared, policy: null }, 'policy'],
+        ['no policy', { ...prepared, policy: null as unknown as typeof policy }, 'prepared'],
         ['census type', { ...prepared, census: [0] as unknown as Uint8Array }, 'prepared'],
       ];
       for (const [what, bad, reason] of cases) {
@@ -247,20 +196,17 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
       await other.destroy();
     });
 
-    it.each(['stock csp', 'verified csp'] as const)(
-      'accepts a saved %s draft with its empty census',
-      async shape => {
-        const { hub, h } = setup();
-        const prepared = await draft(h, shape);
-        const saved = await parsePreparedElection(serializePreparedElection(prepared), {
-          runtime,
-        });
-        expect(saved).toEqual(prepared);
-        await expect(
-          h.organizer.submitElection(saved, { installPolicy: hub.installPolicy })
-        ).resolves.toMatchObject({ electionId: prepared.electionId });
-      }
-    );
+    it('accepts a saved csp draft with its empty census', async () => {
+      const { h } = setup();
+      const prepared = await draft(h, 'csp');
+      const saved = await parsePreparedElection(serializePreparedElection(prepared), {
+        runtime,
+      });
+      expect(saved).toEqual(prepared);
+      await expect(h.organizer.submitElection(saved)).resolves.toMatchObject({
+        electionId: prepared.electionId,
+      });
+    });
   });
 
   describe('a lost answer', () => {
@@ -275,7 +221,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
         }
         return { status: 409, body: apiError('ElectionExists', 'canary-detail') };
       });
-      const prepared = await draft(h, 'stock census');
+      const prepared = await draft(h, 'census');
       hub.state.censusLength = prepared.census.length;
       hub.state.electionState = 'ready';
       const created = await h.organizer.submitElection(prepared);
@@ -288,9 +234,13 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
     it('ElectionExists after a resend with other params is not a success', async () => {
       // Params of the same id (same key and nonce) with another `end`, signed by the organizer.
       const { h } = setup();
-      const prepared = await draft(h, 'stock census');
+      const prepared = await draft(h, 'census');
       const params = Uint8Array.from(Buffer.from(prepared.paramsHex, 'hex'));
-      params[1 + 32 + 32 + 4 + 8 + 8] ^= 1;
+      const endAt = 1 + 32 + 32 + 4 + 8 + 8;
+      params[endAt] ^= 1;
+      // The policy embeds the canonical params after its version and their length.
+      const policy = new Uint8Array(prepared.policy.bytes);
+      policy[1 + varint(params.length).length + endAt] ^= 1;
       const otherBody = await h.work.operation(async lease => {
         const signing = JSON.parse(await lease.call('election_create_signing', [params])) as {
           tag: string;
@@ -308,6 +258,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
         return lease.call('election_create_request', [
           params,
           prepared.census,
+          policy,
           sig,
           trusted,
           BigInt(Math.floor(Date.now() / 1000)),
@@ -339,7 +290,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
       const { h } = setup(req =>
         req.method === 'POST' ? { status: 409, body: apiError('ElectionExists') } : undefined
       );
-      const prepared = await draft(h, 'stock census');
+      const prepared = await draft(h, 'census');
       const err = await failure(h.organizer.submitElection(prepared));
       expect(err).toMatchObject({ name: 'ElectionSubmissionError', outcome: 'not_submitted' });
       expect((err as ElectionSubmissionError).cause).toBeInstanceOf(HubApiError);
@@ -350,7 +301,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
       const { h } = setup(req =>
         req.method === 'POST' ? { status: 422, body: apiError('InvalidParams') } : undefined
       );
-      const prepared = await draft(h, 'stock census');
+      const prepared = await draft(h, 'census');
       const err = await failure(h.organizer.submitElection(prepared));
       expect(err).toMatchObject({ outcome: 'not_submitted', retryable: false });
       expect(h.hub.posts()).toHaveLength(1);
@@ -387,7 +338,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
             : undefined,
         { attempts: 3 }
       );
-      const prepared = await draft(h, 'stock census');
+      const prepared = await draft(h, 'census');
       const err = await failure(h.organizer.submitElection(prepared));
       expect(err).toMatchObject({ outcome: 'not_submitted', retryable: true });
       expect(h.time.state.sleeps).toEqual([2_000, 2_000]);
@@ -395,27 +346,8 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
   });
 
   describe('cancellation (AC10)', () => {
-    type Stage =
-      | 'wardens'
-      | 'onPrepared'
-      | 'install'
-      | 'policy-wait'
-      | 'warden-delay'
-      | 'signing'
-      | 'post'
-      | 'retry-wait'
-      | 'busy-wait';
-    const STAGES: Stage[] = [
-      'wardens',
-      'onPrepared',
-      'install',
-      'policy-wait',
-      'warden-delay',
-      'signing',
-      'post',
-      'retry-wait',
-      'busy-wait',
-    ];
+    type Stage = 'wardens' | 'onPrepared' | 'signing' | 'post' | 'retry-wait' | 'busy-wait';
+    const STAGES: Stage[] = ['wardens', 'onPrepared', 'signing', 'post', 'retry-wait', 'busy-wait'];
 
     it.each(STAGES)('an abort during %s leaves nothing pending', async stage => {
       const controller = new AbortController();
@@ -428,10 +360,6 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
       let posts = 0;
       const { hub, h } = setup(req => {
         if (stage === 'wardens' && req.path === '/v1/wardens') {
-          arrive();
-          return 'hang';
-        }
-        if (stage === 'policy-wait' && req.path.endsWith('/policy')) {
           arrive();
           return 'hang';
         }
@@ -456,26 +384,16 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
       }
       h.ctx.signer = () => watched.signer;
       h.time.state.hold = ms =>
-        (stage === 'warden-delay' && ms === 10_000) ||
-        (['retry-wait', 'busy-wait'].includes(stage) && ms === 250)
-          ? (arrive(), true)
-          : false;
+        ['retry-wait', 'busy-wait'].includes(stage) && ms === 250 ? (arrive(), true) : false;
       const shape = stage === 'wardens' ? undefined : set.committee;
       const err = await failure(
-        h.organizer.createElection(electionConfig('verified census', shape, cspPublicKey), {
+        h.organizer.createElection(electionConfig('census', shape, cspPublicKey), {
           signal: controller.signal,
           onPrepared: () => {
             if (stage === 'onPrepared') {
               arrive();
               return new Promise(() => undefined);
             }
-          },
-          installPolicy: p => {
-            if (stage === 'install') {
-              arrive();
-              return new Promise(() => undefined);
-            }
-            return hub.installPolicy(p);
           },
         })
       );
@@ -495,7 +413,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
     it('produces an accepted create signature', async () => {
       const watched = watchedSigner(signer);
       const { h } = setup(undefined, { signer: watched.signer });
-      const prepared = await draft(h, 'stock census');
+      const prepared = await draft(h, 'census');
       await expect(h.organizer.submitElection(prepared)).resolves.toMatchObject({
         state: 'key_ceremony',
       });
@@ -512,7 +430,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
       const watched = watchedSigner(signer);
       watched.control.after = sig => flipped(sig, 100);
       const { h } = setup(undefined, { signer: watched.signer });
-      const prepared = await draft(h, 'stock census');
+      const prepared = await draft(h, 'census');
       const err = await failure(h.organizer.submitElection(prepared));
       expect(err).toBeInstanceOf(SignerError);
       expect(err).toMatchObject({ reason: 'bad_signature' });
@@ -526,7 +444,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
         sign: () => Promise.reject(new Error('the user said no')),
       };
       const { h } = setup(undefined, { signer: refusing });
-      const prepared = await draft(h, 'stock census');
+      const prepared = await draft(h, 'census');
       expect(await failure(h.organizer.submitElection(prepared))).toMatchObject({
         name: 'SignerError',
         reason: 'rejected',
@@ -545,7 +463,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
   describe('a saved draft', () => {
     it('round-trips; parse is strict and checks the id against the params in WASM', async () => {
       const { h } = setup();
-      const prepared = await draft(h, 'verified census');
+      const prepared = await draft(h, 'census');
       const json = serializePreparedElection(prepared);
       await expect(parsePreparedElection(json, { runtime })).resolves.toEqual(prepared);
       type Saved = Record<string, unknown> & {
@@ -591,21 +509,14 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
         },
       };
       const { h } = setup(undefined, { signer: counting });
-      const base = config('verified census');
+      const base = config('census');
       const bad = [-(2n ** 64n), 2n ** 64n, 2n ** 64n + 1n, 2 ** 53, 1.5, Number.NaN, Infinity];
       const cases = [
         ...bad.map(v => ({ ...base, end: v as number })),
+        ...bad.map(v => ({ ...base, ballot: { mode: MODE, maxWeight: v } })),
         ...bad.map(v => ({
           ...base,
-          ballot: { type: 'stock' as const, numFields: 2, maxValue: v },
-        })),
-        ...bad.map(v => ({
-          ...base,
-          ballot: {
-            type: 'verified' as const,
-            mode: { ...MODE, maxValueSum: v as bigint },
-            maxWeight: 4n,
-          },
+          ballot: { mode: { ...MODE, maxValueSum: v as bigint }, maxWeight: 4n },
         })),
         { ...base, nu: 256 },
         { ...base, start: new Date(Number.NaN) },
@@ -631,7 +542,7 @@ describe.skipIf(!REAL)('createElection on the real WASM', () => {
 
   it('progress callbacks that throw are logged and ignored', async () => {
     const { h } = setup();
-    const prepared = await draft(h, 'stock census');
+    const prepared = await draft(h, 'census');
     const seen: CreateStage[] = [];
     await h.organizer.submitElection(prepared, {
       onProgress: stage => {

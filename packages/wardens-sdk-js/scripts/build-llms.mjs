@@ -40,7 +40,7 @@ const SECTIONS = [
       ],
       [
         'guides/organizer.md',
-        'create, follow, close and read an election: the config, installing a verified election\'s policy, prepare and submit recovery.',
+        'create, follow, close and read an election: the config, ballot modes and layouts, prepare and submit recovery.',
       ],
       [
         'guides/voting.md',
@@ -52,7 +52,7 @@ const SECTIONS = [
       ],
       [
         'guides/descriptions.md',
-        'election descriptions (questions and options), ballots by question, results with their sum checks, verification codes and the gate client.',
+        'election descriptions and their four layouts (single, multiple, ranked, yesno), results per layout, verification codes and the gate client.',
       ],
       [
         'guides/verify.md',

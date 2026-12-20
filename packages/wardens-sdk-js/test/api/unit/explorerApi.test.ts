@@ -26,7 +26,7 @@ import {
   recordingLogger,
   summary,
 } from '../../helpers/fakeHub';
-import { realRuntime } from '../../helpers/organizerHub';
+import { apiError, realRuntime } from '../../helpers/organizerHub';
 import { REAL } from '../../helpers/runtimeEnv';
 
 const HUB = 'http://hub.test:8700';
@@ -161,7 +161,7 @@ describe('explorer API client', () => {
       ++calls < 3 ? { ...BUSY, headers: { 'Retry-After': '2' } } : { body: info() }
     );
     const first = apiWith(later.fetchImpl);
-    await expect(first.api.info()).resolves.toMatchObject({ hubSchemaVersion: 16 });
+    await expect(first.api.info()).resolves.toMatchObject({ hubSchemaVersion: 22 });
     expect(calls).toBe(3);
     expect(first.sleeps).toEqual([2000, 2000]);
 
@@ -388,16 +388,21 @@ const metadataVectors = JSON.parse(
     fileURLToPath(new URL('../../fixtures/metadata-vectors.json', import.meta.url)),
     'utf8'
   )
-) as { metadata: { docHex: string; paramsHex: string; electionId: string } };
+) as { metadata: { docHex: string; paramsHex: string; policyHex: string; electionId: string }[] };
 
-// A hub that serves `doc` as the description of every election, with `paramsHex` as its params.
-const describingHub = (doc: Uint8Array | null, paramsHex = 'ab') =>
+// A hub that serves `doc` as the description of every election, with `paramsHex` as its params
+// and `policy` as its ballot policy (none: the hub's postcard NotFound).
+const describingHub = (doc: Uint8Array | null, paramsHex = 'ab', policy?: Uint8Array) =>
   fakeFetch(url =>
     url.pathname.endsWith('/metadata')
       ? doc === null
         ? { status: 404, body: { error: 'no description', code: 4046 } }
         : { text: new TextDecoder().decode(doc) }
-      : { body: { maxValue: '3', params: { maxValue: '3' }, paramsHex } }
+      : url.pathname.endsWith('/policy')
+        ? policy
+          ? { bytes: policy }
+          : { status: 404, bytes: apiError('NotFound') }
+        : { body: { maxValue: '3', params: { maxValue: '3' }, paramsHex } }
   );
 
 describe('election descriptions', () => {
@@ -419,29 +424,40 @@ describe('election descriptions', () => {
     const openMetadata = vi.fn(() => Promise.resolve(opened));
     const { api } = apiWith(describingHub(doc, 'cafe').fetchImpl, { openMetadata });
     expect(await api.elections.metadata(`0x${ID_A.toUpperCase()}`)).toBe(opened);
-    expect(openMetadata).toHaveBeenCalledWith(doc, 'cafe', ID_A);
+    expect(openMetadata).toHaveBeenCalledWith(doc, 'cafe', ID_A, undefined);
     const none = apiWith(describingHub(null).fetchImpl, { openMetadata }).api;
     expect(await none.elections.metadata(ID_A)).toBeNull();
     expect(openMetadata).toHaveBeenCalledTimes(1);
   });
 
   it.skipIf(!REAL)(
-    "sdk.api opens a description in WASM and refuses one that is not the election's",
+    "sdk.api opens a description in WASM under the served policy and refuses one that is not the election's",
     async () => {
       const runtime = realRuntime();
       try {
-        const { docHex, paramsHex, electionId } = metadataVectors.metadata;
+        const [first, second] = metadataVectors.metadata;
+        const { docHex, paramsHex, electionId } = first;
         const bytes = hexToBytes(docHex);
-        const sdk = sdkWith(describingHub(bytes, paramsHex).fetchImpl, { runtime });
+        const policy = hexToBytes(first.policyHex);
+        const sdk = sdkWith(describingHub(bytes, paramsHex, policy).fetchImpl, { runtime });
         const opened = await sdk.api.elections.metadata(electionId);
         expect(bytesToHex(opened?.bytes ?? new Uint8Array())).toBe(docHex);
+        expect(opened?.policy).toEqual(policy);
         const edited = new TextEncoder().encode(
           new TextDecoder().decode(bytes).replace('"salt":"4', '"salt":"5')
         );
-        const other = sdkWith(describingHub(edited, paramsHex).fetchImpl, { runtime });
-        await expect(other.api.elections.metadata(electionId)).rejects.toMatchObject({
-          reason: 'metadata_mismatch',
-        });
+        // A changed document, a policy of other params and no policy at all are all mismatches.
+        for (const [stored, served] of [
+          [edited, policy],
+          [bytes, hexToBytes(second.policyHex)],
+          [bytes, undefined],
+        ] as const) {
+          const other = sdkWith(describingHub(stored, paramsHex, served).fetchImpl, { runtime });
+          await expect(other.api.elections.metadata(electionId)).rejects.toMatchObject({
+            name: 'VerificationError',
+            reason: 'metadata_mismatch',
+          });
+        }
       } finally {
         await runtime.destroy();
       }

@@ -1,14 +1,11 @@
 # Three wardens against an existing hub. Keys: `docker compose -f docker/compose.wardens.yml
 # --profile keygen run --rm keygen-1` prints one public key and needs no variable. `up` needs HUB_URL
-# and TRUSTED_FILE (host path of the trusted list), checked when a warden starts.
-# WARDEN_BIN=warden-verified also needs WARDEN_EXTRA="--policy-dir /policies".
+# and TRUSTED_FILE (host path of the trusted list), checked when a warden starts. A warden fetches
+# each election's ballot policy from the hub, so it needs no policy directory.
 x-warden: &warden
   image: ${WARDENS_IMAGE:-wardens}
   build: { context: .., dockerfile: docker/wardens.Dockerfile }
-  entrypoint: ["/bin/sh", "-c", 'exec "$$WARDEN_BIN" "$$@" $$WARDEN_EXTRA', "--"]
-  environment:
-    WARDEN_BIN: ${WARDEN_BIN:-warden}
-    WARDEN_EXTRA: ${WARDEN_EXTRA:-}
+  entrypoint: [warden]
   restart: unless-stopped
 
 x-keygen: &keygen
@@ -26,29 +23,24 @@ services:
       - |
         [ -n "$$HUB_URL" ] || { echo "HUB_URL is required (the hub's base URL)" >&2; exit 64; }
         [ -s /config/trusted.txt ] || { echo "TRUSTED_FILE is required (host path of the trusted list)" >&2; exit 64; }
-        exec "$$WARDEN_BIN" "$$@" --hub="$$HUB_URL" $$WARDEN_EXTRA
+        exec warden "$$@" --hub="$$HUB_URL"
       - --
     environment:
-      WARDEN_BIN: ${WARDEN_BIN:-warden}
-      WARDEN_EXTRA: ${WARDEN_EXTRA:-}
       HUB_URL: ${HUB_URL:-}
     command: [run, --data-dir=/data, --trusted=/config/trusted.txt]
     volumes:
       - warden-1:/data
       - ${TRUSTED_FILE:-/dev/null}:/config/trusted.txt:ro
-      - policies:/policies
   warden-2:
     <<: *run
     volumes:
       - warden-2:/data
       - ${TRUSTED_FILE:-/dev/null}:/config/trusted.txt:ro
-      - policies:/policies
   warden-3:
     <<: *run
     volumes:
       - warden-3:/data
       - ${TRUSTED_FILE:-/dev/null}:/config/trusted.txt:ro
-      - policies:/policies
 
   keygen-1: { <<: *keygen, volumes: ["warden-1:/data"] }
   keygen-2: { <<: *keygen, volumes: ["warden-2:/data"] }
@@ -58,4 +50,3 @@ volumes:
   warden-1:
   warden-2:
   warden-3:
-  policies:

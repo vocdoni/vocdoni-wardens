@@ -1,18 +1,18 @@
 /**
  * The SDK end to end on the docker test network (SDK spec §11 e2e; run by docker/e2e.sh). Skipped
- * unless WARDENS_E2E=1, which then requires every variable below.
+ * unless WARDENS_E2E=1, which then requires every variable below. Every election is verified:
+ * each ballot is proven in WASM (Node workers, and Chromium for the browser voter).
  *
- *   STOCK_HUB_URL, VERIFIED_HUB_URL   the hubs
- *   TRUSTED_DIR                       holds stock.txt and verified.txt, the trusted lists
- *   POLICY_DIR                        the policy directory shared by the verified hub and wardens
- *   WARDENS_CLI                       the native `wardens-cli`, for the parity step
- *   EXPLORER_URL                      the explorer, as this container reaches it
- *   E2E_OUT                           where demo.json, the receipts and hub-*.env are written
+ *   HUB_URL         the hub
+ *   TRUSTED_DIR     holds hub.txt, the trusted list of the hub's wardens
+ *   WARDENS_CLI     the native `wardens-cli`, for the parity step
+ *   EXPLORER_URL    the explorer, as this container reaches it
+ *   E2E_OUT         where demo.json, the receipts and hub.env are written
  *
  * The SDK under test is the built package (dist/), with its node worker and shipped `.wasm`.
  */
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type * as Sdk from '../../src';
 import { startBrowserVoter, type BrowserVoter } from './helpers/browserVoter';
@@ -31,8 +31,9 @@ const need = (name: string) => {
 const DIST = new URL('../../dist/index.node.mjs', import.meta.url);
 const OPENAPI = new URL('../../../../apps/explorer/openapi.json', import.meta.url);
 const HOUR_MS = 3600_000;
+const RESULT_MS = 900_000;
 
-/** Verified ballots: three fields of 0..5 whose sum is at most 12, weighted by the census. */
+/** Weighted census ballots: three fields of 0..5 whose sum is at most 12, times the weight. */
 const MODE: Sdk.BallotMode = {
   numFields: 3,
   minValue: 0n,
@@ -44,8 +45,8 @@ const MODE: Sdk.BallotMode = {
   costFromWeight: false,
   weighted: true,
 };
-const VERIFIED_WEIGHTS = [1, 2, 1, 2, 1, 1, 2, 1];
-const VERIFIED_VOTES = [
+const WEIGHTS = [1, 2, 1, 2, 1, 1, 2, 1];
+const CENSUS_VOTES = [
   [5, 0, 0],
   [1, 2, 3],
   [0, 0, 5],
@@ -55,24 +56,76 @@ const VERIFIED_VOTES = [
   [4, 4, 4],
   [1, 0, 1],
 ];
-const VERIFIED_REVOTE = [0, 1, 5];
+const CENSUS_REVOTE = [0, 1, 5];
 const BROWSER_VOTES = [2, 3, 1];
-const STOCK_VOTES = [
+/** CSP ballots of weight 1 under the same field rules, unweighted. */
+const CSP_MODE: Sdk.BallotMode = { ...MODE, weighted: false };
+const CSP_VOTES = [
   [1, 0, 2],
   [0, 3, 1],
-  [5, 5, 5],
+  [4, 4, 4],
   [2, 0, 0],
   [0, 0, 4],
   [1, 1, 1],
   [3, 2, 0],
   [0, 4, 2],
 ];
-const STOCK_RECAST = [4, 0, 3];
+const CSP_RECAST = [4, 0, 3];
+
+const option = (title: string) => ({ title, description: '' });
+
+/**
+ * AC8: one election per layout in census and in CSP mode, three voters each. `answers` are the
+ * voters' choices; `values` the field sums they make, and for `yesno` `notApproved` is three
+ * minus the yes count (never a "No" count).
+ */
+const LAYOUTS: {
+  layout: Sdk.BallotLayout;
+  answers: number[][];
+  values: bigint[];
+  shares: (number | null)[];
+  notApproved: bigint[] | null;
+}[] = [
+  {
+    // A, A and blank: the blank option is the last field.
+    layout: { type: 'single', options: ['Ana', 'Ben', 'Cleo'].map(option), blank: true },
+    answers: [[0], [0], [3]],
+    values: [2n, 0n, 0n, 1n],
+    shares: [2 / 3, 0, 0, 1 / 3],
+    notApproved: null,
+  },
+  {
+    layout: { type: 'multiple', options: ['A', 'B', 'C', 'D'].map(option), min: 0, max: 2 },
+    answers: [[0, 1], [1], []],
+    values: [1n, 2n, 0n, 0n],
+    shares: [1 / 3, 2 / 3, 0, 0],
+    notApproved: null,
+  },
+  {
+    // Borda points: n − 1 for the first choice down to 0.
+    layout: { type: 'ranked', options: ['X', 'Y', 'Z'].map(option) },
+    answers: [
+      [0, 1, 2],
+      [1, 0, 2],
+      [0, 2, 1],
+    ],
+    values: [5n, 3n, 1n],
+    shares: [null, null, null],
+    notApproved: null,
+  },
+  {
+    layout: { type: 'yesno', statements: ['S1', 'S2', 'S3', 'S4'].map(option) },
+    answers: [[0, 3], [3], []],
+    values: [1n, 0n, 0n, 2n],
+    shares: [1 / 3, 0, 0, 2 / 3],
+    notApproved: [2n, 3n, 3n, 1n],
+  },
+];
 
 const sumFields = (ballots: readonly { votes: readonly number[]; weight: number }[]) =>
   ballots.reduce((acc, b) => acc.map((v, i) => v + BigInt(b.votes[i] * b.weight)), [0n, 0n, 0n]);
 
-/** Runs `tasks` with at most `limit` at once: each verified ballot proves in a worker of its own. */
+/** Runs `tasks` with at most `limit` at once: each ballot proves in a worker of its own. */
 const pool = async <T>(limit: number, tasks: (() => Promise<T>)[]) => {
   const results: T[] = new Array<T>(tasks.length);
   let next = 0;
@@ -87,10 +140,7 @@ const pool = async <T>(limit: number, tasks: (() => Promise<T>)[]) => {
 };
 
 interface HubRun {
-  name: 'stock' | 'verified';
-  hubUrl: string;
-  trusted: string;
-  trustedFile: string;
+  name: 'census' | 'csp';
   electionId: string;
   /** Every envelope built for this election, sent or not. */
   envelopes: Uint8Array[];
@@ -98,31 +148,39 @@ interface HubRun {
   revote: [Sdk.Receipt, Sdk.Receipt];
   /** Every logged ballot. */
   receipts: Sdk.Receipt[];
+  /** The published tally: the policy's packed lanes. */
   tally: string[];
-  /** A verified election's tally per ballot field; `tally` is then its packed lanes. */
-  fieldTally: string[] | null;
+  /** The tally per ballot field. */
+  fieldTally: string[];
 }
 
 describe.skipIf(!E2E)('the SDK on the docker test network', () => {
   let S: typeof Sdk;
   let runtime: Sdk.WardensRuntime;
-  let stockHub: string;
-  let verifiedHub: string;
-  let lists: { stock: string; verified: string };
-  let listFiles: { stock: string; verified: string };
-  let policyDir: string;
+  let hubUrl: string;
+  let trusted: string;
+  let trustedFile: string;
   let cli: string;
   let explorerUrl: string;
   let out: string;
   let browser: BrowserVoter | undefined;
   const sdks: Sdk.WardensSDK[] = [];
   const keys: Sdk.LocalSigner[] = [];
-  const runs: Partial<Record<'stock' | 'verified', HubRun>> = {};
+  const runs: Partial<Record<HubRun['name'], HubRun>> = {};
+  /** Every election that reached `finished`, and those left `ready`. */
+  const finished: string[] = [];
+  const leftReady: string[] = [];
+  const layoutRuns: {
+    layout: Sdk.LayoutKind;
+    eligibility: 'census' | 'csp';
+    electionId: string;
+    fieldTally: string[];
+  }[] = [];
   let neverLogged: Sdk.Receipt;
   let browserReceipt: Sdk.Receipt;
 
-  const sdkFor = async (hubUrl: string, config: Partial<Sdk.WardensSDKConfig> = {}) => {
-    const sdk = new S.WardensSDK({ hubUrl, runtime, ...config });
+  const sdkFor = async (url: string, config: Partial<Sdk.WardensSDKConfig> = {}) => {
+    const sdk = new S.WardensSDK({ hubUrl: url, runtime, ...config });
     sdks.push(sdk);
     await sdk.init();
     return sdk;
@@ -132,7 +190,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     keys.push(k);
     return k;
   };
-  const run = (name: 'stock' | 'verified') => {
+  const run = (name: HubRun['name']) => {
     const r = runs[name];
     if (!r) throw new Error(`the ${name} election did not run`);
     return r;
@@ -143,30 +201,14 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     return new Uint8Array(await res.arrayBuffer());
   };
 
-  // The policy file goes in through a temporary name and a rename, so no reader sees half of it.
-  const installPolicy = async (policy: Sdk.PolicyFile) => {
-    const tmp = join(policyDir, `.${policy.fileName}.tmp`);
-    await writeFile(tmp, policy.bytes);
-    await rename(tmp, join(policyDir, policy.fileName));
-  };
-
   beforeAll(async () => {
-    stockHub = need('STOCK_HUB_URL');
-    verifiedHub = need('VERIFIED_HUB_URL');
-    const trustedDir = need('TRUSTED_DIR');
-    policyDir = need('POLICY_DIR');
+    hubUrl = need('HUB_URL');
+    trustedFile = join(need('TRUSTED_DIR'), 'hub.txt');
     cli = need('WARDENS_CLI');
     explorerUrl = need('EXPLORER_URL');
     out = need('E2E_OUT');
     await mkdir(out, { recursive: true });
-    listFiles = {
-      stock: join(trustedDir, 'stock.txt'),
-      verified: join(trustedDir, 'verified.txt'),
-    };
-    lists = {
-      stock: await readFile(listFiles.stock, 'utf8'),
-      verified: await readFile(listFiles.verified, 'utf8'),
-    };
+    trusted = await readFile(trustedFile, 'utf8');
     S = (await import(DIST.href)) as typeof Sdk;
     runtime = S.createRuntime();
   });
@@ -178,19 +220,14 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     await runtime?.destroy();
   });
 
-  it('1. a verified census election: revote, browser voter, verified result and receipts', async () => {
-    const hubUrl = verifiedHub;
-    const trusted = lists.verified;
+  it('1. a weighted census election: revote, browser voter, verified result and receipts', async () => {
     browser = await startBrowserVoter();
     const browserPk = await browser.generateKey();
 
     const organizerKey = await key();
-    const voterKeys = await Promise.all(VERIFIED_WEIGHTS.map(() => key()));
+    const voterKeys = await Promise.all(WEIGHTS.map(() => key()));
     const census: Sdk.CensusVoter[] = await Promise.all(
-      voterKeys.map(async (k, i) => ({
-        publicKey: await k.getPublicKey(),
-        weight: VERIFIED_WEIGHTS[i],
-      }))
+      voterKeys.map(async (k, i) => ({ publicKey: await k.getPublicKey(), weight: WEIGHTS[i] }))
     );
     census.push({ publicKey: browserPk, weight: 1 });
 
@@ -203,23 +240,24 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
         quorumQ: 2,
         end: new Date(Date.now() + HOUR_MS),
         eligibility: { type: 'census', voters: census },
-        ballot: { type: 'verified', mode: MODE, maxWeight: 4 },
+        ballot: { mode: MODE, maxWeight: 4 },
       },
-      { installPolicy, onProgress: s => stages.push(s) }
+      { onProgress: s => stages.push(s) }
     );
-    expect(stages).toEqual([
-      'policy-install',
-      'policy-wait',
-      'warden-delay',
-      'signing',
-      'submitting',
-    ]);
+    // The policy travels with the create request: no install, no wait for the wardens.
+    expect(stages).toEqual(['signing', 'submitting']);
     const id = created.electionId;
     const ready = await organizer.waitForReady(id);
     expect(ready.paramsHex).toBe(created.paramsHex);
+    // The hub serves the policy it was sent, and it binds the signed params.
+    const policy = await organizer.verifier.describePolicy(id);
+    expect(policy).toMatchObject({ electionId: id, mode: MODE, maxWeight: 4n });
 
     // Step 5: a wrong list and no list are refused before any ballot is built.
-    const wrong = await sdkFor(hubUrl, { trustedWardens: lists.stock, signer: voterKeys[7] });
+    const strangers = [1, 2, 3]
+      .map(i => `${randomBytes(32).toString('hex')} stranger-${i}`)
+      .join('\n');
+    const wrong = await sdkFor(hubUrl, { trustedWardens: strangers, signer: voterKeys[7] });
     await expect(wrong.castBallot({ electionId: id, votes: [1, 1, 1] })).rejects.toBeInstanceOf(
       S.VerificationError
     );
@@ -229,6 +267,11 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     const noList = await sdkFor(hubUrl, { signer: voterKeys[7] });
     await expect(noList.castBallot({ electionId: id, votes: [1, 1, 1] })).rejects.toBeInstanceOf(
       S.TrustAnchorError
+    );
+    // A ballot its mode refuses never reaches the prover: 6 is above the fields' 0..5.
+    const voter7 = await sdkFor(hubUrl, { trustedWardens: trusted, signer: voterKeys[7] });
+    await expect(voter7.castBallot({ electionId: id, votes: [6, 0, 0] })).rejects.toBeInstanceOf(
+      S.BallotRuleError
     );
 
     // Step 4, second proxy: a flipped organizer signature stops the voter before any ballot.
@@ -260,18 +303,32 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     const voters = await Promise.all(
       voterKeys.map(k => sdkFor(hubUrl, { trustedWardens: trusted, signer: k }))
     );
+    const phases: Sdk.CastStage[] = [];
     const casts = await pool(
       4,
       voters.map(
-        (v, i) => () => v.castBallot({ electionId: id, votes: VERIFIED_VOTES[i] }, { onBuilt })
+        (v, i) => () =>
+          v.castBallot(
+            { electionId: id, votes: CENSUS_VOTES[i] },
+            { onBuilt, onProgress: e => void (i === 0 && phases.push(e.stage)) }
+          )
       )
     );
+    expect(phases).toEqual([
+      'key-set',
+      'policy',
+      'weight',
+      'building',
+      'proving',
+      'signing',
+      'submitting',
+    ]);
     for (const c of casts) {
       expect(c.status).toBe('queued');
       expect(c.recast).toBe(false);
     }
     const revote = await voters[0].castBallot(
-      { electionId: id, votes: VERIFIED_REVOTE },
+      { electionId: id, votes: CENSUS_REVOTE },
       { onBuilt }
     );
     expect(revote.status).toBe('queued');
@@ -285,6 +342,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
 
     // A ballot built and never sent: its receipt must not be counted (ruling R30).
     const unsent = await voters[1].voter.buildBallot({ electionId: id, votes: [1, 1, 1] });
+    expect(unsent.proofBytes).toBeGreaterThan(0);
     envelopes.push(unsent.envelope);
     neverLogged = unsent.receipt;
 
@@ -306,12 +364,12 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     await organizer.closeElection(id);
     const result = await organizer.waitForResult(id, {
       verify: { checkBallotProofs: true },
-      timeoutMs: 900_000,
+      timeoutMs: RESULT_MS,
     });
     const expected = sumFields([
-      ...VERIFIED_VOTES.map((votes, i) => ({
-        votes: i === 0 ? VERIFIED_REVOTE : votes,
-        weight: VERIFIED_WEIGHTS[i],
+      ...CENSUS_VOTES.map((votes, i) => ({
+        votes: i === 0 ? CENSUS_REVOTE : votes,
+        weight: WEIGHTS[i],
       })),
       { votes: BROWSER_VOTES, weight: 1 },
     ]);
@@ -320,7 +378,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       verdict: 'verified',
       checkKind: 'fullWithProofs',
       ballotProofsChecked: true,
-      verifiedElection: true,
+      warnings: [],
       trustSource: 'user',
       error: null,
     });
@@ -332,11 +390,9 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     });
     expect(counted).toMatchObject({ status: 'counted', certified: true });
 
-    runs.verified = {
-      name: 'verified',
-      hubUrl,
-      trusted,
-      trustedFile: listFiles.verified,
+    finished.push(id);
+    runs.census = {
+      name: 'census',
       electionId: id,
       envelopes,
       revote: [casts[0].receipt, revote.receipt],
@@ -347,8 +403,8 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
   });
 
   it('1. receipts: counted, superseded through the full check, not in the counted set', async () => {
-    const v = run('verified');
-    const sdk = await sdkFor(v.hubUrl, { trustedWardens: v.trusted });
+    const v = run('census');
+    const sdk = await sdkFor(hubUrl, { trustedWardens: trusted });
     const [firstReceipt, finalReceipt] = v.revote;
 
     const full = await sdk.verifyElection(v.electionId, { checkBallotProofs: true });
@@ -356,10 +412,13 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       verdict: 'verified',
       checkKind: 'fullWithProofs',
       tally: v.tally,
+      warnings: [],
     });
 
     const superseded = await sdk.verifyElection(v.electionId, { receipt: firstReceipt });
     expect(superseded.verdict).toBe('verified');
+    // Proof checking is optional in a browser; a run without it says so.
+    expect(superseded.warnings).toEqual([S.BALLOT_PROOFS_NOT_CHECKED]);
     expect(superseded.receipt).toMatchObject({
       pkgDigest: firstReceipt.pkgDigest,
       logged: true,
@@ -389,9 +448,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     expect(unsent.receipt).toMatchObject({ logged: false, counted: false });
   });
 
-  it('2. a stock CSP election: credentials, a CastAtBehind recast, verified result', async () => {
-    const hubUrl = stockHub;
-    const trusted = lists.stock;
+  it('2. a CSP election: credentials, a CastAtBehind recast, verified result', async () => {
     const cspKey = await key();
     const csp = await sdkFor(hubUrl, { signer: cspKey });
     const organizer = await sdkFor(hubUrl, { trustedWardens: trusted, signer: await key() });
@@ -401,12 +458,12 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       quorumQ: 2,
       end: new Date(Date.now() + HOUR_MS),
       eligibility: { type: 'csp', cspPublicKey: await cspKey.getPublicKey(), maxVoters: 8 },
-      ballot: { type: 'stock', numFields: 3, maxValue: 5 },
+      ballot: { mode: CSP_MODE },
     });
     const id = created.electionId;
     await organizer.waitForReady(id);
 
-    const voterKeys = await Promise.all(STOCK_VOTES.map(() => key()));
+    const voterKeys = await Promise.all(CSP_VOTES.map(() => key()));
     const voters = await Promise.all(
       voterKeys.map(k => sdkFor(hubUrl, { trustedWardens: trusted, signer: k }))
     );
@@ -433,49 +490,52 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       clock: () => S.systemClock() + 120,
     });
     const early = await ahead.castBallot(
-      { electionId: id, votes: STOCK_VOTES[0], credential: credentials[0] },
+      { electionId: id, votes: CSP_VOTES[0], credential: credentials[0] },
       { onBuilt }
     );
     expect(early).toMatchObject({ status: 'queued', recast: false });
-    const casts = await Promise.all(
+    const casts = await pool(
+      4,
       voters
         .slice(1)
-        .map((v, i) =>
-          v.castBallot(
-            { electionId: id, votes: STOCK_VOTES[i + 1], credential: credentials[i + 1] },
-            { onBuilt }
-          )
+        .map(
+          (v, i) => () =>
+            v.castBallot(
+              { electionId: id, votes: CSP_VOTES[i + 1], credential: credentials[i + 1] },
+              { onBuilt }
+            )
         )
     );
     const recast = await voters[0].castBallot(
-      { electionId: id, votes: STOCK_RECAST, credential: credentials[0] },
+      { electionId: id, votes: CSP_RECAST, credential: credentials[0] },
       { onBuilt }
     );
     expect(recast).toMatchObject({ status: 'queued', recast: true });
     expect(recast.castAt).toBeGreaterThanOrEqual(early.castAt);
-    // Two envelopes for the recast call: the refused one and the one signed again.
-    expect(envelopes).toHaveLength(STOCK_VOTES.length + 2);
+    // Two envelopes for the recast call: the refused one and the one signed and proven again.
+    expect(envelopes).toHaveLength(CSP_VOTES.length + 2);
 
     await organizer.closeElection(id);
-    const result = await organizer.waitForResult(id, { verify: true, timeoutMs: 600_000 });
+    const result = await organizer.waitForResult(id, { verify: true, timeoutMs: RESULT_MS });
     const expected = sumFields(
-      STOCK_VOTES.map((votes, i) => ({ votes: i === 0 ? STOCK_RECAST : votes, weight: 1 }))
+      CSP_VOTES.map((votes, i) => ({ votes: i === 0 ? CSP_RECAST : votes, weight: 1 }))
     );
-    expect(result).toMatchObject({
-      state: 'finished',
-      trust: 'verified',
-      tally: expected,
-      fieldTally: null,
-    });
+    expect(result).toMatchObject({ state: 'finished', trust: 'verified', fieldTally: expected });
     expect(result.report).toMatchObject({
       verdict: 'verified',
-      verifiedElection: false,
+      ballotProofsChecked: false,
+      warnings: [S.BALLOT_PROOFS_NOT_CHECKED],
       error: null,
     });
+    const tally = (result.tally ?? []).map(String);
 
     const verifier = await sdkFor(hubUrl, { trustedWardens: trusted });
     const report = await verifier.verifyElection(id);
-    expect(report).toMatchObject({ verdict: 'verified', tally: expected.map(String) });
+    expect(report).toMatchObject({ verdict: 'verified', tally });
+    const decoded = await verifier.verifier.decodeTally(id, tally, {
+      paramsDigest: report.paramsDigest ?? undefined,
+    });
+    expect(decoded).toMatchObject({ fields: expected.map(String), authenticated: true });
     const superseded = await verifier.verifyElection(id, { receipt: early.receipt });
     expect(superseded.receipt).toMatchObject({
       logged: true,
@@ -483,37 +543,229 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       counted: false,
     });
 
-    runs.stock = {
-      name: 'stock',
-      hubUrl,
-      trusted,
-      trustedFile: listFiles.stock,
+    finished.push(id);
+    runs.csp = {
+      name: 'csp',
       electionId: id,
       envelopes,
       revote: [early.receipt, recast.receipt],
       receipts: [...casts.map(c => c.receipt), early.receipt, recast.receipt],
-      tally: expected.map(String),
-      fieldTally: null,
+      tally,
+      fieldTally: expected.map(String),
     };
+  });
+
+  it('2. AC8: every layout in census and CSP mode, proven, verified and read per layout', async () => {
+    type Planned = {
+      spec: (typeof LAYOUTS)[number];
+      eligibility: 'census' | 'csp';
+      organizer: Sdk.WardensSDK;
+      id: string;
+      voters: { sdk: Sdk.WardensSDK; credential?: Uint8Array }[];
+    };
+    const cspKey = await key();
+    const csp = await sdkFor(hubUrl, { signer: cspKey });
+    const cspPublicKey = await cspKey.getPublicKey();
+    // Every election first, so the key ceremonies run while the next ones are created.
+    const planned: Planned[] = [];
+    for (const spec of LAYOUTS) {
+      for (const eligibility of ['census', 'csp'] as const) {
+        const voterKeys = await Promise.all(spec.answers.map(() => key()));
+        const organizer = await sdkFor(hubUrl, { trustedWardens: trusted, signer: await key() });
+        const kind = spec.layout.type;
+        // No `ballot`: the mode is the layout's (modeOfLayout) and maxWeight 1.
+        const created = await organizer.createElection({
+          nu: 3,
+          theta: 2,
+          quorumQ: 2,
+          end: new Date(Date.now() + HOUR_MS),
+          eligibility:
+            eligibility === 'csp'
+              ? { type: 'csp', cspPublicKey, maxVoters: 4 }
+              : {
+                  type: 'census',
+                  voters: await Promise.all(
+                    voterKeys.map(async k => ({ publicKey: await k.getPublicKey() }))
+                  ),
+                },
+          metadata: {
+            title: `AC8 ${kind} ${eligibility}`,
+            description: `One ${kind} question.`,
+            layout: spec.layout,
+            access: eligibility === 'csp' ? 'open' : 'links',
+            ...(eligibility === 'csp' ? { gate: 'http://localhost:8095' } : {}),
+          },
+        });
+        expect(created.metadataUploaded).toBe(true);
+        const voters = await Promise.all(
+          voterKeys.map(async k => {
+            const sdk = await sdkFor(hubUrl, { trustedWardens: trusted, signer: k });
+            if (eligibility === 'census') return { sdk };
+            const voterId = await sdk.voter.getVoterId();
+            const credential = await csp.csp.issueCredential({
+              electionId: created.electionId,
+              voterId,
+            });
+            return { sdk, credential };
+          })
+        );
+        planned.push({ spec, eligibility, organizer, id: created.electionId, voters });
+      }
+    }
+
+    // The voters read the checked description, encode their answers and prove their ballots.
+    const docs = new Map<string, Sdk.MetadataDocument>();
+    for (const p of planned) {
+      await p.organizer.waitForReady(p.id);
+      const doc = await p.organizer.api.elections.metadata(p.id);
+      if (!doc) throw new Error(`${p.id} has no description`);
+      expect(doc.layout.kind).toBe(p.spec.layout.type);
+      expect(S.modeOfLayout(doc.layout)).toEqual(S.modeOfLayout(p.spec.layout));
+      docs.set(p.id, doc);
+    }
+    const tasks = planned.flatMap(p =>
+      p.voters.map((v, i) => async () => {
+        const doc = docs.get(p.id) as Sdk.MetadataDocument;
+        const votes = await S.encodeAnswers(doc, p.spec.answers[i], { runtime });
+        const cast = await v.sdk.castBallot({ electionId: p.id, votes, credential: v.credential });
+        expect(cast.status).toBe('queued');
+        return cast;
+      })
+    );
+    await pool(4, tasks);
+
+    for (const p of planned) await p.organizer.closeElection(p.id);
+    await Promise.all(
+      planned.map(async p => {
+        const what = `${p.spec.layout.type} ${p.eligibility}`;
+        const result = await p.organizer.waitForResult(p.id, {
+          verify: { checkBallotProofs: true },
+          timeoutMs: RESULT_MS,
+        });
+        expect(result, what).toMatchObject({
+          state: 'finished',
+          trust: 'verified',
+          fieldTally: p.spec.values,
+        });
+        expect(result.report, what).toMatchObject({
+          verdict: 'verified',
+          checkKind: 'fullWithProofs',
+          ballotProofsChecked: true,
+          warnings: [],
+        });
+        const view = await p.organizer.api.elections.result(p.id);
+        expect(view.countedCount, what).toBe(p.voters.length);
+        const read = await S.decodeTally(
+          docs.get(p.id) as Sdk.MetadataDocument,
+          view.tally ?? [],
+          view.countedCount ?? 0,
+          { runtime }
+        );
+        expect(read.kind, what).toBe(p.spec.layout.type);
+        expect(read.consistent, what).toBe(true);
+        expect(read.blank, what).toBe(p.spec.layout.type === 'single');
+        expect(
+          read.options.map(o => o.value),
+          what
+        ).toEqual(p.spec.values);
+        read.options.forEach((o, i) => {
+          const share = p.spec.shares[i];
+          if (share === null) expect(o.share, what).toBeNull();
+          else expect(o.share, what).toBeCloseTo(share, 9);
+        });
+        expect(
+          read.options.map(o => o.notApproved),
+          what
+        ).toEqual(p.spec.notApproved ?? p.spec.values.map(() => null));
+        finished.push(p.id);
+        layoutRuns.push({
+          layout: p.spec.layout.type,
+          eligibility: p.eligibility,
+          electionId: p.id,
+          fieldTally: p.spec.values.map(String),
+        });
+      })
+    );
+  });
+
+  it("2. AC8: a description whose layout is not the election's mode is never shown", async () => {
+    const organizer = await sdkFor(hubUrl, { trustedWardens: trusted, signer: await key() });
+    const voter = await key();
+    // The yes/no description, under the ballot mode of a single choice among its statements.
+    const built = await S.buildMetadata(
+      {
+        title: 'AC8 mismatch',
+        description: 'Not the ballot it describes.',
+        layout: { type: 'yesno', statements: ['S1', 'S2', 'S3'].map(option) },
+        access: 'links',
+      },
+      { runtime }
+    );
+    const single = S.modeOfLayout({ type: 'single', options: ['S1', 'S2', 'S3'].map(option) });
+    // createElection refuses the pair before signing; only a hand-made draft gets this far.
+    await expect(
+      organizer.createElection({
+        nu: 3,
+        theta: 2,
+        quorumQ: 2,
+        end: new Date(Date.now() + HOUR_MS),
+        eligibility: { type: 'census', voters: [{ publicKey: await voter.getPublicKey() }] },
+        ballot: { mode: single },
+        metadata: {
+          title: 'AC8 mismatch',
+          description: 'Not the ballot it describes.',
+          layout: { type: 'yesno', statements: ['S1', 'S2', 'S3'].map(option) },
+          access: 'links',
+        },
+      })
+    ).rejects.toMatchObject({ name: 'InvalidInputError', reason: 'ballot' });
+    const prepared = await organizer.organizer.prepareElection({
+      nu: 3,
+      theta: 2,
+      quorumQ: 2,
+      end: new Date(Date.now() + HOUR_MS),
+      eligibility: { type: 'census', voters: [{ publicKey: await voter.getPublicKey() }] },
+      ballot: { mode: single },
+      organizerNonce: built.nonce,
+    });
+    const created = await organizer.organizer.submitElection(prepared);
+    const id = created.electionId;
+    await organizer.waitForReady(id);
+    leftReady.push(id);
+    // The SDK checks the bytes first and sends nothing.
+    await expect(organizer.organizer.uploadMetadata(id, built.bytes)).rejects.toMatchObject({
+      name: 'VerificationError',
+      reason: 'metadata_mismatch',
+    });
+    // The hub only checks the nonce, so a raw upload is stored, and every reader refuses it.
+    const res = await fetch(`${hubUrl}/v1/elections/${id}/metadata`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: built.bytes as BodyInit,
+    });
+    expect(res.status).toBeLessThan(300);
+    expect(await organizer.api.elections.metadataBytes(id)).toEqual(built.bytes);
+    await expect(organizer.api.elections.metadata(id)).rejects.toMatchObject({
+      name: 'VerificationError',
+      reason: 'metadata_mismatch',
+    });
   });
 
   it('3. the JSON API: lists, pages, superseded, search and the served OpenAPI document', async () => {
     const committed: unknown = JSON.parse(await readFile(OPENAPI, 'utf8'));
-    for (const r of [run('stock'), run('verified')]) {
-      const api = (await sdkFor(r.hubUrl)).api;
-      const info = await api.info();
-      expect(info).toMatchObject({
-        verified: r.name === 'verified',
-        wardens: 3,
-        wardensConnected: 3,
-      });
-      expect(S.stateCount(info, 'finished')).toBe(1);
-
-      const finished = await api.elections.list({ state: 'finished', limit: 1 });
-      expect(finished.elections.map(e => e.electionId)).toEqual([r.electionId]);
-      expect(finished.pagination).toMatchObject({ totalItems: 1, currentPage: 0, nextPage: null });
-      expect((await api.elections.list({ state: 'ready' })).elections).toEqual([]);
-
+    const api = (await sdkFor(hubUrl)).api;
+    const info = await api.info();
+    expect(info).toMatchObject({ wardens: 3, wardensConnected: 3 });
+    expect(S.stateCount(info, 'finished')).toBe(finished.length);
+    const done = await api.elections.list({ state: 'finished', limit: 100 });
+    expect(done.elections.map(e => e.electionId).sort()).toEqual([...finished].sort());
+    const one = await api.elections.list({ state: 'finished', limit: 1 });
+    expect(one.elections).toHaveLength(1);
+    expect(one.pagination).toMatchObject({ totalItems: finished.length, currentPage: 0 });
+    expect(one.pagination.nextPage).toBe(finished.length > 1 ? 1 : null);
+    const ready = await api.elections.list({ state: 'ready' });
+    expect(ready.elections.map(e => e.electionId)).toEqual(leftReady);
+    for (const r of [run('census'), run('csp')]) {
       const detail = await api.elections.get(r.electionId);
       expect(detail).toMatchObject({
         electionId: r.electionId,
@@ -571,12 +823,11 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
         })
       );
       await expect(api.elections.get('ab'.repeat(32))).rejects.toMatchObject({ apiCode: 4040 });
-
-      const served: unknown = JSON.parse(
-        new TextDecoder().decode(await rawGet(`${r.hubUrl}/explorer/v1/openapi.json`))
-      );
-      expect(served).toEqual(committed);
     }
+    const served: unknown = JSON.parse(
+      new TextDecoder().decode(await rawGet(`${hubUrl}/explorer/v1/openapi.json`))
+    );
+    expect(served).toEqual(committed);
   });
 
   it('3. no delivery ciphertext of any built envelope is served by any route', async () => {
@@ -587,9 +838,9 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     const templates = new Set<string>();
     let scanned = 0;
 
-    for (const r of [run('stock'), run('verified')]) {
-      const info = await rawGet(`${r.hubUrl}/v1/elections/${r.electionId}`);
-      const cts = reader.ciphertexts(info, r.electionId, r.trusted, r.envelopes);
+    for (const r of [run('census'), run('csp')]) {
+      const info = await rawGet(`${hubUrl}/v1/elections/${r.electionId}`);
+      const cts = reader.ciphertexts(info, r.electionId, trusted, r.envelopes);
       // One ciphertext per committee warden in each envelope.
       expect(cts.map(c => c.length)).toEqual(r.envelopes.map(() => 3));
       const patterns = cts.flat().flatMap(leakPatterns);
@@ -603,14 +854,14 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       const id = r.electionId;
       const json = async (template: string, path: string) => {
         templates.add(template);
-        const text = new TextDecoder().decode(await rawGet(`${r.hubUrl}/explorer/v1${path}`));
+        const text = new TextDecoder().decode(await rawGet(`${hubUrl}/explorer/v1${path}`));
         scanned++;
         for (const p of patterns)
           expect(text.includes(p), `${path} serves a ciphertext`).toBe(false);
         return JSON.parse(text) as Record<string, unknown>;
       };
       const binary = async (path: string) => {
-        const bytes = Buffer.from(await rawGet(`${r.hubUrl}${path}`));
+        const bytes = Buffer.from(await rawGet(`${hubUrl}${path}`));
         scanned++;
         for (const ct of ctBytes)
           expect(bytes.includes(ct), `${path} serves a ciphertext`).toBe(false);
@@ -633,14 +884,14 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       await json('/explorer/v1/elections/{electionId}/activity', `/elections/${id}/activity`);
       // These elections have no description: the 404 answer is scanned too.
       templates.add('/explorer/v1/elections/{electionId}/metadata');
-      const absent = await fetch(`${r.hubUrl}/explorer/v1/elections/${id}/metadata`);
+      const absent = await fetch(`${hubUrl}/explorer/v1/elections/${id}/metadata`);
       expect(absent.status).toBe(404);
       const absentText = await absent.text();
       scanned++;
       for (const p of patterns) expect(absentText.includes(p)).toBe(false);
       // The network holds no group: the group route's 404 and the binary group reads are scanned.
       templates.add('/explorer/v1/groups/{groupId}');
-      const noGroup = await fetch(`${r.hubUrl}/explorer/v1/groups/${id}`);
+      const noGroup = await fetch(`${hubUrl}/explorer/v1/groups/${id}`);
       expect(noGroup.status).toBe(404);
       const noGroupText = await noGroup.text();
       scanned++;
@@ -663,6 +914,8 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
         await binary(`/v1/elections/${id}/batches/${batchNo}`);
         await binary(`/v1/elections/${id}/batches/${batchNo}/packages`);
       }
+      // The policy is public: it binds the signed params and holds no ballot.
+      await binary(`/v1/elections/${id}/policy`);
       for (const { pkgDigest } of [...r.receipts, neverLogged]) {
         await json(
           '/explorer/v1/elections/{electionId}/ballots/{pkgDigest}',
@@ -678,17 +931,17 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
   });
 
   it('4. a tampered result is refuted, through the same proxy that passes the real one', async () => {
-    for (const r of [run('stock'), run('verified')]) {
-      const passthrough = await startTamperProxy(r.hubUrl, () => null);
-      const flipped = await startTamperProxy(r.hubUrl, flipFirstTallyValue(r.electionId, r.tally));
+    for (const r of [run('census'), run('csp')]) {
+      const passthrough = await startTamperProxy(hubUrl, () => null);
+      const flipped = await startTamperProxy(hubUrl, flipFirstTallyValue(r.electionId, r.tally));
       try {
-        const honest = await sdkFor(passthrough.url, { trustedWardens: r.trusted });
+        const honest = await sdkFor(passthrough.url, { trustedWardens: trusted });
         expect(await honest.verifyElection(r.electionId)).toMatchObject({
           verdict: 'verified',
           tally: r.tally,
         });
 
-        const tampered = await sdkFor(flipped.url, { trustedWardens: r.trusted });
+        const tampered = await sdkFor(flipped.url, { trustedWardens: trusted });
         const report = await tampered.verifyElection(r.electionId);
         expect(report.verdict).toBe('refuted');
         expect(report.error).toBeTruthy();
@@ -702,9 +955,10 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
           '--hub',
           flipped.url,
           '--trusted',
-          r.trustedFile,
+          trustedFile,
           '--election',
           r.electionId,
+          '--no-proofs',
         ]);
         expect(native.code).toBe(1);
         expect(native.report.verdict).toBe('refuted');
@@ -715,7 +969,7 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     }
   });
 
-  it('5. the explorer serves the shipped verifier and both hubs; the hubs answer CORS', async () => {
+  it('5. the explorer serves the shipped verifier and the hub; the hub answers CORS', async () => {
     const page = await fetch(`${explorerUrl}/`);
     expect(page.status).toBe(200);
     // The page itself carries the security headers, not only the assets (nginx add_header).
@@ -727,17 +981,9 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
     }
     const html = await page.text();
     const config = await (await fetch(`${explorerUrl}/runtime-config.js`)).text();
-    for (const hub of [
-      'Stock hub=',
-      'Verified hub=',
-      '/trusted/stock.txt',
-      '/trusted/verified.txt',
-    ]) {
-      expect(config).toContain(hub);
-    }
-    for (const name of ['stock', 'verified'] as const) {
-      expect(await (await fetch(`${explorerUrl}/trusted/${name}.txt`)).text()).toBe(lists[name]);
-    }
+    for (const hub of ['Test hub=', '/trusted/hub.txt']) expect(config).toContain(hub);
+    expect(config).not.toMatch(/stock|verified hub/i);
+    expect(await (await fetch(`${explorerUrl}/trusted/hub.txt`)).text()).toBe(trusted);
 
     // The `.wasm` the explorer loads is the shipped production build, byte for byte.
     const assets = new Set<string>();
@@ -766,43 +1012,66 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
 
     // Reads and the ballot POST carry CORS headers for any origin here; the warden session never.
     const origin = { Origin: 'http://elsewhere.example' };
-    for (const hub of [stockHub, verifiedHub]) {
-      const read = await fetch(`${hub}/explorer/v1/info`, { headers: origin });
-      expect(read.headers.get('access-control-allow-origin')).toBe('*');
-      expect(read.headers.get('access-control-expose-headers')).toContain('retry-after');
-      const id = (hub === stockHub ? run('stock') : run('verified')).electionId;
-      const preflight = await fetch(`${hub}/v1/elections/${id}/batches`, {
+    const read = await fetch(`${hubUrl}/explorer/v1/info`, { headers: origin });
+    expect(read.headers.get('access-control-allow-origin')).toBe('*');
+    expect(read.headers.get('access-control-expose-headers')).toContain('retry-after');
+    const id = run('census').electionId;
+    for (const route of ['batches', 'policy']) {
+      const preflight = await fetch(`${hubUrl}/v1/elections/${id}/${route}`, {
         method: 'OPTIONS',
-        headers: { ...origin, 'Access-Control-Request-Method': 'POST' },
+        headers: {
+          ...origin,
+          'Access-Control-Request-Method': route === 'batches' ? 'POST' : 'GET',
+        },
       });
-      expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
-      const session = await fetch(`${hub}/v1/wardens/session`, { headers: origin });
-      expect(session.headers.get('access-control-allow-origin')).toBeNull();
+      expect(preflight.headers.get('access-control-allow-origin'), route).toBe('*');
     }
+    // An election is created under the protocol header, so a browser organizer may send it.
+    const create = await fetch(`${hubUrl}/v1/elections`, {
+      method: 'OPTIONS',
+      headers: {
+        ...origin,
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type, wardens-protocol',
+      },
+    });
+    expect(create.headers.get('access-control-allow-origin')).toBe('*');
+    expect(create.headers.get('access-control-allow-headers')?.toLowerCase()).toContain(
+      'wardens-protocol'
+    );
+    const session = await fetch(`${hubUrl}/v1/wardens/session`, { headers: origin });
+    expect(session.headers.get('access-control-allow-origin')).toBeNull();
   });
 
   it('6. the native wardens-cli gives the verdicts and the tallies the SDK verified', async () => {
-    for (const r of [run('stock'), run('verified')]) {
-      const sdk = await sdkFor(r.hubUrl, { trustedWardens: r.trusted });
+    const args = (id: string, ...more: string[]) => [
+      'verify',
+      'election',
+      '--hub',
+      hubUrl,
+      '--trusted',
+      trustedFile,
+      '--election',
+      id,
+      ...more,
+    ];
+    for (const r of [run('census'), run('csp')]) {
+      const sdk = await sdkFor(hubUrl, { trustedWardens: trusted });
+      // The CLI checks every proof by default; the browser only when asked.
       const wasm = await sdk.verifyElection(r.electionId, { checkBallotProofs: true });
-      const native = await runCli(cli, [
-        'verify',
-        'election',
-        '--hub',
-        r.hubUrl,
-        '--trusted',
-        r.trustedFile,
-        '--election',
-        r.electionId,
-        '--proofs',
-      ]);
+      const native = await runCli(cli, args(r.electionId));
       expect(native.code).toBe(0);
       expect(comparable(native.report)).toEqual(comparable(wasm));
       expect(native.report.tally).toEqual(r.tally);
+      expect(native.report.warnings).toEqual([]);
+      const light = await runCli(cli, args(r.electionId, '--no-proofs'));
+      expect(light.code).toBe(0);
+      expect(comparable(light.report)).toEqual(comparable(await sdk.verifyElection(r.electionId)));
+      expect(light.report.warnings).toEqual([S.BALLOT_PROOFS_NOT_CHECKED]);
     }
 
-    const v = run('verified');
-    const sdk = await sdkFor(v.hubUrl, { trustedWardens: v.trusted });
+    const v = run('census');
+    const sdk = await sdkFor(hubUrl, { trustedWardens: trusted });
     for (const [name, receipt] of [
       ['counted', v.revote[1]],
       ['superseded', v.revote[0]],
@@ -814,9 +1083,9 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
         'verify',
         'receipt',
         '--hub',
-        v.hubUrl,
+        hubUrl,
         '--trusted',
-        v.trustedFile,
+        trustedFile,
         '--receipt',
         file,
       ]);
@@ -829,30 +1098,33 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
 
   it('writes the results the explorer suite and the hub test read', async () => {
     const entry = (r: HubRun) => ({
-      hubUrl: r.hubUrl,
+      hubUrl,
       electionId: r.electionId,
       tally: r.tally,
       fieldTally: r.fieldTally,
       revote: { first: r.revote[0].pkgDigest, final: r.revote[1].pkgDigest },
       ballots: r.receipts.length,
     });
-    const stock = run('stock');
-    const verified = run('verified');
+    const census = run('census');
     await writeFile(
       join(out, 'demo.json'),
-      JSON.stringify({ stock: entry(stock), verified: entry(verified) }, null, 2)
+      JSON.stringify(
+        { census: entry(census), csp: entry(run('csp')), layouts: layoutRuns, ready: leftReady },
+        null,
+        2
+      )
     );
-    const receiptFile = join(out, 'receipt-verified.json');
-    await writeFile(receiptFile, JSON.stringify(verified.revote[1]));
-    const env = (r: HubRun, extra = '') =>
+    const receiptFile = join(out, 'receipt.json');
+    await writeFile(receiptFile, JSON.stringify(census.revote[1]));
+    await writeFile(
+      join(out, 'hub.env'),
       [
-        `HUB_URL=${r.hubUrl}`,
-        `ELECTION_ID=${r.electionId}`,
-        `TRUSTED_LIST=${r.trustedFile}`,
-        `EXPECTED_TALLY=${r.tally.join(',')}`,
-        extra,
-      ].join('\n');
-    await writeFile(join(out, 'hub-stock.env'), env(stock));
-    await writeFile(join(out, 'hub-verified.env'), env(verified, `RECEIPT_FILE=${receiptFile}`));
+        `HUB_URL=${hubUrl}`,
+        `ELECTION_ID=${census.electionId}`,
+        `TRUSTED_LIST=${trustedFile}`,
+        `EXPECTED_TALLY=${census.tally.join(',')}`,
+        `RECEIPT_FILE=${receiptFile}`,
+      ].join('\n')
+    );
   });
 });

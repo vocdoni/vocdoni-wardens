@@ -30,21 +30,24 @@ describe('voter storage', () => {
 
   it('remembers the choices of the last ballot on the device, and drops ones it cannot read', () => {
     const storage = memory()
-    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'C1', at: 1, answers: [[1], [2, 0]], replaced: true })
-    expect(loadLastVote(storage, HUB, 'e1', 'v1')).toEqual({ code: 'C1', at: 1, answers: [[1], [2, 0]], replaced: true })
+    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'C1', at: 1, answer: [2, 0, 1], replaced: true })
+    expect(loadLastVote(storage, HUB, 'e1', 'v1')).toEqual({ code: 'C1', at: 1, answer: [2, 0, 1], replaced: true })
     expect(loadLastVote(storage, HUB, 'e2', 'v1')).toBeUndefined()
-    saveLastVote(storage, HUB, 'e1', 'v2', { code: 'C2', at: 2, answers: [['x'], 3] as never })
+    saveLastVote(storage, HUB, 'e1', 'v2', { code: 'C2', at: 2, answer: ['x', 3] as never })
     expect(loadLastVote(storage, HUB, 'e1', 'v2')).toEqual({ code: 'C2', at: 2 })
+    // Choices kept per question by an earlier version are not a ballot's one answer.
+    saveLastVote(storage, HUB, 'e1', 'v3', { code: 'C3', at: 3, answer: [[1], [2, 0]] as never })
+    expect(loadLastVote(storage, HUB, 'e1', 'v3')).toEqual({ code: 'C3', at: 3 })
   })
 
   it('forgets the choices of one voter and keeps the code', () => {
     const storage = memory()
-    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'C1', at: 1, answers: [[1]], replaced: true })
-    saveLastVote(storage, HUB, 'e1', 'v2', { code: 'C2', at: 2, answers: [[0]] })
+    saveLastVote(storage, HUB, 'e1', 'v1', { code: 'C1', at: 1, answer: [1, 3], replaced: true })
+    saveLastVote(storage, HUB, 'e1', 'v2', { code: 'C2', at: 2, answer: [0] })
     expect(forgetChoices(storage, HUB, 'e1', 'v1')).toEqual({ code: 'C1', at: 1, replaced: true })
     expect(loadLastVote(storage, HUB, 'e1', 'v1')).toEqual({ code: 'C1', at: 1, replaced: true })
-    expect(storage.getItem(VOTER_STORAGE_KEY)).not.toContain('[[1]]')
-    expect(loadLastVote(storage, HUB, 'e1', 'v2')?.answers).toEqual([[0]])
+    expect(storage.getItem(VOTER_STORAGE_KEY)).not.toContain('[1,3]')
+    expect(loadLastVote(storage, HUB, 'e1', 'v2')?.answer).toEqual([0])
     expect(forgetChoices(storage, HUB, 'e1', 'v3')).toBeUndefined()
   })
 

@@ -25,7 +25,7 @@ export const colors = {
   },
 
   // Full override of chakra's gray scale onto warm ink/cream steps, so every
-  // stock component (colorPalette is pinned to gray) inherits the warmth.
+  // default component (colorPalette is pinned to gray) inherits the warmth.
   gray: {
     50: { value: 'oklch(0.985 0.009 97)' },
     100: { value: 'oklch(0.962 0.017 97)' },

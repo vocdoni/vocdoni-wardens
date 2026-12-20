@@ -20,7 +20,7 @@ import { bytesToHex, hexToBytes } from '../../src/utils/hex';
 import { REAL, REAL_WASM, REAL_WORKER } from '../helpers/runtimeEnv';
 import { voterHub, type Answer, type Seen } from '../helpers/voterHub';
 
-export const SHAPES = ['stock-census', 'stock-csp', 'verified-census', 'verified-csp'] as const;
+export const SHAPES = ['verified-census', 'verified-csp'] as const;
 export type ShapeName = (typeof SHAPES)[number];
 
 export interface SigningJson {
@@ -34,14 +34,13 @@ export interface SigningJson {
 /** The fields of `test/fixtures/vectors/<shape>.json` the suites read. */
 export interface Vector {
   shape: ShapeName;
-  verified: boolean;
   csp: boolean;
   now: number;
   config: WireConfig;
   electionId: string;
   paramsHex: string;
   censusHex: string;
-  policyHex: string | null;
+  policyHex: string;
   prepared: PreparedJson;
   infoHex: string;
   createdHex: string;
@@ -70,12 +69,12 @@ export interface Vector {
     signatureHex: string;
     credentialHex: string;
   }[];
-  ballot?: {
+  /** Voter 1's package as logged; its envelope would carry a random proof, so it has none. */
+  logged: {
     castAt: string;
     weight: string;
-    envelopeHex: string;
     pkgDigestHex: string;
-    requestHex: string;
+    publicPackageHex: string;
     queuedHex: string;
     statusHex: string;
     digestsHex: string;
@@ -96,9 +95,7 @@ interface WireConfig {
   eligibility:
     | { type: 'census'; voters: ({ voterId: string } | { publicKey: string })[] }
     | { type: 'csp'; maxVoters: number };
-  ballot:
-    | { type: 'stock'; numFields: number; maxValue: string }
-    | { type: 'verified'; maxWeight: string; mode: Record<string, string | number | boolean> };
+  ballot: { maxWeight: string; mode: Record<string, string | number | boolean> };
 }
 
 export interface Common {
@@ -132,24 +129,20 @@ export const vector = (shape: ShapeName): Vector => read<Vector>(shape);
 /** The generator's config as the SDK's `ElectionConfig` (the same content, typed values). */
 export const electionConfigOf = (v: Vector, cspPublicKey: string): ElectionConfig => {
   const c = v.config;
-  const ballot: ElectionConfig['ballot'] =
-    c.ballot.type === 'stock'
-      ? { type: 'stock', numFields: c.ballot.numFields, maxValue: BigInt(c.ballot.maxValue) }
-      : {
-          type: 'verified',
-          maxWeight: BigInt(c.ballot.maxWeight),
-          mode: {
-            numFields: Number(c.ballot.mode.numFields),
-            minValue: BigInt(c.ballot.mode.minValue as string),
-            maxValue: BigInt(c.ballot.mode.maxValue as string),
-            uniqueValues: c.ballot.mode.uniqueValues as boolean,
-            costExponent: Number(c.ballot.mode.costExponent),
-            maxValueSum: BigInt(c.ballot.mode.maxValueSum as string),
-            minValueSum: BigInt(c.ballot.mode.minValueSum as string),
-            costFromWeight: c.ballot.mode.costFromWeight as boolean,
-            weighted: c.ballot.mode.weighted as boolean,
-          },
-        };
+  const ballot: ElectionConfig['ballot'] = {
+    maxWeight: BigInt(c.ballot.maxWeight),
+    mode: {
+      numFields: Number(c.ballot.mode.numFields),
+      minValue: BigInt(c.ballot.mode.minValue as string),
+      maxValue: BigInt(c.ballot.mode.maxValue as string),
+      uniqueValues: c.ballot.mode.uniqueValues as boolean,
+      costExponent: Number(c.ballot.mode.costExponent),
+      maxValueSum: BigInt(c.ballot.mode.maxValueSum as string),
+      minValueSum: BigInt(c.ballot.mode.minValueSum as string),
+      costFromWeight: c.ballot.mode.costFromWeight as boolean,
+      weighted: c.ballot.mode.weighted as boolean,
+    },
+  };
   return {
     nu: c.nu,
     theta: c.theta,
@@ -164,7 +157,7 @@ export const electionConfigOf = (v: Vector, cspPublicKey: string): ElectionConfi
             type: 'census',
             voters: c.eligibility.voters.map((voter, i) => ({
               ...voter,
-              weight: BigInt(v.verified ? 4 - i : 1),
+              weight: BigInt(4 - i),
             })),
           },
     ballot,

@@ -1,9 +1,9 @@
 import { Box, Flex, Text } from '@chakra-ui/react'
-import { ElectionStateTag, HashDisplay, ModeTag, Notice, PageHeader, RelativeTime, Term, utc } from '@vocdoni/wardens-ui'
+import { ElectionStateTag, HashDisplay, Notice, PageHeader, RelativeTime, utc } from '@vocdoni/wardens-ui'
 import { LuBadgeCheck, LuCalendarClock } from 'react-icons/lu'
 import type { MetadataState } from '~api/hooks'
 import { ElectionBreadcrumb } from '~components/election/ElectionChrome'
-import { electionName, electionTell, TEXT } from '~election/present'
+import { electionName, electionTell, LAYOUT_NAMES, TEXT } from '~election/present'
 import type { ElectionDetail } from '~types/api'
 
 const LOCAL = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
@@ -61,6 +61,7 @@ interface Props {
  */
 export const ElectionHeader = ({ election, metadata }: Props) => {
   const doc = metadata.status === 'ok' ? metadata.doc.metadata : undefined
+  const kind = metadata.status === 'ok' ? metadata.doc.layout.kind : undefined
   return (
     <Box>
       <PageHeader
@@ -70,12 +71,7 @@ export const ElectionHeader = ({ election, metadata }: Props) => {
             {electionName(election.electionId, doc?.title)}
           </span>
         }
-        badges={
-          <>
-            <ElectionStateTag state={election.state} failure={election.failure} />
-            <ModeTag verified={election.verified} />
-          </>
-        }
+        badges={<ElectionStateTag state={election.state} failure={election.failure} />}
         subtitle={<Window election={election} />}
       />
       <Flex align='center' gap={2} mt={-3} mb={4} fontSize='sm' color='fg.muted' wrap='wrap' data-testid='election-identity'>
@@ -84,9 +80,7 @@ export const ElectionHeader = ({ election, metadata }: Props) => {
         </Text>
         <Text>· Election id</Text>
         <HashDisplay value={election.electionId} copyLabel='Election id' left={12} right={8} />
-        <Text>
-          · a <Term id={election.verified ? 'verified' : 'stock'}>{election.verified ? 'verified' : 'stock'} election</Term>
-        </Text>
+        {kind && <Text data-testid='election-layout'>· {LAYOUT_NAMES[kind]}</Text>}
       </Flex>
       {metadata.status === 'mismatch' && (
         <Notice status='warning' title={TEXT.mismatch}>
@@ -106,7 +100,7 @@ export const ElectionHeader = ({ election, metadata }: Props) => {
               <LuBadgeCheck />
             </Box>
             <Text>
-              This text was {TEXT.organizer}.{!election.verified && ` In this election the ${TEXT.rules}.`}
+              This text was {TEXT.organizer}.
             </Text>
           </Flex>
         </Box>

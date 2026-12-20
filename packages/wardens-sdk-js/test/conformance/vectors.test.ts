@@ -19,7 +19,6 @@ import { expectedJson, preparedOf } from '../../src/organizer/convert';
 import { wasmApiErrorDecoder } from '../../src/runtime/decoders';
 import type { Runtime } from '../../src/runtime/runtime';
 import { bytesToHex, hexToBytes } from '../../src/utils/hex';
-import type { BuiltBallot } from '../../src/voter';
 import { apiError, harness, type HubAnswer } from '../helpers/organizerHub';
 import { REAL } from '../helpers/runtimeEnv';
 import {
@@ -58,15 +57,17 @@ const hubFor =
       if (req.path === '/v1/elections') return ok(v.createdHex);
       if (req.path === `${id}/close`) return ok(v.closedHex);
       if (req.path === `${id}/extend`) return ok(v.extendedHex);
-      if (req.path === `${id}/batches` && v.ballot) return ok(v.ballot.queuedHex);
+      if (req.path === `${id}/batches`) return ok(v.logged.queuedHex);
     } else if (req.path === id) {
       return ok(v.infoHex);
-    } else if (v.ballot && req.path === `${id}/packages/${v.ballot.pkgDigestHex}`) {
-      return ok(v.ballot.statusHex);
-    } else if (v.ballot && req.path === `${id}/batches/0/digests`) {
-      return ok(v.ballot.digestsHex);
-    } else if (req.path === `${id}/policy` && v.policyHex) {
+    } else if (req.path === `${id}/packages/${v.logged.pkgDigestHex}`) {
+      return ok(v.logged.statusHex);
+    } else if (req.path === `${id}/batches/0/digests`) {
+      return ok(v.logged.digestsHex);
+    } else if (req.path === `${id}/policy`) {
       return ok(v.policyHex);
+    } else if (req.path === `${id}/census` && !v.csp) {
+      return ok(v.censusHex);
     }
     return { status: 404, body: apiError('NotFound') };
   };
@@ -175,7 +176,7 @@ describe.each(SHAPES)('%s', shape => {
   const v = vector(shape);
   const organizerKey = bytes(c.organizerPkHex);
   const census = bytes(v.censusHex);
-  const policy = v.policyHex ? bytes(v.policyHex) : null;
+  const policy = bytes(v.policyHex);
 
   it('re-derives the draft: canonical params, census, policy and description', async () => {
     const set = await runtime.call('trusted_parse', [c.trustedList]);
@@ -190,7 +191,7 @@ describe.each(SHAPES)('%s', shape => {
     ]);
     expect(bytesToHex(out.params)).toBe(v.paramsHex);
     expect(bytesToHex(out.census)).toBe(v.censusHex);
-    expect(out.policy ? bytesToHex(out.policy) : null).toBe(v.policyHex);
+    expect(bytesToHex(out.policy)).toBe(v.policyHex);
     expect(JSON.parse(out.describe)).toEqual(v.prepared);
     const prepared = preparedOf(v.prepared, census, policy);
     expect(JSON.parse(expectedJson(prepared))).toEqual(v.prepared);
@@ -213,9 +214,7 @@ describe.each(SHAPES)('%s', shape => {
       harness({ runtime, handler: hubFor(v), signer, list: c.trustedList, clock: () => clock });
 
     const create = make(v.now);
-    const created = await create.organizer.submitElection(preparedOf(v.prepared, census, policy), {
-      policyTimeoutMs: 5_000,
-    });
+    const created = await create.organizer.submitElection(preparedOf(v.prepared, census, policy));
     expect(created).toMatchObject({ electionId: v.electionId, paramsHex: v.paramsHex });
     expect(created.state).toBe(v.created.state);
     expect(create.hub.posts().map(p => bytesToHex(p.body))).toEqual([v.createRequestHex]);
@@ -267,48 +266,34 @@ describe.each(SHAPES)('%s', shape => {
     }
   });
 
-  it.runIf(!v.verified)(
-    'submits the Rust envelope as the Rust request, then certifies it from the batch digests',
-    async () => {
-      const b = v.ballot;
-      if (!b) throw new Error('the vector has no ballot');
-      const built: BuiltBallot = {
-        electionId: v.electionId,
-        pkgDigest: b.pkgDigestHex,
-        voterId: c.voters[1].voterId,
-        castAt: Number(b.castAt),
-        weight: BigInt(b.weight),
-        envelope: bytes(b.envelopeHex),
-        proofBytes: 0,
-        receipt: { electionId: v.electionId, pkgDigest: b.pkgDigestHex, paramsHex: v.paramsHex },
-      };
-      const { signer } = answeringSigner(c.voters[1].pkHex, () => {
-        throw new Error('submitBallot never signs');
-      });
-      const env = voterOn(runtime, c.trustedList, signer, v.now + 7, req => {
-        const answer = hubFor(v)(req);
-        if (answer === 'drop' || answer === 'hang') throw new Error('unreachable');
-        return { bytes: answer.body, status: answer.status };
-      });
-      const sent: string[] = [];
-      const result = await env.voter.submitBallot(built, {});
-      for (const r of env.seen) {
-        requested.add(r.path);
-        if (r.method === 'POST' && r.body) sent.push(bytesToHex(r.body));
-      }
-      expect(sent).toEqual([b.requestHex]);
-      expect(b.submitted.outcomes).toMatchObject([{ outcome: 'queued', seq: 0 }]);
-      expect(result).toMatchObject({ status: 'queued', pkgDigest: b.pkgDigestHex, batchNo: null });
-      const status = await env.voter.getBallotStatus(v.electionId, b.pkgDigestHex);
-      expect(status).toMatchObject({
-        status: 'logged',
-        batchNo: b.certified.batchNo,
-        position: b.certified.position,
-        certified: true,
-      });
-      env.close();
-    }
-  );
+  it('casts a proven ballot through the batches route, then certifies the Rust logged package', async () => {
+    const b = v.logged;
+    // Voter 3, as the randomized suite: a proof is random, so only the request shape is pinned.
+    const voter = c.voters[3];
+    const key = await LocalSigner.fromSeed(voter.seedHex, { runtime });
+    const env = voterOn(runtime, c.trustedList, key, v.now + 7, req => {
+      const answer = hubFor(v)(req);
+      if (answer === 'drop' || answer === 'hang') throw new Error('unreachable');
+      return { bytes: answer.body, status: answer.status };
+    });
+    const result = await env.voter.castBallot({
+      electionId: v.electionId,
+      votes: [1, 2, 0],
+      credential: v.credentials?.[3].credentialHex,
+    });
+    expect(b.submitted.outcomes).toMatchObject([{ outcome: 'queued', seq: 0 }]);
+    expect(result).toMatchObject({ status: 'queued', batchNo: null, recast: false });
+    const status = await env.voter.getBallotStatus(v.electionId, b.pkgDigestHex);
+    expect(status).toMatchObject({
+      status: 'logged',
+      batchNo: b.certified.batchNo,
+      position: b.certified.position,
+      certified: true,
+    });
+    expect(env.seen.filter(r => r.method === 'POST')).toHaveLength(1);
+    env.close();
+    await key.destroy();
+  });
 });
 
 describe('routes', () => {

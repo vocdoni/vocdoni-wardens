@@ -27,18 +27,20 @@ import type { Lease, WorkChannel } from '../runtime/work';
 import { trustFor, type TrustedCall } from '../trust/rules';
 import type { Hex, UnixSeconds } from '../types';
 import { bytesToHex, hexToBytes, normalizeId } from '../utils/hex';
-import type { MetadataLayout } from '../metadata';
 import type { Report, VerifyOptions } from '../verifier/types';
 import {
   configToJson,
   expectedJson,
+  modeFromJson,
   paramsFromJson,
   parsePreparedShape,
   preparedOf,
+  type ModeJson,
   type ParamsJson,
   type PreparedJson,
 } from './convert';
 import type {
+  BallotMode,
   CreateOptions,
   CreateStage,
   CreatedElection,
@@ -73,9 +75,6 @@ export interface OrganizerContext {
   now?: () => number;
 }
 
-export const DEFAULT_POLICY_TIMEOUT_MS = 30_000;
-export const DEFAULT_WARDEN_POLICY_DELAY_MS = 10_000;
-export const POLICY_POLL_MS = 1_000;
 export const READY_TIMEOUT_MS = 120_000;
 export const READY_POLL_MS = 1_000;
 export const RESULT_TIMEOUT_MS = 300_000;
@@ -98,7 +97,6 @@ interface KeySetJson {
   electionId: string;
   paramsHex: string;
   params: ParamsJson;
-  verified: boolean;
   keySetDigest: string;
 }
 interface ResultJson {
@@ -142,9 +140,6 @@ const notFound = (err: unknown) =>
 // A poll survives what may pass: an unreachable hub, a busy one, a proxy's 502-504.
 const transient = (err: unknown) => err instanceof HubError && err.retryable;
 
-const sameBytes = (a: Uint8Array, b: Uint8Array) =>
-  a.length === b.length && a.every((x, i) => x === b[i]);
-
 const option = (value: unknown, what: string, fallback: number): number =>
   value === undefined ? fallback : requireSafeUint(value, what);
 
@@ -163,8 +158,9 @@ export class Organizer implements OrganizerService {
   constructor(private readonly ctx: OrganizerContext) {}
 
   /**
-   * Draws the nonce and derives the election id, the census and, for a verified ballot, the
-   * policy, then validates them against the trusted list and the clock. Sends nothing.
+   * Draws the nonce and derives the election id, the census and the ballot policy, then
+   * validates them against the trusted list and the clock. Sends nothing. A ballot mode whose
+   * packing exceeds 24 lanes is refused here, before anything is signed.
    */
   async prepareElection(
     config: ElectionConfig,
@@ -193,8 +189,8 @@ export class Organizer implements OrganizerService {
   }
 
   /**
-   * Snapshots and validates `prepared`, installs and waits for its policy, signs and POSTs it.
-   * A failure after the first POST is an `ElectionSubmissionError` with the id and the params.
+   * Snapshots and validates `prepared`, signs it and POSTs it with its policy. A failure after
+   * the first POST is an `ElectionSubmissionError` with the id and the params.
    */
   async submitElection(
     prepared: PreparedElection,
@@ -202,42 +198,13 @@ export class Organizer implements OrganizerService {
   ): Promise<CreatedElection> {
     this.ctx.requireInit('submitElection');
     const list = this.list('submitElection');
-    const settings = {
-      policyTimeoutMs: option(
-        options.policyTimeoutMs,
-        'policyTimeoutMs',
-        DEFAULT_POLICY_TIMEOUT_MS
-      ),
-      wardenPolicyDelayMs: option(
-        options.wardenPolicyDelayMs,
-        'wardenPolicyDelayMs',
-        DEFAULT_WARDEN_POLICY_DELAY_MS
-      ),
-      installPolicy: hookOption(options.installPolicy, 'installPolicy'),
-      onProgress: hookOption(options.onProgress, 'onProgress'),
-    };
+    const onProgress = hookOption(options.onProgress, 'onProgress');
     const { signal } = options;
     signal?.throwIfAborted();
     const { signer, publicKey } = await this.organizerKey(signal);
     const snap = await this.snapshot(prepared, list, publicKey, signal);
     const id = snap.prepared.electionId;
-    const stage = (s: CreateStage) => this.progress(settings.onProgress, s, id);
-
-    const { policy } = snap.prepared;
-    if (policy) {
-      if (settings.installPolicy) {
-        stage('policy-install');
-        await abortable(
-          settings.installPolicy({ ...policy, bytes: new Uint8Array(policy.bytes) }),
-          signal
-        );
-      }
-      stage('policy-wait');
-      await this.awaitPolicy(id, policy.bytes, settings.policyTimeoutMs, signal);
-      // Wardens have no policy route: one without the file refuses the key ceremony.
-      stage('warden-delay');
-      await this.sleep(settings.wardenPolicyDelayMs, signal);
-    }
+    const stage = (s: CreateStage) => this.progress(onProgress, s, id);
 
     stage('signing');
     const signing = await this.call('election_create_signing', [snap.params], signal);
@@ -248,6 +215,7 @@ export class Organizer implements OrganizerService {
       return lease.call('election_create_request', [
         snap.params,
         snap.prepared.census,
+        snap.prepared.policy.bytes,
         sig,
         set,
         now,
@@ -257,7 +225,11 @@ export class Organizer implements OrganizerService {
     return this.sendCreate(snap.prepared, snap.params, body, publicKey, signal);
   }
 
-  /** `prepareElection`, `onPrepared` (awaited: a throw aborts), then `submitElection`. */
+  /**
+   * `prepareElection`, `onPrepared` (awaited: a throw aborts), then `submitElection`. With
+   * `metadata`, the ballot mode is its layout's (as `modeOfLayout`, from the WASM) unless
+   * `ballot.mode` is given, which must then be equal.
+   */
   async createElection(
     config: ElectionConfig,
     options: CreateOptions = {}
@@ -265,16 +237,20 @@ export class Organizer implements OrganizerService {
     const { onPrepared, ...rest } = options;
     const { signal } = options;
     hookOption(onPrepared, 'onPrepared');
-    let doc: { bytes: string; nonce: string; layout: MetadataLayout } | undefined;
+    let doc: { bytes: string; nonce: string; mode: ModeJson } | undefined;
     if (config.metadata !== undefined) {
       doc = JSON.parse(
         await this.call('metadata_build', [JSON.stringify(config.metadata)], signal)
-      ) as { bytes: string; nonce: string; layout: MetadataLayout };
-      const { numFields, maxValue } = doc.layout;
+      ) as { bytes: string; nonce: string; mode: ModeJson };
+      const mode = modeFromJson(doc.mode);
+      const given = config.ballot?.mode;
+      if (given !== undefined && !sameMode(given, mode)) {
+        throw new InvalidInputError('ballot', "ballot.mode is not the metadata layout's mode");
+      }
       config = {
         ...config,
         organizerNonce: doc.nonce,
-        ballot: config.ballot ?? { type: 'stock', numFields, maxValue },
+        ballot: { ...config.ballot, mode },
       };
     }
     const prepared = await this.prepareElection(config, { signal });
@@ -283,7 +259,7 @@ export class Organizer implements OrganizerService {
     if (bytes)
       await this.call(
         'metadata_open',
-        [bytes, hexToBytes(prepared.paramsHex), prepared.electionId],
+        [bytes, hexToBytes(prepared.paramsHex), prepared.policy.bytes, prepared.electionId],
         signal
       );
     if (onPrepared) await abortable(Promise.resolve(onPrepared(prepared)), signal);
@@ -317,8 +293,8 @@ export class Organizer implements OrganizerService {
 
   /**
    * Uploads `bytes` as the election's description again, after `metadataUploaded: false`. They
-   * are checked against the params the hub serves under the organizer's signature first; a
-   * mismatch throws `VerificationError` `metadata_mismatch` and nothing is sent.
+   * are checked against the params the hub serves under the organizer's signature and the
+   * policy it serves first; a mismatch throws `VerificationError` and nothing is sent.
    */
   async uploadMetadata(
     electionId: Hex,
@@ -334,7 +310,10 @@ export class Organizer implements OrganizerService {
     const opened = JSON.parse(
       await this.call('election_open_params', [info, id, publicKey], signal, route)
     ) as { paramsHex: string };
-    await this.call('metadata_open', [bytes, hexToBytes(opened.paramsHex), id], signal);
+    const policy = await this.ctx
+      .transport()
+      .get(`${route}/policy`, { signal, maxBytes: MAX_POLICY_BYTES });
+    await this.call('metadata_open', [bytes, hexToBytes(opened.paramsHex), policy, id], signal);
     return this.postMetadata(id, bytes, signal);
   }
 
@@ -571,7 +550,7 @@ export class Organizer implements OrganizerService {
         report.tally.length === r.tally.length &&
         report.tally.every((v, i) => v === r.tally?.[i]);
       // A self-consistency run is never a verification (parent spec §4). Both tallies are per
-      // field for stock elections and per lane for verified ones, so they compare as they stand.
+      // lane, so they compare as they stand.
       if (report.verdict === 'verified' && report.trustSource !== 'hub' && same) trust = 'verified';
     }
     return {
@@ -703,13 +682,13 @@ export class Organizer implements OrganizerService {
     const { paramsHex, census, policy } = prepared;
     if (typeof paramsHex !== 'string') throw bad('paramsHex must be hex');
     if (!(census instanceof Uint8Array)) throw bad('census must be bytes');
-    if (policy !== null && !(typeof policy === 'object' && policy?.bytes instanceof Uint8Array)) {
-      throw bad('policy must be null or carry its bytes');
+    if (!(typeof policy === 'object' && policy?.bytes instanceof Uint8Array)) {
+      throw bad('policy must carry its bytes');
     }
     const expected = expectedJson(prepared);
     const params = hexToBytes(paramsHex, 'paramsHex');
     const censusCopy = new Uint8Array(census);
-    const policyCopy = policy ? new Uint8Array(policy.bytes) : null;
+    const policyCopy = new Uint8Array(policy.bytes);
     const now = BigInt(readClock(this.ctx.clock));
     const out = await this.op(async lease => {
       const set = await lease.call('trusted_parse', [list]);
@@ -727,28 +706,6 @@ export class Organizer implements OrganizerService {
       prepared: preparedOf(JSON.parse(out.describe) as PreparedJson, out.census, out.policy),
       params: out.params,
     };
-  }
-
-  private async awaitPolicy(id: Hex, bytes: Uint8Array, timeoutMs: number, signal?: AbortSignal) {
-    const route = `${electionRoute(id)}/policy`;
-    const started = this.now();
-    for (;;) {
-      try {
-        const served = await this.ctx
-          .transport()
-          .get(route, { signal, maxBytes: MAX_POLICY_BYTES });
-        if (!sameBytes(served, bytes)) {
-          throw new VerificationError('policy_mismatch', 'the hub serves other policy bytes');
-        }
-        return;
-      } catch (err) {
-        if (signal?.aborted) throw signal.reason;
-        if (!notFound(err) && !transient(err)) throw err;
-      }
-      const waited = this.now() - started;
-      if (waited >= timeoutMs) throw new WaitTimeoutError('policy', waited);
-      await this.sleep(Math.min(POLICY_POLL_MS, timeoutMs - waited), signal);
-    }
   }
 
   private async sendCreate(
@@ -881,7 +838,7 @@ export class Organizer implements OrganizerService {
     }
   }
 
-  // The per-field sums of a verified election, decoded with the policy bound to its key set.
+  // The per-field sums of the lane tally, decoded with the policy bound to its key set.
   private async fieldTally(
     id: Hex,
     list: string,
@@ -912,14 +869,15 @@ export class Organizer implements OrganizerService {
       const keys = await lease.call('keyset_open', [info, id, set, false, false, pin, null], {
         route,
       });
-      const k = JSON.parse(await lease.call('KeySet.describe', [keys])) as KeySetJson;
-      if (!k.verified) return null;
       const opened = await lease.call('policy_open', [policy, keys], { route: `${route}/policy` });
       return lease.call('Policy.decode_tally', [opened, values]);
     }, signal);
-    return sums === null ? null : Array.from(sums);
+    return Array.from(sums);
   }
 }
+
+const sameMode = (a: BallotMode, b: BallotMode) =>
+  (Object.keys(b) as (keyof BallotMode)[]).every(k => a[k] === b[k]);
 
 /**
  * A saved draft (`serializePreparedElection`), parsed strictly. Its params bytes are decoded in

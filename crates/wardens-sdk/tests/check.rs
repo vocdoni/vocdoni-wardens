@@ -339,6 +339,38 @@ async fn gets_give_up_after_eight_tries_or_sixty_seconds_of_waiting() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// R48: a `Retry-After` of `u64::MAX` seconds after a wait already spent is past the budget: the
+/// GET gives up with the hub's error, and the sum of the waits never overflows.
+#[tokio::test]
+async fn a_huge_retry_after_after_a_wait_gives_up() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let id = election().params.election_id;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let (status, body) = api_err(ErrorCode::Busy);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let secs = match counted.fetch_add(1, Ordering::SeqCst) {
+                0 => 1,
+                _ => u64::MAX,
+            };
+            let mut head = [0u8; 8192];
+            let _ = sock.read(&mut head).await;
+            let reply = format!(
+                "HTTP/1.1 {status} Busy\r\ncontent-length: {}\r\nretry-after: {secs}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+        }
+    });
+    let r = client(&format!("http://{addr}")).census(&id).await;
+    assert!(matches!(r, Err(SdkError::Api(a)) if a.code == ErrorCode::Busy));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 /// `GET /policy`: the bytes, `None` on a 404 with or without an `ApiError`, and the cap.
 #[tokio::test]
 async fn the_policy_route_is_optional_and_capped() {

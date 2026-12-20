@@ -143,6 +143,7 @@ async fn verify_election_checks_the_ballot_proofs_unless_told_not_to() {
     let error = r["error"].as_str().unwrap();
     assert!(error.starts_with("ballot proofs not checked"), "{r}");
     assert!(error.contains("no ballot policy"), "{r}");
+    assert_eq!(r["errorCode"], "no_ballot_policy");
     let (code, r) = cli(verify_election_args(&bare, &trusted, &["--no-proofs"])).await;
     assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
     assert_eq!(

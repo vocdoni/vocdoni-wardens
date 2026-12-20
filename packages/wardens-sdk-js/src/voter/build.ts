@@ -61,7 +61,7 @@ const notFound = (err: unknown) =>
 /** Everything a ballot of this voter needs besides its time: kept for a recast. */
 export interface BallotPlan {
   opened: OpenedKeySet;
-  policy: HandleRef<'Policy'> | null;
+  policy: HandleRef<'Policy'>;
   voterPk: Uint8Array;
   weight: bigint;
   credential: Uint8Array | null;
@@ -86,25 +86,20 @@ export const planBallot = async (
   });
   const { keys, info } = opened;
 
-  let policy: HandleRef<'Policy'> | null = null;
-  if (info.verified) {
-    progress({ stage: 'policy' });
-    let bytes = inputs.policy;
-    if (!bytes) {
-      try {
-        bytes = await ctx.transport.get(`${electionRoute(id)}/policy`, {
-          maxBytes: MAX_POLICY_BYTES,
-          signal: lease.signal,
-        });
-      } catch (err) {
-        if (notFound(err)) throw new ElectionNotReadyError('policy');
-        throw err;
-      }
+  progress({ stage: 'policy' });
+  let bytes = inputs.policy;
+  if (!bytes) {
+    try {
+      bytes = await ctx.transport.get(`${electionRoute(id)}/policy`, {
+        maxBytes: MAX_POLICY_BYTES,
+        signal: lease.signal,
+      });
+    } catch (err) {
+      if (notFound(err)) throw new ElectionNotReadyError('policy');
+      throw err;
     }
-    policy = await lease.call('policy_open', [bytes, keys]);
-  } else if (inputs.policy) {
-    throw new InvalidInputError('policy', 'an unverified election has no policy');
   }
+  const policy = await lease.call('policy_open', [bytes, keys]);
 
   progress({ stage: 'weight' });
   const voterPk = await publicKeyOf(signer);
@@ -119,9 +114,8 @@ export const planBallot = async (
     }
   } else if (inputs.credential) {
     throw new InvalidInputError('credential', 'a census election takes no credential');
-  } else if (!info.verified || inputs.weight !== undefined) {
-    // Stock ballots weigh 1; ballot_prepare refuses any other weight.
-    weight = inputs.weight ?? 1n;
+  } else if (inputs.weight !== undefined) {
+    weight = inputs.weight;
   } else {
     const voterId = await lease.call('voter_id', [voterPk]);
     const route = `${electionRoute(id)}/census`;
@@ -132,8 +126,8 @@ export const planBallot = async (
 };
 
 /**
- * Steps 4 and 5: `cast_at` (with a recast's untrusted `min`, bounded in WASM), the package and,
- * for a verified election, its proof; then the voter's signature, checked by `finish`.
+ * Steps 4 and 5: `cast_at` (with a recast's untrusted `min`, bounded in WASM), the package and
+ * its proof; then the voter's signature, checked by `finish`.
  */
 export const signBallot = async (
   ctx: VoterContext,
@@ -147,28 +141,16 @@ export const signBallot = async (
   const now = BigInt(readClock(ctx.clock));
   const castAt = await lease.call('cast_at', [keys, now, min === null ? null : BigInt(min)]);
   progress({ stage: 'building' });
-  let pending: HandleRef<'PendingBallot'>;
-  if (plan.policy) {
-    progress({ stage: 'proving' });
-    pending = await lease.call('ballot_prepare_verified', [
-      keys,
-      plan.policy,
-      plan.voterPk,
-      plan.votes,
-      plan.weight,
-      castAt,
-      plan.credential,
-    ]);
-  } else {
-    pending = await lease.call('ballot_prepare', [
-      keys,
-      plan.voterPk,
-      plan.votes,
-      plan.weight,
-      castAt,
-      plan.credential,
-    ]);
-  }
+  progress({ stage: 'proving' });
+  const pending = await lease.call('ballot_prepare', [
+    keys,
+    plan.policy,
+    plan.voterPk,
+    plan.votes,
+    plan.weight,
+    castAt,
+    plan.credential,
+  ]);
   try {
     progress({ stage: 'signing' });
     const signing = JSON.parse(

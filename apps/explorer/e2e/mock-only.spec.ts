@@ -1,10 +1,10 @@
 /**
  * Cases only the mock can stage: a refuted and an incomplete check, a proven failure, the size
- * guard, an unreachable hub and a malformed list. Skipped against real hubs.
+ * guard, a lost policy, two hubs, an unreachable hub and a malformed list. Skipped against real hubs.
  */
 import { expect, test, type Page } from '@playwright/test'
 import { MOCK_HUBS, mockElection, mockTrustedList, otherParamsHexOf, pkgDigestAt, mockReceipt } from '../src/mocks/fixtures'
-import { MOCK } from './env'
+import { asHub, MOCK } from './env'
 import {
   closeHubMenu,
   openHubMenu,
@@ -17,13 +17,13 @@ import {
   useNoList,
 } from './helpers'
 
-const [stock, verified] = MOCK_HUBS
-const hub = (h: typeof stock) => ({ name: h.verified ? ('verified' as const) : ('stock' as const), url: h.url, verified: h.verified })
+const [main, second] = MOCK_HUBS
+const hub = asHub
 
 test.skip(!MOCK, 'needs the mock hubs (E2E_MOCK=1)')
 test.use({ viewport: { width: 1440, height: 900 } })
 
-const open = async (page: Page, h: typeof stock, key: string) => {
+const open = async (page: Page, h: typeof main, key: string) => {
   await page.goto('/')
   await switchHub(page, hub(h))
   await pasteTrustedList(page, mockTrustedList(h))
@@ -31,7 +31,7 @@ const open = async (page: Page, h: typeof stock, key: string) => {
 }
 
 test('a refuted check is red, gives the reason and shows no tally', async ({ page }) => {
-  await open(page, stock, 'tampered')
+  await open(page, main, 'tampered')
   const badge = await runVerification(page)
   await expect(badge).toHaveText('Refuted')
   await expect(badge).toHaveAttribute('data-tone', 'red')
@@ -40,7 +40,7 @@ test('a refuted check is red, gives the reason and shows no tally', async ({ pag
 })
 
 test('an incomplete check claims nothing', async ({ page }) => {
-  await open(page, stock, 'cutoff')
+  await open(page, main, 'cutoff')
   const badge = await runVerification(page)
   await expect(badge).toHaveText('Incomplete')
   await expect(page.getByTestId('verification-report')).toContainText('says nothing about the election')
@@ -48,7 +48,7 @@ test('an incomplete check claims nothing', async ({ page }) => {
 })
 
 test('a proven failure reads "verified: the election failed"', async ({ page }) => {
-  await open(page, stock, 'inconsistent')
+  await open(page, main, 'inconsistent')
   await expect(page.getByText('No results: the election failed')).toBeVisible()
   await expect(page.getByTestId('election-timeline').locator('[data-status="failed"]')).toContainText(/Election failed.*Partial sums disagree/)
   const badge = await runVerification(page)
@@ -57,38 +57,40 @@ test('a proven failure reads "verified: the election failed"', async ({ page }) 
 })
 
 test('an election that is still open is "not closed yet", and a wrong list is refuted', async ({ page }) => {
-  await open(page, verified, 'open')
+  await open(page, second, 'open')
   await expect(page.getByTestId('election-timeline').locator('[data-status="current"]')).toContainText('Voting open')
   // A hub before schema 17 keeps no step times: the page says so instead of failing.
   await expect(page.getByTestId('timeline-note')).toContainText('not available on this hub')
   await expect(page.getByText('No results yet')).toBeVisible()
   await expect(await runVerification(page)).toHaveText('Not closed yet')
 
-  // The stock hub's wardens are not the verified hub's: the key set does not check out.
-  await pasteTrustedList(page, mockTrustedList(stock))
+  // The test hub's wardens are not the second hub's: the key set does not check out.
+  await pasteTrustedList(page, mockTrustedList(main))
   await expect(page.getByTestId('verification-report')).toHaveCount(0)
   await expect(await runVerification(page)).toHaveText('Refuted')
   await expect(page.getByTestId('report-error')).toContainText('is not in the trusted list')
 })
 
 test('the size guard refuses large elections and points to the CLI', async ({ page }) => {
-  await open(page, stock, 'huge')
+  await open(page, main, 'huge')
   await expect(page.getByTestId('verification-too-large')).toContainText('250,000 ballots')
   await expect(page.getByTestId('verification-too-large')).toContainText('wardens-cli verify election')
   await expect(page.getByRole('button', { name: /Verify this election/ })).toBeDisabled()
 
   // 3,000 ballots: allowed without proofs, refused with every proof checked.
-  await open(page, verified, 'many-proofs')
+  await open(page, second, 'many-proofs')
   await expect(page.getByRole('button', { name: /Verify this election/ })).toBeEnabled()
+  // What the proofs would cost is said before the reader asks for them.
+  await expect(page.getByTestId('proof-cost')).toContainText('For 3,000 ballots: about 1716.6 MB more to download and about 27 seconds of work')
   await toggleProofs(page)
   await expect(page.getByTestId('verification-too-large')).toContainText('limit is 2,000')
   await expect(page.getByTestId('verification-too-large')).toContainText('--proofs')
   await expect(page.getByRole('button', { name: /Verify this election/ })).toBeDisabled()
 })
 
-test('a verified election whose policy the hub does not serve shows its tally as packed lanes, and says so', async ({ page }) => {
-  const e = mockElection(verified, 'many-proofs')
-  await open(page, verified, 'many-proofs')
+test('an election whose policy the hub does not serve shows its tally as packed lanes, and says so', async ({ page }) => {
+  const e = mockElection(second, 'many-proofs')
+  await open(page, second, 'many-proofs')
   const result = page.getByTestId('tally-undecoded')
   await expect(result).toContainText('Shown as packed lanes, not ballot fields')
   await expect(result).toContainText('this hub serves no ballot policy')
@@ -105,8 +107,53 @@ test('a verified election whose policy the hub does not serve shows its tally as
   await expect(page.getByTestId('ballot-mode').getByTestId('packed-lanes')).toHaveText(String(e.numFields))
 })
 
+test('a proof check on an election whose hub serves no policy is incomplete, and says why', async ({ page }) => {
+  await open(page, second, 'lost-policy')
+  await expect(await runVerification(page)).toHaveText('The count is correct')
+  await expect(page.getByTestId('verdict-caveat')).toContainText('Ballot proofs not checked')
+  await toggleProofs(page)
+  const badge = await runVerification(page)
+  await expect(badge).toHaveText('Incomplete: the ballot proofs could not be checked')
+  await expect(badge).toHaveAttribute('data-tone', 'gray')
+  await expect(page.getByTestId('verification-report')).toHaveAttribute('data-verdict', 'incomplete')
+  await expect(page.getByTestId('verification-report')).toContainText('This hub serves no ballot policy for this election')
+  await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
+})
+
+test('a check without the ballot proofs says so; one with them does not (AC13)', async ({ page }) => {
+  await open(page, main, 'board')
+  await page.goto(`${page.url()}?check=manual`)
+  await expect(page.getByTestId('proof-cost')).toContainText('For 9 ballots: about 5.1 MB more to download and under a second of work')
+  await expect(await runVerification(page)).toHaveText('The count is correct')
+  await expect(page.getByTestId('verdict-caveat')).toContainText('Ballot proofs not checked in this browser')
+  await page.getByText('For auditors: details of this check').click()
+  await expect(page.getByTestId('report-warnings')).toHaveText('ballot proofs not checked')
+  await toggleProofs(page)
+  await expect(await runVerification(page)).toHaveText('The count is correct')
+  await expect(page.getByTestId('verification-report')).toContainText('Whole election, every ballot proof')
+  await expect(page.getByTestId('verification-report')).toContainText('Every ballot’s validity proof was re-checked in this browser.')
+  await expect(page.getByTestId('verdict-caveat')).toHaveCount(0)
+})
+
+test('hub switching changes the data and survives a reload; a configured hub in the address is not followed on the dashboard', async ({ page }) => {
+  await page.goto('/')
+  const title = page.getByRole('main').getByRole('heading').first()
+  await switchHub(page, hub(main))
+  await expect(title).toHaveText(main.name)
+  await expect(page.getByTestId('tile-elections').getByTestId('figure-value')).toHaveText(String(main.elections.length))
+  await switchHub(page, hub(second))
+  await expect(title).toHaveText(second.name)
+  await expect(page.getByTestId('tile-elections').getByTestId('figure-value')).toHaveText(String(second.elections.length))
+  await page.reload()
+  await expect(title).toHaveText(second.name)
+
+  await page.goto(`/?hub=${encodeURIComponent(main.url)}&HUB_URL=${encodeURIComponent(main.url)}`)
+  await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(second.url)
+  await closeHubMenu(page)
+})
+
 test('a running check shows progress and can be cancelled', async ({ page }) => {
-  await open(page, verified, 'many-proofs')
+  await open(page, second, 'many-proofs')
   await page.getByRole('button', { name: /Verify this election/ }).click()
   await expect(page.getByTestId('verification-progress')).toContainText(/group \d+ of 12/)
   await page.getByRole('button', { name: 'Cancel' }).click()
@@ -121,7 +168,7 @@ test('an unreachable hub says so, and a bad hub URL is refused', async ({ page }
   await menu.getByLabel('Hub URL').fill('javascript:alert(1)')
   await menu.getByRole('button', { name: 'Connect' }).click()
   await expect(menu.getByText('the hub URL must start with http:// or https://')).toBeVisible()
-  await expect(menu.getByTestId('current-hub')).toHaveText(stock.url)
+  await expect(menu.getByTestId('current-hub')).toHaveText(main.url)
 
   await menu.getByLabel('Hub URL').fill('http://localhost:8799')
   await menu.getByRole('button', { name: 'Connect' }).click()
@@ -132,13 +179,13 @@ test('an unreachable hub says so, and a bad hub URL is refused', async ({ page }
   )
   menu = await openHubMenu(page)
   await menu.getByRole('button', { name: 'Reset to default' }).click()
-  await expect(menu.getByTestId('current-hub')).toHaveText(stock.url)
+  await expect(menu.getByTestId('current-hub')).toHaveText(main.url)
 })
 
 test('a malformed list is rejected and the lists stay per hub', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
-  await pasteTrustedList(page, mockTrustedList(stock))
+  await switchHub(page, hub(main))
+  await pasteTrustedList(page, mockTrustedList(main))
   let menu = await openHubMenu(page)
   const sha = await menu.getByTestId('trust-sha256').textContent()
 
@@ -154,30 +201,30 @@ test('a malformed list is rejected and the lists stay per hub', async ({ page })
   await expect(menu.getByTestId('trust-sha256')).toHaveText(sha!)
   await closeHubMenu(page)
 
-  // The verified hub has its own anchor: the operator's list, never the stock hub's.
-  await switchHub(page, hub(verified))
+  // The second hub has its own anchor: the operator's list, never the test hub's.
+  await switchHub(page, hub(second))
   menu = await openHubMenu(page)
   await expect(menu.getByTestId('trust-summary')).toHaveAttribute('data-trust-source', 'config')
   await expect(menu.getByTestId('trust-sha256')).not.toHaveText(sha!)
 })
 
 test('ballot statuses and a superseded receipt', async ({ page }) => {
-  const main = mockElection(verified, 'main')
+  const e = mockElection(second, 'main')
   await page.goto('/')
-  await switchHub(page, hub(verified))
-  await pasteTrustedList(page, mockTrustedList(verified))
+  await switchHub(page, hub(second))
+  await pasteTrustedList(page, mockTrustedList(second))
   for (const [digest, status] of [
-    [main.quarantined[0], 'quarantined'],
-    [main.rejected[0].pkgDigest, 'rejected'],
-    [pkgDigestAt(main, [1, 0]), 'logged'],
+    [e.quarantined[0], 'quarantined'],
+    [e.rejected[0].pkgDigest, 'rejected'],
+    [pkgDigestAt(e, [1, 0]), 'logged'],
   ] as const) {
-    await page.goto(`/elections/${main.electionId}/ballots/${digest}`)
+    await page.goto(`/elections/${e.electionId}/ballots/${digest}`)
     await expect(page.getByTestId('ballot-status')).toHaveAttribute('data-status', status)
   }
   await expect(page.getByTestId('ballot-status')).toContainText('Excluded')
 
   await page.goto('/verify')
-  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(main, [0, 2])))
+  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(e, [0, 2])))
   await page.getByRole('button', { name: 'Check this code' }).click()
   // The light check proves the absence only; the full check tells why.
   await page.getByRole('button', { name: 'Run the light check' }).click()
@@ -197,12 +244,12 @@ test('ballot statuses and a superseded receipt', async ({ page }) => {
 })
 
 test('a receipt of other params is a warning that it does not match, never refuted', async ({ page }) => {
-  const main = mockElection(verified, 'main')
+  const e = mockElection(second, 'main')
   await page.goto('/')
-  await switchHub(page, hub(verified))
-  await pasteTrustedList(page, mockTrustedList(verified))
+  await switchHub(page, hub(second))
+  await pasteTrustedList(page, mockTrustedList(second))
   await page.goto('/verify')
-  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(main, [0, 0], otherParamsHexOf(main))))
+  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(e, [0, 0], otherParamsHexOf(e))))
   await page.getByRole('button', { name: 'Check this code' }).click()
   for (const run of ['Run the light check', 'Run the full check']) {
     await page.getByRole('button', { name: run }).click()
@@ -215,12 +262,12 @@ test('a receipt of other params is a warning that it does not match, never refut
 })
 
 test('a self-consistency check of a receipt never shows a green "Counted"', async ({ page }) => {
-  const main = mockElection(verified, 'main')
+  const e = mockElection(second, 'main')
   await page.goto('/')
-  await switchHub(page, hub(verified))
+  await switchHub(page, hub(second))
   await useNoList(page)
   await page.goto('/verify')
-  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(main, [1, 1])))
+  await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(e, [1, 1])))
   await page.getByRole('button', { name: 'Check this code' }).click()
   await page.getByRole('button', { name: 'Run the full check against the hub’s list' }).click()
   const fate = page.getByTestId('receipt-fate')
@@ -233,7 +280,7 @@ test('a self-consistency check of a receipt never shows a green "Counted"', asyn
 
 test('pages that show no trust anchor load no verifier', async ({ page }) => {
   // The mock verifier stands in for the WASM worker: no worker means no module was loaded.
-  // The stock hub opens first, with the operator's list selected.
+  // The test hub opens first, with the operator's list selected.
   const workers: string[] = []
   page.on('worker', (w) => workers.push(w.url()))
   await page.goto('/elections')
@@ -241,7 +288,7 @@ test('pages that show no trust anchor load no verifier', async ({ page }) => {
   await page.goto('/')
   await expect(page.getByRole('main')).toContainText('Elections')
   expect(workers).toEqual([])
-  await page.goto(`/elections/${mockElection(stock, 'main').electionId}`)
+  await page.goto(`/elections/${mockElection(main, 'main').electionId}`)
   await expect(page.getByTestId('trust-summary')).toHaveAttribute('data-trust-status', 'ready')
   expect(workers.length).toBeGreaterThan(0)
 })

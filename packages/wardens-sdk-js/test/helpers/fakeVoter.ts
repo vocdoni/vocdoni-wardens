@@ -27,12 +27,11 @@ export const ref = <T extends string>(type: T): HandleRef<T> => ({ handle: `h-${
 type FakeOps = { [K in OpName]?: (...args: OpArgs<K>) => unknown };
 
 export interface FakeElection {
-  verified?: boolean;
   csp?: boolean;
 }
 
 /**
- * The voter ops of a stock census election in plain JS: `cast_at` bounds a recast as the WASM
+ * The voter ops of a census election in plain JS: `cast_at` bounds a recast as the WASM
  * does, a ballot's digest is its `cast_at`, and each check can be replaced by a test.
  */
 export const fakeOps = (election: FakeElection = {}, log: string[] = []) => {
@@ -44,7 +43,6 @@ export const fakeOps = (election: FakeElection = {}, log: string[] = []) => {
       JSON.stringify({
         electionId: EID,
         paramsHex: PARAMS_HEX,
-        verified: election.verified ?? false,
         csp: election.csp ?? false,
         keySetDigest: '00'.repeat(32),
       }),
@@ -60,11 +58,7 @@ export const fakeOps = (election: FakeElection = {}, log: string[] = []) => {
       }
       return clamp > min ? clamp : min;
     },
-    ballot_prepare: (_k, _pk, _votes, _w, at) => {
-      castAt = at;
-      return ref('PendingBallot');
-    },
-    ballot_prepare_verified: (_k, _p, _pk, _votes, _w, at) => {
+    ballot_prepare: (_k, _p, _pk, _votes, _w, at) => {
       castAt = at;
       return ref('PendingBallot');
     },
@@ -80,7 +74,7 @@ export const fakeOps = (election: FakeElection = {}, log: string[] = []) => {
         voterId: VOTER_ID,
         castAt: castAt.toString(),
         weight: '1',
-        proofBytes: election.verified ? 1000 : 0,
+        proofBytes: 1000,
       }),
     'PendingBallot.public_package': () => new Uint8Array([7]),
     'PendingBallot.finish': () => new TextEncoder().encode(`envelope@${castAt}`),
@@ -93,7 +87,7 @@ export const fakeOps = (election: FakeElection = {}, log: string[] = []) => {
         voterId: VOTER_ID,
         castAt: at.toString(),
         weight: '1',
-        proofBytes: 0,
+        proofBytes: 1000,
         credential: false,
       });
     },

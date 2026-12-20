@@ -5,8 +5,8 @@ import {
   decodeTally,
   parseSearchQuery,
   planVerification,
+  type LayoutResult,
   type MetadataDocument,
-  type QuestionResult,
 } from '@vocdoni/wardens-sdk'
 import { retryQuery as retry, useHub } from '@vocdoni/wardens-ui'
 import type { BallotPolicy, ElectionState, VerificationReport } from '~types/api'
@@ -146,23 +146,31 @@ export const useMetadata = (electionId: string | undefined): MetadataState => {
   // A hub that cannot be asked leaves the election unnamed, as one without a description.
   return q.isPending && q.fetchStatus !== 'idle' ? { status: 'loading' } : { status: 'none' }
 }
-/** A tally read by question with the sum checks, in WASM. `undefined` until decoded or when it cannot be. */
-export const useQuestionResults = (
+/**
+ * A lane tally read per field of the description's layout, with the sum checks, in WASM. `undefined` until decoded or
+ * when it cannot be. With a check's `paramsDigest` the description must be of the params it authenticated (`mismatch`).
+ */
+export const useLayoutResult = (
   electionId: string,
   doc: MetadataDocument | undefined,
-  paramsHex: string,
   tally: string[] | null | undefined,
-  counted: number | null | undefined
-): { results?: QuestionResult[]; pending: boolean; failed: boolean } => {
+  counted: number | null | undefined,
+  paramsDigest?: string | null
+): { result?: LayoutResult; pending: boolean; failed: boolean; mismatch: boolean } => {
   const enabled = Boolean(doc) && Array.isArray(tally) && typeof counted === 'number'
   const q = useQuery({
-    queryKey: ['question-results', electionId, paramsHex, tally, counted],
-    queryFn: () => decodeTally(doc as MetadataDocument, paramsHex, tally as string[], counted as number, { runtime: verifierRuntime() }),
+    queryKey: ['layout-result', electionId, doc?.paramsHex, tally, counted, paramsDigest ?? null],
+    queryFn: () =>
+      decodeTally(doc as MetadataDocument, tally as string[], counted as number, {
+        runtime: verifierRuntime(),
+        paramsDigest: paramsDigest ?? undefined,
+      }),
     enabled,
     staleTime: Infinity,
     retry: false,
   })
-  return { results: enabled ? q.data : undefined, pending: enabled && q.isPending, failed: enabled && q.isError }
+  const mismatch = enabled && q.error instanceof VerificationError && q.error.reason === 'params_mismatch'
+  return { result: enabled ? q.data : undefined, pending: enabled && q.isPending, failed: enabled && q.isError, mismatch }
 }
 /** Ballots per time bucket; `null` on a hub without the route, and the chart is then left out. */
 export const useActivity = (electionId: string, live: boolean) => {
@@ -328,8 +336,8 @@ export const useVerificationPlan = (electionId: string, checkBallotProofs: boole
   })
 }
 
-/** A verified election's policy as the hub serves it, decoded in WASM; `null` when it serves none. */
-export const usePolicy = (electionId: string, enabled: boolean) => {
+/** An election's ballot policy as the hub serves it, decoded in WASM; `null` when it serves none. */
+export const usePolicy = (electionId: string, enabled = true) => {
   const { hubUrl, sdk } = useHub()
   return useQuery({
     queryKey: [hubUrl, 'policy', electionId],
@@ -343,10 +351,8 @@ export const usePolicy = (electionId: string, enabled: boolean) => {
   })
 }
 
-/** A tally as the ballot's fields. A verified election's tally is in packed lanes until decoded. */
+/** A tally as the ballot's fields: the published tally is in packed lanes until decoded. */
 export type FieldTally =
-  /** A stock election: the tally is per field already. */
-  | { status: 'plain' }
   | { status: 'loading' }
   | { status: 'decoded'; fields: string[]; policy: BallotPolicy; authenticated: boolean }
   /** No policy, or one that does not decode: only the lanes can be shown. */
@@ -360,15 +366,10 @@ const undecoded = (err: unknown): string =>
       : 'the ballot policy could not be read from this hub'
 
 /**
- * Decodes a verified election's lane tally into its ballot fields, in WASM, with the hub's
- * policy. `paramsDigest` is a report's: the policy must then be of the params the check read.
+ * Decodes an election's lane tally into its ballot fields, in WASM, with the hub's policy.
+ * `paramsDigest` is a report's: the policy must then be of the params the check read.
  */
-export const useFieldTally = (
-  electionId: string,
-  lanes: string[] | null | undefined,
-  verified: boolean,
-  paramsDigest?: string | null
-): FieldTally => {
+export const useFieldTally = (electionId: string, lanes: string[] | null | undefined, paramsDigest?: string | null): FieldTally => {
   const { hubUrl, sdk } = useHub()
   const q = useQuery({
     queryKey: [hubUrl, 'field-tally', electionId, lanes, paramsDigest ?? null],
@@ -376,11 +377,10 @@ export const useFieldTally = (
       await sdk.init()
       return sdk.verifier.decodeTally(electionId, lanes as string[], { paramsDigest: paramsDigest ?? undefined, signal })
     },
-    enabled: verified && Array.isArray(lanes),
+    enabled: Boolean(electionId) && Array.isArray(lanes),
     staleTime: Infinity,
     retry,
   })
-  if (!verified) return { status: 'plain' }
   if (q.isError) return { status: 'unavailable', reason: undecoded(q.error) }
   if (q.data === undefined) return { status: 'loading' }
   if (q.data === null) return { status: 'unavailable', reason: 'this hub serves no ballot policy for the election' }
@@ -389,9 +389,4 @@ export const useFieldTally = (
 
 /** A report's tally as ballot fields: only a tally the check proved, with the policy of the params it read. */
 export const useReportFields = (report: VerificationReport | undefined): FieldTally =>
-  useFieldTally(
-    report?.electionId ?? '',
-    report?.verdict === 'verified' ? report.tally : null,
-    report?.verifiedElection === true,
-    report?.paramsDigest
-  )
+  useFieldTally(report?.electionId ?? '', report?.verdict === 'verified' ? report.tally : null, report?.paramsDigest)

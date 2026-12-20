@@ -10,7 +10,13 @@
  * The checks run on the wasm/ build (scripts/sdk-wasm-build.sh production), in an inline runtime.
  */
 import { readFile } from 'node:fs/promises';
-import { WardensSDK, createRuntime, isDecimalString, parseReceipt } from '../../src';
+import {
+  BALLOT_PROOFS_NOT_CHECKED,
+  WardensSDK,
+  createRuntime,
+  isDecimalString,
+  parseReceipt,
+} from '../../src';
 import { REAL, REAL_WASM } from '../helpers/runtimeEnv';
 
 const { HUB_URL, ELECTION_ID, TRUSTED_LIST, EXPECTED_TALLY, RECEIPT_FILE } = process.env;
@@ -70,6 +76,8 @@ describe.skipIf(!HUB_URL)('a live hub', () => {
     const id = await finishedElection(sdk);
     const report = await sdk.verifyElection(id);
     expect(report).toMatchObject({ verdict: 'verified', trustSource: 'user', error: null });
+    // Without proof checking the report says so.
+    expect(report.warnings).toContain(BALLOT_PROOFS_NOT_CHECKED);
     const hubResult = await sdk.api.elections.result(id);
     expect(report.tally).toEqual(hubResult.tally);
     if (EXPECTED_TALLY) expect(report.tally).toEqual(EXPECTED_TALLY.split(','));

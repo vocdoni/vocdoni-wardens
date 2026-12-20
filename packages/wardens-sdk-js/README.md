@@ -59,10 +59,12 @@ if (report.verdict === 'verified' && report.state === 'finished') {
 Run an election from creation to a verified result. The organizer and the voter have a key each; `LocalSigner` keeps its seed inside the WASM runtime:
 
 ```typescript
-import { LocalSigner, WardensSDK, serializeReceipt } from '@vocdoni/wardens-sdk';
+import { LocalSigner, WardensSDK, modeOfLayout, serializeReceipt } from '@vocdoni/wardens-sdk';
 
 const organizerKey = await LocalSigner.generate();
 const voterKey = await LocalSigner.generate();
+const yes = { title: 'Yes', description: '' };
+const no = { title: 'No', description: '' };
 const organizer = new WardensSDK({ hubUrl, trustedWardens, signer: organizerKey });
 const voter = new WardensSDK({ hubUrl, trustedWardens, signer: voterKey });
 await Promise.all([organizer.init(), voter.init()]);
@@ -73,7 +75,8 @@ const { electionId } = await organizer.createElection({
   quorumQ: 2,
   end: new Date(Date.now() + 3600_000),
   eligibility: { type: 'census', voters: [{ publicKey: await voterKey.getPublicKey() }] },
-  ballot: { type: 'stock', numFields: 2, maxValue: 1 },
+  // One of two options; every ballot proves it follows this mode.
+  ballot: { mode: modeOfLayout({ type: 'single', options: [yes, no] }) },
 });
 await organizer.waitForReady(electionId);
 
@@ -90,23 +93,23 @@ await voter.waitForBallotStatus(electionId, cast.pkgDigest); // queued -> logged
 
 await organizer.closeElection(electionId);
 const result = await organizer.waitForResult(electionId, { verify: true });
-console.log(result.trust, result.tally); // 'verified' [1n, 0n]
+console.log(result.trust, result.fieldTally); // 'verified' [1n, 0n]
 
 await Promise.all([organizer.destroy(), voter.destroy()]);
 await Promise.all([organizerKey.destroy(), voterKey.destroy()]); // the SDKs do not own the keys
 ```
 
-A verified election also needs its policy file installed on the hub and the wardens: see [the organizer guide](guides/organizer.md).
+Every election is verified: the SDK sends the ballot policy with the create request and proves each ballot in WASM before it is signed ([the organizer guide](guides/organizer.md)).
 
 ## Guides
 
 | Guide | Covers |
 |---|---|
 | [Trust](guides/trust.md) | The trusted-wardens list, which calls need it, self-consistency checks |
-| [Organizer](guides/organizer.md) | Creating, following, closing and reading an election; policy installation; recovery after a lost answer |
+| [Organizer](guides/organizer.md) | Creating, following, closing and reading an election; ballot modes and layouts; recovery after a lost answer |
 | [Voting](guides/voting.md) | Casting, `onBuilt` recovery, revotes, signers, CSP credentials, the private envelope, ballot statuses |
 | [Groups](guides/groups.md) | National votes as groups of shard elections: routing a voter, reruns, verifying a group |
-| [Descriptions](guides/descriptions.md) | Election descriptions, ballots by question, results with their sum checks, verification codes, the gate client |
+| [Descriptions](guides/descriptions.md) | Election descriptions and their four layouts, results per layout, verification codes, the gate client |
 | [Verify](guides/verify.md) | Verifying an election, checking a receipt, reading a report, size limits |
 | [Errors](guides/errors.md) | Every error class and what to do about it |
 
@@ -134,7 +137,7 @@ A verified election also needs its policy file installed on the hub and the ward
 
 | Call | Returns |
 |---|---|
-| `sdk.api.info()` | Versions, whether the hub runs verified elections, warden and election counts |
+| `sdk.api.info()` | Versions, warden and election counts |
 | `sdk.api.elections.list({ page, limit, state, organizer })` | Election summaries, newest first |
 | `sdk.api.elections.get(id)` | Summary, signed params, committee, log heads, counts |
 | `sdk.api.elections.batches(id, { page, limit })` | Log entries |
@@ -200,7 +203,7 @@ pnpm --filter @vocdoni/wardens-sdk docs:check # type-checks every code block of 
 
 The API types are generated from the hub's `apps/explorer/openapi.json` into `src/api/openapi.ts` by `pnpm gen:api`; `pnpm gen:api:check` fails when the committed file is stale. `src/api/types.ts` only names them.
 
-The Docker test network in `docker/` runs a stock and a verified hub with their wardens for development and end-to-end tests ([README](../../README.md#docker-test-network)).
+The Docker test network in `docker/` runs one hub with its three wardens, the explorer, the voting app and a gate for development and end-to-end tests ([README](../../README.md#docker-test-network)).
 
 ## License
 

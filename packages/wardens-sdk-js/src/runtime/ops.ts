@@ -43,7 +43,7 @@ export interface PreparedBytes {
   describe: string;
   params: Uint8Array;
   census: Uint8Array;
-  policy: Uint8Array | null;
+  policy: Uint8Array;
 }
 
 const preparedBytes = (out: Glue.PreparedOut): PreparedBytes => {
@@ -52,7 +52,7 @@ const preparedBytes = (out: Glue.PreparedOut): PreparedBytes => {
       describe: out.describe(),
       params: out.params(),
       census: out.census(),
-      policy: out.policy() ?? null,
+      policy: out.policy(),
     };
   } finally {
     out.free();
@@ -163,7 +163,7 @@ export const OPS = {
       ctx,
       params: Bytes,
       census: Bytes,
-      policy: Bytes | null,
+      policy: Bytes,
       pk: Bytes,
       set: Trusted,
       now: bigint,
@@ -181,8 +181,8 @@ export const OPS = {
   ),
   election_create_request: def(
     UNTRUSTED,
-    (ctx, params: Bytes, census: Bytes, sig: Bytes, set: Trusted, now: bigint) =>
-      ctx.glue.election_create_request(params, census, sig, trusted(ctx, set), now)
+    (ctx, params: Bytes, census: Bytes, policy: Bytes, sig: Bytes, set: Trusted, now: bigint) =>
+      ctx.glue.election_create_request(params, census, policy, sig, trusted(ctx, set), now)
   ),
   election_create_response: def(UNTRUSTED, ({ glue }, bytes: Bytes, params: Bytes) =>
     glue.election_create_response(bytes, params)
@@ -258,22 +258,6 @@ export const OPS = {
     (
       ctx,
       keys: KeySetRef,
-      voterPk: Bytes,
-      votes: BigUint64Array,
-      weight: bigint,
-      castAt: bigint,
-      credential: Bytes | null
-    ) =>
-      ctx.handles.add(
-        'PendingBallot',
-        ctx.glue.ballot_prepare(keySet(ctx, keys), voterPk, votes, weight, castAt, credential)
-      )
-  ),
-  ballot_prepare_verified: def(
-    UNTRUSTED,
-    (
-      ctx,
-      keys: KeySetRef,
       policy: HandleRef<'Policy'>,
       voterPk: Bytes,
       votes: BigUint64Array,
@@ -283,7 +267,7 @@ export const OPS = {
     ) =>
       ctx.handles.add(
         'PendingBallot',
-        ctx.glue.ballot_prepare_verified(
+        ctx.glue.ballot_prepare(
           keySet(ctx, keys),
           ctx.handles.get<Glue.Policy>(policy, 'Policy'),
           voterPk,
@@ -328,10 +312,10 @@ export const OPS = {
       glue.credential_verify(credential, cspPk, electionId, voterId)
   ),
 
-  // Descriptions, ballots by question, verification codes, gate invitations (wasm metadata.rs).
+  // Descriptions, ballots by layout, verification codes, gate invitations (wasm metadata.rs).
   metadata_build: def(UNTRUSTED, ({ glue }, draftJson: string) => glue.metadata_build(draftJson)),
-  metadata_open: def(UNTRUSTED, ({ glue }, doc: Bytes, params: Bytes, id: string) =>
-    glue.metadata_open(doc, params, id)
+  metadata_open: def(UNTRUSTED, ({ glue }, doc: Bytes, params: Bytes, policy: Bytes, id: string) =>
+    glue.metadata_open(doc, params, policy, id)
   ),
   metadata_layout: def(UNTRUSTED, ({ glue }, doc: Bytes) => glue.metadata_layout(doc)),
   metadata_nonce_hex: def(UNTRUSTED, ({ glue }, doc: Bytes) => glue.metadata_nonce_hex(doc)),
@@ -340,8 +324,8 @@ export const OPS = {
   ),
   tally_decode: def(
     UNTRUSTED,
-    ({ glue }, doc: Bytes, params: Bytes, tally: BigUint64Array, counted: bigint) =>
-      glue.tally_decode(doc, params, tally, counted)
+    ({ glue }, doc: Bytes, params: Bytes, policy: Bytes, tally: BigUint64Array, counted: bigint) =>
+      glue.tally_decode(doc, params, policy, tally, counted)
   ),
   params_digest: def(UNTRUSTED, ({ glue }, params: Bytes) => glue.params_digest(params)),
   receipt_code_encode: def(UNTRUSTED, ({ glue }, pkgDigest: string, params: Bytes) =>

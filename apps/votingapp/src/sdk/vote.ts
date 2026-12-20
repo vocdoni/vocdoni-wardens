@@ -7,21 +7,22 @@ import {
   solveChallenge,
   type CastStage,
   type MetadataDocument,
+  WasmError,
 } from '@vocdoni/wardens-sdk'
 import type { Answer } from '~lib/answers'
 import { newDemoKey, voterIdOf, withSigningSdk, type Anchor } from '~sdk/signers'
 import type { OpenKey } from '~store/voter'
 
 /** The steps a voter sees while a ballot is sent, in order. */
-export type VotePhase = 'robot' | 'pass' | 'sealing' | 'sending' | 'confirming'
+export type VotePhase = 'robot' | 'pass' | 'rules' | 'proving' | 'sending'
 
 const PHASE_OF: Record<CastStage, VotePhase> = {
-  'key-set': 'sealing',
-  policy: 'sealing',
-  weight: 'sealing',
-  building: 'sealing',
-  proving: 'sealing',
-  signing: 'sealing',
+  'key-set': 'rules',
+  policy: 'rules',
+  weight: 'rules',
+  building: 'proving',
+  proving: 'proving',
+  signing: 'proving',
   submitting: 'sending',
   retrying: 'sending',
   recasting: 'sending',
@@ -31,9 +32,9 @@ const PHASE_OF: Record<CastStage, VotePhase> = {
 export const PHASE_LABELS: Record<VotePhase, string> = {
   robot: 'Checking that you are not a robot',
   pass: 'Getting your voting pass',
-  sealing: 'Sealing your ballot on this device',
+  rules: 'Reading the rules of this vote',
+  proving: 'Sealing your ballot and proving it follows the rules',
   sending: 'Sending the sealed ballot',
-  confirming: 'Waiting for the wardens to store it',
 }
 
 /**
@@ -41,7 +42,32 @@ export const PHASE_LABELS: Record<VotePhase, string> = {
  * (`waitStored`). The robot check and the pass happen only when this browser holds no pass yet.
  */
 export const phasesFor = (needsPass: boolean): VotePhase[] =>
-  needsPass ? ['robot', 'pass', 'sealing', 'sending'] : ['sealing', 'sending']
+  needsPass ? ['robot', 'pass', 'rules', 'proving', 'sending'] : ['rules', 'proving', 'sending']
+
+/** After this long in the proving step the page says that a slow device takes longer. */
+export const PROVING_SLOW_MS = 15_000
+
+/**
+ * Why a ballot could not be built on this device, when that is the cause: the proving worker
+ * died or ran out of memory (`device`), or its code did not load (`load`). Both can be retried.
+ */
+export const sealFailure = (err: unknown): 'device' | 'load' | undefined => {
+  for (let e: unknown = err, depth = 0; e instanceof Error && depth < 4; e = e.cause, depth++) {
+    if (e instanceof WasmError) return e.reason === 'trap' || e.reason === 'worker' ? 'device' : 'load'
+  }
+  return undefined
+}
+
+export const SEAL_FAILURES = {
+  device: {
+    title: 'This device could not seal your ballot',
+    text: 'Proving a ballot needs some free memory for a few seconds, and this device ran short or stopped the work. Close other tabs or apps and try again. Your choices are still here, and nothing was sent.',
+  },
+  load: {
+    title: 'The code that seals your ballot did not load',
+    text: 'Check your connection and try again. Your choices are still here, and nothing was sent.',
+  },
+} as const
 
 /** The robot check often ends at once; its step stays this long so the voter sees it happen. */
 export const ROBOT_STEP_MS = 800
@@ -58,7 +84,7 @@ interface CastArgs {
   electionId: string
   paramsHex: string
   doc: MetadataDocument
-  answers: readonly Answer[]
+  answer: Answer
   seed: string
   credential?: string
   onPhase?: (phase: VotePhase) => void
@@ -70,10 +96,10 @@ export interface Sent {
   pkgDigest: string
 }
 
-/** Seals and sends one ballot with the voter's key. The hub has queued it, not stored it yet. */
+/** Seals, proves and sends one ballot with the voter's key. The hub has queued it, not stored it yet. */
 export const castAnswers = async (args: CastArgs): Promise<Sent> => {
-  args.onPhase?.('sealing')
-  const votes = await encodeAnswers(args.doc, args.answers)
+  args.onPhase?.('rules')
+  const votes = await encodeAnswers(args.doc, args.answer)
   return withSigningSdk(args.hubUrl, args.anchor, args.seed, async (sdk) => {
     const result = await sdk.castBallot(
       {

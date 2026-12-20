@@ -2012,28 +2012,21 @@ pub struct LiveCaps {
     pub total: usize,
 }
 
-/// Stores a new election in `KeyCeremony` with its census and its checked ballot policy, in one
-/// transaction that also counts the live elections against `caps` (`LiveCap`). An existing
-/// `election_id` is [`HubStoreError::Exists`].
-pub fn insert_election(
-    conn: &mut Connection,
-    params: &ElectionParams,
-    organizer_sig: &[u8],
-    census: &[CensusEntry],
-    policy: &[u8],
-    now: i64,
+/// [`HubStoreError::LiveCap`] when one more live election of `organizer_pk` would pass `caps`.
+pub fn check_live_caps(
+    conn: &Connection,
+    organizer_pk: &[u8],
     caps: LiveCaps,
 ) -> Result<(), HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<usize, HubStoreError> {
-        let n: i64 = tx.query_row(sql, p, |r| r.get(0))?;
+        let n: i64 = conn.query_row(sql, p, |r| r.get(0))?;
         Ok(usize::try_from(n).unwrap_or(usize::MAX))
     };
     let mine = count(
         &format!(
             "SELECT COUNT(*) FROM elections WHERE organizer_pk = ?1 AND state IN {LIVE_STATES}"
         ),
-        &[&params.organizer_pk],
+        &[&organizer_pk],
     )?;
     if mine >= caps.per_organizer {
         return Err(HubStoreError::LiveCap(format!(
@@ -2049,6 +2042,23 @@ pub fn insert_election(
             "the hub holds {all} live elections, its most"
         )));
     }
+    Ok(())
+}
+
+/// Stores a new election in `KeyCeremony` with its census and its checked ballot policy, in one
+/// transaction that also counts the live elections against `caps` (`LiveCap`). An existing
+/// `election_id` is [`HubStoreError::Exists`].
+pub fn insert_election(
+    conn: &mut Connection,
+    params: &ElectionParams,
+    organizer_sig: &[u8],
+    census: &[CensusEntry],
+    policy: &[u8],
+    now: i64,
+    caps: LiveCaps,
+) -> Result<(), HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    check_live_caps(&tx, &params.organizer_pk, caps)?;
     let r = tx.execute(
         "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, organizer_pk)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

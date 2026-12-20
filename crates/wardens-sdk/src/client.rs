@@ -207,7 +207,9 @@ impl HubClient {
                 Err(SdkError::Api(e))
                     if matches!(e.code, ErrorCode::Busy | ErrorCode::Unavailable)
                         && tries < GET_TRIES
-                        && waited + wait <= GET_RETRY_BUDGET =>
+                        && waited
+                            .checked_add(wait)
+                            .is_some_and(|w| w <= GET_RETRY_BUDGET) =>
                 {
                     rt::sleep(wait).await;
                     waited += wait;

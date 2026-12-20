@@ -1439,7 +1439,7 @@
           },
           {
             "type": "object",
-            "description": "Held in quarantine (verified elections); nothing more is served.",
+            "description": "Held in quarantine; nothing more is served.",
             "required": [
               "status"
             ],
@@ -2023,7 +2023,7 @@
               "quarantinedCount": {
                 "type": "integer",
                 "format": "int64",
-                "description": "Packages held in quarantine now (verified elections).",
+                "description": "Packages held in quarantine now.",
                 "minimum": 0
               },
               "queuedCount": {
@@ -2323,7 +2323,7 @@
       },
       "FreezeView": {
         "type": "object",
-        "description": "The freeze of a verified election.",
+        "description": "The election's freeze: the exclusion set and counted set a quorum of wardens certified.",
         "required": [
           "countedSetDigest",
           "sumsDigest",

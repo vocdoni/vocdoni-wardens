@@ -9,6 +9,8 @@ export interface ResultRow {
   label: string
   description?: string
   value: number
+  /** A second count beside the value, in words: "3 did not approve". */
+  detail?: string
   /** Marks the row in words and weight. Set it on every tied row, or on none. */
   leader?: boolean
 }
@@ -30,6 +32,8 @@ export interface ResultBarsProps {
   showShares?: boolean
   /** The words that mark a leading row. */
   leaderLabel?: string
+  /** What the table calls a row: "Option", or "Statement" for a yes/no list. */
+  rowLabel?: string
   defaultView?: ChartView
   'data-testid'?: string
 }
@@ -45,6 +49,7 @@ export const ResultBars = ({
   total,
   showShares = true,
   leaderLabel = 'Most votes',
+  rowLabel = 'Option',
   defaultView = 'chart',
   'data-testid': testId = 'result-bars',
 }: ResultBarsProps) => {
@@ -99,6 +104,11 @@ export const ResultBars = ({
                   {row.description}
                 </Text>
               )}
+              {row.detail && (
+                <Text fontSize='xs' color='fg.muted' mt={0.5} textAlign='right' data-testid={`${testId}-detail`}>
+                  {row.detail}
+                </Text>
+              )}
               <Box mt={1.5} lineHeight={0}>
                 <svg width='100%' height={BAR} aria-hidden data-testid={`${testId}-bar`}>
                   {showShares && <rect width='100%' height={BAR} rx={4} fill={vizVar('grid')} />}
@@ -119,7 +129,7 @@ export const ResultBars = ({
           <Table.Root size='sm' variant='outline' aria-label={title} data-testid={`${testId}-table`}>
             <Table.Header>
               <Table.Row>
-                <Table.ColumnHeader>Option</Table.ColumnHeader>
+                <Table.ColumnHeader>{rowLabel}</Table.ColumnHeader>
                 <Table.ColumnHeader textAlign='end' textTransform='capitalize'>
                   {unit.many}
                 </Table.ColumnHeader>
@@ -137,6 +147,11 @@ export const ResultBars = ({
                     {row.description && (
                       <Text fontSize='xs' color='fg.muted'>
                         {row.description}
+                      </Text>
+                    )}
+                    {row.detail && (
+                      <Text fontSize='xs' color='fg.muted' data-testid={`${testId}-detail`}>
+                        {row.detail}
                       </Text>
                     )}
                   </Table.Cell>

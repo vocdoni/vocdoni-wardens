@@ -25,11 +25,11 @@ console.log(report.verdict, report.state, report.tally);
 |---|---|
 | `verdict` | `verified`, `refuted`, `incomplete`, `notClosed` or `cancelled` (below) |
 | `state` | `finished`, or `failed_inconsistent` when the check proved that the election failed. Read it: a `verified` failure is a verified outcome without a tally. |
-| `tally` | Decimal strings, computed by the check: per field for a stock election, per packed lane for a verified one ([decoded below](#the-fields-of-a-verified-election)) |
-| `verifiedElection` | Whether the authenticated params say the election is verified |
+| `tally` | Decimal strings, computed by the check: per packed lane of the ballot policy ([decoded below](#the-fields-of-an-election)) |
 | `consistency`, `partials`, `excludedCount` | What the check found about the sums and the exclusions |
 | `checkKind` | `full`, `fullWithProofs` or `light` |
 | `ballotProofsChecked` | Whether every ballot proof was checked |
+| `warnings` | What the verdict does not cover, such as `BALLOT_PROOFS_NOT_CHECKED` (`'ballot proofs not checked'`) |
 | `receipt` | The fate of the package you asked about; read it only when the verdict is `verified` |
 | `trustSource`, `trustListSha256` | Which list the check used, and its fingerprint |
 | `bytesReceived`, `error` | The download size, and a message for `refuted` and `incomplete` |
@@ -45,15 +45,15 @@ A report belongs to the run that produced it. Do not show it next to another hub
 | `notClosed` | The election has no manifest yet, or is not tallied. |
 | `cancelled` | The `signal` was aborted. |
 
-`checkBallotProofs: true` also checks every ballot's validity proof of a verified election. It is much slower and has a lower size limit.
+`checkBallotProofs: true` also checks every ballot's validity proof. Each proof adds about 600 kB to download (`PROOF_BYTES_PER_BALLOT`) and about 9 ms of work on a desktop (`PROOF_MS_PER_BALLOT`, more on a phone), so the check has a lower size limit, so it is off by default in the browser; a `verified` report without it carries the warning `ballot proofs not checked`: every other check passed, but each ballot's validity rests on the hub and the wardens that checked it. Show the warning with the verdict. With `checkBallotProofs: true` and no policy served (an election finished before policies were stored), the run is `incomplete`. `wardens-cli verify election` checks the proofs unless `--no-proofs`.
 
-## The fields of a verified election
+## The fields of an election
 
-A verified election packs the ballot's fields into lanes: `numFields` and `maxValue` in its params, and every tally, are the lanes'. The policy file the hub serves states the real fields and rules. `decodeTally` unpacks a lane tally with it, in WASM:
+An election packs the ballot's fields into lanes: `numFields` and `maxValue` in its params, and every tally, are the lanes'. The ballot policy the hub serves states the real fields and rules. `decodeTally` unpacks a lane tally with it, in WASM:
 
 ```typescript
 const report = await sdk.verifyElection(electionId);
-if (report.verdict === 'verified' && report.verifiedElection && report.tally && report.paramsDigest) {
+if (report.verdict === 'verified' && report.tally && report.paramsDigest) {
   const decoded = await sdk.verifier.decodeTally(electionId, report.tally, {
     paramsDigest: report.paramsDigest,
   });
@@ -61,7 +61,7 @@ if (report.verdict === 'verified' && report.verifiedElection && report.tally && 
 }
 ```
 
-A policy binds exactly one set of params, the ones `paramsDigest` names. Given a report's `paramsDigest`, `decodeTally` throws `VerificationError` unless the policy is of those params, so the fields are as trusted as the report (after a self-consistency run, that is the hub's word). Without it, as for a tally read from `sdk.api`, the result has `authenticated: false`: reported by the hub. It resolves with `null` when the hub serves no policy, as for a stock election.
+A policy binds exactly one set of params, the ones `paramsDigest` names. Given a report's `paramsDigest`, `decodeTally` throws `VerificationError` unless the policy is of those params, so the fields are as trusted as the report (after a self-consistency run, that is the hub's word). Without it, as for a tally read from `sdk.api`, the result has `authenticated: false`: reported by the hub. It resolves with `null` when the hub serves no policy. To read the fields per layout of the election's description, use `decodeTally` of [descriptions](descriptions.md).
 
 `sdk.verifier.describePolicy(electionId)` gives the policy alone, as the hub serves it: `mode` (the number of fields, the value range, unique values, the cost exponent and sum bounds, weighting), `maxWeight`, the `packing` and the `paramsDigest` to compare.
 
@@ -77,7 +77,7 @@ const sdk = new WardensSDK({ hubUrl, trustedWardens });
 await sdk.init();
 
 const saved = await parseReceipt(await readFile('receipt.json', 'utf8'));
-const light = await sdk.checkReceipt(saved); // verified elections only
+const light = await sdk.checkReceipt(saved);
 const full = await sdk.verifyElection(saved.electionId, { receipt: saved }); // any election
 console.log(light.receipt?.counted, full.receipt);
 ```

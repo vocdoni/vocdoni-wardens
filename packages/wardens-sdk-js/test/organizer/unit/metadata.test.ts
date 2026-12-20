@@ -1,4 +1,10 @@
-import { VerificationError, metadataNonce, type MetadataDraft } from '../../../src';
+import {
+  InvalidInputError,
+  VerificationError,
+  metadataNonce,
+  modeOfLayout,
+  type MetadataDraft,
+} from '../../../src';
 import type { Runtime } from '../../../src/runtime/runtime';
 import {
   apiError,
@@ -16,29 +22,15 @@ import { REAL } from '../../helpers/runtimeEnv';
 
 const DRAFT: MetadataDraft = {
   title: 'Board 2027',
-  description: 'Two questions.',
-  questions: [
-    {
-      title: 'Chair',
-      description: '',
-      type: 'single',
-      options: [
-        { title: 'Ana', description: '' },
-        { title: 'Ben', description: '' },
-      ],
-      blank: true,
-    },
-    {
-      title: 'Order',
-      description: '',
-      type: 'ranked',
-      options: [
-        { title: 'X', description: '' },
-        { title: 'Y', description: '' },
-        { title: 'Z', description: '' },
-      ],
-    },
-  ],
+  description: 'Who chairs the board?',
+  layout: {
+    type: 'single',
+    options: [
+      { title: 'Ana', description: '' },
+      { title: 'Ben', description: '' },
+    ],
+    blank: true,
+  },
   access: 'links',
 };
 
@@ -62,21 +54,34 @@ describe.skipIf(!REAL)('createElection with a description, on the real WASM', ()
     return { ...harness({ runtime, handler: hub.handler, signer, list: set.list }), creating: hub };
   };
   const config = (over: object = {}) => {
-    const base = electionConfig('stock census', set.committee, cspPublicKey);
-    return { ...base, ballot: undefined, metadata: DRAFT, ...over };
+    const base = electionConfig('census', set.committee, cspPublicKey);
+    return { ...base, ballot: { maxWeight: 4n }, metadata: DRAFT, ...over };
   };
 
-  it('binds the document through the nonce, lays out the ballot and uploads the bytes', async () => {
+  it("binds the document through the nonce, takes its layout's mode and uploads the bytes", async () => {
     const h = setup(() => ({ body: new Uint8Array(0) }));
-    const created = await h.organizer.createElection(config());
+    let policy: Uint8Array | undefined;
+    const created = await h.organizer.createElection(config(), {
+      onPrepared: p => void (policy = p.policy.bytes),
+    });
     expect(created.metadataUploaded).toBe(true);
     const doc = created.metadata as Uint8Array;
     expect(created.params.organizerNonce).toBe(await metadataNonce(doc, { runtime }));
-    expect([created.params.numFields, created.params.maxValue]).toEqual([6, 2n]);
+    const view = JSON.parse(await runtime.call('policy_view', [policy as Uint8Array, null])) as {
+      mode: Record<string, unknown>;
+      maxWeight: string;
+    };
+    const mode = modeOfLayout(DRAFT.layout);
+    expect(view.maxWeight).toBe('4');
+    expect(view.mode).toEqual(
+      Object.fromEntries(
+        Object.entries(mode).map(([k, v]) => [k, typeof v === 'bigint' ? String(v) : v])
+      )
+    );
     const upload = h.hub.requests.filter(r => r.path.endsWith('/metadata'));
     expect(upload.map(r => r.path)).toEqual([`/v1/elections/${created.electionId}/metadata`]);
     expect(upload[0].body).toEqual(doc);
-    expect(JSON.parse(new TextDecoder().decode(doc))).toMatchObject({ v: 1, title: 'Board 2027' });
+    expect(JSON.parse(new TextDecoder().decode(doc))).toMatchObject({ v: 3, title: 'Board 2027' });
   });
 
   it('tries a 404 or 5xx again with backoff, then reports the upload failed', async () => {
@@ -118,7 +123,6 @@ describe.skipIf(!REAL)('createElection with a description, on the real WASM', ()
   it('refuses a description that does not fit the params before any POST', async () => {
     for (const over of [
       { eligibility: { type: 'csp', cspPublicKey, maxVoters: 8 } },
-      { ballot: { type: 'stock', numFields: 6, maxValue: 3n } },
       { metadata: { ...DRAFT, access: 'open', gate: 'https://gate.example' } },
     ]) {
       const h = setup(() => ({}));
@@ -127,6 +131,29 @@ describe.skipIf(!REAL)('createElection with a description, on the real WASM', ()
       );
       expect(h.hub.requests.filter(r => r.method === 'POST')).toEqual([]);
     }
+    // A ballot mode other than the layout's, in any one field, is refused before the signer.
+    const mode = modeOfLayout(DRAFT.layout);
+    for (const other of [
+      { ...mode, numFields: mode.numFields + 1 },
+      { ...mode, maxValueSum: 2n },
+      { ...mode, weighted: true },
+    ]) {
+      const watched = watchedSigner(signer);
+      const hub = creatingHub();
+      const h = harness({ runtime, handler: hub.handler, signer: watched.signer, list: set.list });
+      const err = await h.organizer
+        .createElection(config({ ballot: { mode: other, maxWeight: 4n } }))
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(InvalidInputError);
+      expect(err).toMatchObject({ reason: 'ballot' });
+      expect(watched.requests).toEqual([]);
+      expect(h.hub.requests.filter(r => r.method === 'POST')).toEqual([]);
+    }
+    // The same mode given explicitly is the layout's.
+    const same = setup(() => ({}));
+    await expect(
+      same.organizer.createElection(config({ ballot: { mode, maxWeight: 4n } }))
+    ).resolves.toMatchObject({ metadataUploaded: true });
     // Without createElection, a description needs its nonce.
     const h = setup(() => ({}));
     await expect(h.organizer.prepareElection(config())).rejects.toMatchObject({

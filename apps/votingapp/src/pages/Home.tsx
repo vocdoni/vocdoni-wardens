@@ -132,15 +132,15 @@ const HomePage = () => {
         </Heading>
         <SimpleGrid columns={{ base: 1, md: 3 }} gap={6}>
           <Step icon={<LuPencilLine />} title='Write'>
-            Give the vote a title and up to eight questions: single choice, multiple choice or a ranking, each option with its own
-            description.
+            Ask one question per vote: single choice, multiple choice, a ranking or a list of yes/no statements, each option
+            with its own description.
           </Step>
           <Step icon={<LuSend />} title='Share'>
             Hand out a private link per voter, send the links by e-mail, or post one open link for an informal poll. Voters can
             change their vote until it closes.
           </Step>
           <Step icon={<LuShieldCheck />} title='Count'>
-            Each ballot is sealed on the voter’s device. Independent guardians, the <Plain id='wardens'>wardens</Plain>, add them up without opening any, every voter gets
+            Each ballot is sealed on the voter’s device and carries a proof that it follows the rules. Independent guardians, the <Plain id='wardens'>wardens</Plain>, add them up without opening any, every voter gets
             a code to check that theirs arrived, and the result page checks the totals by itself.
           </Step>
         </SimpleGrid>

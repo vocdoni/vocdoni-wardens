@@ -17,12 +17,12 @@ export const autoCheckable = (plan: Pick<VerificationPlan, 'allowed' | 'estimate
  * result block and the check panel read the same run and a tab change does not drop it. With
  * `auto`, a small finished election is checked once without being asked.
  */
-export const useElectionCheck = (election: Pick<ElectionDetail, 'electionId' | 'verified' | 'state'> | undefined, auto = true) => {
+export const useElectionCheck = (election: Pick<ElectionDetail, 'electionId' | 'state'> | undefined, auto = true) => {
   const { hubUrl, sdk, trust } = useHub()
   const { resolved } = trust
   const [wantProofs, setWantProofs] = useState(false)
   const electionId = election?.electionId ?? ''
-  const checkBallotProofs = wantProofs && election?.verified === true
+  const checkBallotProofs = wantProofs
   // The question the page asks now: with the selected list, or, without one, against the hub.
   const key = useMemo((): RunKey | undefined => {
     if (!electionId) return undefined
