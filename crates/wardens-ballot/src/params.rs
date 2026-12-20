@@ -21,10 +21,10 @@ pub const RULES_CONTEXT: &str = "vocdoni-wardens-stark v1 ballot rules";
 pub const RULES_ENCODING_VERSION: u8 = 0x02;
 /// Version bytes of the ballot and complaint proofs, each asserted equal in its crate: they fix
 /// the statements and the FRI profile, so the rules name the verifiers an election needs.
-pub const PROOF_SUITE: [u8; 2] = [0xB6, 0xC5];
+pub const PROOF_SUITE: [u8; 2] = [0xB6, 0xC6];
 /// Suites of earlier elections: their proofs are verified, never made, and no new election
 /// takes them (`StarkValidator::new` refuses them, `StarkValidator::auditing` registers them).
-pub const LEGACY_PROOF_SUITES: [[u8; 2]; 1] = [[0xB5, 0xC5]];
+pub const LEGACY_PROOF_SUITES: [[u8; 2]; 2] = [[0xB5, 0xC5], [0xB6, 0xC5]];
 
 /// Why a policy is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -639,17 +639,19 @@ mod tests {
         assert_eq!(p.check_census(&at_max[..2]), Err(PolicyError::Census));
     }
 
-    /// Pinned once; a change means every deployed prover and verifier disagree. The legacy one
-    /// is the same policy's under the P16x4 suite.
-    const GOLDEN_DIGEST: &str = "36c0cf5784a64ecc3bf5d3634fd817e78e312a6e17ed5a4deb1796a0ec0740ea";
-    const LEGACY_GOLDEN_DIGEST: &str =
-        "ec7a9e9b98f3df97700965fdfb46f1ee401878ba0ca966540aed840f2b3c5544";
+    /// Pinned once; a change means every deployed prover and verifier disagree. The legacy ones
+    /// are the same policy's under each legacy suite (`0xB5 0xC5`, `0xB6 0xC5`).
+    const GOLDEN_DIGEST: &str = "ec7e814914fb52fc122481e94f5a98ac006a652d0d7cb0010ca97033bd358325";
+    const LEGACY_GOLDEN_DIGESTS: [&str; 2] = [
+        "ec7a9e9b98f3df97700965fdfb46f1ee401878ba0ca966540aed840f2b3c5544",
+        "36c0cf5784a64ecc3bf5d3634fd817e78e312a6e17ed5a4deb1796a0ec0740ea",
+    ];
 
-    /// [`policy`] whose params carry the legacy suite's `ballot_rules`.
-    fn legacy_policy() -> StarkElectionParams {
+    /// [`policy`] whose params carry the `ballot_rules` of legacy suite `k`.
+    fn legacy_policy_at(k: usize) -> StarkElectionParams {
         let m = mode();
         let mut w = wardens(&m, 100);
-        w.ballot_rules = rules_digest_for(LEGACY_PROOF_SUITES[0], &m, 100, policy().packing());
+        w.ballot_rules = rules_digest_for(LEGACY_PROOF_SUITES[k], &m, 100, policy().packing());
         StarkElectionParams::new(w, m, 100).unwrap()
     }
 
@@ -663,7 +665,13 @@ mod tests {
         assert_eq!(enc[1..5], u32::try_from(canon.len()).unwrap().to_le_bytes());
         assert_eq!(enc[enc.len() - 5..], [2, 0b100, 21, 3, 2]);
         assert_eq!(hex::encode(p.digest()), GOLDEN_DIGEST);
-        assert_eq!(hex::encode(legacy_policy().digest()), LEGACY_GOLDEN_DIGEST);
+        for (k, golden) in LEGACY_GOLDEN_DIGESTS.into_iter().enumerate() {
+            assert_eq!(
+                hex::encode(legacy_policy_at(k).digest()),
+                golden,
+                "suite {k}"
+            );
+        }
     }
 
     #[test]
@@ -696,10 +704,12 @@ mod tests {
     }
 
     /// Pinned once per suite, like [`GOLDEN_DIGEST`]: a change refuses every election signed
-    /// before it. `LEGACY_GOLDEN_RULES` is the P16x4 suite's, which earlier elections carry.
-    const GOLDEN_RULES: &str = "07af93df2873d28a34591898b4c7ed33b1a6d158ee6572133807e8545a059788";
-    const LEGACY_GOLDEN_RULES: &str =
-        "46e356d02159782e386bd0ffdd1be9cabd9cf85c65d81afb1bcd34a72a0cca28";
+    /// before it. `LEGACY_GOLDEN_RULES` are the legacy suites', which earlier elections carry.
+    const GOLDEN_RULES: &str = "77fe1ce1e1259723116502fec6e49eebc05518966eab3da2d461eab2ff47a85e";
+    const LEGACY_GOLDEN_RULES: [&str; 2] = [
+        "46e356d02159782e386bd0ffdd1be9cabd9cf85c65d81afb1bcd34a72a0cca28",
+        "07af93df2873d28a34591898b4c7ed33b1a6d158ee6572133807e8545a059788",
+    ];
 
     #[test]
     fn ballot_rules_golden_vector() {
@@ -709,8 +719,9 @@ mod tests {
         let m = mode();
         assert_eq!(ballot_rules(&m, 100, 1000), Ok(p.rules_digest()));
         assert_eq!(ballot_rules(&m, 0, 1000), Err(PolicyError::MaxWeight));
-        let legacy = legacy_policy();
-        assert_eq!(hex::encode(legacy.rules_digest()), LEGACY_GOLDEN_RULES);
+        for (k, golden) in LEGACY_GOLDEN_RULES.into_iter().enumerate() {
+            assert_eq!(hex::encode(legacy_policy_at(k).rules_digest()), golden);
+        }
     }
 
     /// Params whose `ballot_rules` name a legacy suite give a policy of that suite, which
@@ -724,12 +735,20 @@ mod tests {
             w.ballot_rules = rules_digest_for(suite, &m, 100, policy().packing());
             StarkElectionParams::new(w, m, 100)
         };
-        let legacy = legacy_policy();
-        assert_eq!(legacy.suite(), LEGACY_PROOF_SUITES[0]);
-        assert_eq!(legacy.rules_digest(), legacy.wardens.ballot_rules);
-        assert_ne!(legacy.rules_digest(), policy().rules_digest());
-        assert_eq!(StarkElectionParams::decode(&legacy.encode()), Ok(legacy));
-        for unknown in [[0xB4, 0xC5], [0xB6, 0xC4], [0xB7, 0xC5]] {
+        for (k, suite) in LEGACY_PROOF_SUITES.into_iter().enumerate() {
+            let legacy = legacy_policy_at(k);
+            assert_eq!(legacy.suite(), suite);
+            assert_eq!(legacy.rules_digest(), legacy.wardens.ballot_rules);
+            assert_ne!(legacy.rules_digest(), policy().rules_digest());
+            assert_eq!(StarkElectionParams::decode(&legacy.encode()), Ok(legacy));
+        }
+        for unknown in [
+            [0xB4, 0xC5],
+            [0xB6, 0xC4],
+            [0xB7, 0xC5],
+            [0xB5, 0xC6],
+            [0xB6, 0xC7],
+        ] {
             assert_eq!(at(unknown), Err(PolicyError::BallotRules), "{unknown:x?}");
         }
     }
@@ -786,8 +805,8 @@ mod tests {
                 policy().rules_digest()
             );
         }
-        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB6, 0xC5], 0x02));
-        assert_eq!(LEGACY_PROOF_SUITES, [[0xB5, 0xC5]]);
+        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB6, 0xC6], 0x02));
+        assert_eq!(LEGACY_PROOF_SUITES, [[0xB5, 0xC5], [0xB6, 0xC5]]);
     }
 
     /// `matches_policy` takes a policy only under a suite its caller lists, whatever registered
@@ -795,12 +814,17 @@ mod tests {
     #[test]
     fn matches_policy_takes_only_the_listed_suites() {
         use crate::validator::matches_policy;
-        let (p, l) = (policy(), legacy_policy());
-        let both = [PROOF_SUITE, LEGACY_PROOF_SUITES[0]];
+        let p = policy();
         assert_eq!(matches_policy(&p, &p.wardens, &[PROOF_SUITE]), Ok(()));
-        assert!(matches_policy(&l, &l.wardens, &[PROOF_SUITE]).is_err());
-        assert_eq!(matches_policy(&l, &l.wardens, &both), Ok(()));
         assert!(matches_policy(&p, &p.wardens, &LEGACY_PROOF_SUITES).is_err());
+        for (k, suite) in LEGACY_PROOF_SUITES.into_iter().enumerate() {
+            let l = legacy_policy_at(k);
+            assert!(matches_policy(&l, &l.wardens, &[PROOF_SUITE]).is_err());
+            assert_eq!(
+                matches_policy(&l, &l.wardens, &[PROOF_SUITE, suite]),
+                Ok(())
+            );
+        }
     }
 
     /// Policy bytes of an earlier policy version, or carrying wardens params of an earlier

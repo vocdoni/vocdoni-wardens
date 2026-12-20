@@ -126,6 +126,13 @@ pub trait ComplaintProver: Send + Sync {
 
 /// Hub, warden and verifier side of [`ComplaintProver`]: the proof of `claim` alone.
 pub trait ComplaintVerifier: Send + Sync {
+    /// Binds the election's ballot `policy` bytes to its authenticated `params` before its
+    /// complaints are checked, for a verifier whose accepted proofs depend on the election's
+    /// suite. A verifier of one suite ignores it.
+    fn bind_policy(&self, _params: &ElectionParams, _policy: &[u8]) -> Result<(), ComplaintError> {
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn verify(
         &self,

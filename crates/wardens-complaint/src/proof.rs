@@ -11,7 +11,7 @@ use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
 use wardens_circuit::blind::{RING_MAIN, RingValues, ring_hides};
 use wardens_circuit::bounded::BoundedError;
-use wardens_circuit::config::{Config, ConfigError, ProverConfig, PublicConfig};
+use wardens_circuit::config::{Config, ConfigError, FriProfile, P16, ProverConfig, PublicConfig};
 use wardens_circuit::stark::{self, StarkError};
 use wardens_circuit::wire::take_proof_body;
 use wardens_crypto::KemSeed;
@@ -27,18 +27,66 @@ use crate::native::{
 };
 use crate::table::{CplTable, fill_ring};
 
-/// FRI queries of the complaint profile: the fewest that, with the batch PoW, give 100 proven
-/// list-decoding bits (`complaint_keeps_100_bits`). The ballot profile uses 22.
-pub const COMPLAINT_NUM_QUERIES: usize = 45;
-/// Batch PoW of the complaint profile: lifts the batch-combination term past the query phase's
-/// proven bits. A prover grinds about 2^14 hashes.
-pub const COMPLAINT_BATCH_POW_BITS: usize = 14;
-/// The complaint under P16: never a ballot (`0x0x`, `0x1x`, `0xBx`) version. `0x63`, `0x64` and
-/// `0xC4` are reserved, never reused.
-pub const COMPLAINT_PROOF_VERSION: u8 = 0xC5;
-// The ballot rules digest names this version.
+/// A complaint proof's version byte with the FRI profile and batch PoW it fixes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComplaintProfile {
+    pub version: u8,
+    pub fri: FriProfile,
+    pub batch_pow_bits: usize,
+}
+
+impl ComplaintProfile {
+    /// The verifier's config; no proof or policy chooses it.
+    pub fn public_config(&self) -> PublicConfig {
+        PublicConfig::with_fri(self.fri, self.batch_pow_bits)
+    }
+}
+
+/// The complaint proof: blowup 32, 4-to-1 folding to 16 coefficients, caps of 32 digests, 36
+/// queries and PoW of 20 (query), 8 (commit) and 20 (batch) bits, the cheapest P32x4 setting with
+/// 100 proven bits under DKT26 and both BCHKS25 readings (`complaint_keeps_100_bits`).
+pub const COMPLAINT: ComplaintProfile = ComplaintProfile {
+    version: COMPLAINT_PROOF_VERSION,
+    fri: FriProfile {
+        name: "P32x4",
+        log_blowup: 5,
+        num_queries: 36,
+        query_pow_bits: 20,
+        commit_pow_bits: 8,
+        cap_height: 5,
+        log_final_poly_len: 4,
+        max_log_arity: 2,
+    },
+    batch_pow_bits: 20,
+};
+/// Complaints of earlier elections (`0xC5`): P16 with 45 queries and a 14-bit batch PoW, 100.48
+/// proven bits under DKT26 only. Verified by auditors, never made.
+pub const LEGACY_COMPLAINT: ComplaintProfile = ComplaintProfile {
+    version: LEGACY_COMPLAINT_PROOF_VERSION,
+    fri: FriProfile {
+        num_queries: 45,
+        ..P16
+    },
+    batch_pow_bits: 14,
+};
+/// Never a ballot (`0x0x`, `0x1x`, `0xBx`) version. `0x63`, `0x64` and `0xC4` are reserved,
+/// never reused.
+pub const COMPLAINT_PROOF_VERSION: u8 = 0xC6;
+pub const LEGACY_COMPLAINT_PROOF_VERSION: u8 = 0xC5;
+// The ballot rules digest names this version; earlier elections' rules the legacy one.
 const _: () = assert!(COMPLAINT_PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[1]);
-/// A complaint proof is about 1.30 MB (README §Measurements); the blob cap is this plus the claim.
+const _: () =
+    assert!(LEGACY_COMPLAINT_PROOF_VERSION == wardens_ballot::params::LEGACY_PROOF_SUITES[1][1]);
+// p3-challenger asserts `bits < usize::BITS`, which is 32 in the browser (wasm32).
+const _: () = assert!(
+    COMPLAINT.batch_pow_bits < 32
+        && COMPLAINT.fri.query_pow_bits < 32
+        && COMPLAINT.fri.commit_pow_bits < 32
+);
+/// What `verify_complaint` takes: the current profile only.
+pub const CURRENT: &[ComplaintProfile] = &[COMPLAINT];
+/// A complaint proof is about 2.0 MB, 2.44 MB at `0xC5` (README §Measurements); the blob cap is
+/// this plus the claim.
 pub const MAX_COMPLAINT_PROOF_BYTES: usize = 4 << 20;
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
 const PROVE_ATTEMPTS: usize = 3;
@@ -66,7 +114,7 @@ pub enum ComplaintError {
 }
 
 pub fn public_config() -> PublicConfig {
-    PublicConfig::with_profile::<COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES>()
+    COMPLAINT.public_config()
 }
 
 /// What a complaint proves about warden `i`'s FIPS 203 decapsulation of `ct` (README §Relation).
@@ -129,12 +177,17 @@ impl Public {
         })
     }
 
-    /// BLAKE3 of every public input under the `complaint-seed-statement` tag.
+    /// BLAKE3 of every public input under the `complaint-seed-statement` tag, current version.
     pub fn digest(&self) -> [u8; 32] {
+        self.digest_at(COMPLAINT_PROOF_VERSION)
+    }
+
+    /// [`Public::digest`] under proof version `version`, which it binds.
+    pub fn digest_at(&self, version: u8) -> [u8; 32] {
         wardens_crypto::h(
             wardens_protocol::tags::hash::COMPLAINT_SEED_STATEMENT,
             &[
-                &[COMPLAINT_PROOF_VERSION, self.claim.tag()],
+                &[version, self.claim.tag()],
                 &self.pk.ek,
                 &self.ct.bytes,
                 &[self.index],
@@ -216,16 +269,25 @@ impl Witness {
 
 const _: () = assert!(SLOTS == PRF_CALLS + KEY_PRFS);
 
-/// The tables, heights and public values of a complaint, from its public side alone.
+/// The tables, heights and public values of a complaint, from its public side alone, under one
+/// profile.
 pub struct Statement {
     cpoly: CpolyAir,
     pub tables: Vec<CplTable>,
     pub heights: Vec<usize>,
     pub pvs: Vec<Vec<Val>>,
+    pub profile: ComplaintProfile,
+    /// The statement digest under the profile's version.
+    pub digest: [u8; 32],
 }
 
 impl Statement {
+    /// Under the current profile.
     pub fn new(p: &Public) -> Result<Self, ComplaintError> {
+        Self::with_profile(p, COMPLAINT)
+    }
+
+    pub fn with_profile(p: &Public, profile: ComplaintProfile) -> Result<Self, ComplaintError> {
         let keccak = KeccakTable::new(PERMS).map_err(|_| ComplaintError::Witness)?;
         let seed_claim = matches!(p.claim, Claim::Seed(_));
         let cpoly = CpolyAir::new(&p.pk, &p.ct, seed_claim);
@@ -235,8 +297,8 @@ impl Statement {
             CplTable::Keccak(keccak),
         ];
         let heights = tables.iter().map(CplTable::height).collect();
-        let words = p
-            .digest()
+        let digest = p.digest_at(profile.version);
+        let words = digest
             .as_chunks::<4>()
             .0
             .iter()
@@ -247,6 +309,8 @@ impl Statement {
             tables,
             heights,
             pvs: vec![words, vec![], vec![]],
+            profile,
+            digest,
         })
     }
 
@@ -265,7 +329,8 @@ impl Statement {
 
     /// Preprocessed commitment, public config only.
     pub fn setup(&self) -> Result<ProverData<Config>, ComplaintError> {
-        Ok(stark::setup(&public_config(), &self.tables, &self.heights)?)
+        let cfg = self.profile.public_config();
+        Ok(stark::setup(&cfg, &self.tables, &self.heights)?)
     }
 
     /// Proves `traces` with ring pairs and salts hedged with `mix`; no native check, the STARK
@@ -279,10 +344,8 @@ impl Statement {
         for _ in 0..PROVE_ATTEMPTS {
             let rho = RingValues::hedged(self.tables.len(), mix)?;
             fill_ring(&self.tables, traces, &rho);
-            let cfg = ProverConfig::hedged_with_profile::<
-                COMPLAINT_BATCH_POW_BITS,
-                COMPLAINT_NUM_QUERIES,
-            >(mix)?;
+            let (fri, pow) = (self.profile.fri, self.profile.batch_pow_bits);
+            let cfg = ProverConfig::hedged_with_fri(fri, pow, mix)?;
             let proof = stark::prove(&cfg, pd, &self.tables, traces, &self.pvs)?;
             // The transcript up to the LogUp challenges does not depend on FRI parameters, so
             // `ring_hides` replays it correctly under the complaint profile.
@@ -299,7 +362,7 @@ impl Statement {
         proof: &BatchProof<Config>,
     ) -> Result<(), ComplaintError> {
         stark::verify(
-            &public_config(),
+            &self.profile.public_config(),
             common,
             &self.tables,
             &self.heights,
@@ -363,13 +426,46 @@ pub(crate) fn prove_checked(
     for t in &mut traces {
         t.values.fill(Val::ZERO);
     }
-    let bytes = encode_proof(&proof?)?;
-    st.verify(&pd.common, &decode_proof(&bytes)?)?;
+    let bytes = encode_proof_as(&st.profile, &proof?)?;
+    st.verify(&pd.common, &decode_proof_as(&bytes, &[st.profile])?.1)?;
     Ok(bytes)
 }
 
-/// Verifies untrusted complaint `proof` bytes of `claim` against the public side; never panics.
+/// Verifies untrusted complaint `proof` bytes of `claim` against the public side, of the current
+/// version only (hubs and wardens); never panics.
 pub fn verify_complaint(
+    ek: &[u8],
+    ct: &[u8],
+    index: u8,
+    ctx: &[u8; 32],
+    claim: &Claim,
+    proof: &[u8],
+) -> Result<(), ComplaintError> {
+    verify_complaint_in(CURRENT, ek, ct, index, ctx, claim, proof)
+}
+
+/// [`verify_complaint`] for an election of proof suite `suite`, read from its policy bound to its
+/// signed `ballot_rules` (`StarkElectionParams::suite`): only the complaint profile the suite
+/// names, so an earlier election's `0xC5` complaints verify and a new election refuses them.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_complaint_of_suite(
+    suite: [u8; 2],
+    ek: &[u8],
+    ct: &[u8],
+    index: u8,
+    ctx: &[u8; 32],
+    claim: &Claim,
+    proof: &[u8],
+) -> Result<(), ComplaintError> {
+    let profile = [COMPLAINT, LEGACY_COMPLAINT]
+        .into_iter()
+        .find(|p| p.version == suite[1])
+        .ok_or(ComplaintError::Wire("unsupported suite"))?;
+    verify_complaint_in(&[profile], ek, ct, index, ctx, claim, proof)
+}
+
+fn verify_complaint_in(
+    profiles: &[ComplaintProfile],
     ek: &[u8],
     ct: &[u8],
     index: u8,
@@ -379,7 +475,7 @@ pub fn verify_complaint(
 ) -> Result<(), ComplaintError> {
     catch_unwind(AssertUnwindSafe(|| {
         let p = Public::new(ek, ct, index, ctx, claim)?;
-        verify_public(&p, proof)
+        verify_public_in(&p, proof, profiles)
     }))
     .unwrap_or(Err(ComplaintError::Panic))
 }
@@ -398,18 +494,14 @@ fn cache() -> std::sync::MutexGuard<'static, SetupCache> {
 }
 
 /// The setup of `st`, from the cache of a statement that already verified. The key is the
-/// statement digest, which covers every public input; only a verified proof fills the cache, so
-/// a flood of bad proofs evicts nothing.
-fn verify_cached(
-    p: &Public,
-    st: &Statement,
-    proof: &BatchProof<Config>,
-) -> Result<(), ComplaintError> {
+/// statement digest, which covers every public input and the version; only a verified proof
+/// fills the cache, so a flood of bad proofs evicts nothing.
+fn verify_cached(st: &Statement, proof: &BatchProof<Config>) -> Result<(), ComplaintError> {
     #[cfg(test)]
     if crate::groups::any_disabled() {
         return st.verify(&st.setup()?.common, proof);
     }
-    let key = p.digest();
+    let key = st.digest;
     let hit = cache()
         .iter()
         .find(|(k, _)| *k == key)
@@ -427,9 +519,18 @@ fn verify_cached(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn verify_public(p: &Public, proof: &[u8]) -> Result<(), ComplaintError> {
-    let proof = decode_proof(proof)?;
-    verify_cached(p, &Statement::new(p)?, &proof)
+    verify_public_in(p, proof, CURRENT)
+}
+
+pub(crate) fn verify_public_in(
+    p: &Public,
+    proof: &[u8],
+    profiles: &[ComplaintProfile],
+) -> Result<(), ComplaintError> {
+    let (profile, proof) = decode_proof_as(proof, profiles)?;
+    verify_cached(&Statement::with_profile(p, profile)?, &proof)
 }
 
 #[cfg(test)]
@@ -443,7 +544,14 @@ pub(crate) fn cached(p: &Public) -> Option<Arc<CommonData<Config>>> {
 
 /// `COMPLAINT_PROOF_VERSION || postcard(proof)`.
 pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, ComplaintError> {
-    let mut out = vec![COMPLAINT_PROOF_VERSION];
+    encode_proof_as(&COMPLAINT, p)
+}
+
+pub(crate) fn encode_proof_as(
+    profile: &ComplaintProfile,
+    p: &BatchProof<Config>,
+) -> Result<Vec<u8>, ComplaintError> {
+    let mut out = vec![profile.version];
     out.extend_from_slice(&postcard::to_allocvec(p).map_err(ComplaintError::Postcard)?);
     if out.len() > MAX_COMPLAINT_PROOF_BYTES {
         return Err(ComplaintError::Wire("over the size cap"));
@@ -451,14 +559,25 @@ pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, ComplaintError> {
     Ok(out)
 }
 
-/// Strict decoding: size cap first, then the version, no trailing bytes, the proof's own
-/// encoding, one digest per commitment (p3 ignores the digests past the profile's cap).
+/// Strict decoding of a current proof: [`decode_proof_as`] with [`CURRENT`].
 pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ComplaintError> {
+    Ok(decode_proof_as(bytes, CURRENT)?.1)
+}
+
+/// Strict decoding: size cap first, then a version of `profiles`, no trailing bytes, the proof's
+/// own encoding, exactly the profile's cap digests per commitment (p3 ignores any past them).
+pub fn decode_proof_as(
+    bytes: &[u8],
+    profiles: &[ComplaintProfile],
+) -> Result<(ComplaintProfile, BatchProof<Config>), ComplaintError> {
     if bytes.len() > MAX_COMPLAINT_PROOF_BYTES {
         return Err(ComplaintError::Wire("over the size cap"));
     }
-    match bytes.split_first() {
-        Some((&COMPLAINT_PROOF_VERSION, body)) => {
+    let found = bytes
+        .split_first()
+        .map(|(v, body)| (profiles.iter().find(|p| p.version == *v), body));
+    match found {
+        Some((Some(&profile), body)) => {
             let (proof, rest) = take_proof_body(body).map_err(|e| match e {
                 BoundedError::Budget => ComplaintError::Wire("over the decode memory bound"),
                 BoundedError::Postcard(e) => ComplaintError::Postcard(e),
@@ -471,11 +590,13 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ComplaintError> 
             {
                 return Err(ComplaintError::Wire("non-canonical encoding"));
             }
-            let digests = 1 << public_config().profile().cap_height;
+            let digests = 1 << profile.fri.cap_height;
             if wardens_circuit::wire::check_proof_caps(&proof, digests).is_err() {
-                return Err(ComplaintError::Wire("a commitment is not a one-digest cap"));
+                return Err(ComplaintError::Wire(
+                    "a commitment is not the profile's cap",
+                ));
             }
-            Ok(proof)
+            Ok((profile, proof))
         }
         Some(_) => Err(ComplaintError::Wire("unsupported version")),
         None => Err(ComplaintError::Wire("empty")),

@@ -4,18 +4,48 @@
 //! the claim. `wardens_protocol::complaint` decides what a
 //! claim excludes and refuses to publish a seed that opens the commitment.
 
+use std::collections::HashMap;
+use std::sync::RwLock;
+
+use wardens_ballot::params::PROOF_SUITE;
+use wardens_ballot::validator::policy_of;
 use wardens_crypto::{Ciphertext, Digest, KemSeed};
+use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::{self, ComplaintClaim, ComplaintError};
 use wardens_protocol::params::ElectionParams;
 
-use crate::proof::{Claim, prove_complaint, verify_complaint};
+use crate::proof::{Claim, prove_complaint, verify_complaint, verify_complaint_of_suite};
 
 /// Warden side: plug into `WardenConfig::complaint_prover`.
 pub struct WardensComplaintProver;
 
-/// Hub, warden and SDK side: plug into `HubConfig::complaint_verifier`,
-/// `WardenConfig::complaint_verifier` and the SDK's verified checks.
+/// Hub and warden side, current complaints only: plug into `HubConfig::complaint_verifier`,
+/// `WardenConfig::complaint_verifier` and the SDK's checks of a running election.
 pub struct WardensComplaintVerifier;
+
+/// Auditor side (SDK verifier, WASM, CLI): each election's complaints under the suite its policy
+/// names (`bind_policy`), so an earlier election's `0xC5` complaints verify; an election with no
+/// bound policy takes the current suite only.
+#[derive(Default)]
+pub struct AuditingComplaintVerifier {
+    /// Election id to its signed `ballot_rules` and the suite they name.
+    suites: RwLock<HashMap<ElectionId, (Digest, [u8; 2])>>,
+}
+
+impl AuditingComplaintVerifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The suite whose complaints `params`' election takes: its bound policy's, else current.
+    pub fn suite_of(&self, params: &ElectionParams) -> [u8; 2] {
+        let suites = self.suites.read().unwrap_or_else(|e| e.into_inner());
+        match suites.get(&params.election_id) {
+            Some((rules, suite)) if *rules == params.ballot_rules => *suite,
+            _ => PROOF_SUITE,
+        }
+    }
+}
 
 /// The proof only needs `index >= 1`; a member of the committee also needs `index <= nu`.
 fn in_committee(params: &ElectionParams, index: u8) -> Result<(), String> {
@@ -68,14 +98,45 @@ impl complaint::ComplaintVerifier for WardensComplaintVerifier {
         proof: &[u8],
     ) -> Result<(), ComplaintError> {
         in_committee(params, index).map_err(ComplaintError::Invalid)?;
-        verify_complaint(ek, ct.as_bytes(), index, ctx, &from_wardens(claim), proof).map_err(|e| {
-            match e {
-                crate::proof::ComplaintError::Panic | crate::proof::ComplaintError::Config(_) => {
-                    ComplaintError::Internal(e.to_string())
-                }
-                e => ComplaintError::Invalid(e.to_string()),
-            }
-        })
+        verify_complaint(ek, ct.as_bytes(), index, ctx, &from_wardens(claim), proof)
+            .map_err(to_protocol)
+    }
+}
+
+impl complaint::ComplaintVerifier for AuditingComplaintVerifier {
+    /// The policy must decode and carry `params` (`policy_of`), whose `ballot_rules` then fix
+    /// its suite: a hub cannot pick another one.
+    fn bind_policy(&self, params: &ElectionParams, policy: &[u8]) -> Result<(), ComplaintError> {
+        let policy = policy_of(params, policy)
+            .map_err(|e| ComplaintError::Invalid(format!("policy: {e}")))?;
+        let mut suites = self.suites.write().unwrap_or_else(|e| e.into_inner());
+        suites.insert(params.election_id, (params.ballot_rules, policy.suite()));
+        Ok(())
+    }
+
+    fn verify(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        ek: &[u8],
+        ct: &Ciphertext,
+        ctx: &Digest,
+        claim: &ComplaintClaim,
+        proof: &[u8],
+    ) -> Result<(), ComplaintError> {
+        in_committee(params, index).map_err(ComplaintError::Invalid)?;
+        let (suite, claim) = (self.suite_of(params), from_wardens(claim));
+        verify_complaint_of_suite(suite, ek, ct.as_bytes(), index, ctx, &claim, proof)
+            .map_err(to_protocol)
+    }
+}
+
+fn to_protocol(e: crate::proof::ComplaintError) -> ComplaintError {
+    match e {
+        crate::proof::ComplaintError::Panic | crate::proof::ComplaintError::Config(_) => {
+            ComplaintError::Internal(e.to_string())
+        }
+        e => ComplaintError::Invalid(e.to_string()),
     }
 }
 
@@ -92,6 +153,8 @@ mod tests {
     };
     use wardens_protocol::package::Package;
     use wardens_protocol::params::{Eligibility, FLAG_VERIFIED, PARAMS_VERSION};
+
+    use wardens_ballot::params::{LEGACY_PROOF_SUITES, StarkElectionParams, rules_digest_for};
 
     use super::*;
 
@@ -254,6 +317,101 @@ mod tests {
             &as_seed,
             &proof
         )));
+    }
+
+    /// The recorded `0xC5` complaint (`tests/fixtures/c5-seed.*`).
+    fn c5() -> (
+        &'static [u8],
+        Ciphertext,
+        u8,
+        Digest,
+        ComplaintClaim,
+        &'static [u8],
+    ) {
+        let public: &[u8] = include_bytes!("../tests/fixtures/c5-seed.public");
+        let proof: &[u8] = include_bytes!("../tests/fixtures/c5-seed.proof");
+        let (ek, rest) = public.split_at(1184);
+        let (ct, rest) = rest.split_at(1088);
+        let (&index, rest) = rest.split_first().unwrap();
+        let (ctx, seed) = rest.split_at(32);
+        let claim = ComplaintClaim::Seed(seed.try_into().unwrap());
+        let ct = Ciphertext::from_slice(ct).unwrap();
+        (ek, ct, index, ctx.try_into().unwrap(), claim, proof)
+    }
+
+    /// An election policy (ν = 3) whose signed `ballot_rules` name `suite`.
+    fn policy_under(suite: [u8; 2]) -> StarkElectionParams {
+        use wardens_ballot::mode::BallotMode;
+        let mode = BallotMode {
+            num_fields: 2,
+            min_value: 0,
+            max_value: 3,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: 6,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: false,
+        };
+        let f = wardens_ballot::testing::fixture(3, 2, mode, 100, 4, 5);
+        let p = &f.policy;
+        let mut w = p.wardens.clone();
+        w.ballot_rules = rules_digest_for(suite, &p.mode, p.max_weight, p.packing());
+        let p = StarkElectionParams::new(w, p.mode, p.max_weight).unwrap();
+        assert_eq!(p.suite(), suite);
+        p
+    }
+
+    /// The auditor takes a `0xC5` complaint only in an election whose bound policy names a
+    /// `0xC5` suite: unbound, under the current suite or by the hub's verifier it is refused, and
+    /// a current complaint is refused in a legacy-suite election.
+    #[test]
+    fn the_auditor_takes_0xc5_complaints_only_from_legacy_suite_elections() {
+        let (ek, ct, index, ctx, claim, proof) = c5();
+        let refused = |r: Result<(), ComplaintError>| matches!(r, Err(ComplaintError::Invalid(_)));
+        let current = policy_under(PROOF_SUITE);
+        let a = AuditingComplaintVerifier::new();
+        let check = |a: &AuditingComplaintVerifier, p: &ElectionParams| {
+            a.verify(p, index, ek, &ct, &ctx, &claim, proof)
+        };
+        assert!(refused(check(&a, &current.wardens)), "unbound");
+        a.bind_policy(&current.wardens, &current.encode()).unwrap();
+        assert_eq!(a.suite_of(&current.wardens), PROOF_SUITE);
+        assert!(refused(check(&a, &current.wardens)), "a new election");
+        for suite in LEGACY_PROOF_SUITES {
+            let legacy = policy_under(suite);
+            let p = &legacy.wardens;
+            assert!(refused(check(&a, p)), "{suite:02x?} unbound");
+            let res = WardensComplaintVerifier.verify(p, index, ek, &ct, &ctx, &claim, proof);
+            assert!(refused(res), "{suite:02x?} by the hub's verifier");
+            // Another election's policy does not bind these params.
+            assert!(a.bind_policy(p, &current.encode()).is_err());
+            assert!(refused(check(&a, p)), "{suite:02x?} after a foreign policy");
+            a.bind_policy(p, &legacy.encode()).unwrap();
+            check(&a, p).unwrap_or_else(|e| panic!("{suite:02x?}: {e}"));
+            // The same election id with other signed rules falls back to the current suite.
+            let mut other = p.clone();
+            other.ballot_rules = current.wardens.ballot_rules;
+            assert!(refused(check(&a, &other)), "{suite:02x?} other rules");
+        }
+
+        let (seed, ek) = key(0x11);
+        let (ct, _) = KemDecapsKey::from_seed(&seed)
+            .encaps_key()
+            .encaps(&mut StdRng::seed_from_u64(5));
+        let p = &current.wardens;
+        let (claim, proof) = WardensComplaintProver
+            .prove(p, INDEX, &seed, &ek, &ct, &CTX)
+            .unwrap();
+        assert_eq!(proof[0], crate::proof::COMPLAINT_PROOF_VERSION);
+        WardensComplaintVerifier
+            .verify(p, INDEX, &ek, &ct, &CTX, &claim, &proof)
+            .unwrap();
+        a.verify(p, INDEX, &ek, &ct, &CTX, &claim, &proof).unwrap();
+        let legacy = policy_under(LEGACY_PROOF_SUITES[1]);
+        a.bind_policy(&legacy.wardens, &legacy.encode()).unwrap();
+        let res = a.verify(&legacy.wardens, INDEX, &ek, &ct, &CTX, &claim, &proof);
+        assert!(refused(res), "a 0xC6 complaint in a 0xC5 election");
     }
 
     /// An honest ballot: the raw seed proof verifies, but the seed opens the commitment, so the
