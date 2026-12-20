@@ -19,8 +19,31 @@ fn pragma(c: &rusqlite::Connection, name: &str) -> i64 {
         .unwrap()
 }
 
+/// Turns the harness's database back into a schema 17 file, as `store::downgrade_to_17` does
+/// but whatever the elections' states.
+fn downgrade_to_17(h: &Harness) {
+    h.db()
+        .execute_batch(
+            "DROP TRIGGER package_bodies_freed_by_validated;
+             DROP TABLE validated;
+             CREATE TABLE validated (
+                 election_id BLOB NOT NULL,
+                 pkg_digest  BLOB NOT NULL,
+                 voter_id    BLOB NOT NULL,
+                 cast_at     INTEGER NOT NULL,
+                 seq         INTEGER NOT NULL,
+                 PRIMARY KEY (election_id, pkg_digest)
+             ) STRICT, WITHOUT ROWID;
+             CREATE INDEX validated_by_voter ON validated(election_id, voter_id, seq);
+             ALTER TABLE packages DROP COLUMN body_hash;
+             PRAGMA user_version = 17;",
+        )
+        .unwrap();
+}
+
 /// Turns the harness's database back into a schema 16 file: no ballot policies.
 fn downgrade_to_16(h: &Harness) {
+    downgrade_to_17(h);
     h.db()
         .execute_batch("DROP TABLE election_policies; PRAGMA user_version = 16;")
         .unwrap();
@@ -676,13 +699,20 @@ async fn a_schema_16_file_goes_back_to_14_and_migrates_again() {
     let gone = [0x53; 32];
     synthetic(&h.db(), gone, 10);
     assert_eq!(h.node.purge_destroyed().unwrap(), vec![gone]);
-    for to in [None, Some(16), Some(14)] {
+    for to in [Some(16), Some(14)] {
         match wardens_node::downgrade_schema(&h.dir, to) {
             Err(wardens_node::NodeError::Store(StoreError::Schema(m))) => {
                 assert!(m.contains("schema 17 does not go back"), "{m}")
             }
             other => panic!("{to:?}: {other:?}"),
         }
+    }
+    // One version back is 17, refused while the election runs.
+    match wardens_node::downgrade_schema(&h.dir, None) {
+        Err(wardens_node::NodeError::Store(StoreError::Schema(m))) => {
+            assert!(m.contains("not finished"), "{m}")
+        }
+        other => panic!("None: {other:?}"),
     }
     assert_eq!(pragma(&h.db(), "user_version"), NODE_SCHEMA_VERSION);
     h.db()

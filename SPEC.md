@@ -482,7 +482,9 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   no evidence that the row is still there; without them it refuses, and retries later, rather than
   sign a Ready, ack, abstain or publish an aggregate over a subset. Before signing a new freeze ack it also checks each one's
   length and `cd_i`, and drops one that no longer matches for a repair; a freeze ack already
-  stored is sent again as stored. Unavailability never changes the counted set.
+  stored is sent again as stored. It acks a freeze only if its `proofs_root` recomputes from the
+  `body_hash` stored with each counted package (`BadRequest` otherwise), and signs that root
+  under `freeze-ack-proofs`. Unavailability never changes the counted set.
 
 ## 3. Lattice commitments
 

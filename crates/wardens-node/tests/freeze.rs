@@ -113,12 +113,17 @@ fn request(h: &Harness, readys: Vec<Ready>) -> FreezeRequest {
         sums.add(&parse_full_package(&h.e.params, bytes).unwrap())
             .unwrap();
     }
+    let proofs = counted.iter().map(|c| {
+        let (_, bytes) = logged.iter().find(|(p, _)| p == c).unwrap();
+        (c.digest, h.body_hash_of(bytes))
+    });
     FreezeRequest {
         manifest: h.manifest(),
         set,
         readys,
         counted_set_digest: counted_set_digest(&h.e.eid(), &counted),
         sums_digest: sums.digest(&h.e.eid()),
+        proofs_root: wardens_protocol::proofs::ProofsTree::new(proofs).root(),
     }
 }
 
@@ -661,4 +666,63 @@ async fn missing_uploads_are_the_ready_listings_the_hub_lacks_once_each() {
     });
     let todo = h.node.missing_uploads(&h.e.eid()).await.unwrap();
     assert_eq!(todo, vec![listed[1], listed[0]]);
+}
+
+/// AC5, warden half: the freeze binds the bodies this warden checked. A `proofs_root` that does
+/// not recompute from the stored body addresses of the counted set gets no ack and binds
+/// nothing; the honest one is acked.
+#[tokio::test]
+async fn a_freeze_with_a_wrong_proofs_root_is_refused() {
+    let (h, own) = closed("freeze_proofs_root", 3, 3, &[]).await;
+    let honest = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let mut wrong = honest.clone();
+    wrong.proofs_root[0] ^= 1;
+    let (code, detail) = refused(push(&h, freeze_msg(&wrong)).await);
+    assert_eq!(code, ErrorCode::BadRequest, "{detail}");
+    assert!(detail.contains("proofs root"), "{detail}");
+    // A root over another body of one counted package: the same refusal.
+    let mut other = honest.clone();
+    let logged = h.logged();
+    let pairs = logged.iter().enumerate().map(|(i, (p, bytes))| {
+        let mut b = h.body_hash_of(bytes);
+        b[0] ^= u8::from(i == 0);
+        (p.digest, b)
+    });
+    other.proofs_root = wardens_protocol::proofs::ProofsTree::new(pairs).root();
+    let (code, _) = refused(push(&h, freeze_msg(&other)).await);
+    assert_eq!(code, ErrorCode::BadRequest);
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_exclusion"), 0);
+    let reply = push(&h, freeze_msg(&honest)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+}
+
+/// The ack signs `proofs_root` under `freeze-ack-proofs`: its signature verifies under that tag
+/// over the 197-byte body, and not under `freeze-ack-sums` over the protocol 12 body.
+#[tokio::test]
+async fn the_freeze_ack_is_signed_under_freeze_ack_proofs() {
+    use wardens_protocol::freeze::{freeze_ack_body, freeze_ack_tag};
+    use wardens_protocol::tags::sig as st;
+    let (h, own) = closed("freeze_ack_proofs", 3, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let Some(WardenToHub::FreezeAck(ack)) = push(&h, freeze_msg(&req)).await else {
+        panic!("expected a FreezeAck");
+    };
+    assert_eq!(ack.freeze.proofs_root, Some(req.proofs_root));
+    assert_eq!(freeze_ack_tag(&ack.freeze), st::FREEZE_ACK_PROOFS);
+    let pk = warden_sk(0).public_key();
+    let body = freeze_ack_body(&ack.freeze, ack.index);
+    assert_eq!(body.len(), 197);
+    pk.verify(st::FREEZE_ACK_PROOFS, &body, &ack.sig).unwrap();
+    let legacy = Freeze {
+        proofs_root: None,
+        ..ack.freeze.clone()
+    };
+    let old = freeze_ack_body(&legacy, ack.index);
+    assert!(pk.verify(st::FREEZE_ACK_SUMS, &old, &ack.sig).is_err());
+    assert!(pk.verify(st::FREEZE_ACK_SUMS, &body, &ack.sig).is_err());
+    ack.verify(&h.e.params, &trusted_all()).unwrap();
 }

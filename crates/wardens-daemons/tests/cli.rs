@@ -23,7 +23,8 @@ fn run(bin: &str, args: &[&str], data_dir: &std::path::Path) -> Output {
         .expect("run")
 }
 
-/// AC5: schema 22 (hub) and 17 (warden) do not go back; the file is left as it was.
+/// AC5: schema 22 (hub) and 17 (warden) do not go back (a schema 18 warden file goes back to
+/// 17 only); the file is left as it was.
 #[test]
 fn both_downgrade_commands_refuse_the_verified_only_schemas() {
     let dir = workdir("downgrade-refused");
@@ -73,6 +74,45 @@ fn warden_policy_fails_without_a_stored_policy() {
         err.contains(&format!("no policy stored for election {eid}")),
         "{err}"
     );
+}
+
+/// `warden run --body-mirror` is repeatable and reaches the warden config in order; a plain
+/// `http` mirror off loopback is refused.
+#[test]
+fn body_mirrors_reach_the_warden_config() {
+    use clap::Parser;
+    use wardens_daemons::warden::{Cli, Cmd, warden_config};
+    let dir = workdir("body-mirror");
+    let trusted = dir.join("trusted.txt");
+    let pk = WardenSigningKey::from_bytes(&[1; 64]).unwrap().public_key();
+    std::fs::write(
+        &trusted,
+        format!("{} warden-1\n", hex::encode(pk.as_bytes())),
+    )
+    .unwrap();
+    let args = |mirrors: &[&str]| {
+        let mut argv = vec!["warden", "run", "--data-dir", "d", "--trusted"];
+        argv.push(trusted.to_str().unwrap());
+        for m in mirrors {
+            argv.extend(["--body-mirror", m]);
+        }
+        match Cli::try_parse_from(argv).expect("parse").cmd {
+            Cmd::Run(a) => a,
+            _ => unreachable!(),
+        }
+    };
+    let validator = std::sync::Arc::new(wardens_circuit::validator::StarkValidator::new());
+    let a = args(&["https://m1.example/", "http://127.0.0.1:8800/"]);
+    let cfg = warden_config(&a, validator.clone()).expect("config");
+    let got: Vec<String> = cfg.body_mirrors.iter().map(|u| u.to_string()).collect();
+    assert_eq!(got, ["https://m1.example/", "http://127.0.0.1:8800/"]);
+    assert!(
+        warden_config(&args(&[]), validator.clone())
+            .unwrap()
+            .body_mirrors
+            .is_empty()
+    );
+    assert!(warden_config(&args(&["http://m1.example/"]), validator).is_err());
 }
 
 /// AC18: the replaced queue flags still start the hub, with one warning each.

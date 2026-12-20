@@ -152,7 +152,7 @@ impl SessionLink {
 
     /// Sends a warden-initiated frame on the live session; dropped without one (the next
     /// reconciliation re-sends stored bytes).
-    fn send_initiated(&self, msg: WardenToHub) {
+    pub(crate) fn send_initiated(&self, msg: WardenToHub) {
         if let Some(out) = lock(&self.outbound).as_ref() {
             let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
             out.send(Frame { id, msg });
@@ -452,6 +452,17 @@ impl<A: HubApi + 'static> Shared<A> {
                 id = frame.id,
                 "push with an id outside the hub id space; dropped"
             );
+            return;
+        }
+        // A hint: recorded and handed to the fetcher at once, never behind the election's
+        // queue, and never answered.
+        if let HubToWarden::EnvelopesAvailable {
+            election_id,
+            first_seq,
+            items,
+        } = frame.msg
+        {
+            self.node.on_announce(election_id, first_seq, items);
             return;
         }
         if let Some(e) = crate::custody::oversized_offer(&frame.msg) {
@@ -776,8 +787,15 @@ async fn connect_and_auth<A: HubApi + 'static>(
     match accepted {
         Frame {
             id: 0,
-            msg: HubToWarden::SessionAccepted { warden_id },
-        } if warden_id == sh.node.warden_id() => Ok((sink, stream)),
+            msg:
+                HubToWarden::SessionAccepted {
+                    warden_id,
+                    fetch_token,
+                },
+        } if warden_id == sh.node.warden_id() => {
+            sh.node.core.set_fetch_token(fetch_token);
+            Ok((sink, stream))
+        }
         Frame {
             msg: HubToWarden::Error { code, detail },
             ..
@@ -988,6 +1006,7 @@ async fn expiry_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 /// elections, then runs the session loop (connect, auth, reconcile, handle pushes, reconnect
 /// with backoff) until shutdown.
 pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
+    config.validate()?;
     let ws_url = config.ws_url()?;
     identity::create_data_dir(&config.data_dir)?;
     let lock = store::lock_data_dir(&config.data_dir)?;
@@ -1002,7 +1021,8 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         config.timeouts.clone(),
         config.proofs.clone(),
     )?
-    .with_proving_slots(config.proving_slots);
+    .with_proving_slots(config.proving_slots)
+    .with_body_mirrors(config.body_mirrors.clone());
     #[cfg(feature = "test-hooks")]
     let node = node.with_hooks(config.hooks.clone());
     let node = blocking(move || {

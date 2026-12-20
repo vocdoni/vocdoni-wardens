@@ -2,6 +2,10 @@
 //! ceremony, ballots built with the real package code, and a node on an in-memory hub.
 #![allow(dead_code)]
 pub mod fake_hub;
+/// Helpers of the verified set and the fetcher (N1, N2), kept apart so wave 2 never edits
+/// this file.
+pub mod fetch;
+pub mod verified_set;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -36,6 +40,7 @@ use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, PARAMS_VERSION, SignedClose, TrustedWardens,
     census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
+use wardens_protocol::proofs::ProofsTree;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags;
 use wardens_protocol::tally::{
@@ -689,9 +694,16 @@ impl Harness {
             batch_no: n,
             prev_head: prev,
             d_b: batch_digest(&self.e.eid(), &digests),
+            body_hashes: envelopes.iter().map(|e| self.hub.put_body(e)).collect(),
             cts: self.e.own_cts_of(&envelopes),
-            envelopes,
+            digests,
         }
+    }
+
+    /// The address of `pkg`'s body, as an offer or batch of the fake hub named it.
+    pub fn body_hash_of(&self, pkg: &[u8]) -> Digest {
+        let d = self.digest(pkg);
+        self.hub.with(|s| s.body_of[&d])
     }
 
     /// The row the node stores for full-form `pkg`: its public form and the node's own `ct_i`.
@@ -704,6 +716,7 @@ impl Harness {
             cast_at: wardens_protocol::package::header_cast_at(pkg).unwrap(),
             bytes: public,
             own_ct: own_cts(&self.e.params, self.e.my_index(), &[pkg.to_vec()]).remove(0),
+            body_hash: Some(self.hub.put_body(&self.e.envelope(pkg))),
         }
     }
 
@@ -736,9 +749,13 @@ impl Harness {
             },
             log_head,
         };
+        let envs = self.e.envelopes(&packages);
         self.hub.with(|s| {
             s.log.push(entry.clone());
-            s.batches.push(self.e.envelopes(&packages));
+            for e in &envs {
+                s.put_body(e);
+            }
+            s.batches.push(envs);
             s.full.push(packages.clone());
             s.info.as_mut().unwrap().log_head = Some(log_head);
         });
@@ -917,12 +934,17 @@ impl Harness {
             sums.add(&parse_full_package(&self.e.params, bytes).unwrap())
                 .unwrap();
         }
+        let proofs = counted.iter().map(|c| {
+            let (_, bytes) = logged.iter().find(|(p, _)| p == c).unwrap();
+            (c.digest, self.body_hash_of(bytes))
+        });
         FreezeRequest {
             manifest: self.manifest(),
             set,
             readys,
             counted_set_digest: counted_set_digest(&self.e.eid(), &counted),
             sums_digest: sums.digest(&self.e.eid()),
+            proofs_root: ProofsTree::new(proofs).root(),
         }
     }
 

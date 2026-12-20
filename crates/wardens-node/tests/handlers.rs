@@ -1375,7 +1375,7 @@ async fn failed_election_insert_destroys_the_new_seed() {
 /// is stored; exactly the bound is accepted.
 #[tokio::test]
 async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
-    use wardens_protocol::wire::{MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, batch_bytes};
+    use wardens_protocol::wire::{MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, batch_public_bytes};
     let mut h = Harness::new("custody_max_k", election(&[0, 1, 2], 2, 2, 1, 2, 64));
     h.ready().await;
     // Over the bound, junk is refused before any package is looked at.
@@ -1387,21 +1387,22 @@ async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
-    // At the package bound these ballots are far over `MAX_BATCH_BYTES`: refused as well.
+    // At the package bound these ballots are over `MAX_BATCH_BYTES`, which counts the envelopes
+    // without their proofs (P6): refused as well, once their bodies are read.
     let full: Vec<Vec<u8>> = (0..MAX_BATCH_PACKAGES as usize)
         .map(|i| h.ballot(i % 2, &[1]))
         .collect();
     let envs = h.e.envelopes(&full);
-    assert!(batch_bytes(&envs) > MAX_BATCH_BYTES);
+    assert!(batch_public_bytes(&envs) > MAX_BATCH_BYTES);
     let r = h.node.handle_push(h.offer(0, h.head, &full)).await;
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
     // The longest prefix under both bounds is acked.
-    let mut k = full.len() * MAX_BATCH_BYTES / batch_bytes(&envs);
-    while batch_bytes(&envs[..k + 1]) <= MAX_BATCH_BYTES {
+    let mut k = full.len() * MAX_BATCH_BYTES / batch_public_bytes(&envs);
+    while batch_public_bytes(&envs[..k + 1]) <= MAX_BATCH_BYTES {
         k += 1;
     }
-    while batch_bytes(&envs[..k]) > MAX_BATCH_BYTES {
+    while batch_public_bytes(&envs[..k]) > MAX_BATCH_BYTES {
         k -= 1;
     }
     let r = h.node.handle_push(h.offer(0, h.head, &full[..k])).await;
@@ -1733,7 +1734,8 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
         let HubToWarden::CustodyOffer {
             batch_no,
             prev_head,
-            envelopes,
+            digests,
+            body_hashes,
             cts,
             ..
         } = h.offer_envelopes(0, h.head, envs)
@@ -1745,7 +1747,8 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
             batch_no,
             prev_head,
             d_b: [i; 32],
-            envelopes,
+            digests,
+            body_hashes,
             cts,
         };
         assert_eq!(
@@ -1786,8 +1789,8 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
     );
 }
 
-/// Seven envelopes with 8 MiB proofs: over `MAX_BATCH_BYTES` (48 MiB), each valid on its own.
-/// The full packages and their envelopes, each with an 8 MiB proof.
+/// Seven full packages and their envelopes, each with an 8 MiB proof: every body is over the
+/// election's largest (`max_body_len`).
 fn oversized_envelopes(
     h: &mut Harness,
 ) -> (Vec<Vec<u8>>, Vec<wardens_protocol::package::BallotEnvelope>) {
@@ -1801,10 +1804,10 @@ fn oversized_envelopes(
         .unzip()
 }
 
-/// SPEC.md "Limits": a batch over `MAX_BATCH_BYTES` is refused before admission, by custody and
-/// by catch-up, so no warden acks or stores a batch a lagging warden could never fetch.
+/// SPEC.md "Limits": a body over the election's largest is never read whole, at custody or at
+/// catch-up: the offer is answered `BodiesMissing` and the caught-up batch is not stored.
 #[tokio::test]
-async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
+async fn a_body_over_the_largest_is_refused_by_custody_and_catch_up() {
     let e = election(&[0, 1, 2], 2, 2, 1, 8, 92);
     let mut h = Harness::new("batch_over_bytes", e);
     h.node = open_node(&h.dir, &h.hub, &h.e);
@@ -1812,7 +1815,10 @@ async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
     let (packages, envs) = oversized_envelopes(&mut h);
     let offer = h.offer_envelopes(0, h.head, envs.clone());
     let r = h.node.handle_push(offer).await;
-    assert_eq!(err_code(r), ErrorCode::BadRequest);
+    let Some(WardenToHub::BodiesMissing { digests, .. }) = r else {
+        panic!("expected BodiesMissing, got {r:?}");
+    };
+    assert_eq!(digests, digests_in(&h.e.params, &packages));
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
 
     // The hub logged it with other wardens' acks: catch-up refuses it too.
@@ -1832,7 +1838,7 @@ async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
         other => panic!("expected an error, got {other:?}"),
     };
     assert_eq!(code, ErrorCode::Conflict, "{detail}");
-    assert!(detail.contains("MAX_BATCH_BYTES"), "{detail}");
+    assert!(detail.contains("a body is missing"), "{detail}");
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
 }
 
@@ -1882,12 +1888,16 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
     )
     .unwrap();
     let packages = vec![pkg];
+    let digests = digests_in(&b.params, &packages);
     let offer = HubToWarden::CustodyOffer {
         election_id: b.eid(),
         batch_no: 0,
         prev_head: vks.genesis,
-        d_b: wardens_protocol::batch::batch_digest(&b.eid(), &digests_in(&b.params, &packages)),
-        envelopes: b.envelopes(&packages),
+        d_b: wardens_protocol::batch::batch_digest(&b.eid(), &digests),
+        digests,
+        body_hashes: (b.envelopes(&packages).iter())
+            .map(|e| h.hub.put_body(e))
+            .collect(),
         cts: own_cts(&b.params, b.my_index(), &packages),
     };
     let r = h.node.handle_push(offer).await;
@@ -1949,14 +1959,15 @@ async fn an_exact_retransmission_resends_the_ack_without_checking_again() {
         unreachable!()
     };
     let other = vec![h.ballot(2, &[1]), h.ballot(3, &[2])];
-    let forged = HubToWarden::CustodyOffer {
-        election_id,
-        batch_no,
-        prev_head,
-        d_b,
-        envelopes: h.e.envelopes(&other),
-        cts: own_cts(&h.e.params, h.e.my_index(), &other),
-    };
+    let mut forged = h.offer(batch_no, prev_head, &other);
+    if let HubToWarden::CustodyOffer {
+        election_id: e,
+        d_b: claimed,
+        ..
+    } = &mut forged
+    {
+        (*e, *claimed) = (election_id, d_b);
+    }
     let r = h.node.handle_push(forged).await;
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(checks.load(Ordering::SeqCst), 4, "checked in full");
@@ -2117,4 +2128,187 @@ async fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
             .handle_push(h.offer(1, h.head, std::slice::from_ref(&newer)))
             .await
     ));
+}
+
+/// Digests, body addresses and own ciphertexts of an offer.
+type OfferLists = (Vec<[u8; 32]>, Vec<[u8; 32]>, Vec<Vec<u8>>);
+
+/// The lists of `offer`, for edits.
+fn offer_lists(offer: &HubToWarden) -> OfferLists {
+    let HubToWarden::CustodyOffer {
+        digests,
+        body_hashes,
+        cts,
+        ..
+    } = offer
+    else {
+        unreachable!()
+    };
+    (digests.clone(), body_hashes.clone(), cts.clone())
+}
+
+/// Protocol 13 custody: the warden reads every offered body from the hub with its token and
+/// stores each address with its package. A body the hub cannot serve is answered
+/// `BodiesMissing` naming that package only, nothing stored; the next offer is acked.
+#[tokio::test]
+async fn custody_fetches_each_offered_body_from_the_hub() {
+    use wardens_node::hub_api::BodyAnswer;
+    let mut h = Harness::new("custody_bodies", election(&[0, 1, 2], 2, 2, 1, 4, 140));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2]), h.ballot(2, &[1])];
+    let offer = h.offer(0, h.head, &batch);
+    let (digests, hashes, _) = offer_lists(&offer);
+    h.hub
+        .with(|s| s.body_answers.insert(hashes[1], BodyAnswer::NotFound));
+    let r = h.node.handle_push(offer.clone()).await;
+    assert_eq!(
+        r,
+        Some(WardenToHub::BodiesMissing {
+            election_id: h.e.eid(),
+            batch_no: 0,
+            d_b: wardens_protocol::batch::batch_digest(&h.e.eid(), &digests),
+            digests: vec![digests[1]],
+        })
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    let asked: Vec<_> = h
+        .hub
+        .with(|s| s.body_calls.iter().map(|(b, _)| *b).collect());
+    assert_eq!(asked, hashes, "each body once; a 404 is not retried");
+
+    h.hub.with(|s| {
+        s.body_answers.clear();
+        s.body_calls.clear();
+    });
+    let r = h.node.handle_push(offer).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    let calls = h.hub.with(|s| s.body_calls.clone());
+    assert_eq!(calls.iter().map(|(b, _)| *b).collect::<Vec<_>>(), hashes);
+    assert!(
+        calls.iter().all(|(_, t)| *t == [0; 32]),
+        "no session: no token"
+    );
+    let stored: Vec<Vec<u8>> = h
+        .db()
+        .prepare("SELECT body_hash FROM packages ORDER BY position")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        stored,
+        hashes.iter().map(|b| b.to_vec()).collect::<Vec<_>>()
+    );
+
+    // A body that is not the one its address names is never decoded: missing, not rejected.
+    let next = vec![h.ballot(3, &[1])];
+    let offer = h.offer(0, h.head, &next);
+    let (digests, hashes, _) = offer_lists(&offer);
+    h.hub.with(|s| {
+        s.body_answers
+            .insert(hashes[0], BodyAnswer::Bytes(vec![0; 100]))
+    });
+    let r = h.node.handle_push(offer).await;
+    assert!(
+        matches!(&r, Some(WardenToHub::BodiesMissing { digests: d, .. }) if *d == digests),
+        "{r:?}"
+    );
+}
+
+/// SPEC.md "Custody", step 1: an offer whose digests, body addresses and ciphertexts differ in
+/// count is `BadRequest`, refused before any body is read.
+#[tokio::test]
+async fn unequal_offer_counts_are_bad_request() {
+    let mut h = Harness::new("custody_counts", election(&[0, 1, 2], 2, 2, 1, 3, 141));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
+    let offer = h.offer(0, h.head, &batch);
+    let (digests, hashes, cts) = offer_lists(&offer);
+    let with = |d: Vec<[u8; 32]>, b: Vec<[u8; 32]>, c: Vec<Vec<u8>>| {
+        let HubToWarden::CustodyOffer {
+            election_id,
+            batch_no,
+            prev_head,
+            d_b,
+            ..
+        } = offer.clone()
+        else {
+            unreachable!()
+        };
+        HubToWarden::CustodyOffer {
+            election_id,
+            batch_no,
+            prev_head,
+            d_b,
+            digests: d,
+            body_hashes: b,
+            cts: c,
+        }
+    };
+    for bad in [
+        with(digests.clone(), hashes[..1].to_vec(), cts.clone()),
+        with(digests[..1].to_vec(), hashes.clone(), cts.clone()),
+        with(digests.clone(), hashes.clone(), cts[..1].to_vec()),
+        with(vec![], vec![], vec![]),
+    ] {
+        assert_eq!(
+            err_code(h.node.handle_push(bad).await),
+            ErrorCode::BadRequest
+        );
+    }
+    assert!(h.hub.with(|s| s.body_calls.is_empty()), "no body read");
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    let r = h.node.handle_push(offer).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+}
+
+/// Announcements are hints, answered with nothing: the interim fetcher reads each announced
+/// body from the hub, checks it, and reports `EnvelopesChecked` (a forged voter signature as
+/// `BadSignature`, a body the hub lost as `Unavailable`).
+#[tokio::test]
+async fn announced_bodies_are_checked_and_reported() {
+    use std::time::{Duration, Instant};
+    use wardens_node::hub_api::BodyAnswer;
+    let mut h = Harness::new("announce", election(&[0, 1, 2], 2, 2, 1, 4, 142));
+    h.ready().await;
+    let (a, b, c) = (h.ballot(0, &[1]), h.ballot(1, &[1]), h.ballot(2, &[1]));
+    let mut forged = h.e.envelope(&b);
+    forged.voter_sig[3] ^= 1;
+    let envs = vec![h.e.envelope(&a), forged, h.e.envelope(&c)];
+    let push = h.hub.announce(h.e.eid(), 7, &envs);
+    let HubToWarden::EnvelopesAvailable { items, .. } = &push else {
+        unreachable!()
+    };
+    let lost = items[2].1;
+    h.hub
+        .with(|s| s.body_answers.insert(lost, BodyAnswer::NotFound));
+    assert_eq!(h.node.handle_push(push).await, None, "never answered");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut verified, mut failed) = (vec![], vec![]);
+    while verified.len() + failed.len() < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (verified, failed) =
+            h.hub
+                .checked()
+                .into_iter()
+                .fold((vec![], vec![]), |(mut v, mut f), (x, y)| {
+                    v.extend(x);
+                    f.extend(y);
+                    (v, f)
+                });
+    }
+    assert_eq!(verified, vec![h.digest(&a)]);
+    failed.sort_by_key(|(d, _)| *d);
+    let mut want = vec![
+        (h.digest(&b), ErrorCode::BadSignature),
+        (h.digest(&c), ErrorCode::Unavailable),
+    ];
+    want.sort_by_key(|(d, _)| *d);
+    assert_eq!(failed, want);
+    let m = h.node.metrics();
+    assert_eq!(
+        (m.bodies_fetched_total, m.body_fetch_failures_total),
+        (2, 1)
+    );
 }

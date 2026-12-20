@@ -816,6 +816,20 @@ impl<A: HubApi> Node<A> {
             let opens = counted
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
+            // The proofs root binds the bodies this warden checked (SPEC.md "Verified tally").
+            let hashes = core.with_db(|c| store::body_hashes(c, &eid, &counted))?;
+            let pairs = (counted.iter().zip(hashes))
+                .map(|(p, h)| Some((p.digest, h?)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    NodeError::refused(
+                        ErrorCode::InvalidState,
+                        "a counted package has no body address stored here",
+                    )
+                })?;
+            r.check_proofs_root(&pairs).map_err(|e| {
+                NodeError::refused(ErrorCode::BadRequest, format!("freeze request: {e}"))
+            })?;
             require_own_cts(&core, &row2, &counted)?;
             // r acks then vouch for the sums a light check uses (SPEC.md "Light receipt check").
             freeze

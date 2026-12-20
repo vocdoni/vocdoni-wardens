@@ -11,6 +11,8 @@ use wardens_protocol::wire::routes;
 
 use crate::error::NodeError;
 
+pub use reqwest::Url;
+
 /// All node timeouts (config values; e2e tests set them explicitly).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeTimeouts {
@@ -104,6 +106,9 @@ pub struct WardenConfig {
     /// Slots of the one proving budget of all elections (default: [`default_proving_slots`]); an
     /// explicit value wins.
     pub proving_slots: usize,
+    /// `--body-mirror`: caches of the hub's body route, tried in order before the hub (SPEC.md
+    /// "Custody"); each `https` unless its host is loopback ([`WardenConfig::validate`]).
+    pub body_mirrors: Vec<Url>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
 }
@@ -122,9 +127,29 @@ impl WardenConfig {
             timeouts: NodeTimeouts::default(),
             proofs,
             proving_slots: default_proving_slots(),
+            body_mirrors: Vec::new(),
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }
+    }
+
+    /// Refuses what [`crate::run`] must not start with: a body mirror that is neither `https`
+    /// nor on a loopback host (the fetch token would travel in the clear).
+    pub fn validate(&self) -> Result<(), NodeError> {
+        for m in &self.body_mirrors {
+            let host = m.host_str().unwrap_or_default();
+            let ip = host.trim_start_matches('[').trim_end_matches(']');
+            let loopback = host.eq_ignore_ascii_case("localhost")
+                || ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if m.scheme() != "https" && !(m.scheme() == "http" && loopback) {
+                return Err(NodeError::Config(format!(
+                    "body mirror {m}: must be https unless its host is loopback"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `ws://<host>/v1/wardens/session` (or `wss://` for an `https://` hub).

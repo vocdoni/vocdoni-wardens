@@ -1,17 +1,19 @@
-//! In-memory `HubApi` serving protocol objects built with real keys.
+//! In-memory `HubApi` serving protocol objects built with real keys, the bodies it holds by
+//! address, and the announcements a hub pushes; it records the warden's `EnvelopesChecked`.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use wardens_node::NodeError;
-use wardens_node::hub_api::{FetchedCts, HubApi};
+use wardens_node::hub_api::{BodyAnswer, FetchedCts, HubApi};
 use wardens_protocol::batch::LogEntryInfo;
+use wardens_protocol::body::{body_bytes, body_hash};
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    BatchResponse, ElectionInfo, ErrorCode, FreezeResponse, FreezeSummary, LogResponse,
-    ReadyResponse, ReadyStatus,
+    BatchResponse, ElectionInfo, ErrorCode, FreezeResponse, FreezeSummary, HubToWarden,
+    LogResponse, ReadyResponse, ReadyStatus, WardenToHub,
 };
 use wardens_protocol::{Digest, ElectionId};
 
@@ -57,7 +59,20 @@ pub struct State {
     pub cts_edit: Option<fn(&mut FetchedCts)>,
     /// `ciphertexts` fails as a lost session this many more times.
     pub cts_lost: u32,
+    /// Bodies by address: those of every offer and batch served.
+    pub bodies: BTreeMap<Digest, Vec<u8>>,
+    /// The address of each package's body, by package digest.
+    pub body_of: BTreeMap<Digest, Digest>,
+    /// Addresses asked for with `GET /bodies/{hash}`, in order, and the token of each.
+    pub body_calls: Vec<(Digest, [u8; 32])>,
+    /// Chosen bodies answered with this instead (a failing or lying hub).
+    pub body_answers: BTreeMap<Digest, BodyAnswer>,
+    /// Warden-initiated frames sent on the session (`EnvelopesChecked`).
+    pub sent: Vec<WardenToHub>,
 }
+
+/// One `EnvelopesChecked`: the verified digests and the failed ones with their codes.
+pub type Checked = (Vec<Digest>, Vec<(Digest, ErrorCode)>);
 
 #[derive(Clone, Default)]
 pub struct FakeHub(pub Arc<Mutex<State>>);
@@ -67,6 +82,62 @@ impl FakeHub {
         f(&mut self.0.lock().unwrap())
     }
 
+    /// Holds `env`'s body (its package in the public form) and returns its address.
+    pub fn put_body(&self, env: &BallotEnvelope) -> Digest {
+        self.with(|s| s.put_body(env))
+    }
+
+    /// An `EnvelopesAvailable` of `envs`, whose bodies it now holds.
+    pub fn announce(
+        &self,
+        election_id: ElectionId,
+        first_seq: u64,
+        envs: &[BallotEnvelope],
+    ) -> HubToWarden {
+        let items = self.with(|s| {
+            (envs.iter())
+                .map(|e| {
+                    let h = s.put_body(e);
+                    let len = s.bodies[&h].len() as u32;
+                    (wardens_protocol::package::pkg_digest(&e.package), h, len)
+                })
+                .collect()
+        });
+        HubToWarden::EnvelopesAvailable {
+            election_id,
+            first_seq,
+            items,
+        }
+    }
+
+    /// Every `EnvelopesChecked` received, in order: `(verified, failed)`.
+    pub fn checked(&self) -> Vec<Checked> {
+        self.with(|s| {
+            (s.sent.iter())
+                .filter_map(|m| match m {
+                    WardenToHub::EnvelopesChecked {
+                        verified, failed, ..
+                    } => Some((verified.clone(), failed.clone())),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+}
+
+impl State {
+    /// [`FakeHub::put_body`] under the lock.
+    pub fn put_body(&mut self, env: &BallotEnvelope) -> Digest {
+        let bytes = body_bytes(env).unwrap();
+        let h = body_hash(&bytes);
+        self.body_of
+            .insert(wardens_protocol::package::pkg_digest(&env.package), h);
+        self.bodies.insert(h, bytes);
+        h
+    }
+}
+
+impl FakeHub {
     fn check(&self, id: &ElectionId) -> Result<(), NodeError> {
         self.with(|s| {
             if s.unreachable {
@@ -138,10 +209,16 @@ impl HubApi for FakeHub {
         self.with(|s| {
             s.batch_calls.push(n);
             let i = n as usize;
-            match (s.log.get(i), s.batches.get(i)) {
-                (Some(e), Some(envs)) => Ok(BatchResponse {
-                    entry: e.clone(),
-                    envelopes: envs.clone(),
+            match (s.log.get(i).cloned(), s.batches.get(i).cloned()) {
+                (Some(entry), Some(envs)) => Ok(BatchResponse {
+                    entry,
+                    body_hashes: envs.iter().map(|e| s.put_body(e)).collect(),
+                    envelopes: (envs.into_iter())
+                        .map(|e| BallotEnvelope {
+                            validity_proof: None,
+                            ..e
+                        })
+                        .collect(),
                 }),
                 _ => Err(NodeError::Hub {
                     code: ErrorCode::NotFound,
@@ -250,5 +327,34 @@ impl HubApi for FakeHub {
             }
             Ok(f)
         })
+    }
+
+    async fn body(
+        &self,
+        id: &ElectionId,
+        hash: &Digest,
+        max: usize,
+        token: &[u8; 32],
+    ) -> Result<BodyAnswer, NodeError> {
+        // Served from the files alone: no election lookup.
+        let _ = id;
+        self.with(|s| {
+            if s.unreachable {
+                return Err(NodeError::Unreachable("connection refused (fake)".into()));
+            }
+            s.body_calls.push((*hash, *token));
+            if let Some(a) = s.body_answers.get(hash) {
+                return Ok(a.clone());
+            }
+            match s.bodies.get(hash) {
+                Some(b) if b.len() > max => Err(NodeError::Http("response body too large".into())),
+                Some(b) => Ok(BodyAnswer::Bytes(b.clone())),
+                None => Ok(BodyAnswer::NotFound),
+            }
+        })
+    }
+
+    fn notify(&self, msg: WardenToHub) {
+        self.with(|s| s.sent.push(msg));
     }
 }

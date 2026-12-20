@@ -97,7 +97,15 @@ impl FakeWsHub {
         };
         assert_eq!(p, protocol, "the warden sends its protocol version");
         let id = verify_session(&challenge, &slh_pk, &sig, &self.registry).unwrap();
-        send(&mut ws, 0, HubToWarden::SessionAccepted { warden_id: id }).await;
+        send(
+            &mut ws,
+            0,
+            HubToWarden::SessionAccepted {
+                warden_id: id,
+                fetch_token: [0x5A; 32],
+            },
+        )
+        .await;
         (ws, id)
     }
 }
@@ -149,6 +157,40 @@ async fn start(name: &str) -> (FakeWsHub, WardenHandle) {
     let (hub, url) = FakeWsHub::bind().await;
     let handle = run(config(name, url)).await.unwrap();
     (hub, handle)
+}
+
+/// Spec "Warden: fetch, verify, record": a body mirror is `https` unless its host is loopback;
+/// the warden refuses to start with any other, before it touches its data directory.
+#[tokio::test]
+async fn a_plain_http_mirror_is_refused_unless_loopback() {
+    let url = |u: &str| wardens_node::config::Url::parse(u).unwrap();
+    let mut c = config("mirror_refused", "http://127.0.0.1:9".into());
+    for ok in [
+        "https://mirror.example/",
+        "http://127.0.0.1:8800/",
+        "http://127.8.0.1/",
+        "http://[::1]:8800/",
+        "http://localhost:8800/",
+    ] {
+        c.body_mirrors = vec![url(ok)];
+        assert!(c.validate().is_ok(), "{ok}");
+    }
+    for bad in [
+        "http://mirror.example/",
+        "http://10.0.0.1/",
+        "http://[::2]/",
+        "ftp://localhost/",
+    ] {
+        c.body_mirrors = vec![url("https://mirror.example/"), url(bad)];
+        assert!(
+            matches!(c.validate(), Err(NodeError::Config(m)) if m.contains("https")),
+            "{bad}"
+        );
+    }
+    std::fs::remove_dir_all(&c.data_dir).unwrap();
+    let dir = c.data_dir.clone();
+    assert!(matches!(run(c).await, Err(NodeError::Config(_))));
+    assert!(!dir.exists(), "refused before the data directory");
 }
 
 #[test]
