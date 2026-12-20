@@ -646,6 +646,51 @@ async fn a_restart_during_the_grace_resumes_the_wait() {
     c.kill().await;
 }
 
+/// Ruling R6: a voter whose shares lie on no polynomial (what a ballot proof rules out; the
+/// fake proof does not) makes the waited-for partials disagree: `Failed(Inconsistent)`, no tally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partials_on_no_polynomial_fail_the_election() {
+    let (mut c, mut org, vks) =
+        verified_with("life_inconsistent", 206, [Tally::Partial; 4], |cfg| {
+            cfg.timeouts.partial_grace = Duration::from_secs(60);
+        })
+        .await;
+    // Indices 1 to 3 lie on f(x) = x, which adds 0 to the tally; index 4 is off it.
+    let off = org.ballot_of_shares(&vks, 2, &[vec![1, 1], vec![2, 2], vec![3, 3], vec![9, 9]]);
+    let mut envs = vec![org.ballot(&vks, 0, &[1, 2]), org.ballot(&vks, 1, &[3, 0])];
+    for e in &mut envs {
+        e.validity_proof = Some(vec![1]);
+    }
+    envs.push(off);
+    c.http
+        .submit_logged(&org.params, &batch_of(org.eid(), envs))
+        .await;
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Failed(FailReason::Inconsistent));
+    for w in &mut c.wardens {
+        let m = w
+            .wait_push(Duration::from_secs(5), |m| {
+                matches!(m, HubToWarden::ElectionFailed { .. })
+            })
+            .await;
+        assert_eq!(
+            m,
+            Some(HubToWarden::ElectionFailed {
+                election_id: org.eid(),
+                reason: FailReason::Inconsistent
+            })
+        );
+    }
+    let r = result(&c, &org).await;
+    assert!(r.result.is_none(), "no tally published");
+    assert_eq!(indices(&r), vec![1, 2, 3, 4], "all partials attached");
+    c.kill().await;
+}
+
 /// A freeze whose store fails after the Ready messages were frozen (`Tallying`) is stored and
 /// pushed again from the tick: connected wardens that never reconnect still get the request,
 /// and the election finishes.
