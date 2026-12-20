@@ -49,6 +49,9 @@ const MAX_AUTH_FRAME: usize = 16 * 1024;
 /// Frames queued per session. A warden that falls this far behind is disconnected rather than
 /// buffered without bound; it reconnects and catches up (D6.8), and pushes never block.
 pub const SESSION_QUEUE: usize = 64;
+/// Slots of a session's outbound queue an announcement never takes, so a hint never displaces
+/// an offer or a commit, nor closes the session (SPEC.md "Batches").
+pub const HINT_RESERVE: usize = 8;
 /// Warden-initiated frames of one session being handled at once; more get `Busy` at once, so
 /// a warden cannot queue unbounded work (each frame may hold a proof) on the hub.
 pub const MAX_PENDING_FRAMES: usize = 32;
@@ -208,6 +211,14 @@ struct SessionEntry {
     outstanding: BTreeMap<u64, ElectionId>,
 }
 
+/// What [`Sessions::queue`] queues: a push, an offer (measured when written) or an
+/// announcement.
+enum Queued {
+    Push,
+    Offer(Option<(ElectionId, u32)>),
+    Hint,
+}
+
 /// Live sessions by warden id.
 pub struct Sessions {
     inner: Mutex<HashMap<WardenId, SessionEntry>>,
@@ -215,6 +226,8 @@ pub struct Sessions {
     /// When each warden's last session ended; one never seen counts from `started`.
     gone: Mutex<HashMap<WardenId, std::time::Instant>>,
     started: std::time::Instant,
+    /// Announcements dropped for want of room in a session's queue, since start-up.
+    hints_dropped: AtomicU64,
 }
 
 impl Default for Sessions {
@@ -224,6 +237,7 @@ impl Default for Sessions {
             next_conn: AtomicU64::new(0),
             gone: Mutex::default(),
             started: std::time::Instant::now(),
+            hints_dropped: AtomicU64::new(0),
         }
     }
 }
@@ -280,8 +294,30 @@ impl Sessions {
             push.msg.clone(),
             Bytes::new(),
             push.digest,
-            None,
+            Queued::Push,
         )
+    }
+
+    /// Queues an announcement only while the session's queue keeps [`HINT_RESERVE`] free slots;
+    /// else drops it and counts it. Never closes the session; no answer is awaited.
+    pub fn push_hint(&self, id: &WardenId, push: &EncodedPush) -> Option<u64> {
+        let r = self.queue(
+            id,
+            None,
+            push.msg.clone(),
+            Bytes::new(),
+            push.digest,
+            Queued::Hint,
+        );
+        if r.is_none() && self.is_connected(id) {
+            self.hints_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+
+    /// Announcements dropped since start-up ([`Sessions::push_hint`]).
+    pub fn hints_dropped(&self) -> u64 {
+        self.hints_dropped.load(Ordering::Relaxed)
     }
 
     /// Pushes `offer` to member `id` at committee `index`, with that index's own ciphertexts only.
@@ -296,7 +332,7 @@ impl Sessions {
             offer.head.clone(),
             tail.clone(),
             *digest,
-            measured,
+            Queued::Offer(measured),
         )
     }
 
@@ -307,10 +343,18 @@ impl Sessions {
         msg: Bytes,
         tail: Bytes,
         digest: Option<Digest>,
-        offer: Option<(ElectionId, u32)>,
+        kind: Queued,
     ) -> Option<u64> {
+        let hint = matches!(kind, Queued::Hint);
+        let offer = match kind {
+            Queued::Offer(o) => o,
+            Queued::Push | Queued::Hint => None,
+        };
         let mut map = self.lock();
         let e = map.get_mut(id)?;
+        if hint && e.tx.capacity() <= HINT_RESERVE {
+            return None;
+        }
         let frame_id = e.next_id;
         e.next_id = if e.next_id + 1 >= WARDEN_ID_BIT {
             1
@@ -335,6 +379,7 @@ impl Sessions {
                 }
                 Some(frame_id)
             }
+            Err(TrySendError::Full(_)) if hint => None,
             Err(TrySendError::Full(_)) => {
                 tracing::warn!(warden = %hex32(id), "outbound queue full; closing the session");
                 if let Some(e) = map.remove(id) {
@@ -1479,6 +1524,53 @@ mod tests {
         // The other warden is unaffected.
         assert!(sessions.is_connected(&fast));
         assert!(sessions.push_encoded(&fast, &push).is_some());
+    }
+
+    /// SPEC.md "Batches": announcements stop at the reserve, are dropped and counted, and leave
+    /// the session open with room for offers and commits.
+    #[tokio::test]
+    async fn an_announcement_never_displaces_an_offer_or_closes_the_session() {
+        use futures_util::FutureExt;
+        let sessions = Sessions::default();
+        let w = [1u8; 32];
+        let (conn, mut rx, kick) = sessions.register(w).unwrap();
+        let hint = EncodedPush::new(&HubToWarden::EnvelopesAvailable {
+            election_id: [1; 32],
+            first_seq: 0,
+            items: vec![([2; 32], [3; 32], 100)],
+        })
+        .unwrap();
+        // `SessionAccepted` holds one slot; hints fill the queue down to the reserve.
+        let mut sent = 0;
+        while sessions.push_hint(&w, &hint).is_some() {
+            sent += 1;
+        }
+        assert_eq!(sent, SESSION_QUEUE - 1 - HINT_RESERVE);
+        assert_eq!(sessions.hints_dropped(), 1);
+        assert!(sessions.push_hint(&w, &hint).is_none());
+        assert_eq!(sessions.hints_dropped(), 2);
+        assert!(sessions.is_connected(&w));
+        assert!(kick.notified().now_or_never().is_none());
+        // The reserve still takes every offer and commit.
+        let push = EncodedPush::new(&finished(9)).unwrap();
+        for _ in 0..HINT_RESERVE {
+            assert!(sessions.push_encoded(&w, &push).is_some());
+        }
+        assert!(sessions.is_connected(&w));
+        // Hints are not outstanding: no answer is awaited for them.
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.id, 0);
+        let hinted = rx.try_recv().unwrap().id;
+        assert!(sessions.take_outstanding(&w, conn, hinted).is_none());
+        // A queue drained below the reserve takes hints again.
+        while rx.try_recv().is_ok() {}
+        assert!(sessions.push_hint(&w, &hint).is_some());
+        assert_eq!(sessions.push_hint(&[9; 32], &hint), None);
+        assert_eq!(
+            sessions.hints_dropped(),
+            2,
+            "an absent session drops nothing"
+        );
     }
 
     /// One catch-up fetch per session and election at a time (`Busy` otherwise), released when
