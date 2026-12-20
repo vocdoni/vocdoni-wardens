@@ -151,6 +151,8 @@ pub struct AppInner {
     pub control_budget: Arc<tokio::sync::Semaphore>,
     /// Seats for the HTTP reads that build large responses (census, log, batches).
     pub heavy_reads: api::HeavySeats,
+    /// Seats and rate of the body route, apart from every database reader.
+    pub body_seats: api::BodySeats,
     /// Submissions whose envelopes are being checked at once, hub-wide: one per core.
     pub admissions: Arc<tokio::sync::Semaphore>,
     /// The enqueue writer's inbox and the queue counts the API checks first.
@@ -208,6 +210,11 @@ impl AppState {
     /// The worker of a non-terminal election.
     pub fn worker(&self, eid: &ElectionId) -> Option<WorkerHandle> {
         locked(&self.workers).get(eid).cloned()
+    }
+
+    /// True if any election is between its `start` and the end of its close drain at `now` (ms).
+    pub(crate) fn any_voting(&self, now: i64) -> bool {
+        locked(&self.workers).values().any(|h| h.body.voting(now))
     }
 
     fn worker_handles(&self) -> Vec<WorkerHandle> {
@@ -541,6 +548,7 @@ async fn finish_start(
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),
+        body_seats: api::BodySeats::new(config.body_reads),
         explorer,
         transfers,
         complaint_checks,

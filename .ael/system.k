@@ -449,6 +449,7 @@ impl.Bind(ref.invariant("private_ciphertexts_stay_private")) {
     verified_by = [
         impl.symbol("no_explorer_answer_holds_a_ciphertext", "crates/wardens-hub/tests/explorer.rs", "Scans every explorer route's answer for the live ciphertexts of logged, quarantined, rejected, queued and refused packages")
         impl.symbol("each_member_is_offered_only_its_own_ciphertexts", "crates/wardens-hub/tests/admission_nack.rs", "Each warden's custody offer holds only its own ciphertext")
+        impl.symbol("the_route_bytes_hold_none_of_the_ballots_ciphertexts", "crates/wardens-hub/tests/body_route.rs", "The body route's bytes for a submitted ballot hold none of its ciphertexts")
     ]
     unverified = [impl.Gap {reason = "The postcard protocol routes are not scanned for ciphertexts; a new route serving the cts table would pass."}]
 }
