@@ -26,7 +26,7 @@ if [ "${1:-}" = "--self-test" ]; then
 fi
 
 # Names that exist only behind the crates' `test-hooks` features.
-bin_hooks='AfterCustodyOffer|AfterPackagesStored|tamper_partial|ignore_ceremony|capture_seed|skip_admission|open_delay|reopen_chunk_read|AfterFreezeReadys|AfterQueueSweep|alter_offered_ct|alter_offered_cd|tamper_catch_up_cts|skip_ct_check|hold_purge|wardens-test-proof-not-for-release|EnqueueAfterBody|ReadmitAfterLog|slow_vacuum_step|migration_delay|checkpoint_delay'
+bin_hooks='AfterCustodyOffer|AfterPackagesStored|tamper_partial|ignore_ceremony|capture_seed|skip_admission|open_delay|reopen_chunk_read|AfterFreezeReadys|AfterQueueSweep|alter_offered_ct|alter_offered_cd|tamper_catch_up_cts|skip_ct_check|hold_purge|wardens-test-proof-not-for-release|EnqueueAfterBody|ReadmitAfterLog|slow_vacuum_step|migration_delay|checkpoint_delay|AfterBodyTmp|AfterBodyRename|AfterBodyCommit|bodies_override|free_bytes_override'
 wasm_hooks='envelope_ciphertexts'
 
 if [ "$#" -gt 0 ]; then

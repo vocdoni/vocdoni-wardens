@@ -21,9 +21,9 @@ runs without TLS and must not be used for a real election.
 | Path | What lives there |
 |---|---|
 | `crates/wardens-crypto` | Goldilocks field, Shamir, ML-KEM-768, SLH-DSA, ML-DSA, hashing (`hash.rs`), the lattice commitment (`lattice/`: sampler, CDT table, NTT, matrix, commit, known answers). No IO |
-| `crates/wardens-protocol` | The protocol core, no IO: params and eligibility (`params.rs`), packages and envelopes (`package.rs`), admission and eligibility checks (`admission.rs`), batches and custody (`batch.rs`), ceremony, tally and counted set (`tally.rs`), freeze (`freeze.rs`), complaints (`complaint.rs`), credentials (`credential.rs`), wire types and error codes (`wire.rs`), chunked transfer, hash and signing tags (`tags.rs`) |
-| `crates/wardens-hub` | The hub: HTTP API (`api.rs`), warden sessions, election worker (`worker.rs`), sqlite store, scheduler, config. A library: the binary `wardens-hub` is built by `wardens-daemons` |
-| `crates/wardens-node` | The warden: session, custody (`custody.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. A library: the binary `warden` is built by `wardens-daemons` |
+| `crates/wardens-protocol` | The protocol core, no IO: params and eligibility (`params.rs`), packages and envelopes (`package.rs`), admission and eligibility checks (`admission.rs`), batches and custody (`batch.rs`), ceremony, tally and counted set (`tally.rs`), freeze (`freeze.rs`) and its proofs root (`proofs.rs`), body addresses (`body.rs`), complaints (`complaint.rs`), credentials (`credential.rs`), wire types and error codes (`wire.rs`), chunked transfer, hash and signing tags (`tags.rs`) |
+| `crates/wardens-hub` | The hub: HTTP API (`api.rs`, the body route in `api/bodies.rs`), body files (`bodies.rs`), warden sessions, election worker (`worker.rs`), sqlite store, scheduler, config. A library: the binary `wardens-hub` is built by `wardens-daemons` |
+| `crates/wardens-node` | The warden: session, custody (`custody.rs`), body check (`bodies.rs`), fetcher (`fetch.rs`) and verified-set writer (`record.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. A library: the binary `warden` is built by `wardens-daemons` |
 | `crates/wardens-sdk` | Organizer, voter, sequencer and verifier clients |
 | `crates/csp` | The credential service provider library (conditions, issuer, store) |
 | `crates/wardens-gate` | The voting app's mail and CSP service: invitations, ALTCHA challenges, credentials, limits. Binary `wardens-gate` |

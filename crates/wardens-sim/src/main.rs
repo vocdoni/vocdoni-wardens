@@ -77,7 +77,7 @@ struct RunArgs {
     /// Fraction of voters that vote a second time after the first pass.
     #[arg(long, default_value_t = 0.10)]
     revote: f64,
-    /// Ballots per submission; proven ballots are ~660 KB, so about 72 fit `MAX_BATCH_BYTES`.
+    /// Ballots per submission; a proven envelope is about 0.5 MB, so 64 fit `MAX_BODY_BYTES`.
     #[arg(long, default_value_t = 64)]
     batch: u32,
     #[arg(long, value_enum)]

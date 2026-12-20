@@ -1201,7 +1201,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Exclude an honest package | An exclusion needs a valid complaint proof, which an honest package does not have; hub, wardens and verifiers check every complaint |
 | Count a wrong sum, in any election | The hub and every verifier check each published aggregate against the commitment sum of the counted set they rebuild from the log; another opening of the same commitments needs an MSIS solution (see [Security contract](#151-security-contract)) |
 | Replay a voter's earlier package after a re-vote | Every warden refuses a batch with a package digest or `(voter_id, nonce)` already in its stored log, and a package logged late still loses to the voter's later `cast_at` ([Ballot order](#64-ballot-order)) |
-| Keep custody open past the window | Every warden acks no offer outside `[start − 60 s, end + 60 s]` of its own clock, except, after `end + 60 s`, an offer whose every package it validated in an offer read before then (re-admission of a held package, [Admission-time complaints](#721-admission-time-complaints)); and it refuses a package whose `cast_at` is outside `[start, end + CLOCK_SKEW]` |
+| Keep custody open past the window | Every warden acks no offer outside `[start − 60 s, end + 60 s]` of its own clock, except, after `end + 60 s`, an offer whose every body it verified before then (re-admission of a held package, [Admission-time complaints](#721-admission-time-complaints)); and it refuses a package whose `cast_at` is outside `[start, end + CLOCK_SKEW]` |
 
 | A misbehaving hub can | Effect |
 |---|---|
@@ -1655,7 +1655,7 @@ or after its commit), or to a re-admission offer within `nack_grace` of its end,
 so a warden that recovers after the close request, when no first offer comes any more, is waited for
 again at the next re-admission. Re-admission offers have no grace and count no silence. One silent
 warden costs at most 3 × 10 s per silent spell, where waiting on every batch would cap admission at
-one 48 MiB batch per 10 s. A re-admission offer also stops counting a flagged member as a possible
+one batch per 10 s. A re-admission offer also stops counting a flagged member as a possible
 ack, so it ends as soon as q is out of reach, and an offer alone lasts at most `nack_grace` (10 s),
 which also covers a warden that acks first offers but ignores re-admission ones; with the 1:1 share,
 honest admission then keeps at least one batch per 10 s while such offers are queued. Whether q is
@@ -1678,26 +1678,24 @@ it is in a re-admission offer takes it out of that offer before any commit, so a
 both rejected and logged; one arriving after the commit makes it an exclusion at the freeze.
 
 A held package without a valid complaint after `quarantine_timeout` (2 min) is offered again. It
-stays held until the transaction that logs it. A re-admission may come after `end + 60 s`, when a
-warden acks no new ballot: each warden persists the digests of the packages that passed its custody
-checks in an offer its session read before `end + 60 s` by its own clock (the time of reading, not
-of the checks, which may finish later) and that are not committed yet, and after that deadline acks
-an offer only if it validated every package of it. The set keeps at most K = 4 packages per voter
-(`VALIDATED_PER_VOTER`): validating one more evicts the voter's least recently validated, and a
-package validated again counts as validated last, without a new entry. A committed package takes
-its voter's packages cast no later out of the set, itself included; so does the hub's
+stays held until the transaction that logs it. A re-admission may come after `end + 60 s`
+(`end + CLOSE_SKEW`), when a warden acks no body it verifies later: it acks a package then only if
+its verified set ([Custody](#25-custody)) holds the offered body with a `verified_at` no later than
+that instant, whenever the offer is read. A voter keeps at most K = 4 rows in the set
+(`VALIDATED_PER_VOTER`): verifying one more evicts the voter's least recently verified. A committed
+package takes its voter's rows cast no later out of the set, itself included; so does the hub's
 `QuarantineResolved` for the packages it names, and destruction empties the set. An abandoned offer
-(timeout, no quorum, a hub restart) or a lost `QuarantineResolved` so leaves at most K entries per
+(timeout, no quorum, a hub restart) or a lost `QuarantineResolved` so leaves at most K rows per
 voter, and no `Busy` follows from it. Residual: a held ballot loses its late re-admission only after
-K later validations of its voter's newer packages that never commit (the voter's own failed
-revotes); the voter repairs it by voting again before the deadline. As a backstop the set refuses,
-with `Busy` and nothing recorded or acked, an offer that would take it past max(65,536, 4N)
-packages per election, N the voter cap: K entries for each of N voters, unreachable for an honest
-census or CSP, which admits at most N voters. A ballot NACKed shortly before `end` is so still
-re-admitted, also across a warden restart, while a package first offered after the deadline is
-refused. A warden that was offline at the first offer does not ack its late re-admission, so it
-needs q wardens that saw it in time. Re-admission never holds up the batch queue: the
-worker makes one re-admission offer per step, a window cut by count (`max_batch`) and bytes (48 MiB)
+K later verifications of its voter's newer packages that never commit (the voter's own failed
+revotes); the voter repairs it by voting again before the deadline. The set's per-election bound
+(`2 × ANNOUNCE_WINDOW` rows outside a pending batch) limits only pre-verifications from
+announcements; a body fetched for an offer is always recorded. A ballot NACKed shortly before `end`
+is so still re-admitted, also across a warden restart, while a package whose body a warden first
+verifies after the deadline is refused by that warden. A warden that was offline at the first offer
+and never verified the body in time does not ack its late re-admission, so it needs q wardens that
+verified it in time. Re-admission never holds up the batch queue: the
+worker makes one re-admission offer per step, a window cut by count (`max_batch`) and bytes (`MAX_BATCH_BYTES` of envelopes without their proofs)
 or one package alone, the two queues in turn, and serves a queued batch between two offers, so an
 honest batch waits at most one re-admission offer whatever the number of held packages. Each tick
 adds the packages newly due to the queues, so packages offered alone never starve the windows of
@@ -1709,14 +1707,14 @@ from a later tick), for at most `tally_deadline` from the close request or the s
 whichever is earlier, and never past `MAX_TALLY_DEADLINE` (24 h) after it, when the wardens
 destroy their seeds (a hub refuses to start with a `tally_deadline` above it); then it runs and logs
 those still held as an error. During that wait each
-unresolved package is offered at most once per backoff step, ν × (package plus ballot proof, about
-0.66 MB at ν = 5 and 8 fields) of hub egress each time (5,000 unresolved packages at ν = 5: about
-17 GB per step, at 2, 6, 14, 30 min and then every 32 min). So a lying NACK delays an honest ballot
+unresolved package is offered at most once per backoff step, ν × about 1.2 KB (its digest, body hash
+and the member's ciphertext; each member fetches the body once) of hub egress each time (5,000
+unresolved packages at ν = 5: about 29 MB per step, at 2, 6, 14, 30 min and then every 32 min). So a lying NACK delays an honest ballot
 and keeps it out only if re-admission is still behind when the close runs at `tally_deadline` after
-the close request. With the queues in turn, the windows get every other re-admission offer, about
-70 held packages each (48 MiB with about 0.66 MB per package and proof): a liar's 1,000 held honest
-packages need about 15 windows, so about 30 re-admission offers behind any number of unloggable
-packages offered alone (a minute or two at release speed, longer while an unflagged mute member
+the close request. With the queues in turn, the windows get every other re-admission offer, up to
+`max_batch` (1,024) held packages each, as envelopes without proofs fit `MAX_BATCH_BYTES` well
+before: a liar's 1,000 held honest packages fit one window, so at most two re-admission offers
+behind any number of unloggable packages offered alone (a minute or two at release speed, longer while an unflagged mute member
 makes alone offers last `ack_timeout`).
 
 Abuse is bounded per voter and per warden. A held package is dropped by a package of the same
@@ -3057,8 +3055,11 @@ the file as it was. From 21 the migration drops `exclusion_reports` and creates
 refuses to start, naming the first such election and their count, while the file holds an
 election that is not terminal or one without `FLAG_VERIFIED`, terminal ones included: finish them
 with the previous build or wipe the data directory. Terminal verified elections migrate with no
-stored policy (their policy route answers 404). `--check-upgrade` reports the same refusal. An
-older binary refuses a newer file; 22 does not go back (`--downgrade-schema 21` refuses);
+stored policy (their policy route answers 404). `--check-upgrade` reports the same refusal. From
+22 the hub moves every body into its file and re-encodes the stored freezes without `proofs_root`
+(version 23, [Ingest queue](#65-ingest-queue) "Rollback"). An older binary refuses a newer file;
+`--downgrade-schema 22` takes a 23 file back to 22 while no election was created at 23, and 22
+does not go back (`--downgrade-schema 21` refuses);
 `wardens-hub --data-dir <dir>
 --downgrade-schema 20` takes a version 21 file back to 20 while it holds no group object,
 `--downgrade-schema 19` a version 20 file back to 19 ([Ingest queue](#65-ingest-queue)),
@@ -3540,7 +3541,7 @@ elections, [Measured numbers](#143-measured-numbers)), about eight times the pac
 
 A custody offer to one member carries, per package, its digest, its body hash and that member's
 1,088-byte ciphertext, about 1,154 bytes whatever ν: 1,185 KB for 1,024 packages and 4.7 MB at
-`MAX_BATCH_PACKAGES`, under one 8 MiB chunk. Bodies, about 660 KB at ν = 5 and 8 fields, travel
+`MAX_BATCH_PACKAGES`, under one 8 MiB chunk. Bodies, about 0.5 MB at ν = 5 and 8 fields, travel
 apart, one copy per member or mirror.
 
 ### 14.2 Lattice code
@@ -4185,8 +4186,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   each. Raise `proving_slots` or `ready_deadline` (and `tally_deadline` with it) for a larger
   margin.
 - Bandwidth. Every warden reads every body once, from its mirrors or the hub, so hub egress is at
-  most ν bodies per ballot, less what the mirrors serve (ν = 5 with the ballot STARK's 0.6 MB proofs
-  at 8 fields and a 57 KB package: about 3.3 MB per ballot, about 330 GB for 100,000 ballots), and
+  most ν bodies per ballot, less what the mirrors serve (ν = 5 with the ballot STARK's 0.43 MB proofs
+  at 8 fields and a 57 KB package: about 2.5 MB per ballot, about 250 GB for 100,000 ballots), and
   every auditor also downloads one complaint proof per excluded package.
 - Body fetches at a warden. Sources are the `--body-mirror` list in order, then the hub, which is
   never skipped; every request carries the fetch token, hex, in `wardens-fetch`. A read takes at
@@ -4203,7 +4204,7 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - Wardens and the hub verify the ballot proofs of a batch on up to `MAX_PROOF_THREADS` (32)
   threads, fewer on a machine with fewer cores (about 2 ms per proof); the reported failure is the
   lowest failing position.
-- `verify_verified_election` streams the batches: they keep about 100 bytes
+- `verify_verified_election` streams the batches: they keep about 150 bytes
   per ballot plus up to 4 batches in flight (at most about 256 MiB), and download every logged
   envelope, about 62 KB per logged package at ν = 5 and 189 KB at ν = 16 (62 GB and 189 GB at
   10^6 packages), more with the ballot proofs of an audit. Batches that hold superseded or excluded

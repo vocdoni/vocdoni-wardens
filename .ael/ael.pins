@@ -5,12 +5,21 @@
         "crates::wardens-hub::tests::cors::write_routes_carry_cors_headers_for_the_write_origin_only": {
           "file": "crates/wardens-hub/tests/cors.rs",
           "signature_hash": "5770350db1e876006bce09fcb68bf9bce50f7c956b84155c500996fc378796fb",
-          "body_hash": "45208844c686ac3181894dd84c57bc0395a5dc7d54ab4f4c95139ec72071aa54"
+          "body_hash": "bba01054a9e220250f92cc16eb62665bb2258a09922f6ed5382b1739e874629b"
         },
         "crates::wardens-hub::tests::cors::write_routes_without_the_flag_carry_no_cors_headers": {
           "file": "crates/wardens-hub/tests/cors.rs",
           "signature_hash": "8758a8e82d1007a19ea00a5a1592808359745873651d77de37480527215a975f",
           "body_hash": "c54d98c41ad4e1806c3394233352e947df55d504dac4c2e3efca285d2ed1f1f9"
+        }
+      }
+    },
+    "invariant.body_files_are_written_once": {
+      "verifier_symbols": {
+        "crates::wardens-hub::tests::body_files::same_bytes_twice_already_queued_keeps_the_first_rows_file": {
+          "file": "crates/wardens-hub/tests/body_files.rs",
+          "signature_hash": "8b1f80f510a95d0303ee3ad382770734c89d5fd1cd3790d3d4bd8d38f56beac8",
+          "body_hash": "7cade0b760a4ee6a9a32c1d39f01d638a088591f0759ba41318b7342b95b0e83"
         }
       }
     },
@@ -47,7 +56,7 @@
         "crates::wardens-e2e::tests::e2e::verified_tally::verified_tally_and_voter_receipts": {
           "file": "crates/wardens-e2e/tests/e2e/verified_tally.rs",
           "signature_hash": "d742fe54d892b38991f76ec08f3be47da0316eab7414ac310701a139a94f5e1a",
-          "body_hash": "a19d142650ee69b42c61ac9b59c7c41292219d90195cc7ab0629077dc7be7756"
+          "body_hash": "f6175211e75181e190ca999ff2a5d5f91ea746668616240f527fe39a29574159"
         },
         "crates::wardens-hub::tests::retention::a_failed_election_keeps_why_it_failed": {
           "file": "crates/wardens-hub/tests/retention.rs",
@@ -58,13 +67,23 @@
           "file": "crates/wardens-hub/tests/retention.rs",
           "signature_hash": "d8bec9e4d0bbc9b4213c73c3c586a0e9291a7e6a96be9a7716013909e5badc58",
           "body_hash": "fcdef1eb447be4d76884be01e1c7fe466d1fd8e56124900f81238a1d1359a686"
+        },
+        "crates::wardens-hub::tests::retention::failed_purge_keeps_no_proof": {
+          "file": "crates/wardens-hub/tests/retention.rs",
+          "signature_hash": "814656871da1bbca3c373ab644efcd59424146a7317ea000fd106a111541dd32",
+          "body_hash": "9df53ba884d4e832e2e103fb108950f31bb5a893d6354e418f93109b8bcf73b1"
+        },
+        "crates::wardens-hub::tests::retention::finished_purge_keeps_only_counted_proofs_on_disk": {
+          "file": "crates/wardens-hub/tests/retention.rs",
+          "signature_hash": "205e3f124da9b4337611a3055f0f016912037226c67f5e8ebc9875777bf07442",
+          "body_hash": "72de3b654db4807e8e5b006c146550dedd4150175b1c75e25f3f6a2bb8b26294"
         }
       }
     },
     "invariant.no_test_hooks_shipped": {
       "verifier_files": {
         "scripts/no-test-hooks.sh": {
-          "content_hash": "1a7900bc75c1f5f9feb9878d881a26b5cb4dbcdea8649b0f832ed2406893dafa"
+          "content_hash": "9bb455bbc6f905d763c1ae097d08a6eeb2fdb350c61c284919c18564afdd979d"
         }
       }
     },
@@ -73,12 +92,17 @@
         "crates::wardens-hub::tests::admission_nack::each_member_is_offered_only_its_own_ciphertexts": {
           "file": "crates/wardens-hub/tests/admission_nack.rs",
           "signature_hash": "a88e72d8cce8df56cc7ba75c9c04e554f8c46f30fc985326fdf0f9853efa9511",
-          "body_hash": "3b4cd6e4f919964390964348f6d1104359f9cd83c9c631ca608ca0538510c46d"
+          "body_hash": "ab1a75dfba58ffabb53675706674513f706578094a3c7497d31d8618f6e0d6a0"
+        },
+        "crates::wardens-hub::tests::body_route::the_route_bytes_hold_none_of_the_ballots_ciphertexts": {
+          "file": "crates/wardens-hub/tests/body_route.rs",
+          "signature_hash": "ff9c9e408684ad2ea60ed4940e668753f240c1f11dd7e38b95e1ed5452c5a693",
+          "body_hash": "d8e328fd7f9f476aa9c205e662192e5ab157242ca7549c678723cf5dc13f9a7c"
         },
         "crates::wardens-hub::tests::explorer::no_explorer_answer_holds_a_ciphertext": {
           "file": "crates/wardens-hub/tests/explorer.rs",
           "signature_hash": "3df31db3538564a1defaaa17c1e7f6d45fe2918b23f42717e3b51df7a649e752",
-          "body_hash": "3dd973ce9b8363e9211a6013ab3fbbde649330772a579289770403b4b4366600"
+          "body_hash": "582a74e3547a4961968d2495c669ee8eeea6ce91737439eb356fcd7c5ed2b59e"
         }
       }
     },
@@ -124,6 +148,30 @@
         }
       }
     },
+    "invariant.warden_acks_only_checked_bodies": {
+      "verifier_symbols": {
+        "crates::wardens-node::tests::verified_set::a_body_verified_at_end_plus_skew_plus_1_is_refused_in_a_late_offer": {
+          "file": "crates/wardens-node/tests/verified_set.rs",
+          "signature_hash": "b2c2fa1ab62c77a5cc860321ba06f538bd6cef1cc7216b72c17b873bdcfe8d7b",
+          "body_hash": "1a08e7401d7cac336e42fd1948c49b6cd670fe724f370b556a199cc37ae40563"
+        },
+        "crates::wardens-node::tests::verified_set::a_rejected_body_fails_from_every_source": {
+          "file": "crates/wardens-node/tests/verified_set.rs",
+          "signature_hash": "f8c06a96c87e6f5c49f3fbda5ac314f92d7f6f322ec55281a08edb7ee94d1cd8",
+          "body_hash": "3254f5abcb3ac1a5f5b3e87f70d5507ee20bb6dd874437a5e4921fcedbcc3fc7"
+        },
+        "crates::wardens-node::tests::verified_set::acks_only_bodies_verified_here": {
+          "file": "crates/wardens-node/tests/verified_set.rs",
+          "signature_hash": "1628160f2046da9ba0c188b9773c08b56a9b9660350ab86dff43f1f78828e399",
+          "body_hash": "eb0cced62ce3d9bc9f6ae9abc11178993677edfc36c87f05e1495565727fb8c1"
+        },
+        "crates::wardens-node::tests::verified_set::checked_is_sent_only_after_the_record_commits": {
+          "file": "crates/wardens-node/tests/verified_set.rs",
+          "signature_hash": "b61d41418f047da3e7988e27d2857c1f3adc773f2fa33244c637ae262dddbc95",
+          "body_hash": "5e8c90b49b80cd07a9bf600de2c2bd2e4f75e221e5d653df09de341856fe51a0"
+        }
+      }
+    },
     "invariant.wardens_keep_no_ballot_data": {
       "verifier_symbols": {
         "crates::wardens-node::tests::retention::a_destroyed_election_binds_no_manifest_and_signs_no_report": {
@@ -159,7 +207,7 @@
         "crates::wardens-hub::tests::explorer::no_explorer_answer_holds_a_ciphertext": {
           "file": "crates/wardens-hub/tests/explorer.rs",
           "signature_hash": "3df31db3538564a1defaaa17c1e7f6d45fe2918b23f42717e3b51df7a649e752",
-          "body_hash": "3dd973ce9b8363e9211a6013ab3fbbde649330772a579289770403b4b4366600"
+          "body_hash": "582a74e3547a4961968d2495c669ee8eeea6ce91737439eb356fcd7c5ed2b59e"
         }
       }
     },

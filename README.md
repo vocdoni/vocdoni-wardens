@@ -143,14 +143,18 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 [`wardens-cli`](#cli), verifies. A binary refuses a database schema it does not know and never
 replaces it; never replace a warden or its database while an election it serves is live
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
-to 21 to schema 22 on start (19 to 20 moves queued and held ballots into bodies, a progress line
-per 64 MiB; 22 adds the policy table and drops the report-based tally's one table, `exclusion_reports`), and this
-warden a schema 14 to 16 one to 17. Both refuse to start, naming the first election and their
-count, while the file holds an election that is not finished or one without the verified flag:
-finish them with the previous build or wipe the data directory (`wardens-hub --check-upgrade` and
-`warden check-upgrade --data-dir ...` show the same refusal without changing the file). Schema 22
-(hub) and 17 (warden) do not go back: the downgrade commands for them are not provided and refuse.
-The previous hub release cannot open schema 22; older steps are in
+to 22 to schema 23 on start (19 to 20 moves queued and held ballots into bodies, a progress line
+per 64 MiB; 22 adds the policy table and drops the report-based tally's one table,
+`exclusion_reports`; 23 moves every ballot body into its own file, 64 MiB a transaction, and
+re-encodes the stored freezes without `proofs_root`), and this warden a schema 14 to 17 one to 18
+(each package's body address and the verified set). Both refuse to start, naming the first
+election and their count, while the file holds an election that is not finished or one without
+the verified flag: finish them with the previous build or wipe the data directory
+(`wardens-hub --check-upgrade` and `warden check-upgrade --data-dir ...` show the same refusal
+without changing the file). Schema 23 goes back to 22 only while no election was created at 23
+(`wardens-hub --downgrade-schema 22`), and a warden's 18 to 17 while no election is live
+(`warden downgrade-schema 17`, [Rollback](SPEC.md#65-ingest-queue)); 22 and 17 do not go back.
+The previous hub release cannot open schema 23; older steps are in
 [versions](SPEC.md#132-signals-timeouts-and-versions). Never replace a warden's `warden.db`. The
 hub, every warden, the SDKs and the web apps speak protocol 14 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
@@ -170,7 +174,7 @@ together, with the hub stopped. `wardens-hub --data-dir ... --check-bodies [elec
 hashes every body file against its address, checks the length of every `.env` file, lists files
 without a row and rows without a file, and exits non-zero if it finds any
 ([Ingest queue](SPEC.md#65-ingest-queue)). `--downgrade-schema 22` moves the bodies back into
-`hub.db` while no election was created at schema 23.
+`hub.db`.
 
 Browsers read the hub only if its operator allows their origin, and write to it only if the
 operator allows that too. The flags are repeatable and take `*` or a bare `http(s)://host[:port]`;
