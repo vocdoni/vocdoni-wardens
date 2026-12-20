@@ -6,11 +6,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::testing::{DigestBoundProof, TEST_MAX_WEIGHT, test_mode};
+use wardens_ballot::validator::PolicyValidator;
 use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
 use wardens_hub::hooks::HubHooks;
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::hooks::NodeHooks;
-use wardens_node::{NodeTimeouts, WardenConfig, WardenHandle};
+use wardens_node::{NodeTimeouts, Proofs, WardenConfig, WardenHandle};
 use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintVerifier;
@@ -18,7 +21,6 @@ use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintP
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{
     AdmissionError, ApiError, ErrorCode, HubToWarden, ResultResponse, WardenToHub, hex32,
 };
@@ -98,11 +100,10 @@ pub struct ClusterConfig {
     pub hub_hooks: HubHooks,
     /// Per warden (index 0 is warden 1); missing entries are the default hooks.
     pub node_hooks: Vec<NodeHooks>,
-    /// The hub's ballot validator (`None`: the hub default, which refuses verified elections).
-    pub hub_validator: Option<Arc<dyn BallotValidator>>,
-    /// Every warden's ballot validator, except the wardens in `without_validator`.
-    pub node_validator: Option<Arc<dyn BallotValidator>>,
-    pub without_validator: Vec<usize>,
+    /// The hub's ballot validator (`None`: the shared fake, `DigestBoundProof`).
+    pub hub_validator: Option<Arc<dyn PolicyValidator>>,
+    /// Every warden's ballot validator (`None`: a fake of its own per warden).
+    pub node_validator: Option<Arc<dyn PolicyValidator>>,
     /// The hub flips a bit of the first package's own ciphertext in every member's offer.
     pub alter_offered_ct: bool,
     /// The hub flips a bit of the first package's `cd_1` in every custody offer.
@@ -115,17 +116,12 @@ pub struct ClusterConfig {
     pub replay_logged: bool,
     /// The hub skips admission and offers every submitted envelope unchecked.
     pub skip_admission: bool,
-    /// The test complaint pair on the hub and every warden: the verifier decapsulates with the
-    /// seeds the cluster captures.
-    pub complaints: bool,
     /// No purge at the hub or the wardens, so a test reads what a terminal election recorded.
     pub hold_purge: bool,
     /// Per-warden complaint prover overrides (a slow warden).
     pub complaint_provers: Vec<(usize, Arc<dyn wardens_protocol::complaint::ComplaintProver>)>,
     /// Every warden's proving budget (`None`: the machine's default).
     pub proving_slots: Option<usize>,
-    /// The hub waits out the whole partial grace, so a test acts while it is `Tallying`.
-    pub hold_partial_grace: bool,
     /// Election groups over loopback `http` hubs, reruns with no lead time (SPEC.md "Election
     /// groups").
     pub groups: bool,
@@ -157,18 +153,15 @@ impl ClusterConfig {
             node_hooks: Vec::new(),
             hub_validator: None,
             node_validator: None,
-            without_validator: Vec::new(),
             alter_offered_ct: false,
             alter_offered_cd: false,
             tamper_catch_up_cts: None,
             freeze_attack: None,
             replay_logged: false,
             skip_admission: false,
-            complaints: false,
             hold_purge: false,
             complaint_provers: Vec::new(),
             proving_slots: None,
-            hold_partial_grace: false,
             groups: false,
         }
     }
@@ -179,13 +172,16 @@ type SeedLog = Arc<Mutex<HashMap<(usize, ElectionId), [u8; 64]>>>;
 struct WardenSlot {
     config: WardenConfig,
     handle: Option<WardenHandle>,
+    /// Restarts get an empty fake, as a restarted process does: it registers what it stored.
+    fresh_validator: bool,
 }
 
-/// A created election whose key set the organizer verified (D5.5).
+/// A created election whose key set the organizer verified (D5.5), and its ballot policy.
 #[derive(Clone)]
 pub struct Election {
     pub id: ElectionId,
     pub params: ElectionParams,
+    pub policy: StarkElectionParams,
     pub keys: VerifiedKeySet,
 }
 
@@ -197,7 +193,9 @@ pub struct Cluster {
     seeds: SeedLog,
     client: HubClient,
     organizer: Arc<Organizer>,
-    complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+    complaint_verifier: Arc<dyn ComplaintVerifier>,
+    /// As [`WardenSlot::fresh_validator`], for the hub.
+    fresh_hub_validator: bool,
 }
 
 /// The test complaint verifier over the seeds the cluster captured.
@@ -288,32 +286,35 @@ impl Cluster {
             .collect();
         let trusted = TrustedWardens::from_public_keys((1..=cfg.n_wardens).map(warden_pk))
             .expect("trusted set");
+        // The test complaint pair everywhere: the verifier decapsulates with the seeds the
+        // cluster captures.
+        let seeds: SeedLog = Arc::default();
+        let complaint_verifier = decaps_verifier(&seeds);
+        let hub_validator =
+            (cfg.hub_validator.clone()).unwrap_or_else(|| Arc::new(DigestBoundProof::new()));
         let mut hub_config = HubConfig::with_defaults(
             "127.0.0.1:0".parse().expect("addr"),
             root.join("hub"),
             registry,
+            hub_validator,
+            complaint_verifier.clone(),
         );
         hub_config.timeouts = cfg.hub;
         hub_config.allow_any_organizer = true;
         hub_config.max_batch = cfg.max_batch;
         hub_config.batch_linger = cfg.batch_linger;
         hub_config.hooks = cfg.hub_hooks.clone();
-        hub_config.validator = cfg.hub_validator.clone();
         hub_config.alter_offered_ct = cfg.alter_offered_ct;
         hub_config.alter_offered_cd = cfg.alter_offered_cd;
         hub_config.tamper_catch_up_cts = cfg.tamper_catch_up_cts;
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
         hub_config.skip_admission = cfg.skip_admission;
-        hub_config.hold_partial_grace = cfg.hold_partial_grace;
         hub_config.hold_purge = cfg.hold_purge;
         if cfg.groups {
             hub_config.group_loopback_http = true;
             hub_config.group_amend_lead = Duration::ZERO;
         }
-        let seeds: SeedLog = Arc::default();
-        let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
-        hub_config.complaint_verifier = complaint_verifier.clone();
         let hub = wardens_hub::run(hub_config.clone())
             .await
             .expect("hub start");
@@ -324,18 +325,16 @@ impl Cluster {
         for i in 1..=cfg.n_wardens {
             let dir = root.join(format!("warden-{i}"));
             write_identity(&dir, warden_sk(i));
-            let mut config = WardenConfig::with_defaults(hub_url.clone(), dir, trusted.clone());
+            let proofs = Proofs {
+                validator: (cfg.node_validator.clone())
+                    .unwrap_or_else(|| Arc::new(DigestBoundProof::new())),
+                complaint_prover: (cfg.complaint_provers.iter().find(|(w, _)| *w == i))
+                    .map_or_else(|| Arc::new(TagComplaintProver) as _, |(_, p)| p.clone()),
+                complaint_verifier: complaint_verifier.clone(),
+            };
+            let mut config =
+                WardenConfig::with_defaults(hub_url.clone(), dir, trusted.clone(), proofs);
             config.timeouts = cfg.node.clone();
-            if !cfg.without_validator.contains(&i) {
-                config.validator = cfg.node_validator.clone();
-            }
-            if cfg.complaints {
-                config.complaint_prover = Some(Arc::new(TagComplaintProver));
-                config.complaint_verifier = complaint_verifier.clone();
-            }
-            if let Some((_, p)) = cfg.complaint_provers.iter().find(|(w, _)| *w == i) {
-                config.complaint_prover = Some(p.clone());
-            }
             if let Some(n) = cfg.proving_slots {
                 config.proving_slots = n;
             }
@@ -349,6 +348,7 @@ impl Cluster {
             wardens.push(WardenSlot {
                 config,
                 handle: Some(handle),
+                fresh_validator: cfg.node_validator.is_none(),
             });
         }
         let client = HubClient::new(&hub_url, CLIENT_TIMEOUT).expect("client");
@@ -362,6 +362,7 @@ impl Cluster {
             client,
             organizer,
             complaint_verifier,
+            fresh_hub_validator: cfg.hub_validator.is_none(),
         };
         let all: Vec<usize> = (1..=cfg.n_wardens).collect();
         cluster.wait_connected(&all, CONNECT_TIMEOUT).await;
@@ -439,11 +440,9 @@ impl Cluster {
         wardens_hub::store::freeze_request(&conn, id).ok()?
     }
 
-    /// The test complaint verifier (`ClusterConfig::complaints`).
+    /// The test complaint verifier of the hub and every warden.
     pub fn complaint_verifier(&self) -> Arc<dyn ComplaintVerifier> {
-        self.complaint_verifier
-            .clone()
-            .expect("cluster without the test complaint pair")
+        self.complaint_verifier.clone()
     }
 
     // ------------------------------------------------------------ hub lifecycle
@@ -465,6 +464,9 @@ impl Cluster {
     pub async fn restart_hub_with(&mut self, hooks: HubHooks) {
         assert!(self.hub.is_none(), "kill the hub before restarting it");
         self.hub_config.hooks = hooks;
+        if self.fresh_hub_validator {
+            self.hub_config.validator = Arc::new(DigestBoundProof::new());
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let hub = loop {
             match wardens_hub::run(self.hub_config.clone()).await {
@@ -525,6 +527,9 @@ impl Cluster {
             "kill warden {i} before restarting it"
         );
         slot.config.hooks = with_capture(hooks, i, &seeds);
+        if slot.fresh_validator {
+            slot.config.proofs.validator = Arc::new(DigestBoundProof::new());
+        }
         let handle = wardens_node::run(slot.config.clone())
             .await
             .expect("warden restart");
@@ -737,15 +742,14 @@ impl Cluster {
     // ------------------------------------------------------------ elections
 
     /// Spec with the committee = cluster wardens `committee` in that order (committee index
-    /// `k + 1` is `committee[k]`), `start = now`, `end = now + window_s`.
-    #[allow(clippy::too_many_arguments)]
+    /// `k + 1` is `committee[k]`), `start = now`, `end = now + window_s`, and the test policy of
+    /// `num_fields` (`test_mode`: one field per lane, any lane value under the fake proof).
     pub fn spec(
         &self,
         committee: &[usize],
         theta: u8,
         quorum_q: u8,
         num_fields: u8,
-        max_value: u64,
         window_s: u64,
     ) -> ElectionSpec {
         let now = now_s();
@@ -753,13 +757,11 @@ impl Cluster {
             nu: u8::try_from(committee.len()).expect("nu"),
             theta,
             quorum_q,
-            num_fields,
-            max_value,
+            mode: test_mode(num_fields),
+            max_weight: TEST_MAX_WEIGHT,
             start: now,
             end: now + window_s,
             allow_theta_one: false,
-            verified: false,
-            ballot_rules: [0x52; 32],
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
             organizer_nonce: None,
         }
@@ -782,20 +784,11 @@ impl Cluster {
             })
             .collect();
         let org = self.organizer();
-        let params = org
+        let policy = org
             .create_election(spec, census, &self.trusted)
             .await
             .expect("create election");
-        let keys = org
-            .wait_ready(&params.election_id, &self.trusted, CONNECT_TIMEOUT)
-            .await
-            .expect("key ceremony");
-        assert_eq!(keys.params, params);
-        Election {
-            id: params.election_id,
-            params,
-            keys,
-        }
+        self.ready(policy).await
     }
 
     /// Creates a CSP election (no census) through the SDK organizer and waits for the verified
@@ -806,12 +799,17 @@ impl Cluster {
         csp_pk: wardens_protocol::credential::CspPublicKey,
         max_voters: u32,
     ) -> Election {
-        let org = self.organizer();
-        let params = org
+        let policy = (self.organizer())
             .create_csp_election(spec, csp_pk, max_voters, &self.trusted)
             .await
             .expect("create CSP election");
-        let keys = org
+        self.ready(policy).await
+    }
+
+    /// Waits for the key set of the created election of `policy` and verifies it.
+    pub async fn ready(&self, policy: StarkElectionParams) -> Election {
+        let params = policy.wardens.clone();
+        let keys = (self.organizer())
             .wait_ready(&params.election_id, &self.trusted, CONNECT_TIMEOUT)
             .await
             .expect("key ceremony");
@@ -819,6 +817,7 @@ impl Cluster {
         Election {
             id: params.election_id,
             params,
+            policy,
             keys,
         }
     }
@@ -896,28 +895,39 @@ impl Cluster {
         self.organizer().close(&e.id).await.expect("close")
     }
 
-    /// Runs the SDK's independent verification (D7.7) with the local trusted set and checks the
-    /// verified tally.
+    /// Runs the SDK's independent verification (D7.7) with the local trusted set, every ballot
+    /// proof checked by an auditor's own fake, and checks the verified tally.
     pub async fn assert_verified(
         &self,
         e: &Election,
         expected: &[u64],
     ) -> wardens_sdk::VerifiedOutcome {
-        let out = if e.params.verified() {
-            wardens_sdk::verify_verified_election(
-                &self.client(),
-                &e.id,
-                &self.trusted,
-                self.complaint_verifier().as_ref(),
-                None,
-            )
-            .await
-        } else {
-            wardens_sdk::verify_election(&self.client(), &e.id, &self.trusted).await
-        }
-        .expect("verify_election");
+        let out = self.verify(e).await.expect("verify_verified_election");
         assert_eq!(out.tally, expected, "verified tally");
         out
+    }
+
+    /// The SDK's verification of `e` with proof checking, by an auditor that registers the
+    /// election's policy in a fake of its own.
+    pub async fn verify(&self, e: &Election) -> Result<wardens_sdk::VerifiedOutcome, SdkError> {
+        self.verify_with(e, &DigestBoundProof::new()).await
+    }
+
+    /// [`Cluster::verify`] with the auditor's proof check `auditor`.
+    pub async fn verify_with(
+        &self,
+        e: &Election,
+        auditor: &dyn PolicyValidator,
+    ) -> Result<wardens_sdk::VerifiedOutcome, SdkError> {
+        auditor.register(&e.policy).expect("register the policy");
+        wardens_sdk::verify_verified_election(
+            &self.client(),
+            &e.id,
+            &self.trusted,
+            self.complaint_verifier().as_ref(),
+            Some(auditor),
+        )
+        .await
     }
 
     /// Stops every warden (graceful, bounded) and then the hub.

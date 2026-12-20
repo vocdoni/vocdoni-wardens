@@ -1,9 +1,12 @@
-//! AC-E1, AC-E2: happy paths, and the unverified path at ν = 16 and at every θ-subset of ν = 5.
+//! AC-E1, AC-E2: happy paths, the largest package at ν = 16, and every θ-subset of ν = 5.
 use std::time::Duration;
 
+use wardens_ballot::testing::{TEST_MAX_WEIGHT, test_mode};
 use wardens_hub::HubTimeouts;
+use wardens_hub::hooks::{HubCrashPoint, HubHooks};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally::Consistency;
+use wardens_protocol::tally::{Consistency, PartialResult};
+use wardens_protocol::wire::WardenToHub;
 use wardens_sdk::ElectionSpec;
 
 use crate::harness::*;
@@ -14,7 +17,6 @@ fn timeouts() -> HubTimeouts {
         ceremony_timeout: Duration::from_secs(30),
         report_timeout: Duration::from_secs(10),
         tally_deadline: Duration::from_secs(120),
-        partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(200),
         auth_timeout: Duration::from_secs(60),
         ready_deadline: Duration::from_secs(60),
@@ -38,13 +40,11 @@ async fn ac_e01_happy_path_nu3_theta2_50_voters() {
         nu: 3,
         theta: 2,
         quorum_q: 2,
-        num_fields: 1,
-        max_value: 1,
+        mode: test_mode(1),
+        max_weight: TEST_MAX_WEIGHT,
         start: now,
         end: now + 600,
         allow_theta_one: false,
-        verified: false,
-        ballot_rules: [0x52; 32],
         committee: None,
         organizer_nonce: None,
     };
@@ -80,7 +80,7 @@ async fn ac_e02_nu5_theta3_q4_nf16_500_voters_20pct_revotes() {
     let c = Cluster::start("e02", ClusterConfig::new(5, timeouts())).await;
     let voters: Vec<u32> = (0..500).collect();
     let e = c
-        .create(c.spec(&[1, 2, 3, 4, 5], 3, 4, 16, 10, 600), &voters)
+        .create(c.spec(&[1, 2, 3, 4, 5], 3, 4, 16, 600), &voters)
         .await;
 
     let vote = |n: u32, round: u32| -> Vec<u64> {
@@ -117,14 +117,12 @@ async fn ac_e02_nu5_theta3_q4_nf16_500_voters_20pct_revotes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unverified_sixteen_fields_sixteen_wardens() {
+async fn sixteen_fields_sixteen_wardens() {
     // nu = 16, theta = 9, nf = 16: the largest package (about 183 KB) and aggregate.
     let c = Cluster::start("e-sixteen", ClusterConfig::new(16, timeouts())).await;
     let committee: Vec<usize> = (1..=16).collect();
     let voters: Vec<u32> = (0..12).collect();
-    let e = c
-        .create(c.spec(&committee, 9, 12, 16, 10, 600), &voters)
-        .await;
+    let e = c.create(c.spec(&committee, 9, 12, 16, 600), &voters).await;
     let vote = |n: u32, round: u32| -> Vec<u64> {
         (0..16u32)
             .map(|f| u64::from((n * 5 + f * 3 + round * 7) % 11))
@@ -148,14 +146,22 @@ async fn unverified_sixteen_fields_sixteen_wardens() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_theta_subset_gives_the_same_result() {
-    // nu = 5, theta = 3 with revotes: the hub waits for all five partials, and each of the ten
-    // 3-subsets interpolates to the tally.
-    let mut hub = timeouts();
-    hub.partial_grace = Duration::from_secs(10);
-    let c = Cluster::start("e-subsets", ClusterConfig::new(5, hub)).await;
+    // nu = 5, theta = 3 with revotes. The hub stops at the theta-th valid partial, so the five
+    // partials come from the wardens' publish-once rows; each of the ten 3-subsets interpolates
+    // to the tally, and the restarted hub finishes on the stored ones.
+    let mut c = Cluster::start(
+        "e-subsets",
+        ClusterConfig {
+            hub_hooks: HubHooks {
+                crash_at: Some(HubCrashPoint::AfterThetaValidPartial),
+            },
+            ..ClusterConfig::new(5, timeouts())
+        },
+    )
+    .await;
     let voters: Vec<u32> = (0..20).collect();
     let e = c
-        .create(c.spec(&[1, 2, 3, 4, 5], 3, 4, 2, 9, 600), &voters)
+        .create(c.spec(&[1, 2, 3, 4, 5], 3, 4, 2, 600), &voters)
         .await;
     let mut votes: Vec<Vote> = voters
         .iter()
@@ -171,20 +177,31 @@ async fn every_theta_subset_gives_the_same_result() {
         c.submit(&e, chunk.to_vec()).await;
     }
     c.close(&e).await;
-    let r = c
-        .wait_result(
-            "all five partials",
-            &e.id,
-            |r| r.partials.len() == 5,
-            Duration::from_secs(60),
-        )
-        .await;
+    let read = |i: usize| -> Option<PartialResult> {
+        let row: Vec<u8> = (c.warden_db(i))
+            .query_row(
+                "SELECT message FROM tally_output WHERE election_id = ?1 AND kind = 'partial'",
+                [e.id.as_slice()],
+                |r| r.get(0),
+            )
+            .ok()?;
+        match wardens_protocol::wire::decode::<WardenToHub>(&row).expect("stored message") {
+            WardenToHub::PartialResult(p) => Some(p),
+            other => panic!("warden {i}: {other:?}"),
+        }
+    };
+    let partials = wait_until("every warden's partial", Duration::from_secs(60), || {
+        let got: Vec<_> = (1..=5).filter_map(read).collect();
+        async move { (got.len() == 5).then_some(got) }
+    })
+    .await;
+    c.wait_hub_crashed(Duration::from_secs(60)).await;
     let expected = expected_tally(2, &votes, &[]);
     let mut subsets = 0;
     for a in 0..5 {
         for b in a + 1..5 {
             for d in b + 1..5 {
-                let subset = [&r.partials[a], &r.partials[b], &r.partials[d]].map(Clone::clone);
+                let subset = [&partials[a], &partials[b], &partials[d]].map(Clone::clone);
                 let out = wardens_protocol::tally::tally_partials(&e.params, &subset).unwrap();
                 assert_eq!(out.tally, expected, "subset {a} {b} {d}");
                 subsets += 1;
@@ -192,6 +209,8 @@ async fn every_theta_subset_gives_the_same_result() {
         }
     }
     assert_eq!(subsets, 10);
+    c.kill_hub().await;
+    c.restart_hub().await;
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.unwrap().tally, expected);

@@ -794,7 +794,7 @@ mod tests {
     }
 }
 
-/// The group an election's stored v2 description claims (SPEC.md "Election groups").
+/// The group an election's stored shard (v4) description claims (SPEC.md "Election groups").
 /// `manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that
 /// lists the election; readers still compare it with the digest they pinned.
 #[derive(Debug, Serialize, ToSchema)]

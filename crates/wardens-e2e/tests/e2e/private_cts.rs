@@ -23,7 +23,6 @@ fn timeouts() -> HubTimeouts {
         ceremony_timeout: Duration::from_secs(30),
         report_timeout: Duration::from_secs(10),
         tally_deadline: Duration::from_secs(120),
-        partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(200),
         auth_timeout: Duration::from_secs(60),
         ready_deadline: Duration::from_secs(60),
@@ -149,7 +148,7 @@ async fn assert_deleted(c: &Cluster, e: &Election) {
 async fn private_ciphertexts_stay_off_public_routes_and_foreign_wardens() {
     let c = Cluster::start("pc-public", ClusterConfig::new(3, timeouts())).await;
     let voters: Vec<u32> = (0..6).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters
         .iter()
         .map(|n| (*n, vec![u64::from(n % 2)]))
@@ -204,11 +203,11 @@ async fn complaint_blobs_are_the_only_public_ciphertexts() {
     let c = Cluster::start("pc-complaint", cfg).await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
     let honest: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    let mut ballots = with_proofs(build_ballots(&e.keys, &honest).await);
+    let mut ballots = build_ballots(&e.keys, &honest).await;
     let mut pkg = ballots[0].package.clone();
     pkg[VOTER_ID_AT..VOTER_ID_AT + 32].copy_from_slice(&voter_vid(9));
     let mut copy = BallotEnvelope::sign(&e.params, pkg, &voter_sk(9), &mut os_rng()).unwrap();
-    copy.validity_proof = Some(test_proof(&copy.package));
+    copy.validity_proof = Some(proof_for(&e.params, &copy.package, 1));
     let copy_digest = digest_of(&copy.package);
     ballots.push(copy);
     let cts = cts_of(&e, &ballots);
@@ -256,7 +255,7 @@ async fn an_altered_offered_ciphertext_is_refused_before_opening() {
         },
     )
     .await;
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1]).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &[0, 1]).await;
     let ballots = build_ballots(&e.keys, &[(0, vec![1]), (1, vec![0])]).await;
     c.refused_by_custody(&e, ballots).await;
     for i in 1..=3 {
@@ -271,7 +270,7 @@ async fn an_altered_offered_ciphertext_is_refused_before_opening() {
 }
 
 /// Kill test of the one above: with the binding check off, the wardens open the altered
-/// ciphertext and commit the batch, as if its voter had sent it.
+/// ciphertext and blame its voter (a NACK and a complaint), as if the voter had sent it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_the_check_an_altered_offered_ciphertext_is_opened() {
     let skip = NodeHooks {
@@ -287,16 +286,17 @@ async fn without_the_check_an_altered_offered_ciphertext_is_opened() {
         },
     )
     .await;
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1]).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &[0, 1]).await;
     let ballots = build_ballots(&e.keys, &[(0, vec![1]), (1, vec![0])]).await;
-    c.submit(&e, ballots).await;
-    // The opening runs in the background after the ack.
+    let altered = digest_of(&ballots[0].package);
+    let r = c.submit(&e, ballots).await;
+    assert_eq!(r.quarantined, vec![altered]);
     wait_until(
-        "every warden opens the batch",
+        "every warden blames the voter",
         sc(Duration::from_secs(30)),
         || async {
             (1..=3)
-                .all(|i| c.warden_metrics(i).packages_opened > 0)
+                .all(|i| count(&c, i, "complaints") > 0)
                 .then_some(())
         },
     )
@@ -304,28 +304,23 @@ async fn without_the_check_an_altered_offered_ciphertext_is_opened() {
     c.shutdown().await;
 }
 
-/// AC6, AC7: the hub tampers with the catch-up ciphertexts of the last warden, which stores
-/// nothing of that batch and blames no voter (verified: ν = 5, θ = 3, so r = 4 holds without it).
-/// Returns its statuses before the close and the excluded digests, for the kill test.
+/// AC6, AC7: the hub tampers with the catch-up ciphertexts of the last of `n` wardens (θ = q =
+/// `theta`; the others freeze without it), which stores nothing of that batch and blames no
+/// voter. Returns its statuses before the close, the excluded digests and its complaints.
 async fn tampered_catch_up(
     name: &str,
     tamper: CatchUpTamper,
-    verified: bool,
+    (n, theta): (usize, u8),
     victim_hooks: NodeHooks,
-) -> (Vec<String>, Vec<[u8; 32]>) {
-    let (n, theta) = if verified { (5, 3) } else { (3, 2) };
-    let base = if verified {
-        // The victim sends no Ready without the batch: a short Ready deadline goes on without it.
-        let hub = HubTimeouts {
-            ready_deadline: sc(Duration::from_secs(10)),
-            ..crate::verified::timeouts(Duration::from_secs(20))
-        };
-        ClusterConfig {
-            hub,
-            ..verified_cluster(n, Duration::from_secs(20))
-        }
-    } else {
-        ClusterConfig::new(n, timeouts())
+) -> (Vec<String>, Vec<[u8; 32]>, i64) {
+    // The victim sends no Ready without the batch: a short Ready deadline goes on without it.
+    let hub = HubTimeouts {
+        ready_deadline: sc(Duration::from_secs(10)),
+        ..crate::verified::timeouts(Duration::from_secs(20))
+    };
+    let base = ClusterConfig {
+        hub,
+        ..verified_cluster(n, Duration::from_secs(20))
     };
     let mut node_hooks = vec![NodeHooks::default(); n - 1];
     node_hooks.push(victim_hooks);
@@ -339,17 +334,9 @@ async fn tampered_catch_up(
     )
     .await;
     let committee: Vec<usize> = (1..=n).collect();
-    let e = if verified {
-        verified_election(&c, &committee, theta, theta).await
-    } else {
-        let spec = c.spec(&committee, theta, theta, 1, 1, 600);
-        c.create(spec, &[0, 1, 2, 3]).await
-    };
+    let e = verified_election(&c, &committee, theta, theta).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    let mut ballots = build_ballots(&e.keys, &votes).await;
-    if verified {
-        ballots = with_proofs(ballots);
-    }
+    let ballots = build_ballots(&e.keys, &votes).await;
     c.kill_warden(n).await;
     c.wait_until_disconnected(&[n]).await;
     c.submit(&e, ballots).await;
@@ -384,48 +371,52 @@ async fn tampered_catch_up(
             r.result.expect("result").tally,
             expected_tally(1, &votes, &[])
         );
-        assert_eq!(count(&c, n, "complaints"), 0);
     }
+    let complaints = count(&c, n, "complaints");
     c.shutdown().await;
-    (before_close, excluded)
+    (before_close, excluded, complaints)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flipped_catch_up_ciphertext_excludes_nothing() {
-    let (stored, excluded) = tampered_catch_up(
+    let (stored, excluded, complaints) = tampered_catch_up(
         "pc-catchup-flip",
         CatchUpTamper::Flip,
-        false,
+        (4, 2),
         NodeHooks::default(),
     )
     .await;
     assert!(stored.is_empty(), "the victim stored {stored:?}");
     assert!(excluded.is_empty());
+    assert_eq!(complaints, 0, "the victim blamed a voter");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_a_withheld_catch_up_ciphertext_excludes_nothing() {
-    let (stored, excluded) = tampered_catch_up(
+async fn a_withheld_catch_up_ciphertext_excludes_nothing() {
+    let (stored, excluded, complaints) = tampered_catch_up(
         "pc-catchup-drop-v",
         CatchUpTamper::Drop,
-        true,
+        (5, 3),
         NodeHooks::default(),
     )
     .await;
     assert!(stored.is_empty(), "the victim stored {stored:?}");
     assert!(excluded.is_empty());
+    assert_eq!(complaints, 0, "the victim blamed a voter");
 }
 
 /// Kill test of the two above: with the count and hash checks off, the victim stores the
-/// flipped ciphertext, cannot open it and reports the package, which is excluded.
+/// flipped ciphertext, cannot open it and blames the voter with a complaint. That complaint is
+/// over a ciphertext the package does not bind, so it proves nothing and excludes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_the_checks_a_flipped_catch_up_ciphertext_excludes_its_package() {
     let skip = NodeHooks {
         skip_ct_check: true,
         ..Default::default()
     };
-    let (stored, excluded) =
-        tampered_catch_up("pc-catchup-kill", CatchUpTamper::Flip, false, skip).await;
+    let (stored, excluded, complaints) =
+        tampered_catch_up("pc-catchup-kill", CatchUpTamper::Flip, (4, 2), skip).await;
     assert!(stored.contains(&"bad_transport".to_string()), "{stored:?}");
-    assert_eq!(excluded.len(), 1);
+    assert!(complaints > 0, "the victim blamed no voter");
+    assert!(excluded.is_empty());
 }

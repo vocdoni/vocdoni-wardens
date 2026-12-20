@@ -1,5 +1,5 @@
-//! Election groups at the hub (SPEC.md "Election groups"): the group a stored v2 description
-//! claims, and the manifests, amendments and results the hub accepted, written once and kept
+//! Election groups at the hub (SPEC.md "Election groups"): the group a stored shard (v4)
+//! description claims, and the manifests, amendments and results the hub accepted, written once and kept
 //! through every purge (audit core).
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::group::SignedGroupObject;
@@ -8,10 +8,10 @@ use wardens_protocol::{Digest, ElectionId};
 
 use super::HubStoreError;
 
-/// What schema 21 adds to 20: the claims of stored v2 descriptions and the group objects. A
+/// What schema 21 adds to 20: the claims of stored shard descriptions and the group objects. A
 /// new file and a migrated one both run it; `downgrade_to_20` undoes it.
 pub const HUB_SCHEMA_21: &str = r#"
--- The group a stored v2 description binds its election to; written with the description.
+-- The group a stored shard description binds its election to; written with the description.
 CREATE TABLE IF NOT EXISTS group_claims (
     election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
     group_id    BLOB NOT NULL CHECK (length(group_id) = 32),
@@ -55,7 +55,7 @@ DROP TABLE group_objects;
 DROP TABLE group_claims;
 "#;
 
-/// The group a v2 description claims.
+/// The group a shard (v4) description claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupClaim {
     pub group_id: Digest,
@@ -64,15 +64,16 @@ pub struct GroupClaim {
     pub attempt: u16,
 }
 
-/// The group of a description document: `None` unless its `v` is 2; `Err` for a v2 document
-/// without a well-formed `group` (readers refuse it, so the hub does not store it).
+/// The group of a description document: `None` unless its `v` is 4, the shard version; `Err`
+/// for a v4 document without a well-formed `group` (readers refuse it, so the hub does not store
+/// it). Version 2 documents described stock shards and claim nothing.
 pub fn claim_of_document(bytes: &[u8]) -> Result<Option<GroupClaim>, &'static str> {
     let doc: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(bytes).map_err(|_| "not a JSON object")?;
-    if doc.get("v").and_then(serde_json::Value::as_u64) != Some(2) {
+    if doc.get("v").and_then(serde_json::Value::as_u64) != Some(4) {
         return Ok(None);
     }
-    let bad = "a v2 description needs group {id, shard, shards, attempt}";
+    let bad = "a v4 description needs group {id, shard, shards, attempt}";
     let g = doc.get("group").and_then(|g| g.as_object()).ok_or(bad)?;
     if g.len() != 4 {
         return Err(bad);
@@ -123,7 +124,7 @@ pub(super) fn insert_claim(
 }
 
 /// Schema 20 to 21 inside `open`'s transaction: the new tables, then the claim of every stored
-/// v2 description (an older hub stored them unread).
+/// shard description (an older hub stored them unread).
 pub(super) fn migrate_20_to_21(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
     tx.execute_batch(HUB_SCHEMA_21)?;
     let mut rows = tx.prepare("SELECT election_id, bytes FROM election_metadata")?;

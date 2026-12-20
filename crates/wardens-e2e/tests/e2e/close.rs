@@ -26,7 +26,6 @@ async fn ac_e03_close_by_organizer_and_by_scheduler() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),
-                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
                 ready_deadline: Duration::from_secs(60),
@@ -44,8 +43,8 @@ async fn ac_e03_close_by_organizer_and_by_scheduler() {
     .await;
     let voters: Vec<u32> = (0..12).collect();
     // A: closed by the organizer long before its end. B: closed by the scheduler at its end.
-    let a = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 3, 600), &voters).await;
-    let b = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 3, 20), &voters).await;
+    let a = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 600), &voters).await;
+    let b = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 20), &voters).await;
     let votes_a: Vec<Vote> = voters
         .iter()
         .map(|n| (*n, vec![u64::from(n % 4), 1]))

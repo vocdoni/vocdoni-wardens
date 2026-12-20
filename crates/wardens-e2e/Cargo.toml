@@ -14,6 +14,8 @@ wardens-hub = { workspace = true, features = ["test-hooks"] }
 wardens-node = { workspace = true, features = ["test-hooks"] }
 wardens-sdk = { workspace = true, features = ["test-hooks"] }
 wardens-protocol = { workspace = true, features = ["test-complaints"] }
+# The shared fake ballot proof and its ballot builders.
+wardens-ballot = { workspace = true, features = ["testing"] }
 wardens-crypto.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
 tokio-tungstenite.workspace = true

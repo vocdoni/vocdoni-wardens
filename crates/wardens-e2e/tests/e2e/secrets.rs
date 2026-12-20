@@ -72,7 +72,6 @@ async fn ac_e09_secrets_destroyed_after_finished() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),
-                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
                 ready_deadline: Duration::from_secs(60),
@@ -89,7 +88,7 @@ async fn ac_e09_secrets_destroyed_after_finished() {
     )
     .await;
     let voters: Vec<u32> = (0..20).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let rhos: Vec<[u8; 64]> = (1..=3)
         .map(|i| c.captured_seed(i, &e.id).expect("seed captured"))
         .collect();
@@ -134,7 +133,6 @@ async fn ac_e15_ceremony_timeout_destroys_seeds_after_the_retention() {
                     ceremony_timeout: Duration::from_secs(2),
                     report_timeout: Duration::from_secs(10),
                     tally_deadline: Duration::from_secs(120),
-                    partial_grace: Duration::from_millis(300),
                     tick: Duration::from_millis(200),
                     auth_timeout: Duration::from_secs(60),
                     ready_deadline: Duration::from_secs(60),
@@ -151,13 +149,14 @@ async fn ac_e15_ceremony_timeout_destroys_seeds_after_the_retention() {
         },
     )
     .await;
-    let spec: ElectionSpec = c.spec(&[1, 2, 3], 2, 2, 1, 1, 600);
+    let spec: ElectionSpec = c.spec(&[1, 2, 3], 2, 2, 1, 600);
     let census = [CensusEntry::unit(voter_vid(0))];
     let params = c
         .organizer()
         .create_election(spec, census.to_vec(), &c.trusted())
         .await
-        .unwrap();
+        .unwrap()
+        .wardens;
     let eid = params.election_id;
     let s = c
         .wait_state(&eid, |s| s.is_terminal(), Duration::from_secs(60))
@@ -195,7 +194,6 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(1),
                 tally_deadline: Duration::from_secs(5),
-                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
                 ready_deadline: Duration::from_secs(60),
@@ -212,7 +210,7 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
     )
     .await;
     let voters: Vec<u32> = (0..10).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let rhos: Vec<[u8; 64]> = (1..=3)
         .map(|i| c.captured_seed(i, &e.id).unwrap())
         .collect();
@@ -247,7 +245,6 @@ fn no_share_timeouts() -> HubTimeouts {
         ceremony_timeout: Duration::from_secs(30),
         report_timeout: Duration::from_secs(10),
         tally_deadline: Duration::from_secs(120),
-        partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(200),
         auth_timeout: Duration::from_secs(60),
         ready_deadline: Duration::from_secs(60),
@@ -269,7 +266,7 @@ async fn no_share_opens_after_seed_destruction() {
     // destroyed no share of a logged package can be opened.
     let c = Cluster::start("no-share", ClusterConfig::new(3, no_share_timeouts())).await;
     let voters: Vec<u32> = (0..6).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let rho = c.captured_seed(1, &e.id).expect("seed captured");
     let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
     let ballots = build_ballots(&e.keys, &votes).await;

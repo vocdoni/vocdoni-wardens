@@ -25,7 +25,6 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),
-                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
                 ready_deadline: Duration::from_secs(60),
@@ -44,7 +43,7 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
     let all = [1, 2, 3];
     let voters: Vec<u32> = (0..40).collect();
     // q = nu = 3: every batch needs every warden, so a crashed warden blocks custody.
-    let e = c.create(c.spec(&all, 2, 3, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&all, 2, 3, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters
         .iter()
         .map(|n| (*n, vec![u64::from(n % 3 != 0)]))
@@ -223,7 +222,6 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
                     ceremony_timeout: Duration::from_secs(30),
                     report_timeout: Duration::from_secs(10),
                     tally_deadline: Duration::from_secs(120),
-                    partial_grace: Duration::from_secs(10),
                     tick: Duration::from_millis(200),
                     auth_timeout: Duration::from_secs(60),
                     ready_deadline: Duration::from_secs(60),
@@ -242,7 +240,7 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
     .await;
     let all = [1, 2, 3];
     let voters: Vec<u32> = (0..20).collect();
-    let e = c.create(c.spec(&all, 2, 2, 2, 4, 600), &voters).await;
+    let e = c.create(c.spec(&all, 2, 2, 2, 600), &voters).await;
     let votes: Vec<Vote> = voters
         .iter()
         .map(|n| (*n, vec![u64::from(n % 5), 4 - u64::from(n % 5)]))
@@ -273,9 +271,10 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
         manifest_head = Some(m);
     }
 
-    // Kill 2: in Tallying, after the ExclusionSet was pushed to every connected member.
+    // Kill 2: in Tallying, the Ready messages frozen and the freeze not stored yet. No warden
+    // has a freeze to bind; the restarted hub builds it from the same Readys.
     c.restart_hub_with(HubHooks {
-        crash_at: Some(HubCrashPoint::AfterExclusionSetPush),
+        crash_at: Some(HubCrashPoint::AfterFreezeReadys),
     })
     .await;
     assert!(matches!(
@@ -284,7 +283,23 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
     ));
     c.wait_hub_crashed(CRASH_WAIT).await;
     c.kill_hub().await;
-    let mut digest = None;
+    for i in all {
+        assert_eq!(bound_inputs(&c, i, &eid).1, None, "warden {i} bound a set");
+    }
+
+    c.restart_hub().await;
+    c.wait_connected(&all, CONNECT_TIMEOUT).await;
+    let r = c.wait_terminal(&eid, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    let m = c.client().manifest(&eid).await.unwrap().unwrap();
+    assert_eq!(Some(m.manifest_head.to_vec()), manifest_head);
+    let set = c.client().exclusions(&eid).await.unwrap().set.unwrap();
+    let digest = set.exclusion_digest.to_vec();
+    assert!(r.partials.len() >= 2, "{r:?}");
+    assert!(
+        (r.partials.iter()).all(|p| p.exclusion_digest.to_vec() == digest),
+        "a partial over another set"
+    );
     for i in all {
         let x = wait_until(
             "exclusion set bound at the warden",
@@ -295,35 +310,17 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
             },
         )
         .await;
-        assert!(digest.is_none() || digest.as_ref() == Some(&x));
-        digest = Some(x);
+        assert_eq!(x, digest, "warden {i}");
     }
-
-    c.restart_hub().await;
-    c.wait_connected(&all, CONNECT_TIMEOUT).await;
-    let r = c
-        .wait_result(
-            "three partials",
-            &eid,
-            |r| r.partials.len() == 3,
-            Duration::from_secs(60),
-        )
-        .await;
-    assert!(
-        r.partials
-            .iter()
-            .all(|p| Some(p.exclusion_digest.to_vec()) == digest)
-    );
-    let r = c.wait_terminal(&eid, Duration::from_secs(60)).await;
-    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
-    let m = c.client().manifest(&eid).await.unwrap().unwrap();
-    assert_eq!(Some(m.manifest_head.to_vec()), manifest_head);
-    let set = c.client().exclusions(&eid).await.unwrap().set.unwrap();
-    assert_eq!(Some(set.exclusion_digest.to_vec()), digest);
     let result = r.result.unwrap();
     let expected = expected_tally(2, &votes, &[]);
     assert_eq!(result.tally, expected);
-    assert_eq!(result.consistency, Consistency::Consistent);
+    let crossed = if r.partials.len() > 2 {
+        Consistency::Consistent
+    } else {
+        Consistency::NoCrossCheck
+    };
+    assert_eq!(result.consistency, crossed);
     c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }
@@ -331,11 +328,17 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_republishes_the_same_partial() {
     // A warden restarted after publishing keeps its committed aggregate: its stored output and
-    // the partial the hub holds stay byte-identical, and the election still finishes.
+    // the partial the hub holds stay byte-identical, and the election still finishes. Wardens
+    // 1 and 3 commit their partials and die before sending them, so the hub, holding warden
+    // 2's alone, stays in Tallying through the restart.
+    let crash = NodeHooks {
+        crash_at: Some(NodeCrashPoint::AfterOutputCommit),
+        ..NodeHooks::default()
+    };
     let mut c = Cluster::start(
         "restart-partial",
         ClusterConfig {
-            hold_partial_grace: true,
+            node_hooks: vec![crash.clone(), NodeHooks::default(), crash],
             ..ClusterConfig::new(
                 3,
                 HubTimeouts {
@@ -343,8 +346,6 @@ async fn restart_republishes_the_same_partial() {
                     ceremony_timeout: Duration::from_secs(30),
                     report_timeout: Duration::from_secs(10),
                     tally_deadline: Duration::from_secs(120),
-                    // The hub waits for the third partial, so the restart happens in Tallying.
-                    partial_grace: Duration::from_secs(15),
                     tick: Duration::from_millis(200),
                     auth_timeout: Duration::from_secs(60),
                     ready_deadline: Duration::from_secs(60),
@@ -362,7 +363,7 @@ async fn restart_republishes_the_same_partial() {
     )
     .await;
     let voters: Vec<u32> = (0..10).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters
         .iter()
         .map(|n| (*n, vec![u64::from(n % 2)]))
@@ -393,10 +394,21 @@ async fn restart_republishes_the_same_partial() {
         )
         .await;
     let p2 = held.partials.iter().find(|p| p.index == 2).unwrap().clone();
-    assert_eq!(held.state, ElectionState::Tallying);
+    for i in [1, 3] {
+        c.wait_warden_crashed(i, CRASH_WAIT).await;
+    }
+    assert_eq!(
+        c.client().election(&e.id).await.unwrap().state,
+        ElectionState::Tallying
+    );
 
     c.kill_warden(2).await;
     c.restart_warden(2).await;
+    c.wait_connected(&[2], CONNECT_TIMEOUT).await;
+    for i in [1, 3] {
+        c.kill_warden(i).await;
+        c.restart_warden(i).await;
+    }
     c.wait_connected(&[1, 2, 3], CONNECT_TIMEOUT).await;
     let r = c.wait_terminal(&e.id, CRASH_WAIT).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");

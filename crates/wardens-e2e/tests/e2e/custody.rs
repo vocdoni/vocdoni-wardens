@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use wardens_crypto::os_rng;
 use wardens_hub::HubTimeouts;
+use wardens_node::hooks::NodeHooks;
 use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest};
 use wardens_protocol::error::CustodyError;
 use wardens_protocol::state::ElectionState;
@@ -17,7 +18,6 @@ fn timeouts() -> HubTimeouts {
         ceremony_timeout: Duration::from_secs(30),
         report_timeout: Duration::from_secs(10),
         tally_deadline: Duration::from_secs(120),
-        partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(200),
         auth_timeout: Duration::from_secs(60),
         ready_deadline: Duration::from_secs(60),
@@ -34,9 +34,20 @@ fn timeouts() -> HubTimeouts {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_e07_corrupted_ct_excluded_revote_counts() {
-    let c = Cluster::start("e07", ClusterConfig::new(3, timeouts())).await;
+    // Warden 2 acks without opening (as if offline at the admission), so the bad packages are
+    // logged and its proven complaints exclude them at the freeze.
+    let mut hooks = vec![NodeHooks::default(); 3];
+    hooks[1].skip_custody_open = true;
+    let c = Cluster::start(
+        "e07",
+        ClusterConfig {
+            node_hooks: hooks,
+            ..ClusterConfig::new(3, timeouts())
+        },
+    )
+    .await;
     let voters: Vec<u32> = (0..12).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     // Voters 10 and 11 vote 1 with a ciphertext corrupted toward warden 2; voter 11 later
     // revotes 1 validly, voter 10 does not.
     let honest: Vec<Vote> = (0..10).map(|n| (n, vec![u64::from(n % 2)])).collect();
@@ -54,20 +65,10 @@ async fn ac_e07_corrupted_ct_excluded_revote_counts() {
 
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    // Only a voter's last package needs excluding: voter 11's revote supersedes its bad one.
     let ex = c.client().exclusions(&e.id).await.unwrap();
-    let mut want = bad.to_vec();
-    want.sort_unstable();
-    assert_eq!(ex.set.as_ref().unwrap().excluded, want);
+    assert_eq!(ex.set.as_ref().unwrap().excluded, [bad[0]]);
     assert!(!ex.set.unwrap().excluded.contains(&revote_digest));
-    // Only warden 2 reported them.
-    for rep in &ex.frozen_reports {
-        assert_eq!(
-            rep.bad.is_empty(),
-            rep.index != 2,
-            "report of {}",
-            rep.index
-        );
-    }
     let mut all = honest.clone();
     all.push((11, vec![1]));
     let expected = expected_tally(1, &all, &[]);
@@ -78,7 +79,7 @@ async fn ac_e07_corrupted_ct_excluded_revote_counts() {
     );
     assert_eq!(r.result.unwrap().tally, expected);
     let out = c.assert_verified(&e, &expected).await;
-    assert_eq!(out.excluded, 2);
+    assert_eq!(out.excluded, 1);
     c.shutdown().await;
 }
 
@@ -86,7 +87,7 @@ async fn ac_e07_corrupted_ct_excluded_revote_counts() {
 async fn ac_e10_certificate_offline_verification() {
     let c = Cluster::start("e10", ClusterConfig::new(3, timeouts())).await;
     let voters: Vec<u32> = (0..20).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
     let ballots = build_ballots(&e.keys, &votes).await;
     // As the log holds and serves them: the public form.

@@ -1,7 +1,7 @@
 //! CSP mode end to end (AC2): voters get a credential from the CSP after the election exists,
 //! vote and revote; the hub and every warden check each credential; the tally is the plain one
-//! and `verify_election` checks it from `GET /batches/{n}/packages` alone. The voter cap holds at
-//! the issuer and, without it, at the hub.
+//! and `verify_verified_election` checks it from `GET /batches/{n}/packages` alone. The voter
+//! cap holds at the issuer and, without it, at the hub.
 use std::time::Duration;
 
 use csp::{Condition, CspSigningKey, Denied, Grant, Identity, IssueError, Issuer, MemoryStore};
@@ -9,7 +9,7 @@ use wardens_protocol::ElectionId;
 use wardens_protocol::credential::Credential;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::AdmissionError;
-use wardens_sdk::{SdkError, Voter};
+use wardens_sdk::SdkError;
 
 use crate::harness::*;
 use crate::verified::timeouts;
@@ -38,9 +38,11 @@ async fn csp_ballots(
             .iter()
             .map(|(n, v)| {
                 let cred = &creds.iter().find(|(m, _)| m == n).expect("credential").1;
-                Voter::new(voter_sk(*n))
-                    .build_csp_ballot(&keys, v, cred)
-                    .expect("CSP ballot")
+                let at = now_s().clamp(keys.params.start, keys.params.end);
+                let mut env = ballot_at(&keys, *n, v, at);
+                assert_eq!(cred.weight, 1, "ballot_at weighs 1");
+                env.csp_sig = Some(cred.signature.clone());
+                env
             })
             .collect()
     })
@@ -57,7 +59,7 @@ async fn csp_voters_vote_with_credentials_up_to_the_cap() {
     .await;
     let issuer = Issuer::new(CspSigningKey::from_seed(&[0x5C; 32]), MemoryStore::new());
     let e = c
-        .create_csp(c.spec(&[1, 2, 3], 2, 2, 2, 5, 600), issuer.public_key(), 4)
+        .create_csp(c.spec(&[1, 2, 3], 2, 2, 2, 600), issuer.public_key(), 4)
         .await;
     // Credentials are issued once the election exists, with the issuer cap at max_voters.
     let creds: Vec<(u32, Credential)> = (0..4)

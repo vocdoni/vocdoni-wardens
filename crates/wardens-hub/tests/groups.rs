@@ -1,5 +1,5 @@
 //! Election groups at the hub (SPEC.md "Election groups"), S2 AC3: a shard's manifest is
-//! checked against the election and its v2 description and stored once; ballots wait for it;
+//! checked against the election and its v4 description and stored once; ballots wait for it;
 //! a shard is never closed early and its result is embargoed until the group's end; a rerun
 //! amendment is accepted once per attempt, for a shard that failed or never got its manifest;
 //! group objects survive the purge and the schema 20 to 21 migration backfills claims.
@@ -47,10 +47,10 @@ fn ids(nonce: &[u8; 32], shards: u16, index: Option<u16>, count: usize, salt: u8
         .collect()
 }
 
-/// A shard's v2 description.
+/// A shard's v4 description.
 fn doc(gid: &[u8; 32], shard: u16, shards: u16, attempt: u16, salt: u8) -> Vec<u8> {
     format!(
-        r#"{{"v":2,"salt":"{}","title":"National vote","description":"","questions":[{{"title":"Q","description":"","type":"single","options":[{{"title":"A","description":""}},{{"title":"B","description":""}}]}}],"access":"links","group":{{"id":"{}","shard":{shard},"shards":{shards},"attempt":{attempt}}}}}"#,
+        r#"{{"v":4,"salt":"{}","title":"National vote","description":"","layout":{{"type":"single","options":[{{"title":"A","description":""}},{{"title":"B","description":""}}]}},"access":"links","group":{{"id":"{}","shard":{shard},"shards":{shards},"attempt":{attempt}}}}}"#,
         format!("{salt:02x}").repeat(16),
         hex32(gid)
     )
@@ -249,10 +249,10 @@ async fn a_manifest_is_checked_stored_once_and_opens_its_shard() {
     let (e0, e1) = (g.shards[0].eid(), g.shards[1].eid());
     let manifest = GroupPost::Manifest(g.signed.clone());
 
-    // No v2 description stored yet.
+    // No v4 description stored yet.
     let r = post_group(&c, &e0, &manifest).await;
     assert_eq!(code(&r), (400, Some(ErrorCode::BadRequest)));
-    assert!(detail(&r).contains("no v2 description"), "{}", detail(&r));
+    assert!(detail(&r).contains("no v4 description"), "{}", detail(&r));
     for (o, d) in g.shards.iter().zip(&g.docs) {
         assert_eq!(post_doc(&c, &o.eid(), d).await, 200);
     }
@@ -790,11 +790,11 @@ fn group_objects_are_written_once_and_claims_are_backfilled_by_the_migration() {
         hub_store::downgrade_to_20(&path),
         Err(hub_store::HubStoreError::Schema(_))
     ));
-    // A malformed v2 description claims nothing and is refused by the API (claim_of_document).
-    assert!(hub_store::claim_of_document(br#"{"v":2}"#).is_err());
+    // A malformed v4 description claims nothing and is refused by the API (claim_of_document).
+    assert!(hub_store::claim_of_document(br#"{"v":4}"#).is_err());
     assert!(
         hub_store::claim_of_document(
-            br#"{"v":2,"group":{"id":"AB","shard":0,"shards":1,"attempt":0}}"#
+            br#"{"v":4,"group":{"id":"AB","shard":0,"shards":1,"attempt":0}}"#
         )
         .is_err()
     );
@@ -802,6 +802,10 @@ fn group_objects_are_written_once_and_claims_are_backfilled_by_the_migration() {
         hub_store::claim_of_document(br#"{"v":1,"title":"x"}"#),
         Ok(None)
     );
+    // A stock shard's version 2 description claims nothing.
+    let gid = hex32(&[7; 32]);
+    let v2 = format!(r#"{{"v":2,"group":{{"id":"{gid}","shard":0,"shards":1,"attempt":0}}}}"#);
+    assert_eq!(hub_store::claim_of_document(v2.as_bytes()), Ok(None));
 }
 
 /// Ruling R17 (gate G1, G10): a shard that finished with its manifest is never replaced, and

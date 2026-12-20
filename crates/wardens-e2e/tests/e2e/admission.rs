@@ -1,6 +1,7 @@
 //! AC-E11: each admission rejection comes back as its specific `AdmissionError`.
 use std::time::Duration;
 
+use wardens_ballot::testing::with_fake_proof;
 use wardens_crypto::os_rng;
 use wardens_hub::HubTimeouts;
 use wardens_protocol::package::BallotEnvelope;
@@ -24,7 +25,6 @@ async fn ac_e11_admission_specific_errors() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),
-                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
                 ready_deadline: Duration::from_secs(60),
@@ -41,26 +41,30 @@ async fn ac_e11_admission_specific_errors() {
     )
     .await;
     let voters: Vec<u32> = (0..10).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
     let ballots = build_ballots(&e.keys, &votes).await;
     c.submit(&e, ballots[..5].to_vec()).await;
     let log_before = c.client().log(&e.id).await.unwrap();
     // A package with no digest (malformed, or of another election) is signed over its raw
-    // bytes: the hub refuses its header before it checks the signature.
+    // bytes: the hub refuses its header before it checks the signature. One that parses gets
+    // the fake proof of its new bytes, so only the refusal under test applies.
     let resign = |pkg: Vec<u8>, voter: u32| {
         let sk = voter_sk(voter);
-        BallotEnvelope::sign(&e.params, pkg.clone(), &sk, &mut os_rng()).unwrap_or_else(|_| {
-            let digest = wardens_protocol::package::pkg_digest(&pkg);
-            BallotEnvelope {
-                version: wardens_protocol::package::ENVELOPE_VERSION,
-                voter_sig: sk.sign("ballot", &digest, &mut os_rng()).unwrap(),
-                voter_pk: sk.public_key().as_bytes().to_vec(),
-                package: pkg,
-                validity_proof: None,
-                csp_sig: None,
-            }
-        })
+        let signed = BallotEnvelope::sign(&e.params, pkg.clone(), &sk, &mut os_rng());
+        signed
+            .map(|env| with_fake_proof(&e.params, env))
+            .unwrap_or_else(|_| {
+                let digest = wardens_protocol::package::pkg_digest(&pkg);
+                BallotEnvelope {
+                    version: wardens_protocol::package::ENVELOPE_VERSION,
+                    voter_sig: sk.sign("ballot", &digest, &mut os_rng()).unwrap(),
+                    voter_pk: sk.public_key().as_bytes().to_vec(),
+                    package: pkg,
+                    validity_proof: None,
+                    csp_sig: None,
+                }
+            })
     };
     let fresh = |k: usize| ballots[k].clone();
 

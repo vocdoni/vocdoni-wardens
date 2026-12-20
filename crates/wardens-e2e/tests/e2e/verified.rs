@@ -1,9 +1,8 @@
-//! Verified mode (`FLAG_VERIFIED`): proofs kept and forwarded by the hub, checked by every
-//! warden on custody and catch-up, and exclusion by one valid complaint.
+//! Ballot proofs (the shared fake): kept and forwarded by the hub, checked by every warden on
+//! custody and catch-up, and exclusion by one valid complaint.
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
-use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
 use wardens_sdk::SdkError;
@@ -17,7 +16,6 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
         ceremony_timeout: sc(Duration::from_secs(30)),
         report_timeout: sc(Duration::from_secs(10)),
         tally_deadline: sc(Duration::from_secs(120)),
-        partial_grace: sc(Duration::from_millis(300)),
         tick: Duration::from_millis(200),
         auth_timeout: sc(Duration::from_secs(60)),
         ready_deadline: sc(Duration::from_secs(60)),
@@ -32,19 +30,13 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
     }
 }
 
-/// Hub and wardens all check the test ballot proofs and the test complaint pair.
+/// Hub and wardens all check the fake ballot proofs and the test complaint pair.
 pub fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
-    ClusterConfig {
-        hub_validator: digest_validator(),
-        node_validator: digest_validator(),
-        complaints: true,
-        ..ClusterConfig::new(n, timeouts(ack))
-    }
+    ClusterConfig::new(n, timeouts(ack))
 }
 
 pub async fn verified_election(c: &Cluster, committee: &[usize], theta: u8, q: u8) -> Election {
-    let mut spec = c.spec(committee, theta, q, 1, 1, 600);
-    spec.verified = true;
+    let spec = c.spec(committee, theta, q, 1, 600);
     let voters: Vec<u32> = (0..20).collect();
     c.create(spec, &voters).await
 }
@@ -73,7 +65,7 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
     let votes: Vec<Vote> = (0..12).map(|n| (n, vec![u64::from(n % 2)])).collect();
 
     // A ballot without a proof never reaches the wardens.
-    let bare = build_ballots(&e.keys, &votes[..1]).await;
+    let bare = without_proofs(build_ballots(&e.keys, &votes[..1]).await);
     match c.try_submit(&e, bare).await {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
@@ -98,7 +90,7 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
     // The SDK splits the same envelopes instead of sending them as one batch.
     assert_eq!(wardens_sdk::split_for_submission(req.envelopes).len(), 2);
 
-    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let ballots = build_ballots(&e.keys, &votes).await;
     let r = submit_retrying(&c, &e, ballots.clone())
         .await
         .expect("submit verified ballots");
@@ -139,22 +131,22 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
     let c = Cluster::start(
         "v-wrong-proof",
         ClusterConfig {
-            hub_validator: Some(std::sync::Arc::new(AcceptAllValidator)),
+            hub_validator: Some(special(ProofCheck::AcceptAll)),
             ..verified_cluster(3, Duration::from_secs(5))
         },
     )
     .await;
     let e = verified_election(&c, &[1, 2, 3], 2, 2).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    // Verified mode itself makes the hub refuse a ballot without a proof.
-    let bare = build_ballots(&e.keys, &votes[..1]).await;
+    // Admission itself makes the hub refuse a ballot without a proof.
+    let bare = without_proofs(build_ballots(&e.keys, &votes[..1]).await);
     match c.try_submit(&e, bare).await {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.batch_errors, vec![(0, AdmissionError::InvalidProof)]);
         }
         other => panic!("expected BatchRejected, got {other:?}"),
     }
-    let mut ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let mut ballots = build_ballots(&e.keys, &votes).await;
     // A proof made for other bytes.
     ballots[2].validity_proof = ballots[1].validity_proof.clone();
     c.refused_by_custody(&e, ballots.clone()).await;
@@ -201,7 +193,7 @@ async fn verified_altered_cd_is_refused_by_the_wardens() {
     .await;
     let e = verified_election(&c, &[1, 2, 3], 2, 2).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let ballots = build_ballots(&e.keys, &votes).await;
     c.refused_by_custody(&e, ballots).await;
     for i in 1..=3 {
         assert_eq!(
@@ -210,12 +202,6 @@ async fn verified_altered_cd_is_refused_by_the_wardens() {
             "warden {i} stored an altered package"
         );
     }
-    // Without the flag the wardens check no proof, but the altered package no longer matches
-    // its voter's signature: refused all the same.
-    let plain = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1]).await;
-    let ballots = with_proofs(build_ballots(&plain.keys, &[(0, vec![1])]).await);
-    c.refused_by_custody(&plain, ballots).await;
-    assert!(c.client().log(&plain.id).await.unwrap().entries.is_empty());
     c.shutdown().await;
 }
 
@@ -226,7 +212,7 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     c.kill_warden(3).await;
     c.wait_until_disconnected(&[3]).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let ballots = build_ballots(&e.keys, &votes).await;
     c.submit(&e, ballots).await;
 
     // A dishonest hub serves batch 0 with one proof replaced.
@@ -319,74 +305,17 @@ async fn verified_one_valid_complaint_excludes() {
     x.sort();
     ballots.push(two);
     ballots.push(three);
-    c.submit(&e, with_proofs(ballots)).await;
+    c.submit(&e, ballots).await;
     c.close(&e).await;
 
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let ex = c.client().exclusions(&e.id).await.unwrap();
-    assert!(
-        ex.frozen_reports.is_empty(),
-        "no unproven report in verified mode"
-    );
     assert_eq!(ex.set.unwrap().excluded, x);
     assert!(r.abstains.is_empty(), "{r:?}");
     let expected = expected_tally(1, &honest, &[]);
     assert_eq!(expected, vec![10]);
     assert_eq!(r.result.unwrap().tally, expected);
     c.assert_verified(&e, &expected).await;
-    c.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_warden_without_validator_refuses() {
-    let c = Cluster::start(
-        "v-no-validator",
-        ClusterConfig {
-            without_validator: vec![3],
-            ..verified_cluster(3, Duration::from_secs(5))
-        },
-    )
-    .await;
-    // Warden 3 cannot check proofs, so it does not key a verified election (SPEC.md "Verified
-    // mode"): the ceremony never completes and no voter can start.
-    let mut spec = c.spec(&[1, 2, 3], 2, 3, 1, 1, 600);
-    spec.verified = true;
-    let org = c.organizer();
-    let params = org
-        .create_election(spec, vec![CensusEntry::unit(voter_vid(0))], &c.trusted())
-        .await
-        .expect("the hub creates it");
-    let ready = org
-        .wait_ready(&params.election_id, &c.trusted(), Duration::from_secs(5))
-        .await;
-    assert!(ready.is_err(), "{ready:?}");
-    // An election without the flag needs no warden validator: warden 3 acks it. (The proof is
-    // for the hub's validator, which wants one in every election.)
-    let plain = c.create(c.spec(&[1, 2, 3], 2, 3, 1, 1, 600), &[0]).await;
-    let ballots = with_proofs(build_ballots(&plain.keys, &[(0, vec![1])]).await);
-    let r = submit_retrying(&c, &plain, ballots).await.unwrap();
-    assert_eq!(r.certificate.acks.len(), 3);
-    c.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_election_needs_a_hub_validator() {
-    let c = Cluster::start(
-        "v-hub-no-validator",
-        ClusterConfig::new(3, timeouts(Duration::from_secs(20))),
-    )
-    .await;
-    let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 1, 600);
-    spec.verified = true;
-    let census = vec![CensusEntry::unit(voter_vid(0))];
-    match c
-        .organizer()
-        .create_election(spec, census, &c.trusted())
-        .await
-    {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InvalidParams, "{a:?}"),
-        other => panic!("expected InvalidParams, got {other:?}"),
-    }
     c.shutdown().await;
 }

@@ -2,14 +2,16 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use wardens_ballot::testing::{fake_ballot, fake_ballot_corrupt_ct, fake_ballot_off_polynomial};
+use wardens_crypto::lattice::Matrix;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
-use wardens_sdk::Voter;
 
 use super::keys::voter_sk;
 
@@ -42,7 +44,7 @@ where
 /// One ballot to build: voter number and vote vector.
 pub type Vote = (u32, Vec<u64>);
 
-/// Builds and signs the ballots with the SDK `Voter` (OS CSPRNG), in parallel on the blocking
+/// Builds and signs the ballots with the fake proof (OS CSPRNG), in parallel on the blocking
 /// pool, preserving order; every voter weighs 1.
 pub async fn build_ballots(keys: &VerifiedKeySet, votes: &[Vote]) -> Vec<BallotEnvelope> {
     build_weighted_ballots(keys, votes, &[]).await
@@ -58,25 +60,22 @@ pub async fn build_weighted_ballots(
     const CHUNK: usize = 25;
     // One cast time for the whole call: ties go to log order (SPEC.md "Ballot order"), so a
     // revote listed after its voter's first ballot counts however the parallel builds finish.
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_secs();
-    let at = now.clamp(keys.params.start, keys.params.end);
+    let at = now_s().clamp(keys.params.start, keys.params.end);
     let weights: std::collections::HashMap<u32, u64> = weights.iter().copied().collect();
+    let matrix = Arc::new(matrix_of(keys));
     let mut tasks = Vec::new();
     for chunk in votes.chunks(CHUNK) {
-        let keys = keys.clone();
+        let (keys, matrix) = (keys.clone(), matrix.clone());
         let chunk: Vec<_> = chunk
             .iter()
             .map(|(n, v)| (*n, v.clone(), weights.get(n).copied().unwrap_or(1)))
             .collect();
         tasks.push(tokio::task::spawn_blocking(move || {
+            let mut rng = wardens_crypto::os_rng();
             chunk
                 .iter()
                 .map(|(n, v, w)| {
-                    Voter::new(voter_sk(*n))
-                        .build_weighted_ballot_at(&keys, v, *w, at)
+                    fake_ballot(&keys, &matrix, &voter_sk(*n), v, *w, at, &mut rng)
                         .expect("build ballot")
                 })
                 .collect::<Vec<_>>()
@@ -89,6 +88,25 @@ pub async fn build_weighted_ballots(
     out
 }
 
+fn matrix_of(keys: &VerifiedKeySet) -> Matrix {
+    Matrix::for_election(&keys.params.election_id).expect("matrix")
+}
+
+/// Voter `voter`'s ballot of weight 1 cast at `at`, built on this thread (an SDK build callback).
+pub fn ballot_at(keys: &VerifiedKeySet, voter: u32, votes: &[u64], at: u64) -> BallotEnvelope {
+    let mut rng = wardens_crypto::os_rng();
+    fake_ballot(
+        keys,
+        &matrix_of(keys),
+        &voter_sk(voter),
+        votes,
+        1,
+        at,
+        &mut rng,
+    )
+    .expect("build ballot")
+}
+
 /// Builds one ballot of weight 1 whose package carries `cast_at` instead of the voter's clock:
 /// a ballot signed earlier and held back, or one dated outside the window.
 pub async fn build_ballot_cast_at(
@@ -97,16 +115,19 @@ pub async fn build_ballot_cast_at(
     votes: Vec<u64>,
     cast_at: u64,
 ) -> BallotEnvelope {
-    use wardens_crypto::lattice::Matrix;
-    use wardens_protocol::package::build_package;
     let keys = keys.clone();
     tokio::task::spawn_blocking(move || {
-        let sk = voter_sk(voter);
-        let vid = wardens_protocol::params::voter_id(sk.public_key().as_bytes());
-        let matrix = Matrix::for_election(&keys.params.election_id).expect("matrix");
         let mut rng = wardens_crypto::os_rng();
-        let pkg = build_package(&keys, &matrix, &vid, 1, cast_at, &votes, &mut rng).expect("pkg");
-        BallotEnvelope::sign(&keys.params, pkg, &sk, &mut rng).expect("sign")
+        fake_ballot(
+            &keys,
+            &matrix_of(&keys),
+            &voter_sk(voter),
+            &votes,
+            1,
+            cast_at,
+            &mut rng,
+        )
+        .expect("build ballot")
     })
     .await
     .expect("ballot task")
@@ -121,16 +142,26 @@ pub async fn build_corrupt_ballot(
 ) -> BallotEnvelope {
     let keys = keys.clone();
     tokio::task::spawn_blocking(move || {
-        Voter::new(voter_sk(voter))
-            .build_ballot_corrupt_ct(&keys, &votes, &indices)
-            .expect("build corrupt ballot")
+        let at = now_s().clamp(keys.params.start, keys.params.end);
+        let mut rng = wardens_crypto::os_rng();
+        fake_ballot_corrupt_ct(
+            &keys,
+            &matrix_of(&keys),
+            &voter_sk(voter),
+            &votes,
+            &indices,
+            at,
+            &mut rng,
+        )
+        .expect("build corrupt ballot")
     })
     .await
     .expect("ballot task")
 }
 
 /// Builds one ballot whose shares of every warden in `indices` are shifted by one, so they lie
-/// on no single polynomial while every commitment still opens.
+/// on no single polynomial while every commitment still opens; its fake proof stands for an
+/// unsound one.
 pub async fn build_ballot_off_polynomial(
     keys: &VerifiedKeySet,
     voter: u32,
@@ -139,9 +170,18 @@ pub async fn build_ballot_off_polynomial(
 ) -> BallotEnvelope {
     let keys = keys.clone();
     tokio::task::spawn_blocking(move || {
-        Voter::new(voter_sk(voter))
-            .build_ballot_off_polynomial(&keys, &votes, &indices)
-            .expect("build off-polynomial ballot")
+        let at = now_s().clamp(keys.params.start, keys.params.end);
+        let mut rng = wardens_crypto::os_rng();
+        fake_ballot_off_polynomial(
+            &keys,
+            &matrix_of(&keys),
+            &voter_sk(voter),
+            &votes,
+            &indices,
+            at,
+            &mut rng,
+        )
+        .expect("build off-polynomial ballot")
     })
     .await
     .expect("ballot task")

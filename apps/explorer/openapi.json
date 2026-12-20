@@ -2046,7 +2046,7 @@
       },
       "ElectionGroup": {
         "type": "object",
-        "description": "The group an election's stored v2 description claims (SPEC.md \"Election groups\").\n`manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that\nlists the election; readers still compare it with the digest they pinned.",
+        "description": "The group an election's stored shard (v4) description claims (SPEC.md \"Election groups\").\n`manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that\nlists the election; readers still compare it with the digest they pinned.",
         "required": [
           "groupId",
           "shard",

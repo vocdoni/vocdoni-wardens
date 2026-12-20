@@ -1,5 +1,6 @@
 //! Shared e2e harness: a real hub and ν warden nodes in this process, all with the ballot and
-//! complaint proofs, and the verified election setup in order (eid, weighted census, policy).
+//! complaint proofs, and the verified election setup in order (eid, weighted census, policy
+//! sent with `CreateElection`).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -21,7 +22,7 @@ use wardens_crypto::{UserSigningKey, WardenSigningKey, os_rng};
 use wardens_hub::hooks::{HubCrashPoint, HubHooks};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::hooks::NodeHooks;
-use wardens_node::{WardenConfig, WardenHandle, identity};
+use wardens_node::{Proofs, WardenConfig, WardenHandle, identity};
 use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintProver;
@@ -64,7 +65,6 @@ pub fn timeouts() -> HubTimeouts {
         report_timeout: Duration::from_secs(10),
         ready_deadline: Duration::from_secs(60),
         tally_deadline: Duration::from_secs(120),
-        partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(200),
         auth_timeout: Duration::from_secs(60),
         transfer_idle: Duration::from_secs(60),
@@ -137,8 +137,9 @@ pub struct Cluster {
     wardens: Vec<WardenHandle>,
     /// Each warden's config, kept so a stopped warden restarts on the same data dir.
     configs: Vec<(WardenId, WardenConfig)>,
+    /// The hub's; it registers each policy at `CreateElection`.
     pub validator: Arc<StarkValidator>,
-    /// One per warden; each registers the election policy itself.
+    /// One per warden; each registers the hub-served policy at its key ceremony.
     warden_validators: Vec<Arc<StarkValidator>>,
     pub hub_db: PathBuf,
     pub trusted: TrustedWardens,
@@ -215,11 +216,15 @@ impl Cluster {
             .collect();
         let validator = Arc::new(StarkValidator::new());
         let listen = "127.0.0.1:0".parse().expect("listen address");
-        let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
+        let mut cfg = HubConfig::with_defaults(
+            listen,
+            work.join("hub"),
+            registry,
+            validator.clone(),
+            Arc::new(WardensComplaintVerifier),
+        );
         cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
         cfg.allow_any_organizer = true;
-        cfg.validator = Some(validator.clone());
-        cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
         cfg.alter_offered_cd = setup.alter_offered_cd;
         cfg.replay_logged = setup.replay_logged;
         cfg.hold_purge = setup.hold_purge;
@@ -237,16 +242,18 @@ impl Cluster {
         for (dir, pk) in dirs.into_iter().zip(&keys) {
             let pos = committee.iter().position(|w| *w == warden_id(pk));
             let index = u8::try_from(pos.expect("in committee") + 1).expect("index");
-            let mut cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone());
             let v = Arc::new(StarkValidator::new());
-            cfg.validator = Some(v.clone());
-            warden_validators.push(v);
+            warden_validators.push(v.clone());
             let prover = setup.complaint_provers.iter().find(|(i, _)| *i == index);
-            cfg.complaint_prover = Some(match prover {
-                Some((_, p)) => p.clone(),
-                None => Arc::new(WardensComplaintProver),
-            });
-            cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+            let proofs = Proofs {
+                validator: v,
+                complaint_prover: match prover {
+                    Some((_, p)) => p.clone(),
+                    None => Arc::new(WardensComplaintProver),
+                },
+                complaint_verifier: Arc::new(WardensComplaintVerifier),
+            };
+            let mut cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone(), proofs);
             // One proof at a time per warden bounds memory on CI runners; a short progress
             // period keeps a warden still proving at the close inside `report_timeout`.
             cfg.proving_slots = 1;
@@ -441,21 +448,18 @@ impl Cluster {
                 .check_census(&census)
                 .expect("census within the policy");
         }
-        self.validator.register(policy.clone()).expect("register");
-        for v in &self.warden_validators {
-            v.register(policy.clone()).expect("register at a warden");
-        }
-        let circuit = self.validator.get(&eid).expect("registered");
-
         let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");
         (self.client)
             .create_election(&CreateElection {
                 params: params.clone(),
                 census,
                 organizer_sig,
+                policy: policy.encode(),
             })
             .await
             .expect("create election");
+        // The hub registered the policy it was sent; the prover shares its circuit.
+        let circuit = self.validator.get(&eid).expect("registered");
         let client = &self.client;
         let key_set = wait_until("key set", CONNECT_TIMEOUT, || async move {
             client.election(&eid).await.ok()?.key_set
@@ -467,6 +471,9 @@ impl Cluster {
             (client.election(&eid).await.ok()?.state == ElectionState::Ready).then_some(())
         })
         .await;
+        for v in &self.warden_validators {
+            assert!(v.get(&eid).is_some(), "a warden keyed without the policy");
+        }
         Election {
             policy,
             keys,
