@@ -226,6 +226,9 @@ target/release/warden policy --data-dir $D/w1 --election <election id hex>  # wh
 ```
 
 `crates/wardens-daemons/tests/smoke.rs` runs one election on these entry points.
+`warden run --body-mirror <url>` (repeatable) names caches of the hub's body route, tried in
+order before the hub; each must be `https` unless its host is loopback, or the warden refuses to
+start. This build checks the list and still reads every body from the hub.
 [Binaries and the ballot policy](SPEC.md#133-binaries-and-the-ballot-policy) lists the extra flags
 and the creation order; size `--proving-slots` and the deadlines from [The
 residual](SPEC.md#105-the-residual). The tally deadline can be extended by the organizer up to 24 h

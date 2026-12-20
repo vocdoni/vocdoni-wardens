@@ -48,8 +48,9 @@ pub enum Cmd {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    /// Offline, warden stopped: takes warden.db back to `version` (default: one version back), 16
-    /// to 15 then 15 to 14. Schema 17 does not go back (SPEC.md "Rollback").
+    /// Offline, warden stopped: takes warden.db back to `version` (default: one version back), 18
+    /// to 17 (refused while an election runs), 16 to 15 then 15 to 14. Schema 17 does not go
+    /// back (SPEC.md "Rollback").
     DowngradeSchema {
         #[arg(long)]
         data_dir: PathBuf,
@@ -81,6 +82,14 @@ pub struct RunArgs {
     /// How often a warden still proving at the close reports progress (default 10).
     #[arg(long)]
     pub progress_interval_secs: Option<u64>,
+    /// A cache of the hub's body route, tried before the hub; repeatable, in order. `https`
+    /// unless its host is loopback.
+    #[arg(long = "body-mirror", value_name = "URL", value_parser = parse_url)]
+    pub body_mirror: Vec<wardens_node::config::Url>,
+}
+
+fn parse_url(s: &str) -> Result<wardens_node::config::Url, String> {
+    wardens_node::config::Url::parse(s).map_err(|e| e.to_string())
 }
 
 fn parse_election(s: &str) -> Result<ElectionId, String> {
@@ -117,6 +126,8 @@ pub fn warden_config(
         anyhow::ensure!(n > 0, "--proving-slots must be > 0");
         cfg.proving_slots = n;
     }
+    cfg.body_mirrors = args.body_mirror.clone();
+    cfg.validate().context("--body-mirror")?;
     Ok(cfg)
 }
 

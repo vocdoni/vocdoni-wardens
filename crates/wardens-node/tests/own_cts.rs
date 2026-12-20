@@ -21,7 +21,8 @@ fn edit_cts(offer: HubToWarden, edit: impl FnOnce(&mut Vec<Vec<u8>>)) -> HubToWa
         batch_no,
         prev_head,
         d_b,
-        envelopes,
+        digests,
+        body_hashes,
         mut cts,
     } = offer
     else {
@@ -33,7 +34,8 @@ fn edit_cts(offer: HubToWarden, edit: impl FnOnce(&mut Vec<Vec<u8>>)) -> HubToWa
         batch_no,
         prev_head,
         d_b,
-        envelopes,
+        digests,
+        body_hashes,
         cts,
     }
 }

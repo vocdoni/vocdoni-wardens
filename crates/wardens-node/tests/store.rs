@@ -140,6 +140,7 @@ fn pkg(tag: u8) -> PackageRow {
         cast_at: 0,
         bytes: vec![tag; 8],
         own_ct: vec![tag; 1088],
+        body_hash: None,
     }
 }
 
@@ -379,7 +380,7 @@ fn any_other_schema_version_is_refused() {
 /// package's bytes once per election.
 #[test]
 fn schema_7_to_13_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 17);
+    assert_eq!(NODE_SCHEMA_VERSION, 18);
     for old in [7i64, 8, 9, 10, 11, 12, 13] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
@@ -479,6 +480,7 @@ fn bind_freeze_acks_once_and_its_rows_are_write_once() {
         exclusion_digest: [2; 32],
         counted_set_digest: [3; 32],
         sums_digest: [5; 32],
+        proofs_root: Some([6; 32]),
     };
     let (b, first) = bind_freeze(&mut conn, &f, || Ok(WardenToHub::Ok)).unwrap();
     assert_eq!(b, Binding::Fresh);
@@ -791,6 +793,7 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
         cast_at,
         bytes: vec![tag; 8],
         own_ct: vec![tag; 1088],
+        body_hash: None,
     };
     // Voter 1's package 2 commits: 1 and 2 go, the newer 3 stays.
     let genesis = [0xAA; 32];
@@ -1073,6 +1076,7 @@ fn pkg_n(i: u32) -> PackageRow {
         cast_at: 0,
         bytes: i.to_le_bytes().repeat(2),
         own_ct: vec![1; 1088],
+        body_hash: None,
     }
 }
 
@@ -1293,7 +1297,8 @@ fn bodies_go_back_to_package_blobs_and_read_the_same() {
     )
     .unwrap();
     drop(conn);
-    assert_eq!(check_upgrade(&path).unwrap(), "schema 17: nothing to do");
+    assert_eq!(check_upgrade(&path).unwrap(), "schema 18: nothing to do");
+    downgrade_to_17(&path).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch("DROP TABLE election_policies; PRAGMA user_version = 16;")
@@ -1310,11 +1315,183 @@ fn bodies_go_back_to_package_blobs_and_read_the_same() {
         .unwrap();
     assert_eq!(blobs, 2);
     drop(c);
-    assert!(check_upgrade(&path).unwrap().starts_with("schema 15 to 17"));
+    assert!(check_upgrade(&path).unwrap().starts_with("schema 15 to 18"));
     let conn = open(&path).unwrap();
     assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
     assert_eq!(
         package_bytes(&conn, &eid, 0, 1).unwrap(),
         Some(2u32.to_le_bytes().repeat(2))
     );
+}
+
+/// A schema 17 file as that build wrote it, holding one verified election in `state`, a
+/// committed package and a cached freeze ack.
+fn v17_file(name: &str, state: &str) -> PathBuf {
+    let path = tmpdir(name).join("warden.db");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    for ddl in [NODE_SCHEMA, NODE_SCHEMA_15, NODE_SCHEMA_16, NODE_SCHEMA_17] {
+        c.execute_batch(ddl).unwrap();
+    }
+    let eid = verified_election(&c, state);
+    c.execute_batch(&format!(
+        "INSERT INTO batches (election_id, batch_no, d_b, prev_head, k, committed, voters)
+             VALUES (x'{e}', 0, x'{z}', x'{z}', 1, 1, 1);
+         INSERT INTO package_bodies (id, election_id, pkg_digest, bytes) VALUES (1, x'{e}', x'{z}', x'01');
+         INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, cast_at, body_id)
+             VALUES (x'{e}', 0, 0, x'{z}', x'{z}', 0, 1);
+         INSERT INTO freeze_ack (election_id, freeze, message) VALUES (x'{e}', x'00', x'0a');
+         PRAGMA user_version = 17;",
+        e = wardens_protocol::wire::hex32(&eid),
+        z = wardens_protocol::wire::hex32(&[0u8; 32]),
+    ))
+    .unwrap();
+    path
+}
+
+/// Inserts the verified election of [`params_fixture`] in `state`; returns its id.
+fn verified_election(c: &rusqlite::Connection, state: &str) -> [u8; 32] {
+    let mut p = params_fixture();
+    p.flags = wardens_protocol::params::FLAG_VERIFIED;
+    c.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, ?2, x'00', 1, x'00', 0, ?3, 0)",
+        params![p.election_id.as_slice(), p.canonical(), state],
+    )
+    .unwrap();
+    p.election_id
+}
+
+fn columns(c: &rusqlite::Connection, table: &str) -> Vec<String> {
+    c.prepare(&format!(
+        "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+    ))
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// Warden migration 17 to 18 (spec "Compatibility and rollout"): refused while an election is
+/// live, the file byte for byte as it was; once it is finished, the new columns come and the
+/// cached messages of the old protocol go.
+#[test]
+fn schema_18_migration_refused_with_a_live_election() {
+    let path = v17_file("migrate_17_live", "voting");
+    let before = std::fs::read(&path).unwrap();
+    match open(&path) {
+        Err(StoreError::Schema(m)) => {
+            assert!(m.contains("schema 17 to 18 refused"), "{m}");
+            assert!(m.contains("not finished (1 such)"), "{m}");
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
+
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), 18);
+    assert!(columns(&conn, "packages").contains(&"body_hash".to_string()));
+    for c in ["body_hash", "body_id", "verified_at", "ann_seq"] {
+        assert!(columns(&conn, "validated").contains(&c.to_string()), "{c}");
+    }
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM freeze_ack"), 0);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM packages"), 1);
+    assert!(
+        conn.execute("DELETE FROM freeze_ack", []).is_ok(),
+        "nothing left to delete is fine"
+    );
+    conn.execute(
+        "INSERT INTO freeze_ack (election_id, freeze, message) VALUES (x'07', x'00', x'00')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        conn.execute("DELETE FROM freeze_ack", []).is_err(),
+        "append-only again"
+    );
+}
+
+/// `warden check-upgrade` on a schema 17 file: names the live election and changes nothing; a
+/// file whose elections are all finished is reported as the migration that would run.
+#[test]
+fn check_upgrade_17_to_18_names_a_live_election_and_changes_nothing() {
+    let path = v17_file("check_17_live", "ready");
+    let before = std::fs::read(&path).unwrap();
+    let eid = wardens_protocol::wire::hex32(&[7u8; 32]);
+    match check_upgrade(&path) {
+        Err(StoreError::Schema(m)) => {
+            assert!(m.contains("schema 17 to 18 refused"), "{m}");
+            assert!(m.contains(&eid), "{m}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let m = check_upgrade(&path).unwrap();
+    assert!(m.contains("schema 17 to 18"), "{m}");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "still untouched");
+}
+
+/// `warden downgrade-schema 17`: refused while an election is live; then exactly the schema 17
+/// columns of `packages` and `validated`, the verified set's 17 columns kept, a body only the
+/// set held deleted, and the next open migrates again.
+#[test]
+fn downgrade_18_to_17_drops_the_new_columns() {
+    let dir = tmpdir("downgrade_18");
+    let path = dir.join("warden.db");
+    let conn = open(&path).unwrap();
+    let eid = wardens_protocol::wire::hex32(&verified_election(&conn, "voting"));
+    drop(conn);
+    match downgrade_to_17(&path) {
+        Err(StoreError::Schema(m)) => assert!(m.contains("not finished"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), 18);
+    conn.execute_batch(&format!(
+        "UPDATE elections SET hub_state = 'finished';
+         INSERT INTO package_bodies (id, election_id, pkg_digest, bytes)
+             VALUES (5, x'{eid}', x'{eid}', x'01');
+         INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq, body_hash, body_id, verified_at, ann_seq)
+             VALUES (x'{eid}', x'02', x'03', 4, 1, x'05', 5, 6, 7);"
+    ))
+    .unwrap();
+    drop(conn);
+    downgrade_to_17(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(user_version(&conn), 17);
+    let fresh = rusqlite::Connection::open_in_memory().unwrap();
+    for ddl in [NODE_SCHEMA, NODE_SCHEMA_15, NODE_SCHEMA_16, NODE_SCHEMA_17] {
+        fresh.execute_batch(ddl).unwrap();
+    }
+    for table in ["packages", "validated"] {
+        assert_eq!(columns(&conn, table), columns(&fresh, table), "{table}");
+    }
+    let indexes = |c: &rusqlite::Connection| -> Vec<String> {
+        c.prepare("SELECT name FROM sqlite_schema WHERE type IN ('index', 'trigger') ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(indexes(&conn), indexes(&fresh));
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM validated WHERE seq = 1 AND cast_at = 4"
+        ),
+        1
+    );
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM package_bodies"), 0);
+    drop(conn);
+    assert_eq!(user_version(&open(&path).unwrap()), 18);
 }

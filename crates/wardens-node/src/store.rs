@@ -294,9 +294,9 @@ CREATE TRIGGER IF NOT EXISTS election_policies_written_once BEFORE UPDATE ON ele
 BEGIN SELECT RAISE(ABORT, 'a ballot policy is written once'); END;
 "#;
 
-/// Run by the 14-16 to 17 migration only: the cached outgoing messages hold protocol 11 variant
-/// indices (a stored Ready would decode as another message). Every election of a migrated file
-/// is terminal, so none is sent again; the append-only triggers come back as they were.
+/// Run by the migrations only: cached messages and acked freezes hold an older protocol's
+/// encoding. Every election of a migrated file is terminal, so none is sent again; the
+/// append-only triggers come back as they were.
 const DROP_CACHED_MESSAGES_17: &str = r#"
 DELETE FROM exclusion_report;
 DROP TRIGGER freeze_ack_no_delete;
@@ -309,13 +309,49 @@ CREATE TRIGGER IF NOT EXISTS tally_output_no_delete BEFORE DELETE ON tally_outpu
 BEGIN SELECT RAISE(ABORT, 'tally_output is append-only'); END;
 "#;
 
-/// Schema version kept in `PRAGMA user_version`. Versions 14 to 16 are migrated on open unless
-/// [`upgrade_refusal`] names an election; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 17;
+/// What schema 18 adds to 17 (protocol 13): each package's body address, and the verified set's
+/// body, verification time and announced position. A body goes with the last `validated` row
+/// referencing it unless a package does; `downgrade_to_17` undoes it.
+pub const NODE_SCHEMA_18: &str = r#"
+ALTER TABLE packages ADD COLUMN body_hash BLOB
+    CHECK (body_hash IS NULL OR length(body_hash) = 32);
+ALTER TABLE validated ADD COLUMN body_hash BLOB;
+ALTER TABLE validated ADD COLUMN body_id INTEGER REFERENCES package_bodies(id);
+ALTER TABLE validated ADD COLUMN verified_at INTEGER;
+ALTER TABLE validated ADD COLUMN ann_seq INTEGER;
+CREATE INDEX IF NOT EXISTS validated_by_verified ON validated(election_id, verified_at);
+CREATE INDEX IF NOT EXISTS validated_by_ann_seq ON validated(election_id, ann_seq)
+    WHERE ann_seq IS NOT NULL;
+CREATE INDEX IF NOT EXISTS validated_by_body ON validated(body_id) WHERE body_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS package_bodies_freed_by_validated AFTER DELETE ON validated
+WHEN OLD.body_id IS NOT NULL
+BEGIN
+    DELETE FROM package_bodies WHERE id = OLD.body_id
+        AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = OLD.body_id)
+        AND NOT EXISTS (SELECT 1 FROM validated WHERE body_id = OLD.body_id);
+END;
+"#;
 
-/// Why a schema 14 to 16 file cannot move to 17: an election still running, or one without
-/// `FLAG_VERIFIED` (finished included); a build of 17 can neither serve nor read them. The
-/// first such election and the count, `None` when there is none.
+/// `validated` as schema 17 has it (in [`NODE_SCHEMA`]), re-created by `downgrade_to_17`.
+const VALIDATED_17: &str = r#"
+CREATE TABLE validated (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,
+    cast_at     INTEGER NOT NULL,                 -- header cast_at, as in `packages`
+    seq         INTEGER NOT NULL,                 -- the voter's validation order; refreshed on re-validation
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS validated_by_voter ON validated(election_id, voter_id, seq);
+"#;
+
+/// Schema version kept in `PRAGMA user_version`. Versions 14 to 17 are migrated on open unless
+/// [`upgrade_refusal`] names an election; any other is refused.
+pub const NODE_SCHEMA_VERSION: i64 = 18;
+
+/// Why a schema 14 to 17 file cannot move to 18: an election still running, or one without
+/// `FLAG_VERIFIED` (finished included); this build can neither serve nor read them. The first
+/// such election and the count, `None` when there is none.
 pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, StoreError> {
     let live = ids(
         conn,
@@ -356,7 +392,7 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, StoreError> 
 }
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
-/// file gets [`NODE_SCHEMA`] to [`NODE_SCHEMA_17`]; a version 14 to 16 file is migrated in the
+/// file gets [`NODE_SCHEMA`] to [`NODE_SCHEMA_18`]; a version 14 to 17 file is migrated in the
 /// transaction that reads its version, after [`upgrade_refusal`] found nothing; any other
 /// version, or a refusal, leaves the file as it is. The own ciphertexts of elections already
 /// destroyed are deleted before it is used (idempotent).
@@ -395,9 +431,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
             tx.execute_batch(NODE_SCHEMA_15)?;
             tx.execute_batch(NODE_SCHEMA_16)?;
             tx.execute_batch(NODE_SCHEMA_17)?;
+            tx.execute_batch(NODE_SCHEMA_18)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
-        14..=16 => {
+        14..=17 => {
             // Checked again under the write lock: the file may have changed since.
             if let Some(why) = upgrade_refusal(&tx)? {
                 return Err(StoreError::Schema(format!(
@@ -410,8 +447,12 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
             if version <= 15 {
                 tx.execute_batch(NODE_SCHEMA_16)?;
             }
-            tx.execute_batch(NODE_SCHEMA_17)?;
+            if version <= 16 {
+                tx.execute_batch(NODE_SCHEMA_17)?;
+            }
+            // Protocol 13 changed the stored `Freeze` and messages, as 12 did (P5).
             tx.execute_batch(DROP_CACHED_MESSAGES_17)?;
+            tx.execute_batch(NODE_SCHEMA_18)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         v => {
@@ -888,6 +929,9 @@ pub struct PackageRow {
     pub bytes: Vec<u8>,
     /// This warden's `ct_i`, checked against the public form's `cd_i` before it is stored.
     pub own_ct: Vec<u8>,
+    /// The address of the body this warden checked the package from (`None` only in tests of
+    /// the store alone); the freeze's `proofs_root` is recomputed from it.
+    pub body_hash: Option<Digest>,
 }
 
 /// A row of `elections`, decoded.
@@ -1227,19 +1271,57 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<String, StoreError> {
             "schema {v} to {to} refused: {why}"
         )));
     }
+    let bodies = "the body address of each package and the verified set's columns; cached \
+                  messages of finished elections are dropped";
     Ok(match v {
         _ if v == to => format!("schema {v}: nothing to do"),
         14 | 15 => format!(
-            "schema {v} to {to}: adds package_bodies and election_policies; stored packages \
-             keep their bytes in package_blobs until the purge"
+            "schema {v} to {to}: adds package_bodies, election_policies and {bodies}; stored \
+             packages keep their bytes in package_blobs until the purge"
         ),
-        16 => format!("schema {v} to {to}: adds election_policies"),
+        16 => format!("schema {v} to {to}: adds election_policies and {bodies}"),
+        17 => format!("schema {v} to {to}: adds {bodies}"),
         _ => {
             return Err(StoreError::Schema(format!(
                 "schema {v}: this build reads 14 to {to}"
             )));
         }
     })
+}
+
+/// Takes a schema 18 file back to 17 (`warden downgrade-schema 17`) in one transaction, refused
+/// while an election is live. `validated.body_id` has a foreign key, which `DROP COLUMN` refuses:
+/// the table is re-created as 17 has it, keeping its 17 columns; bodies only it held go.
+pub fn downgrade_to_17(path: &std::path::Path) -> Result<(), StoreError> {
+    let mut conn = Connection::open(path)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v != 18 {
+        return Err(StoreError::Schema(format!(
+            "version {v}: only a version 18 file goes back to 17"
+        )));
+    }
+    if let Some(why) = upgrade_refusal(&tx)? {
+        return Err(StoreError::Schema(format!(
+            "schema 18 to 17 refused: {why}"
+        )));
+    }
+    tx.execute_batch(&format!(
+        "DROP TRIGGER package_bodies_freed_by_validated;
+         CREATE TEMP TABLE validated_17 AS
+             SELECT election_id, pkg_digest, voter_id, cast_at, seq FROM validated;
+         DROP TABLE validated;
+         {VALIDATED_17}
+         INSERT INTO validated SELECT * FROM temp.validated_17;
+         DROP TABLE temp.validated_17;
+         DELETE FROM package_bodies
+             WHERE NOT EXISTS (SELECT 1 FROM packages p WHERE p.body_id = package_bodies.id);
+         ALTER TABLE packages DROP COLUMN body_hash;
+         PRAGMA user_version = 17;"
+    ))?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Takes a schema 16 file back to 15 (`warden downgrade-schema 15`): every body goes back to
@@ -1288,7 +1370,15 @@ pub fn downgrade_to_15(path: &std::path::Path, chunk: u64) -> Result<(), StoreEr
             )?;
             freed.push(id);
         }
-        free_bodies(&tx, &freed)?;
+        // Schema 16 has no verified-set reference to check.
+        let mut free = tx.prepare_cached(
+            "DELETE FROM package_bodies WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = ?1)",
+        )?;
+        for id in &freed {
+            free.execute([id])?;
+        }
+        drop(free);
         tx.commit()?;
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     }
@@ -1632,8 +1722,8 @@ fn insert_batch(
     )?;
     let mut meta = tx.prepare_cached(
         "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, nonce,
-             cast_at, body_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             cast_at, body_id, body_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?;
     // A body the election holds already (a replaced offer, a caught-up batch equal to the
     // pending one) is not written again.
@@ -1664,7 +1754,8 @@ fn insert_batch(
             p.voter_id.as_slice(),
             p.nonce.as_ref().map(|x| x.as_slice()),
             i64::try_from(p.cast_at).unwrap_or(i64::MAX),
-            id
+            id,
+            p.body_hash.as_ref().map(|h| h.as_slice())
         ])?;
         ct.execute(params![eid.as_slice(), n, pos, p.own_ct])?;
     }
@@ -1691,12 +1782,13 @@ fn pending_bodies(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Deletes those of `ids` that no package references any more, in the caller's transaction,
-/// after the replacing batch is in (SPEC.md "Custody").
+/// Deletes those of `ids` that no package or verified-set row references any more, in the
+/// caller's transaction, after the replacing batch is in (SPEC.md "Custody").
 fn free_bodies(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<(), StoreError> {
     let mut stmt = tx.prepare_cached(
         "DELETE FROM package_bodies WHERE id = ?1
-         AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = ?1)",
+         AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM validated WHERE body_id = ?1)",
     )?;
     for id in ids {
         stmt.execute([id])?;
@@ -2270,6 +2362,29 @@ pub fn logged_packages(
             },
             Status::parse(status)?,
         ));
+    }
+    Ok(out)
+}
+
+/// The `body_hash` stored with each of `packages` (by position), in order; `None` for a package
+/// stored without one.
+pub fn body_hashes(
+    conn: &Connection,
+    eid: &ElectionId,
+    packages: &[LoggedPackage],
+) -> Result<Vec<Option<Digest>>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT body_hash FROM packages WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+    )?;
+    let mut out = Vec::with_capacity(packages.len());
+    for p in packages {
+        let h: Option<Vec<u8>> = stmt
+            .query_row(params![eid.as_slice(), p.batch_no, p.position], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        out.push(h.map(|h| to32(h, "body_hash")).transpose()?);
     }
     Ok(out)
 }

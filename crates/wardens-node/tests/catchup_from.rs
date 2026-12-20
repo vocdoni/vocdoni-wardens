@@ -149,3 +149,54 @@ async fn a_suffix_that_does_not_start_at_the_local_head_is_refused() {
     assert_eq!(committed(&h), 1);
     assert!(h.hub.with(|s| s.batch_calls.is_empty()));
 }
+
+/// Protocol 13 catch-up: the batch response carries no proofs; each body is read from the hub
+/// by the address the batch names, checked, and that address stored with its package.
+#[tokio::test]
+async fn catch_up_fetches_bodies_and_stores_body_hash() {
+    let mut h = Harness::new("from_bodies", election(&[0, 1, 2], 2, 2, 1, 6, 115));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
+    h.commit_by_catch_up(batch.clone()).await;
+    assert_eq!(committed(&h), 1);
+    let want: Vec<_> = batch.iter().map(|p| h.body_hash_of(p)).collect();
+    let asked: Vec<_> = h
+        .hub
+        .with(|s| s.body_calls.iter().map(|(b, _)| *b).collect());
+    assert_eq!(asked, want, "each body once, in position order");
+    let stored: Vec<Vec<u8>> = h
+        .db()
+        .prepare("SELECT body_hash FROM packages ORDER BY position")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(stored, want.iter().map(|b| b.to_vec()).collect::<Vec<_>>());
+
+    // A body the hub no longer has: nothing of its batch is stored, and the next poll retries.
+    let next = vec![h.ballot(2, &[1])];
+    h.commit_by_catch_up(next.clone()).await;
+    assert_eq!(committed(&h), 2);
+    let later = vec![h.ballot(3, &[1])];
+    let gone = {
+        let n = h.committed.len() as u32;
+        let entry = h.hub_commit(later.clone(), vec![], &[2, 3]);
+        let hash = h.body_hash_of(&later[0]);
+        h.hub.with(|s| {
+            let gone = wardens_node::hub_api::BodyAnswer::NotFound;
+            s.body_answers.insert(hash, gone)
+        });
+        (n, entry)
+    };
+    let _ = h
+        .node
+        .handle_push(wardens_protocol::wire::HubToWarden::BatchCommitted {
+            election_id: h.e.eid(),
+            batch_no: gone.0,
+            d_b: gone.1.d_b,
+            log_head: gone.1.log_head,
+        })
+        .await;
+    assert_eq!(committed(&h), 2, "not stored without its body");
+}

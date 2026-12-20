@@ -13,18 +13,21 @@
     )
 )]
 
+pub(crate) mod bodies;
 pub mod budget;
 pub mod catchup;
 pub mod ceremony;
 pub mod config;
 pub mod custody;
 pub mod error;
+pub(crate) mod fetch;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
 pub mod hub_api;
 pub mod identity;
 pub mod metrics;
 pub mod reconcile;
+pub(crate) mod record;
 pub mod secrets;
 pub mod session;
 pub mod store;
@@ -33,7 +36,7 @@ pub mod tally;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
@@ -68,6 +71,7 @@ pub use config::{NodeTimeouts, Proofs, WardenConfig};
 pub use error::NodeError;
 pub use session::{WardenHandle, run};
 
+use crate::bodies::{BodyFetcher, BodySink, Item};
 use crate::budget::ProvingBudget;
 use crate::hub_api::HubApi;
 use crate::metrics::{Metrics, Snapshot};
@@ -95,7 +99,8 @@ pub fn stored_policy(
     Ok(store::stored_policy(&conn, eid)?)
 }
 
-/// `warden downgrade-schema [VERSION]`: back to `to` (one version back by default), 16 to 15
+/// `warden downgrade-schema [VERSION]`: back to `to` (one version back by default), 18 to 17
+/// ([`store::downgrade_to_17`], refused while an election is live), 16 to 15
 /// ([`store::downgrade_to_15`], 64 MiB a transaction) then 15 to 14 ([`store::downgrade_to_14`]).
 /// Schema 17 does not go back: its elections are verified-only, with stored policies, and the
 /// previous builds cannot serve them (SPEC.md "Signals, timeouts and versions").
@@ -103,7 +108,8 @@ pub fn downgrade_schema(data_dir: &std::path::Path, to: Option<i64>) -> Result<i
     let _lock = store::lock_data_dir(data_dir)?;
     let path = data_dir.join(DB_FILE);
     let mut v = store::schema_version(&path)?;
-    if v == 17 {
+    let to = to.unwrap_or(v - 1);
+    if v == 17 || (v == 18 && to < 17) {
         return Err(store::StoreError::Schema(
             "schema 17 does not go back: keep this build, or wipe the data directory and run \
              the previous one"
@@ -111,7 +117,6 @@ pub fn downgrade_schema(data_dir: &std::path::Path, to: Option<i64>) -> Result<i
         )
         .into());
     }
-    let to = to.unwrap_or(v - 1);
     if !(14..v).contains(&to) {
         return Err(
             store::StoreError::Schema(format!("version {v} does not go back to {to}")).into(),
@@ -119,6 +124,7 @@ pub fn downgrade_schema(data_dir: &std::path::Path, to: Option<i64>) -> Result<i
     }
     while v > to {
         match v {
+            18 => store::downgrade_to_17(&path)?,
             16 => store::downgrade_to_15(&path, 64 << 20)?,
             15 => store::downgrade_to_14(&path)?,
             _ => return Err(store::StoreError::Schema(format!("version {v}")).into()),
@@ -188,6 +194,14 @@ pub(crate) struct Core {
     offers_in_flight: AtomicUsize,
     /// The vacuum run in progress, kept across the passes that pause it.
     vacuum: Mutex<VacuumPace>,
+    /// Reads bodies (`fetch.rs`) and records what passed (`record.rs`); started on first use,
+    /// since the builders (`with_hooks`, ...) need the only reference to the core.
+    pub(crate) fetcher: OnceLock<Arc<dyn BodyFetcher>>,
+    pub(crate) sink: OnceLock<Arc<dyn BodySink>>,
+    /// This member's seats on the body route, from the live session's `SessionAccepted`.
+    fetch_token: Mutex<[u8; 32]>,
+    /// `--body-mirror`, read by the fetcher.
+    pub(crate) body_mirrors: Vec<config::Url>,
     #[cfg(feature = "test-hooks")]
     pub(crate) hooks: hooks::NodeHooks,
     #[cfg(feature = "test-hooks")]
@@ -452,6 +466,18 @@ impl Core {
         locked(&self.csp_keys).remove(eid);
         locked(&self.unopenable_finals).remove(eid);
         locked(&self.checked_offers).remove(eid);
+        if let Some(f) = self.fetcher.get() {
+            f.forget(eid);
+        }
+    }
+
+    /// The fetch token of the current (or last) session; zero before the first.
+    pub(crate) fn fetch_token(&self) -> [u8; 32] {
+        *locked(&self.fetch_token)
+    }
+
+    pub(crate) fn set_fetch_token(&self, token: [u8; 32]) {
+        *locked(&self.fetch_token) = token;
     }
 
     /// Runs `f` on the DB in the calling (blocking) thread. Refused once the node is dead.
@@ -949,6 +975,7 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
     match msg {
         HubToWarden::KeyCeremonyRequest { params, .. } => Some(params.election_id),
         HubToWarden::CustodyOffer { election_id, .. }
+        | HubToWarden::EnvelopesAvailable { election_id, .. }
         | HubToWarden::BatchCommitted { election_id, .. }
         | HubToWarden::Finished { election_id }
         | HubToWarden::ElectionFailed { election_id, .. }
@@ -965,13 +992,39 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
     }
 }
 
+/// Starts the fetcher over the node's hub API, given the sink.
+type StartFetcher = dyn Fn(&Arc<Core>, Arc<dyn BodySink>) -> Arc<dyn BodyFetcher> + Send + Sync;
+
 /// Node core: sk, warden id, DB, secret store, hub API, trusted set, hooks.
 pub struct Node<A: HubApi> {
     pub(crate) core: Arc<Core>,
     pub(crate) api: A,
+    start_fetcher: Box<StartFetcher>,
+    notify: record::Notify,
 }
 
-impl<A: HubApi> Node<A> {
+/// Every [`BODIES_LOG_EVERY`] the body counters at `info` (`bodies:`), while the node lives.
+async fn log_bodies(core: Weak<Core>) {
+    loop {
+        tokio::time::sleep(BODIES_LOG_EVERY).await;
+        let Some(core) = core.upgrade().filter(|c| !c.is_dead()) else {
+            return;
+        };
+        let m = core.metrics.snapshot();
+        tracing::info!(
+            fetched = m.bodies_fetched_total,
+            failures = m.body_fetch_failures_total,
+            verified_set = m.verified_set_entries,
+            evictions = m.verified_set_evictions_total,
+            "bodies:"
+        );
+    }
+}
+
+/// Period of the `bodies:` log line (P9: a warden opens no metrics socket).
+pub const BODIES_LOG_EVERY: Duration = Duration::from_secs(60);
+
+impl<A: HubApi + Clone + 'static> Node<A> {
     pub fn new(
         sk: WardenSigningKey,
         db: Connection,
@@ -1011,6 +1064,10 @@ impl<A: HubApi> Node<A> {
                 hub_reach: Default::default(),
                 offers_in_flight: AtomicUsize::new(0),
                 vacuum: Mutex::default(),
+                fetcher: OnceLock::new(),
+                sink: OnceLock::new(),
+                fetch_token: Mutex::new([0; 32]),
+                body_mirrors: Vec::new(),
                 #[cfg(feature = "test-hooks")]
                 hooks: hooks::NodeHooks::default(),
                 #[cfg(feature = "test-hooks")]
@@ -1018,6 +1075,17 @@ impl<A: HubApi> Node<A> {
                 #[cfg(feature = "test-hooks")]
                 lied: std::sync::atomic::AtomicBool::new(false),
             }),
+            notify: {
+                let api = api.clone();
+                Arc::new(move |m| api.notify(m))
+            },
+            start_fetcher: {
+                let api = api.clone();
+                Box::new(move |core, sink| {
+                    let mirrors = core.body_mirrors.clone();
+                    fetch::start(core, &mirrors, api.clone(), sink)
+                })
+            },
             api,
         }
     }
@@ -1038,6 +1106,58 @@ impl<A: HubApi> Node<A> {
         let node = Node::new(sk, db, secrets, api, trusted, timeouts, proofs);
         node.register_stored_policies()?;
         Ok(node)
+    }
+
+    /// The body mirrors the fetcher tries before the hub; call before the node is shared.
+    pub fn with_body_mirrors(mut self, mirrors: Vec<config::Url>) -> Node<A> {
+        match Arc::get_mut(&mut self.core) {
+            Some(core) => core.body_mirrors = mirrors,
+            None => tracing::error!("with_body_mirrors called on a shared node; not set"),
+        }
+        self
+    }
+}
+
+impl<A: HubApi> Node<A> {
+    /// The fetcher, with the sink and the `bodies:` log line, started on first use.
+    pub(crate) fn fetcher(&self) -> &Arc<dyn BodyFetcher> {
+        self.core.fetcher.get_or_init(|| {
+            let sink = self
+                .core
+                .sink
+                .get_or_init(|| record::start(&self.core, self.notify.clone()))
+                .clone();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(log_bodies(Arc::downgrade(&self.core)));
+            }
+            (self.start_fetcher)(&self.core, sink)
+        })
+    }
+
+    /// `EnvelopesAvailable`, outside the election's queue: the window goes to the sink, the
+    /// items (at most `MAX_ANNOUNCE_ITEMS`) to the fetcher. Each item keeps the announcement's
+    /// `first_seq` as its queue position.
+    pub(crate) fn on_announce(
+        &self,
+        eid: ElectionId,
+        first_seq: u64,
+        items: Vec<(Digest, Digest, u32)>,
+    ) {
+        let items: Vec<Item> = items
+            .into_iter()
+            .take(wardens_protocol::wire::MAX_ANNOUNCE_ITEMS)
+            .map(|(pkg_digest, body_hash, len)| Item {
+                pkg_digest,
+                body_hash,
+                len,
+                seq: Some(first_seq),
+            })
+            .collect();
+        let fetcher = self.fetcher();
+        if let Some(sink) = self.core.sink.get() {
+            sink.window(eid, first_seq);
+        }
+        fetcher.announce(eid, first_seq, items);
     }
 
     /// Registers each stored policy with the validator; one that no longer registers (another
@@ -1199,7 +1319,8 @@ impl<A: HubApi> Node<A> {
                 batch_no,
                 prev_head,
                 d_b,
-                envelopes,
+                digests,
+                body_hashes,
                 cts,
             } => {
                 self.on_custody_offer(
@@ -1207,11 +1328,23 @@ impl<A: HubApi> Node<A> {
                     batch_no,
                     prev_head,
                     d_b,
-                    envelopes,
-                    cts,
+                    custody::Offered {
+                        digests,
+                        body_hashes,
+                        cts,
+                    },
                     received,
                 )
                 .await
+            }
+            // A hint, never answered (the session routes it outside the election's queue).
+            HubToWarden::EnvelopesAvailable {
+                election_id,
+                first_seq,
+                items,
+            } => {
+                self.on_announce(election_id, first_seq, items);
+                return (None, None);
             }
             HubToWarden::BatchCommitted {
                 election_id,
