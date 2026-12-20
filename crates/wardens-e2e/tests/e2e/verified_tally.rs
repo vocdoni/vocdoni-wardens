@@ -434,9 +434,6 @@ async fn verified_sixteen_wardens_theta_nine_weighted_with_revotes() {
     c.shutdown().await;
 }
 
-// Needs H1: the hub's `attack_freeze` hook must recompute `proofs_root` for each split request;
-// until then every warden refuses the attacked request and no ack arrives. I1 removes the ignore.
-#[ignore = "needs H1: attack_freeze recomputes proofs_root"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_split_freeze_releases_nothing() {
     // nu = 4, theta = 2, quorum 3. Voter 4's package fails at warden 1, voter 5's at warden 4.
@@ -580,10 +577,21 @@ pub async fn request_without(
         req.manifest.manifest_head,
         req.readys.iter().flat_map(|r| r.digests().copied()),
     );
-    let logged = logged(c, e).await;
-    let log: Vec<LoggedPackage> = logged.iter().map(|(p, _)| *p).collect();
+    let log: Vec<LoggedPackage> = logged(c, e).await.iter().map(|(p, _)| *p).collect();
     let counted = wardens_protocol::tally::counted_set(&e.params, &log, &req.set.as_set()).unwrap();
-    req.counted_set_digest = counted_set_digest(&e.id, &counted);
+    counting(c, e, req, &counted).await
+}
+
+/// `req` claiming `counted` as its counted set: its digest, commitment sums and proofs root all
+/// recomputed over those packages, so only a check against the log and `X` can refuse it.
+pub async fn counting(
+    c: &Cluster,
+    e: &Election,
+    mut req: wardens_protocol::freeze::FreezeRequest,
+    counted: &[LoggedPackage],
+) -> wardens_protocol::freeze::FreezeRequest {
+    let logged = logged(c, e).await;
+    req.counted_set_digest = counted_set_digest(&e.id, counted);
     let mut sums = wardens_protocol::tally::CommitmentSums::new(&e.params);
     for (_, bytes) in logged.iter().filter(|(p, _)| counted.contains(p)) {
         let pkg = wardens_protocol::package::parse_package(&e.params, bytes).unwrap();
@@ -640,9 +648,11 @@ async fn verified_resurrected_package_gets_no_freeze_ack() {
     }
     let mut resurrected: Vec<LoggedPackage> = last.into_values().collect();
     resurrected.sort_by_key(|p| (p.batch_no, p.position));
-    let mut attacked = stored.clone();
-    attacked.counted_set_digest = counted_set_digest(&e.id, &resurrected);
+    // Its sums and proofs root are those of the set it claims, as the hub's own attack sends
+    // them: the refusal comes from the counted set alone.
+    let attacked = counting(&c, &e, stored.clone(), &resurrected).await;
     assert_ne!(attacked.counted_set_digest, stored.counted_set_digest);
+    assert_ne!(attacked.proofs_root, stored.proofs_root);
     for i in 1..=3 {
         match c
             .inject_push(

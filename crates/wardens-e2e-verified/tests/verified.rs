@@ -267,6 +267,9 @@ async fn verified_tally_and_voter_receipts() {
     };
     assert_eq!(out.consistency, consistency);
 
+    // After the proof purge the hub serves the proofs of the counted set only: the two
+    // overwritten ballots keep their envelopes (SPEC.md "Retention").
+    wait_purged(&c, &e).await;
     let t = Instant::now();
     let data = fetch_verified_election_data(&c.client, &e.id(), true)
         .await
@@ -274,7 +277,8 @@ async fn verified_tally_and_voter_receipts() {
     assert_eq!(data.data.result.partials.len(), out.partials);
     let logged = data.data.batches.iter().flatten();
     let proved = logged.filter(|env| env.validity_proof.is_some()).count();
-    assert_eq!(proved, envelopes.len());
+    assert_eq!(proved, n);
+    assert_eq!(data.data.batches.iter().flatten().count(), envelopes.len());
     let check_with = |d: &VerifiedElectionData, v: Option<&dyn BallotValidator>, r: &Digest| {
         verify_ballot_counted(
             &c.trusted,
@@ -304,9 +308,10 @@ async fn verified_tally_and_voter_receipts() {
     assert_eq!(check(&[0x5A; 32]), Err(ReceiptError::NotFound));
     eprintln!("{} audited receipt checks in {:?}", n + 3, t.elapsed());
 
-    // A mirror serving one altered ballot proof: only the ballot audit notices.
+    // A mirror serving one altered ballot proof: only the ballot audit notices. Batch 1's first
+    // package is counted, so its proof outlives the purge.
     let mut tampered = data.clone();
-    let proof = (tampered.data.batches[1][2].validity_proof.as_mut()).expect("proof");
+    let proof = (tampered.data.batches[1][0].validity_proof.as_mut()).expect("proof");
     let mid = proof.len() / 2;
     proof[mid] ^= 1;
     let mine = last[0].expect("voted");
@@ -786,6 +791,18 @@ fn foreign_t0(e: &Election, at: &[u8]) -> Edit {
 }
 
 /// Rows of the hub's `sql` count query.
+/// Waits until the hub's purge of `e`, its proof purge included, ended.
+async fn wait_purged(c: &Cluster, e: &Election) {
+    let sql = format!(
+        "SELECT COUNT(*) FROM elections WHERE election_id = x'{}' AND purged_at IS NOT NULL",
+        wardens_protocol::wire::hex32(&e.id())
+    );
+    wait_until("the hub purged", Duration::from_secs(120), || async {
+        (hub_count(c, &sql) == 1).then_some(())
+    })
+    .await;
+}
+
 fn hub_count(c: &Cluster, sql: &str) -> i64 {
     let db = rusqlite::Connection::open(&c.hub_db).expect("hub db");
     db.busy_timeout(Duration::from_secs(10))
@@ -1595,5 +1612,73 @@ async fn verified_csp_weighted_voters() {
             }
         );
     }
+    c.shutdown().await;
+}
+
+/// AC9 (CLI half) and AC11: after the proof purge of an election of 24 ballots with re-votes and
+/// one exclusion, the CLI's verifier, real ballot proofs checked, passes, and the hub's disk
+/// keeps the proof of the counted packages only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_verifier_with_proofs_passes_after_the_purge() {
+    let mut c = Cluster::start_with("verified-cli-purge", NU, verified(None)).await;
+    let mut rng = StdRng::seed_from_u64(0xC119E);
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..12])).await;
+    // 11 first votes, 11 re-votes, then voter 0 again and voter 11's bad package: 24 ballots.
+    let first = first_votes(11);
+    c.submit(&e, envelopes(&e, &first, 3000)).await;
+    let again: Vec<(usize, Vec<u64>)> = (0..11)
+        .map(|i| (i, (0..8).map(|f| (i as u64 + f + 1) % 4).collect()))
+        .collect();
+    c.submit(&e, envelopes(&e, &again, 3100)).await;
+    let third = vec![(0, (0..8).map(|f| (f + 2) % 4).collect())];
+    let honest = envelopes(&e, &third, 3200);
+    let bad = build_edited_ballots(&e, &[(11, bad_votes(), fresh_ct(&e, &[OFFLINE]))], 3300);
+    let votes = [first, again, third].concat();
+    let (_, tally, _) = exclude_by_catch_up(&mut c, &e, &honest, &votes, &bad).await;
+    let eid = e.id();
+    wait_purged(&c, &e).await;
+
+    let report = wardens_sdk_wasm::verify_election(
+        &c.hub_url,
+        &wardens_protocol::wire::hex32(&eid),
+        &c.trusted_list,
+        "user",
+        true,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        report.verdict,
+        wardens_sdk_wasm::report::Verdict::Verified,
+        "{report:?}"
+    );
+    assert!(report.ballot_proofs_checked, "{report:?}");
+    assert_eq!(report.bodies_bound_by_freeze, Some(true));
+    assert_eq!(
+        (report.excluded_count, report.counted_count),
+        (Some(1), Some(11))
+    );
+    let want: Vec<String> = tally.iter().map(u64::to_string).collect();
+    assert_eq!(report.tally, Some(want));
+
+    // Only the 11 counted packages keep their proofs; the other 13 keep their envelopes.
+    let hub_db = rusqlite::Connection::open(&c.hub_db).expect("hub db");
+    let counted: BTreeSet<Digest> = wardens_hub::store::counted_bodies(&hub_db, &eid)
+        .expect("counted bodies")
+        .into_iter()
+        .map(|(_, h)| h)
+        .collect();
+    let files = wardens_hub::bodies::FileBodies::open(&c.hub_db)
+        .files(Some(&eid))
+        .expect("body files");
+    let whole: BTreeSet<Digest> = (files.iter())
+        .filter(|f| !f.env)
+        .map(|f| f.hash.expect("named by its address"))
+        .collect();
+    assert_eq!(whole, counted);
+    assert_eq!(counted.len(), 11);
+    assert_eq!(files.iter().filter(|f| f.env).count(), 13);
     c.shutdown().await;
 }

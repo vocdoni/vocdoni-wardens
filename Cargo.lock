@@ -3140,6 +3140,7 @@ dependencies = [
  "wardens-node",
  "wardens-protocol",
  "wardens-sdk",
+ "wardens-sdk-wasm",
 ]
 
 [[package]]

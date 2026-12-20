@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
+use wardens_node::metrics::{FetchFailure, FetchSource};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
 use wardens_sdk::SdkError;
@@ -254,47 +255,28 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
             |r| r.get(0),
         )
         .unwrap();
-    let bodies = wardens_hub::bodies::SqliteBodies::open(&c.hub_db_path()).unwrap();
+    let bodies = wardens_hub::bodies::FileBodies::open(&c.hub_db_path());
     let (envelope, original) = wardens_hub::store::read_body(&hub_db, &bodies, body).unwrap();
     let original = original.unwrap();
-    // A dishonest hub owns its database: the write-once triggers do not stop it.
-    hub_db
-        .execute_batch(
-            "DROP TRIGGER ballot_bodies_written_once; DROP TRIGGER ballot_body_parts_written_once",
-        )
-        .unwrap();
+    let hash = wardens_hub::store::batch_body_hashes(&hub_db, &e.id, 0).unwrap()[1];
+    let file = bodies.address(&e.id, &hash);
+    // A dishonest hub owns its disk: it rewrites the body file at the same address.
     let set_proof = |p: &[u8]| {
-        let all = [envelope.as_slice(), p].concat();
-        hub_db
-            .execute(
-                "DELETE FROM ballot_body_parts WHERE id >= ?1 * 4096 AND id < (?1 + 1) * 4096",
-                [body],
-            )
-            .unwrap();
-        for (k, part) in (0i64..).zip(all.chunks(4064)) {
-            hub_db
-                .execute(
-                    "INSERT INTO ballot_body_parts (id, bytes) VALUES (?1, ?2)",
-                    rusqlite::params![body * 4096 + k, part],
-                )
-                .unwrap();
-        }
-        hub_db
-            .execute(
-                "UPDATE ballot_bodies SET len = ?2 WHERE id = ?1",
-                rusqlite::params![body, all.len() as i64],
-            )
-            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, [envelope.as_slice(), p].concat()).unwrap();
     };
     set_proof(&[0u8; 32]);
     c.restart_warden(3).await;
     c.wait_connected(&[3], CONNECT_TIMEOUT).await;
     // Reconcile rounds try the catch-up; the tampered body no longer hashes to its address, so
-    // it is read and refused. Wait for two reads, and none stored the batch.
+    // each read of it from the hub is a fetch failure. Wait for two, and none stored the batch.
     wait_until(
         "two refused catch-ups",
         sc(Duration::from_secs(60)),
-        || async { (c.warden_metrics(3).bodies_fetched_total >= 2).then_some(()) },
+        || async {
+            let m = c.warden_metrics(3);
+            (m.body_fetch_failures(FetchSource::Hub, FetchFailure::Address) >= 2).then_some(())
+        },
     )
     .await;
     assert_eq!(

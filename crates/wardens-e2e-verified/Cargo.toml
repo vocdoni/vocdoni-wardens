@@ -15,6 +15,8 @@ wardens-ballot = { workspace = true, features = ["testing"] }
 wardens-hub = { workspace = true, features = ["test-hooks"] }
 wardens-node = { workspace = true, features = ["test-hooks"] }
 wardens-sdk.workspace = true
+# The CLI's verifier (`wardens-cli verify election` runs it).
+wardens-sdk-wasm = { path = "../wardens-sdk-wasm" }
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

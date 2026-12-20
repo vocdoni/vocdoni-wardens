@@ -125,6 +125,8 @@ pub struct ClusterConfig {
     /// Election groups over loopback `http` hubs, reruns with no lead time (SPEC.md "Election
     /// groups").
     pub groups: bool,
+    /// Last edit of the hub's config, for limits no other field sets.
+    pub tweak_hub: Option<fn(&mut HubConfig)>,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -163,6 +165,7 @@ impl ClusterConfig {
             complaint_provers: Vec::new(),
             proving_slots: None,
             groups: false,
+            tweak_hub: None,
         }
     }
 }
@@ -315,6 +318,9 @@ impl Cluster {
             hub_config.group_loopback_http = true;
             hub_config.group_amend_lead = Duration::ZERO;
         }
+        if let Some(tweak) = cfg.tweak_hub {
+            tweak(&mut hub_config);
+        }
         let hub = wardens_hub::run(hub_config.clone())
             .await
             .expect("hub start");
@@ -371,6 +377,15 @@ impl Cluster {
 
     pub fn hub_url(&self) -> String {
         format!("http://{}", self.hub_config.listen)
+    }
+
+    /// The fetch token of warden `i`'s session.
+    pub fn warden_fetch_token(&self, i: usize) -> [u8; 32] {
+        self.wardens[i - 1]
+            .handle
+            .as_ref()
+            .expect("warden running")
+            .fetch_token()
     }
 
     /// Counters of warden `i`.

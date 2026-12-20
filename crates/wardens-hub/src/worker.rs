@@ -3545,7 +3545,20 @@ impl Worker {
                             bytes.push(b.to_vec());
                             Ok(())
                         })?;
-                        Ok(log.into_iter().zip(bytes).collect::<Vec<_>>())
+                        let mut hashes = std::collections::BTreeMap::new();
+                        let mut out = Vec::with_capacity(log.len());
+                        for (p, b) in log.into_iter().zip(bytes) {
+                            if let std::collections::btree_map::Entry::Vacant(v) =
+                                hashes.entry(p.batch_no)
+                            {
+                                v.insert(store::batch_body_hashes(c, &eid, p.batch_no)?);
+                            }
+                            let h = (hashes.get(&p.batch_no))
+                                .and_then(|h| h.get(p.position as usize).copied())
+                                .ok_or(HubStoreError::Corrupt("logged package"))?;
+                            out.push((p, b, h));
+                        }
+                        Ok(out)
                     })
                     .await
                 {

@@ -106,28 +106,40 @@ pub(crate) fn flip_first<'a>(mut cts: impl Iterator<Item = &'a mut Vec<u8>>) {
 }
 
 /// The freeze request `attack` sends to committee index `index` instead of `req`, with the
-/// commitment sums of its counted set; `logged` holds every logged package with its bytes.
+/// commitment sums and proofs root of its counted set; `logged` holds every logged package with
+/// its bytes and body hash.
 pub(crate) fn attack_freeze(
     attack: FreezeAttack,
     params: &wardens_protocol::params::ElectionParams,
     index: u8,
     mut req: wardens_protocol::freeze::FreezeRequest,
-    logged: &[(wardens_protocol::tally::LoggedPackage, Vec<u8>)],
+    logged: &[(
+        wardens_protocol::tally::LoggedPackage,
+        Vec<u8>,
+        wardens_protocol::Digest,
+    )],
 ) -> wardens_protocol::freeze::FreezeRequest {
     use std::collections::BTreeMap;
     use wardens_protocol::freeze::counted_set_digest;
     use wardens_protocol::tally::{CommitmentSums, ExclusionSet, LoggedPackage, counted_set};
     let eid = params.election_id;
-    let log: Vec<LoggedPackage> = logged.iter().map(|(p, _)| *p).collect();
+    let log: Vec<LoggedPackage> = logged.iter().map(|(p, _, _)| *p).collect();
     let log = log.as_slice();
     let sums_of = |counted: &[LoggedPackage]| {
         let mut sums = CommitmentSums::new(params);
-        for (_, bytes) in logged.iter().filter(|(p, _)| counted.contains(p)) {
+        for (_, bytes, _) in logged.iter().filter(|(p, _, _)| counted.contains(p)) {
             if let Ok(pkg) = crate::store::parse_logged(params, bytes) {
                 let _ = sums.add(&pkg);
             }
         }
         sums.digest(&eid)
+    };
+    // Recomputed too, so a warden's refusal is about the counted set, not a stale root.
+    let root_of = |counted: &[LoggedPackage]| {
+        let pairs = (logged.iter())
+            .filter(|(p, _, _)| counted.contains(p))
+            .map(|(p, _, h)| (p.digest, *h));
+        wardens_protocol::proofs::ProofsTree::new(pairs).root()
     };
     match attack {
         FreezeAttack::Split => {
@@ -141,6 +153,7 @@ pub(crate) fn attack_freeze(
             let counted = counted_set(params, log, &req.set.as_set()).unwrap_or_default();
             req.counted_set_digest = counted_set_digest(&eid, &counted);
             req.sums_digest = sums_of(&counted);
+            req.proofs_root = root_of(&counted);
         }
         FreezeAttack::Resurrect => {
             let x = req.set.as_set();
@@ -152,6 +165,7 @@ pub(crate) fn attack_freeze(
             counted.sort_by_key(|p| (p.batch_no, p.position));
             req.counted_set_digest = counted_set_digest(&eid, &counted);
             req.sums_digest = sums_of(&counted);
+            req.proofs_root = root_of(&counted);
         }
     }
     req

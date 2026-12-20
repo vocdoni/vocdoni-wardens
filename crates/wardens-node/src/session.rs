@@ -1115,6 +1115,12 @@ impl WardenHandle {
     }
 
     /// Elections that currently hold a worker task and a queue.
+    /// The fetch token of the current (or last) session.
+    #[cfg(feature = "test-hooks")]
+    pub fn fetch_token(&self) -> [u8; 32] {
+        self.shared.node.core.fetch_token()
+    }
+
     #[cfg(feature = "test-hooks")]
     pub fn election_queues(&self) -> usize {
         lock(&self.shared.queues).len()

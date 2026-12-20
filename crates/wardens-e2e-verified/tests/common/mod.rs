@@ -144,6 +144,9 @@ pub struct Cluster {
     warden_validators: Vec<Arc<StarkValidator>>,
     pub hub_db: PathBuf,
     pub trusted: TrustedWardens,
+    /// The trusted list as a file of the README format holds it: `<slh_pk hex> <name>` lines.
+    pub trusted_list: String,
+    pub hub_url: String,
     pub client: HubClient,
     /// Warden ids in ascending order: committee index `k + 1` is `committee[k]`.
     pub committee: Vec<WardenId>,
@@ -209,6 +212,12 @@ impl Cluster {
             dirs.push(dir);
         }
         let trusted = TrustedWardens::from_public_keys(keys.iter().copied()).expect("trusted");
+        let trusted_list: String = (keys.iter().enumerate())
+            .map(|(i, pk)| {
+                let hex: String = pk.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                format!("{hex} warden-{}\n", i + 1)
+            })
+            .collect();
         let registry = (keys.iter().enumerate())
             .map(|(i, pk)| RegisteredWarden {
                 slh_pk: *pk,
@@ -278,6 +287,8 @@ impl Cluster {
             warden_validators,
             hub_db,
             trusted,
+            trusted_list,
+            hub_url: url,
             client,
             committee,
         };
