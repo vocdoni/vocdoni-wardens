@@ -2553,7 +2553,8 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   work, a 14-bit batch proof of work, no commit-phase proof of work and one-digest commitments.
   None reaches 128 bits.
 - 100 proven bits. The ballot proof has at least 104.96 proven bits under DKT26, 100.78 and
-  100.13 under the two BCHKS25 readings and 104.96 conjectured, the complaint proof 100.48 (DKT26) and 107.06. Every exclusion and the ballot validity behind the tally rest
+  100.13 under the two BCHKS25 readings (weakest round; 98.88 and 98.38 summed over the rounds) and
+  104.96 conjectured; the complaint proof 100.48 (DKT26 only) and 107.06. Every exclusion and the ballot validity behind the tally rest
   on these figures.
 - Constant time. The STARK provers (ballot and complaint) are not claimed constant time: the
   ballot prover's range histogram is indexed by the coefficients of `r`, and trace generation

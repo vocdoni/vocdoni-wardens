@@ -106,7 +106,7 @@ security"); the grids below were measured with P16x4, the profile of earlier ele
 shipped profile has 31 queries and query, commit and batch proof of work of 20, 8 and 19 bits: at
 least 104.96 proven bits under DKT26, 100.78 under BCHKS25 at its proof's proximity parameter and
 100.13 under BCHKS25 read literally (weakest round, `security_bound_holds_on_supported_shapes`,
-worst of its 27 shapes).
+worst of its 27 shapes; summed over the rounds, a union bound, BCHKS25 gives 98.88 and 98.38).
 
 Measured on an Intel Core i9-14900K (one P-core thread pinned with `taskset`): approval fixtures
 (`fixture <dir> 5 3 8 light`, `fixture <dir> 16 9 16 light`), `examples/native <dir> 6` and
