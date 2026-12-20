@@ -10,6 +10,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use rand::RngExt;
 use tokio::sync::watch;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_circuit::circuit::ElectionCircuit;
+use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::UserSigningKey;
 use wardens_protocol::ElectionId;
 use wardens_protocol::WardenId;
@@ -41,11 +44,13 @@ async fn logged_batch(
     }
     Ok(last)
 }
+use wardens_sdk::metadata::{Layout, mode_of, parse_layout_spec};
 use wardens_sdk::{
     ElectionSpec, HubClient, Organizer, RetryPolicy, SdkError, Sequencer, Voter,
-    load_trusted_wardens, verify_election,
+    load_trusted_wardens, verify_verified_election,
 };
 
+use crate::build::{Built, build_all, par_map};
 use crate::metrics::{DbSize, db_size};
 use crate::processes::{Running, StopSignal};
 use crate::procstat::{Point, Sampler};
@@ -68,10 +73,9 @@ pub struct StressArgs {
     pub theta: u8,
     #[arg(long)]
     pub q: u8,
-    #[arg(long, default_value_t = 16)]
-    pub nf: u8,
-    #[arg(long, default_value_t = 10)]
-    pub max_value: u64,
+    /// Ballot layout and size, `<single|multiple|ranked|yesno>:<n>`; its mode is every election's.
+    #[arg(long, default_value = "yesno:8")]
+    pub ballot: String,
     /// Voters per election.
     #[arg(long)]
     pub voters: usize,
@@ -86,9 +90,10 @@ pub struct StressArgs {
     /// Election e gets wardens (e * stride + j) mod N for j < nu.
     #[arg(long, default_value_t = 1)]
     pub committee_stride: usize,
-    /// Threads that build ballots (before submission starts).
-    #[arg(long, default_value_t = 16)]
-    pub build_threads: usize,
+    /// Ballots proved at once before submission (default: a quarter of the cores; each proof is
+    /// multithreaded).
+    #[arg(long)]
+    pub build_threads: Option<usize>,
     /// Base backoff after a failed submission attempt (jittered, doubled for non-Busy errors).
     #[arg(long, default_value_t = 100)]
     pub retry_backoff_ms: u64,
@@ -125,11 +130,24 @@ pub struct StressArgs {
     pub seed: u64,
     #[arg(long, default_value_t = 120)]
     pub ack_timeout_secs: u64,
-    #[arg(long, default_value_t = 2)]
-    pub partial_grace_secs: u64,
     /// Free text shown in the report title.
     #[arg(long, default_value = "")]
     pub label: String,
+}
+
+impl StressArgs {
+    /// The layout of `--ballot`; `run` has checked it, so a bad one reads as 0 here.
+    fn layout(&self) -> Option<Layout> {
+        parse_layout_spec(&self.ballot).ok()
+    }
+
+    pub fn nf(&self) -> usize {
+        self.layout().map_or(0, |l| l.num_fields)
+    }
+
+    pub fn max_value(&self) -> u64 {
+        self.layout().map_or(0, |l| mode_of(&l).max_value)
+    }
 }
 
 /// One batch as the submitter saw it.
@@ -252,6 +270,9 @@ pub struct StressRun {
     pub submit_phase: (f64, f64),
     pub close_phase: (f64, f64),
     pub elections: Vec<ElectionStats>,
+    /// Per ballot: build time with its proof, and the proof size.
+    pub build_ms: Vec<f64>,
+    pub proof_bytes: Vec<usize>,
     pub statuses: BTreeMap<String, u64>,
     pub points: Vec<Point>,
     pub faults: Vec<FaultEvent>,
@@ -339,6 +360,8 @@ struct Ready {
     idx: usize,
     eid: ElectionId,
     keys: Arc<VerifiedKeySet>,
+    circuit: Arc<ElectionCircuit>,
+    policy: StarkElectionParams,
     organizer: Arc<Organizer>,
     plan: Arc<Plan>,
 }
@@ -356,6 +379,7 @@ async fn ceremony(
     trusted: &TrustedWardens,
     ids: &[WardenId],
     plan: Arc<Plan>,
+    layout: &Layout,
     census: Vec<wardens_protocol::VoterId>,
     t0: Instant,
 ) -> (ElectionStats, Option<Ready>) {
@@ -382,13 +406,11 @@ async fn ceremony(
         nu: args.nu,
         theta: args.theta,
         quorum_q: args.q,
-        num_fields: args.nf,
-        max_value: args.max_value,
+        mode: mode_of(layout),
+        max_weight: 1,
         start: now.saturating_sub(10),
         end: now + 24 * 3600,
         allow_theta_one: false,
-        verified: false,
-        ballot_rules: [0x52; 32],
         committee: Some(
             committee
                 .iter()
@@ -406,7 +428,7 @@ async fn ceremony(
             return (st, None);
         }
     };
-    let eid = params.election_id;
+    let eid = params.wardens.election_id;
     st.eid = hex::encode(eid);
     let deadline = start + Duration::from_secs(args.phase_timeout_secs);
     let keys = loop {
@@ -419,7 +441,7 @@ async fn ceremony(
                 }
                 if let Some(ks) = info.key_set {
                     match ks.verify(trusted, None) {
-                        Ok(vks) if vks.params == params => break vks,
+                        Ok(vks) if vks.params == params.wardens => break vks,
                         Ok(_) => {
                             st.failure = Some("ceremony: key set params differ".into());
                             return (st, None);
@@ -444,6 +466,18 @@ async fn ceremony(
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     st.ceremony_secs = start.elapsed().as_secs_f64();
+    // The circuit's setup is per election and shared by every ballot proof of it.
+    let policy = params.clone();
+    let circuit = match tokio::task::spawn_blocking(move || ElectionCircuit::new(params)).await {
+        Ok(Ok(c)) => Arc::new(c),
+        other => {
+            st.failure = Some(format!(
+                "circuit setup: {:?}",
+                other.err().map(|e| e.to_string())
+            ));
+            return (st, None);
+        }
+    };
     tracing::info!(
         election = e,
         secs = st.ceremony_secs,
@@ -456,72 +490,12 @@ async fn ceremony(
             idx: e,
             eid,
             keys: Arc::new(keys),
+            circuit,
+            policy,
             organizer,
             plan,
         }),
     )
-}
-
-/// Runs `f(i)` for every `i < n` on `threads` OS threads; results in index order.
-fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> Option<T> + Sync) -> Vec<T> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<Vec<(usize, T)>> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads.max(1))
-            .map(|_| {
-                s.spawn(|| {
-                    let mut v = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        if let Some(x) = f(i) {
-                            v.push((i, x));
-                        }
-                    }
-                    v
-                })
-            })
-            .collect();
-        hs.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
-    let mut all: Vec<(usize, T)> = parts.into_iter().flatten().collect();
-    all.sort_by_key(|(i, _)| *i);
-    all.into_iter().map(|(_, x)| x).collect()
-}
-
-/// Builds every election's ballots on `threads` OS threads, one election at a time so only
-/// one election's voter keys (large ML-DSA signing keys) are in memory; plan order.
-fn build_all(
-    ready: &[(Arc<VerifiedKeySet>, Arc<Plan>)],
-    threads: usize,
-) -> Vec<Vec<BallotEnvelope>> {
-    ready
-        .iter()
-        .map(|(keys, plan)| {
-            let voters: Vec<Voter> = par_map(plan.voter_seeds.len(), threads, |i| {
-                Some(Voter::new(UserSigningKey::from_seed(
-                    plan.voter_seeds.get(i)?,
-                )))
-            });
-            // One cast time per election: ties go to log order (SPEC.md "Ballot order"), so a
-            // revote planned after its voter's first ballot counts however the builds interleave.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(keys.params.start, |d| d.as_secs());
-            let at = now.clamp(keys.params.start, keys.params.end);
-            par_map(plan.ballots.len(), threads, |b| {
-                let pb = plan.ballots.get(b)?;
-                match voters.get(pb.voter)?.build_ballot_at(keys, &pb.votes, at) {
-                    Ok(env) => Some(env),
-                    Err(err) => {
-                        tracing::error!(%err, "ballot build failed");
-                        None
-                    }
-                }
-            })
-        })
-        .collect()
 }
 
 struct SubmitCtx {
@@ -659,7 +633,7 @@ async fn submit_election(
     st.submit_start = secs_since(ctx.t_submit);
     if envelopes.len() != r.plan.ballots.len() {
         st.failure = Some(format!(
-            "built {} of {} ballots",
+            "built {} of {} ballots (see the build error in the log)",
             envelopes.len(),
             r.plan.ballots.len()
         ));
@@ -721,7 +695,10 @@ async fn close_election(
         match client.result(&r.eid).await {
             Ok(res) if res.state.is_terminal() => {
                 st.close_secs = start.elapsed().as_secs_f64();
-                st.hub_tally = res.result.map(|x| x.tally).unwrap_or_default();
+                st.hub_tally = res
+                    .result
+                    .map(|x| crate::field_tally(&r.policy, &x.tally))
+                    .unwrap_or_default();
                 st.state = format!("{:?}", res.state);
                 return Some(res.state);
             }
@@ -852,6 +829,7 @@ pub async fn run(args: StressArgs) -> Result<bool> {
     if args.nu > args.wardens {
         bail!("--nu must not exceed --wardens");
     }
+    parse_layout_spec(&args.ballot).map_err(|e| anyhow!("--ballot: {e}"))?;
     let faults: Vec<FaultSpec> = args
         .faults
         .iter()
@@ -868,7 +846,6 @@ pub async fn run(args: StressArgs) -> Result<bool> {
         nu: args.wardens,
         batch: args.batch,
         ack_timeout_secs: args.ack_timeout_secs,
-        partial_grace_secs: args.partial_grace_secs,
         hub_args: args.hub_args.clone(),
     };
     let cluster =
@@ -1026,6 +1003,8 @@ async fn drive(
         submit_phase: (0.0, 0.0),
         close_phase: (0.0, 0.0),
         elections: Vec::new(),
+        build_ms: Vec::new(),
+        proof_bytes: Vec::new(),
         statuses: BTreeMap::new(),
         points: Vec::new(),
         faults: Vec::new(),
@@ -1035,17 +1014,17 @@ async fn drive(
         error: None,
     };
 
+    let layout = parse_layout_spec(&args.ballot).map_err(|e| anyhow!("--ballot: {e}"))?;
     // 1. Plans and censuses, then the key ceremonies, all in parallel.
     let mut prepared = Vec::new();
     for e in 0..args.elections {
         let plan = Arc::new(Plan::generate(
             args.seed.wrapping_mul(1_000_003).wrapping_add(e as u64),
             args.voters,
-            usize::from(args.nf),
-            args.max_value,
+            &layout,
             args.revote,
         ));
-        let (p, threads) = (plan.clone(), args.build_threads);
+        let (p, threads) = (plan.clone(), crate::cores());
         let census = tokio::task::spawn_blocking(move || {
             par_map(p.voter_seeds.len(), threads, |i| {
                 Some(Voter::new(UserSigningKey::from_seed(p.voter_seeds.get(i)?)).voter_id())
@@ -1059,9 +1038,9 @@ async fn drive(
     let futs = prepared.into_iter().enumerate().map(|(e, (plan, census))| {
         let (args, client, trusted, ids) =
             (args.clone(), client.clone(), trusted.clone(), ids.clone());
-        tokio::spawn(
-            async move { ceremony(e, &args, &client, &trusted, &ids, plan, census, t0).await },
-        )
+        tokio::spawn(async move {
+            ceremony(e, &args, &client, &trusted, &ids, plan, &layout, census, t0).await
+        })
     });
     let mut stats = Vec::new();
     let mut ready = Vec::new();
@@ -1080,15 +1059,41 @@ async fn drive(
 
     // 2. Build every ballot before any is submitted.
     let b0 = secs_since(t0);
-    let inputs: Vec<(Arc<VerifiedKeySet>, Arc<Plan>)> = ready
+    let inputs: Vec<_> = ready
         .iter()
-        .map(|r| (r.keys.clone(), r.plan.clone()))
+        .map(|r| (r.circuit.clone(), r.keys.clone(), r.plan.clone()))
         .collect();
-    let threads = args.build_threads;
-    let built = tokio::task::spawn_blocking(move || build_all(&inputs, threads)).await?;
+    let threads = crate::build_threads(args.build_threads);
+    // One election at a time: only `threads` voter keys (large ML-DSA keys) are live at once.
+    let results = tokio::task::spawn_blocking(move || {
+        inputs
+            .iter()
+            .map(|(c, k, p)| build_all(c, k, p, threads))
+            .collect::<Vec<_>>()
+    })
+    .await?;
+    let mut built: Vec<Vec<BallotEnvelope>> = Vec::new();
+    for res in results {
+        match res {
+            Ok(Built {
+                envelopes,
+                build_ms,
+                proof_bytes,
+                ..
+            }) => {
+                run.build_ms.extend(build_ms);
+                run.proof_bytes.extend(proof_bytes);
+                built.push(envelopes);
+            }
+            Err(e) => {
+                tracing::error!(%e, "ballot build failed");
+                built.push(Vec::new());
+            }
+        }
+    }
     run.build_phase = (b0, secs_since(t0));
     println!(
-        "built {} ballots in {:.1} s",
+        "built and proved {} ballots in {:.1} s",
         built.iter().map(Vec::len).sum::<usize>(),
         run.build_phase.1 - b0
     );
@@ -1167,9 +1172,12 @@ async fn drive(
         let Some(st) = stats.get_mut(r.idx) else {
             continue;
         };
-        match verify_election(&client, &r.eid, &trusted).await {
+        match verify_verified_election(&client, &r.eid, &trusted, &WardensComplaintVerifier, None)
+            .await
+        {
             Ok(o) => {
-                st.verified = o.state == ElectionState::Finished && o.tally == st.expected;
+                st.verified = o.state == ElectionState::Finished
+                    && crate::field_tally(&r.policy, &o.tally) == st.expected;
                 st.verify_detail = format!(
                     "state {:?}, consistency {:?}, {} partials, {} excluded",
                     o.state, o.consistency, o.partials, o.excluded

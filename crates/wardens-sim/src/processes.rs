@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::process::{Child, Command};
 
-use crate::{Cluster, ClusterOpts, write_lists};
+use crate::{Cluster, ClusterOpts, hub_argv, write_lists};
 
 /// One managed process: how to start it again and its current child, if running.
 struct Proc {
@@ -145,7 +145,7 @@ pub async fn start(
     for b in [hub_bin, warden_bin] {
         if !b.is_file() {
             bail!(
-                "binary {} not found (cargo build --release -p wardens-hub -p wardens-node)",
+                "binary {} not found (cargo build --release -p wardens-daemons)",
                 b.display()
             );
         }
@@ -174,28 +174,14 @@ pub async fn start(
         warden_dirs.push(dir);
     }
     let trusted_file = write_lists(work, &keys)?;
-    let registry: PathBuf = work.join("registry.txt");
 
     let port = free_port()?;
     let hub_url = format!("http://127.0.0.1:{port}");
-    let mut hub_args: Vec<OsString> = vec![
-        "--listen".into(),
-        format!("127.0.0.1:{port}").into(),
-        "--data-dir".into(),
-        hub_dir.clone().into(),
-        "--registry".into(),
-        registry.into(),
-        "--max-batch".into(),
-        (opts.batch.max(wardens_protocol::wire::DEFAULT_MAX_BATCH))
-            .to_string()
-            .into(),
-        "--ack-timeout-secs".into(),
-        opts.ack_timeout_secs.to_string().into(),
-        "--partial-grace-secs".into(),
-        opts.partial_grace_secs.to_string().into(),
-        // The simulator's organizers are throwaway keys.
-        "--allow-any-organizer".into(),
-    ];
+    let mut hub_args: Vec<OsString> = hub_argv(work, opts, &format!("127.0.0.1:{port}"))
+        .into_iter()
+        .skip(1)
+        .map(Into::into)
+        .collect();
     hub_args.extend(opts.hub_args.iter().map(OsString::from));
     let mut hub = Proc {
         name: "hub".into(),

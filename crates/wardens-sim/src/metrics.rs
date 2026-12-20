@@ -57,6 +57,10 @@ pub struct Metrics {
     pub package_bytes: usize,
     pub envelope_bytes: usize,
     pub build_ms: Vec<f64>,
+    /// Bytes of each ballot's validity proof.
+    pub proof_bytes: Vec<usize>,
+    /// Wall time of building every ballot, on all build threads.
+    pub build_wall_secs: f64,
     pub open_nodes: Option<OpenTime>,
     pub open_bench: Option<OpenTime>,
     pub aggregate_bench: Option<AggregateBench>,
