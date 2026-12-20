@@ -8,6 +8,7 @@ use wardens_protocol::admission::{Eligible, check_eligibility, check_proof};
 use wardens_protocol::batch::{
     LogEntryInfo, batch_digest, log_head_genesis, log_head_next, verify_log_from,
 };
+use wardens_protocol::body::{body_bytes, body_hash};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, key_set_digest};
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry};
 use wardens_protocol::error::{CustodyError, TallyError};
@@ -17,12 +18,13 @@ use wardens_protocol::freeze::{
 use wardens_protocol::package::{BallotEnvelope, Package, PackageForm, parse_package, pkg_digest};
 use wardens_protocol::parallel;
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens};
+use wardens_protocol::proofs::ProofsTree;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     CommitmentSums, Consistency, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
     TallyOutcome, counted_set, tally_partials,
 };
-use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
+use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_protocol::{Digest, ElectionId};
 
@@ -179,9 +181,9 @@ pub(super) struct Revisit {
 /// The batches to read again, in log order, with what to do with each package.
 pub(super) type Plan = Vec<(u32, Vec<Revisit>)>;
 
-/// The second pass. It keeps the log as `LoggedPackage`s and each package's nonce, about 100
-/// bytes per ballot, and per warden the sum of the commitments of every package outside the
-/// exclusion set; [`Stream::settle`] names the superseded ones to subtract.
+/// The second pass. It keeps the log as `LoggedPackage`s with each package's nonce and listed
+/// body address, about 150 bytes per ballot, and per warden the sum of the commitments of every
+/// package outside the exclusion set; [`Stream::settle`] names the superseded ones to subtract.
 pub(super) struct Stream<'a> {
     vks: &'a VerifiedKeySet,
     trusted: &'a TrustedWardens,
@@ -195,8 +197,12 @@ pub(super) struct Stream<'a> {
     next: usize,
     log: Vec<LoggedPackage>,
     nonces: Vec<[u8; 32]>,
+    /// The body address the hub lists for each logged package, when it lists them.
+    listed: Vec<Digest>,
     sums: RunningSums,
     counted: Vec<LoggedPackage>,
+    /// The position in `log` of each counted package.
+    counted_at: Vec<usize>,
     proven: BTreeSet<Digest>,
 }
 
@@ -245,15 +251,22 @@ impl<'a> Stream<'a> {
             next: 0,
             log: Vec::new(),
             nonces: Vec::new(),
+            listed: Vec::new(),
             sums: RunningSums::new(params),
             counted: Vec::new(),
+            counted_at: Vec::new(),
             proven: BTreeSet::new(),
         })
     }
 
-    /// The next logged batch: `K` and `D_b`, every package eligible (and with a validator its
-    /// ballot proof), its commitments added unless it is excluded.
-    pub fn batch(&mut self, envelopes: &[BallotEnvelope]) -> Result<(), VerifyError> {
+    /// The next logged batch: `K` and `D_b`, every package eligible, its commitments added unless
+    /// it is excluded. `listed` is the body address the hub lists for each envelope; the proofs
+    /// are checked once the counted set is known ([`Self::check_body`]).
+    pub fn batch(
+        &mut self,
+        envelopes: &[BallotEnvelope],
+        listed: Option<&[Digest]>,
+    ) -> Result<(), VerifyError> {
         let params: &'a ElectionParams = &self.vks.params;
         let entry = self
             .served
@@ -266,19 +279,16 @@ impl<'a> Stream<'a> {
         self.next += 1;
         let batch_no = entry.batch_no;
         check_batch(params, entry, envelopes, self.threads)?;
-        let validator = self.tally.validator;
-        if validator.is_some() && envelopes.iter().any(|e| e.validity_proof.is_none()) {
-            return Err(VerifyError::MissingBallotProofs);
+        if let Some(listed) = listed {
+            if listed.len() != envelopes.len() {
+                return Err(VerifyError::BatchDataMismatch(batch_no));
+            }
+            self.listed.extend_from_slice(listed);
         }
         // The hub's and the wardens' admission check, on every logged package.
         let census = self.census.as_ref();
         let checked = parallel::map(envelopes, self.threads, |env| {
-            let e = check_eligibility(params, census, env, PackageForm::Public)
-                .map_err(Fail::Ineligible)?;
-            if let Some(v) = validator {
-                check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
-            }
-            Ok(e)
+            check_eligibility(params, census, env, PackageForm::Public)
         });
         for (pos, r) in checked.into_iter().enumerate() {
             let position =
@@ -288,17 +298,13 @@ impl<'a> Stream<'a> {
                 digest,
                 ..
             } = r.map_err(|e| match e {
-                Fail::Ineligible(AdmissionError::Malformed | AdmissionError::WrongElection) => {
+                AdmissionError::Malformed | AdmissionError::WrongElection => {
                     VerifyError::MalformedPackage { batch_no, position }
                 }
-                Fail::Ineligible(error) => VerifyError::Ineligible {
+                error => VerifyError::Ineligible {
                     batch_no,
                     position,
                     error,
-                },
-                Fail::Proof(e) => VerifyError::BallotProof {
-                    batch_no,
-                    reason: format!("package {position}: {e}"),
                 },
             })?;
             if !self.excluded.contains(&digest) {
@@ -348,7 +354,8 @@ impl<'a> Stream<'a> {
             trusted: self.trusted,
             log: &self.log,
         };
-        let requested = req.check_lists(&cx)?;
+        let mut requested = req.check_lists(&cx)?;
+        requested.proofs_root = requested_freeze(req, cert).proofs_root;
         // The sums are complete only after the batches read again: `finish` checks them.
         let want = Freeze {
             election_id: eid,
@@ -357,19 +364,22 @@ impl<'a> Stream<'a> {
             exclusion_digest: self.set.exclusion_digest,
             counted_set_digest: counted_set_digest(&eid, &counted),
             sums_digest: cert.freeze.sums_digest,
+            proofs_root: requested.proofs_root,
         };
         if cert.freeze != want || requested != want {
             return Err(VerifyError::FreezeMismatch);
         }
         // `counted` follows the log's order, so one walk finds the packages outside it.
         let mut plan: Plan = Vec::new();
+        let mut counted_at = Vec::with_capacity(counted.len());
         let mut rest = counted.iter().peekable();
-        for p in &self.log {
+        for (at, p) in self.log.iter().enumerate() {
             if rest
                 .peek()
                 .is_some_and(|c| (c.batch_no, c.position) == (p.batch_no, p.position))
             {
                 rest.next();
+                counted_at.push(at);
                 continue;
             }
             let prove = self.excluded.contains(&p.digest);
@@ -384,7 +394,57 @@ impl<'a> Stream<'a> {
             }
         }
         self.counted = counted;
+        self.counted_at = counted_at;
         Ok(plan)
+    }
+
+    /// After [`Self::settle`]: each counted package, in log order, with the body address the
+    /// hub lists for it.
+    pub fn counted_bodies(&self) -> Vec<CountedBody> {
+        (self.counted.iter().zip(&self.counted_at))
+            .map(|(c, &at)| CountedBody {
+                batch_no: c.batch_no,
+                position: c.position,
+                digest: c.digest,
+                listed: self.listed.get(at).copied(),
+            })
+            .collect()
+    }
+
+    pub fn validator(&self) -> Option<&'a dyn BallotValidator> {
+        self.tally.validator
+    }
+
+    /// The root the freeze certificate binds; `None` for a protocol 12 freeze (SPEC.md
+    /// "Verification").
+    pub fn proofs_root(&self) -> Option<Digest> {
+        self.tally.certificate.and_then(|c| c.freeze.proofs_root)
+    }
+
+    /// A counted package's body, opened (`body::open_body`): the package `b` names, signed by
+    /// an eligible voter, with a proof `v` accepts for the voter's weight.
+    pub fn check_body(
+        &self,
+        v: &dyn BallotValidator,
+        b: &CountedBody,
+        env: &BallotEnvelope,
+    ) -> Result<(), VerifyError> {
+        let params = &self.vks.params;
+        let bad = |reason: String| VerifyError::BadBody {
+            digest: b.digest,
+            reason,
+        };
+        let e = check_eligibility(params, self.census.as_ref(), env, PackageForm::Public)
+            .map_err(|e| bad(format!("envelope: {e:?}")))?;
+        if e.digest != b.digest {
+            return Err(bad("another package".into()));
+        }
+        check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(|e| {
+            VerifyError::BallotProof {
+                batch_no: b.batch_no,
+                reason: format!("package {}: {e}", b.position),
+            }
+        })
     }
 
     /// Batch `batch_no` of the plan read again: its `D_b` gives the packages of the first pass,
@@ -484,6 +544,7 @@ impl<'a> Stream<'a> {
             excluded: self.set.excluded.len(),
             partials: res.partials.len(),
             state: res.state,
+            bodies_bound_by_freeze: self.proofs_root().is_some(),
         };
         let out = match res.state {
             ElectionState::Finished => {
@@ -555,10 +616,33 @@ pub(super) fn unproven(d: Digest) -> TallyError {
     }
 }
 
-/// Why a logged envelope fails the check.
-enum Fail {
-    Ineligible(AdmissionError),
-    Proof(ValidityError),
+/// A counted package, where the log holds it, and the body address the hub lists for it
+/// (`None` offline, where the proofs come with the envelopes).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CountedBody {
+    pub batch_no: u32,
+    pub position: u32,
+    pub digest: Digest,
+    pub listed: Option<Digest>,
+}
+
+/// The address of `env`'s body, its proof included.
+pub(super) fn held_body_hash(env: &BallotEnvelope) -> Option<Digest> {
+    body_bytes(env).ok().map(|b| body_hash(&b))
+}
+
+/// `proofs_root` over `(package digest, body address)` of the counted set.
+pub(super) fn proofs_root_of(pairs: impl IntoIterator<Item = (Digest, Digest)>) -> Digest {
+    ProofsTree::new(pairs).root()
+}
+
+/// The freeze `req` asks for: a protocol 12 certificate has no proofs root, and then the
+/// request's is not read (`fetch_freeze` builds it from a summary without one).
+pub(super) fn requested_freeze(req: &FreezeRequest, cert: &FreezeCertificate) -> Freeze {
+    Freeze {
+        proofs_root: cert.freeze.proofs_root.and(Some(req.proofs_root)),
+        ..req.freeze()
+    }
 }
 
 /// The freeze request and certificate against the manifest and exclusion set;
@@ -576,7 +660,7 @@ fn check_freeze_evidence(
     }
     let cert = t.certificate.ok_or(VerifyError::MissingFreezeCertificate)?;
     cert.verify(params, trusted)?;
-    if cert.freeze != req.freeze() {
+    if cert.freeze != requested_freeze(req, cert) {
         return Err(VerifyError::FreezeMismatch);
     }
     Ok(())

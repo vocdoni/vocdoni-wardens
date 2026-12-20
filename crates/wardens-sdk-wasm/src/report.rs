@@ -10,6 +10,13 @@ use wardens_sdk::{CheckedElection, Phase, Progress, ReceiptStatus, SdkError, Ver
 /// served): every other check passed, but the ballots' validity rests on the wardens.
 pub const BALLOT_PROOFS_NOT_CHECKED: &str = "ballot proofs not checked";
 
+/// The warning of a full check with its ballot proofs: the proofs of the packages outside the
+/// counted set (superseded, excluded) are not checked, and the hub may have deleted them.
+pub const PROOFS_COUNTED_ONLY: &str = "proofs checked for the counted set only";
+
+/// The warning of a check of an election frozen under protocol 12: its freeze binds no body.
+pub const BODIES_NOT_BOUND: &str = "bodies not bound by the freeze";
+
 /// The `error` of a [`ReportCode::ReceiptParamsMismatch`] report.
 pub const RECEIPT_NOT_OF_ELECTION: &str = "the receipt's params are not the params the trusted \
     wardens and the organizer signed for this election: this receipt does not belong to the \
@@ -40,6 +47,11 @@ pub enum ReportCode {
     ReceiptParamsMismatch,
     /// `incomplete`: ballot proofs were asked for and the hub serves no ballot policy.
     NoBallotPolicy,
+    /// `incomplete`: the hub serves no body for a counted package (`VerifyError::BodyMissing`).
+    BodyMissing,
+    /// `refuted`: the hub lists another body for a counted package than the freeze bound, with a
+    /// valid proof (`VerifyError::Substituted`).
+    Substituted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -118,8 +130,11 @@ pub struct Report {
     /// Size of the counted set a full check rebuilt; `null` without one.
     pub counted_count: Option<u64>,
     pub check_kind: CheckKind,
-    /// Every ballot proof was checked against the bound policy, and passed.
+    /// Every counted ballot proof was checked against the bound policy, and passed.
     pub ballot_proofs_checked: bool,
+    /// The freeze certificate binds the counted bodies (`proofs_root`); `false` for an election
+    /// frozen under protocol 12. `null` without a verified full check.
+    pub bodies_bound_by_freeze: Option<bool>,
     /// What a verdict does not cover, e.g. [`BALLOT_PROOFS_NOT_CHECKED`].
     pub warnings: Vec<String>,
     pub receipt: Option<ReceiptReport>,
@@ -156,6 +171,7 @@ impl Report {
             counted_count: None,
             check_kind,
             ballot_proofs_checked: false,
+            bodies_bound_by_freeze: None,
             warnings: Vec::new(),
             receipt: None,
             trust_source: TrustSource::parse(trust_source),
@@ -200,6 +216,11 @@ impl Report {
     }
 
     pub(crate) fn refuted(&mut self, e: VerifyError) {
+        match e {
+            VerifyError::BodyMissing { .. } => self.error_code = Some(ReportCode::BodyMissing),
+            VerifyError::Substituted { .. } => self.error_code = Some(ReportCode::Substituted),
+            _ => {}
+        }
         let (verdict, error) = verify_verdict(e);
         self.stop(verdict, error);
     }
@@ -215,9 +236,16 @@ impl Report {
         self.excluded_count = Some(o.excluded as u64);
         self.partials = Some(o.partials as u64);
         self.ballot_proofs_checked = with_proofs;
+        self.bodies_bound_by_freeze = Some(o.bodies_bound_by_freeze);
         let said = (self.warnings.iter()).any(|w| w.starts_with(BALLOT_PROOFS_NOT_CHECKED));
         if !with_proofs && !said {
             self.warnings.push(BALLOT_PROOFS_NOT_CHECKED.into());
+        }
+        if with_proofs {
+            self.warnings.push(PROOFS_COUNTED_ONLY.into());
+        }
+        if !o.bodies_bound_by_freeze {
+            self.warnings.push(BODIES_NOT_BOUND.into());
         }
         if let Some(r) = self.receipt.as_mut()
             && let Some(s) = c.receipt
@@ -267,7 +295,8 @@ pub(crate) fn fetch_verdict(e: SdkError) -> (Verdict, String) {
 pub(crate) fn verify_verdict(e: VerifyError) -> (Verdict, String) {
     let verdict = match e {
         VerifyError::NotVerifiable(s) if !s.is_terminal() => Verdict::NotClosed,
-        VerifyError::NotVerifiable(_) => Verdict::Incomplete,
+        // No verdict on a proof the hub does not serve.
+        VerifyError::NotVerifiable(_) | VerifyError::BodyMissing { .. } => Verdict::Incomplete,
         _ if awaits_tally(&e) => Verdict::Incomplete,
         _ => Verdict::Refuted,
     };
@@ -301,6 +330,7 @@ pub fn progress_json(p: &Progress) -> String {
     let phase = match p.phase {
         Phase::Batches => "batches",
         Phase::Revisit => "revisit",
+        Phase::Proofs => "proofs",
     };
     format!(
         "{{\"phase\":\"{phase}\",\"batchesDone\":{},\"batchesTotal\":{},\"proofsChecked\":{}}}",

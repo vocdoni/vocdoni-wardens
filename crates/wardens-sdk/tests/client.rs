@@ -42,6 +42,9 @@ fn batch_digests(batch: usize) -> BatchDigestsResponse {
     BatchDigestsResponse {
         entry: election().data.log[batch].clone(),
         digests: digests(batch),
+        body_hashes: (election().data.batches[batch].iter())
+            .map(|e| body_of(e).0)
+            .collect(),
     }
 }
 

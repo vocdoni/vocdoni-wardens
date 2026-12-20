@@ -742,7 +742,7 @@ pub fn envelope_describe(envelope: &[u8], keys: &KeySet) -> Result<String, Error
     })
 }
 
-/// The `POST /v1/elections/{id}/batches` body of one envelope, within `MAX_BATCH_BYTES`.
+/// The `POST /v1/elections/{id}/batches` body of one envelope, within `MAX_BODY_BYTES`.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn submit_request(election_id_hex: &str, envelope: &[u8]) -> Result<Vec<u8>, Error> {
     let id = hex32(election_id_hex, "election_id")?;

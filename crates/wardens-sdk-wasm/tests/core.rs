@@ -54,7 +54,7 @@ fn assert_err(r: Result<impl std::fmt::Debug, Error>, kind: Kind, reason: &str) 
 #[test]
 fn versions_name_every_protocol_constant_and_error() {
     let v = parse(&versions().unwrap());
-    assert_eq!(v["protocolVersion"], 12);
+    assert_eq!(v["protocolVersion"], 13);
     assert_eq!(v["paramsVersion"], 5);
     assert_eq!(v["packageVersion"], 8);
     assert_eq!(v["envelopeVersion"], 2);
@@ -92,7 +92,8 @@ fn versions_name_every_protocol_constant_and_error() {
             "Unauthorized",
             "Internal",
             "Unavailable",
-            "ProtocolVersion"
+            "ProtocolVersion",
+            "BodiesMissing"
         ])
     );
     assert_eq!(
@@ -715,4 +716,136 @@ fn a_receipt_is_parsed_strictly() {
         assert_err(receipt_check(&b.to_string()), Kind::InvalidInput, "receipt");
     }
     assert_err(receipt_check("not json"), Kind::InvalidInput, "receipt");
+}
+
+/// The routes the verifier reads include the body route, and `maxBatchBytes` is the cap on a
+/// batch's envelopes without their proofs.
+#[test]
+fn meta_lists_the_body_route() {
+    let v = parse(&versions().unwrap());
+    assert_eq!(v["routes"]["body"], routes::BODY);
+    assert_eq!(v["routes"]["body"], "/v1/elections/{id}/bodies/{body_hash}");
+    assert_eq!(
+        v["caps"]["maxBatchBytes"],
+        wardens_protocol::wire::MAX_BATCH_BYTES
+    );
+}
+
+/// A full check's report: `bodiesBoundByFreeze` and the counted-only note on a passing run,
+/// `incomplete` `body_missing` for a counted body the hub does not serve, `refuted`
+/// `substituted` for another body listed than the frozen one, and a protocol 12 freeze's
+/// bodies reported not bound.
+#[tokio::test]
+async fn a_report_says_how_the_bodies_were_bound() {
+    use std::collections::HashMap;
+    use wardens_ballot::testing::DigestBoundProof;
+    use wardens_sdk::Transcript;
+    use wardens_sdk_wasm::{
+        BODIES_NOT_BOUND, Checkers, PROOFS_COUNTED_ONLY, ReportCode, Verdict,
+        verify_election_bytes_with,
+    };
+    let e = election();
+    let id = hex(&e.params.election_id);
+    let list: String = (0..5)
+        .map(|i| format!("{} w{i}\n", hex(warden_sk(i).public_key().as_bytes())))
+        .collect();
+    let run = |routes: HashMap<String, (u16, Vec<u8>)>| {
+        let (id, list) = (id.clone(), list.clone());
+        async move {
+            let t = Transcript {
+                responses: (routes.into_iter())
+                    .map(|(k, v)| (k.trim_start_matches("GET ").to_string(), v))
+                    .collect(),
+                ..Transcript::new()
+            };
+            let v = DigestBoundProof::new();
+            let checkers = Checkers {
+                complaints: &e.complaints,
+                validator: &v,
+            };
+            let bytes = t.encode().unwrap();
+            verify_election_bytes_with(&bytes, &id, &list, "user", (true, None, None), checkers)
+                .await
+        }
+    };
+    let r = run(common::hub_routes(e)).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{:?}", r.error);
+    assert_eq!(r.bodies_bound_by_freeze, Some(true));
+    assert_eq!(r.warnings, vec![PROOFS_COUNTED_ONLY.to_string()]);
+    let json = parse(&r.to_json());
+    assert_eq!(json["bodiesBoundByFreeze"], true);
+
+    let body = |lp: &wardens_protocol::tally::LoggedPackage| {
+        let env = &e.data.batches[lp.batch_no as usize][lp.position as usize];
+        let h = common::body_of(env).0;
+        format!("GET {}", routes::body(&e.params.election_id, &h))
+    };
+    let mut missing = common::hub_routes(e);
+    missing.remove(&body(&e.counted[1]));
+    let r = run(missing).await;
+    assert_eq!(r.verdict, Verdict::Incomplete);
+    assert_eq!(r.error_code, Some(ReportCode::BodyMissing));
+    assert_eq!(parse(&r.to_json())["errorCode"], "body_missing");
+    assert_eq!(r.bodies_bound_by_freeze, None);
+
+    // The leaf the counted route proves is not the listed body, whose proof verifies.
+    let mut substituted = common::hub_routes(e);
+    let lp = &e.counted[0];
+    let key = format!("GET {}", routes::counted(&e.params.election_id, &lp.digest));
+    let mut c: wardens_protocol::wire::CountedProofResponse =
+        wardens_protocol::wire::decode(&substituted[&key].1).unwrap();
+    let mut pairs: Vec<_> = (e.counted.iter())
+        .map(|x| {
+            let env = &e.data.batches[x.batch_no as usize][x.position as usize];
+            (x.digest, common::body_of(env).0)
+        })
+        .collect();
+    pairs.iter_mut().find(|(d, _)| *d == lp.digest).unwrap().1 = [0x0F; 32];
+    let tree = wardens_protocol::proofs::ProofsTree::new(pairs);
+    c.body = Some(wardens_protocol::wire::CountedBody {
+        body_hash: [0x0F; 32],
+        proofs_path: tree.path(&lp.digest).unwrap(),
+    });
+    substituted.insert(key, (200, encode(&c).unwrap()));
+    // The certificate binds that other tree: its acks are re-signed over its root.
+    let mut ev = e.evidence.clone();
+    let cert = ev.certificate.as_mut().unwrap();
+    cert.freeze.proofs_root = Some(tree.root());
+    cert.acks = (1..=e.params.nu)
+        .map(|i| {
+            wardens_protocol::freeze::FreezeAck::create(
+                cert.freeze.clone(),
+                i,
+                &e.wardens[usize::from(i - 1)],
+                &mut common::rng(40 + u64::from(i)),
+            )
+            .unwrap()
+        })
+        .collect();
+    ev.request.as_mut().unwrap().proofs_root = tree.root();
+    let mut served = common::election_routes(&e.data, Some(&ev));
+    for (k, v) in substituted {
+        served.entry(k).or_insert(v);
+    }
+    let counted_prefix = format!("GET {}/counted/", routes::election(&e.params.election_id));
+    for (k, v) in common::hub_routes(e) {
+        if k.starts_with(&counted_prefix)
+            && k != format!("GET {}", routes::counted(&e.params.election_id, &lp.digest))
+        {
+            served.insert(k, v);
+        }
+    }
+    let r = run(served).await;
+    assert_eq!(r.verdict, Verdict::Refuted, "{:?}", r.error);
+    assert_eq!(r.error_code, Some(ReportCode::Substituted));
+    assert_eq!(parse(&r.to_json())["errorCode"], "substituted");
+
+    let legacy = common::legacy_evidence(&e.evidence, &e.wardens);
+    let mut served = common::election_routes(&e.data, Some(&legacy));
+    let policy = format!("GET {}", routes::policy(&e.params.election_id));
+    served.insert(policy.clone(), common::hub_routes(e)[&policy].clone());
+    let r = run(served).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{:?}", r.error);
+    assert_eq!(r.bodies_bound_by_freeze, Some(false));
+    assert!(r.warnings.contains(&BODIES_NOT_BOUND.to_string()));
 }

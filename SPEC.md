@@ -1787,7 +1787,7 @@ batch before the first pass is done: the key set and the organizer's signature, 
 every custody certificate, the freeze request with its Ready indices (distinct, at most ν), its
 certificate, every Ready list and every partial and abstain signature. Complaint proofs are fetched
 only after the Ready lists pass. The second pass streams the batches in log order, checks each
-against its log entry and `D_b` before it keeps anything, and keeps about 100 bytes per ballot
+against its log entry and `D_b` before it keeps anything, and keeps about 150 bytes per ballot
 plus up to 4 batches in flight (about 256 MiB at most). Batches that hold superseded or excluded
 packages are read twice, to subtract them from the commitment sums and to check the complaints. A
 complaint that cannot be fetched is a fetch error, not a verification failure. It downloads every logged package and
@@ -1809,9 +1809,31 @@ A log without a freeze request fails with `MissingFreezeRequest`.
 
 Eligibility is always checked: every logged package must name a census voter, or carry a
 credential of the election's CSP key, and carry that voter's key and signature, from
-`GET /batches/{n}/packages` alone (and, in census mode, the census checked against the params). Ballot validity is checked from the proofs: the verification fetches every logged package's ballot
-proof (`GET /batches/{n}`) and checks each with the voter's weight, with a `BallotValidator` built
-from the election's policy, and a missing proof is an error. A verifier that skips this (a cost
+`GET /batches/{n}` alone, which serves the envelopes without their proofs and the address
+(`body_hash`) of each one's body (and, in census mode, the census checked against the params).
+Ballot validity is checked from the bodies of the counted set only: the hub deletes the other
+proofs at the terminal step, and the report says "proofs checked for the counted set only". After
+the batches, the complaints and the sums, the verification reads each counted package's body from
+`GET /bodies/{body_hash}` by the address its batch lists, up to 32 at a time. Bytes over the
+election's largest body, or that do not hash to that address, are refused before anything is
+decoded, and a body must hold that package signed by an eligible voter (`BadBody`); its proof must
+pass a `BallotValidator` built from the election's policy, with the voter's weight
+(`BallotProof`). Then it recomputes `proofs_root` from the counted digests and the listed addresses
+and compares it with the freeze certificate's. Only on a mismatch does it read
+`GET /counted/{digest}` of each counted package: the first, in log order, whose `proofs_path`
+proves another leaf under the frozen root while its listed body's proof verifies is
+`Substituted` (the hub lists another body than the one the freeze quorum checked); a mismatch no
+path explains is `Tally(ProofsRootMismatch)`. A counted body the hub does not serve (404 or 410)
+is `BodyMissing`, naming the package: no verdict (`incomplete`, `body_missing`), reported only
+once every other check passed, so a refutation comes first. A 503 is read again after its
+`Retry-After` (at most 30 s each, 64 tries and 600 s of waiting) and in the end is a failed
+fetch, never a missing body. `fetch_verified_election_data` with ballot proofs keeps each proof the
+hub still serves, from a body that must hold the envelope its batch serves; offline, a counted
+package held without its proof is `BodyMissing`, and `proofs_root` is recomputed from the held
+bodies. An election frozen under protocol 12, whose certificate has no `proofs_root` and verifies
+under `freeze-ack-sums`, takes the legacy path: its counted bodies are read by the listed
+addresses and their proofs checked the same way, with no root to compare, and the report says the
+bodies are not bound by the freeze (`bodiesBoundByFreeze: false`). A verifier that skips the proofs (a cost
 choice, `--no-proofs` in the CLI, [Command-line verifier](#136-command-line-verifier-and-docker-test-network)) says
 so in its report, and then ballot validity rests on the wardens' checks: every custody
 certificate and the freeze certificate hold at least one honest warden that ran the validator, as

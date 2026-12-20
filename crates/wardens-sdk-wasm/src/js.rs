@@ -148,6 +148,8 @@ export interface Report {
   countedCount: number | null;
   checkKind: CheckKind;
   ballotProofsChecked: boolean;
+  /** The freeze binds the counted bodies; `false` for a protocol 12 freeze. */
+  bodiesBoundByFreeze: boolean | null;
   /** What the verdict does not cover, e.g. "ballot proofs not checked". */
   warnings: string[];
   receipt: ReceiptReport | null;
@@ -155,10 +157,12 @@ export interface Report {
   trustListSha256: string | null;
   bytesReceived: number;
   error: string | null;
-  errorCode: "receipt_params_mismatch" | "no_ballot_policy" | null;
+  errorCode:
+    | "receipt_params_mismatch" | "no_ballot_policy" | "body_missing" | "substituted" | null;
 }
 export interface Progress {
-  phase: "batches" | "revisit";
+  /** In `proofs`, `batchesDone` and `batchesTotal` count counted bodies. */
+  phase: "batches" | "revisit" | "proofs";
   batchesDone: number;
   batchesTotal: number;
   proofsChecked: number;

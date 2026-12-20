@@ -994,6 +994,7 @@ fn submit_outcomes_decode_and_batch_digests_are_certified_against_the_trusted_li
         encode(&BatchDigestsResponse {
             entry: entry.clone(),
             digests: envs.iter().map(|e| digest(e)).collect(),
+            body_hashes: vec![[0; 32]; envs.len()],
         })
         .unwrap()
     };
@@ -1022,6 +1023,7 @@ fn submit_outcomes_decode_and_batch_digests_are_certified_against_the_trusted_li
     let short = encode(&BatchDigestsResponse {
         entry: entry.clone(),
         digests: vec![digest(&a)],
+        body_hashes: vec![[0; 32]],
     })
     .unwrap();
     assert_err(

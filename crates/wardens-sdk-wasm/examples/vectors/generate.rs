@@ -349,9 +349,11 @@ fn election(c: &Ctx, s: Shape) -> Res<Value> {
         position: 0,
     })
     .map_err(d)?;
+    // `batch_certified` does not read the body addresses.
     let digests = encode(&BatchDigestsResponse {
         entry,
         digests: vec![digest],
+        body_hashes: vec![[0; 32]],
     })
     .map_err(d)?;
     v["logged"] = json!({

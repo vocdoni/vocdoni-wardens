@@ -394,7 +394,12 @@ before `start`, records any shard closed early.
 is printed as JSON, and the exit code is 0 for `verified` (for a receipt: verified and counted), 1
 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything else. A
 receipt whose params are not the election's signed params is `incomplete` (2), never `refuted`:
-receipts are unsigned. `verify` checks every ballot proof by default; `--no-proofs` skips that and the report says so. The CLI has no command
+receipts are unsigned. `verify` checks the ballot proof of every counted package by default, read
+from the body route and bound by the freeze's `proofs_root`; `--no-proofs` skips that and the
+report says so. A counted body the hub no longer serves gives `incomplete` with `errorCode`
+`body_missing` (2), and a body other than the one the freeze bound `refuted` with `substituted`
+(1). `bodiesBoundByFreeze` is `false` for an election frozen before protocol 13, whose bodies
+the freeze does not bind. The CLI has no command
 to create elections, vote or issue credentials: use the SDKs.
 
 ## Explorer

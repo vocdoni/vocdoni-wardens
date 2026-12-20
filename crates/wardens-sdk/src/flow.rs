@@ -18,7 +18,8 @@ use wardens_protocol::params::{
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::wire::{
     BatchDigestsResponse, CloseElection, CreateElection, CreateElectionResponse, ElectionInfo,
-    ExtendTallyDeadline, MAX_BATCH_BYTES, SubmitBatch, WardensResponse, batch_bytes,
+    ExtendTallyDeadline, MAX_BATCH_BYTES, MAX_BODY_BYTES, SubmitBatch, WardensResponse,
+    batch_bytes, batch_public_bytes,
 };
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
@@ -369,11 +370,12 @@ impl PendingBallot {
     }
 }
 
-/// `envelopes` must fit one batch the hub accepts.
+/// `envelopes` must fit one request the hub accepts: `MAX_BODY_BYTES` with their proofs and
+/// `MAX_BATCH_BYTES` without them (P6).
 pub fn check_batch_size(envelopes: &[BallotEnvelope]) -> Result<(), SdkError> {
-    if batch_bytes(envelopes) > MAX_BATCH_BYTES {
+    if batch_bytes(envelopes) > MAX_BODY_BYTES || batch_public_bytes(envelopes) > MAX_BATCH_BYTES {
         return Err(SdkError::InvalidInput(
-            "batch over MAX_BATCH_BYTES; use enqueue_batches",
+            "request over MAX_BODY_BYTES or MAX_BATCH_BYTES; use enqueue_batches",
         ));
     }
     Ok(())
@@ -942,7 +944,7 @@ mod tests {
         assert_eq!((req.election_id, req.envelopes), (id, vec![env.clone()]));
         check_batch_size(std::slice::from_ref(&env)).unwrap();
         let big = BallotEnvelope {
-            validity_proof: Some(vec![0; MAX_BATCH_BYTES]),
+            validity_proof: Some(vec![0; MAX_BODY_BYTES]),
             ..env
         };
         assert!(matches!(

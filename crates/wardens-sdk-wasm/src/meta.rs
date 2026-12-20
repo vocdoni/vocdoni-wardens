@@ -84,6 +84,7 @@ struct Routes {
     extend: &'static str,
     policy: &'static str,
     wardens: &'static str,
+    body: &'static str,
 }
 
 /// The versions, caps, `/v1` route templates and the variant names of `ErrorCode` and
@@ -140,6 +141,7 @@ pub fn versions() -> Result<String, Error> {
             extend: routes::EXTEND,
             policy: routes::POLICY,
             wardens: routes::WARDENS,
+            body: routes::BODY,
         },
         error_codes: variant_names::<ErrorCode>(),
         admission_errors: variant_names::<AdmissionError>(),

@@ -7,31 +7,36 @@
 //! organizer's signature, the log chain and every custody certificate, the exclusion set, the
 //! freeze certificate, and every partial and abstain signature. The second takes the batches in
 //! log order, each checked against its verified log entry as it arrives and then dropped, keeping
-//! about 100 bytes per ballot. The commitment sums add every package outside the exclusion set;
+//! about 150 bytes per ballot. The commitment sums add every package outside the exclusion set;
 //! the superseded ones are subtracted at the end from their batches read again, and the excluded
-//! packages are read again for their complaints.
+//! packages are read again for their complaints. With a validator, the counted packages' bodies
+//! come last: each proof is checked, and the bodies' addresses against the freeze's
+//! `proofs_root` (SPEC.md "Verification").
 mod check;
 mod light;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo, verify_cert_in_log};
+use wardens_protocol::body::{max_body_len, open_body};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet};
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
-use wardens_protocol::package::{BallotEnvelope, Package, parse_full_package};
+use wardens_protocol::package::{BallotEnvelope, Package, parse_full_package, pkg_digest};
 use wardens_protocol::parallel;
 use wardens_protocol::params::{CensusEntry, ElectionParams, TrustedWardens};
+use wardens_protocol::proofs::verify_path;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{Consistency, FinalManifest, LoggedPackage};
 use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS};
-use wardens_protocol::wire::{ErrorCode, ExclusionsResponse, ResultResponse};
+use wardens_protocol::wire::{ErrorCode, ExclusionsResponse, FreezeSummary, ResultResponse};
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 pub(crate) use check::check_key_set;
 use check::{
-    Served, Stream, TallyCheck, check_batch, check_chain, check_log, election_matrix, unproven,
+    CountedBody, Served, Stream, TallyCheck, check_batch, check_chain, check_log, election_matrix,
+    held_body_hash, proofs_root_of, unproven,
 };
 pub use light::{
     LightEvidence, LightReceipt, fetch_light_evidence, verify_ballot_counted_light,
@@ -52,7 +57,7 @@ pub struct ElectionData {
     pub census: Vec<CensusEntry>,
     pub log: Vec<LogEntryInfo>,
     /// The envelopes of every logged batch, in log order: voter keys and signatures always,
-    /// ballot proofs when fetched for an audit.
+    /// ballot proofs from the bodies the hub still holds when fetched for an audit.
     pub batches: Vec<Vec<BallotEnvelope>>,
     pub manifest: FinalManifest,
     pub exclusions: ExclusionsResponse,
@@ -62,7 +67,8 @@ pub struct ElectionData {
 /// The freeze evidence that completes [`ElectionData`].
 #[derive(Clone, Debug)]
 pub struct TallyEvidence {
-    /// The freeze request: the Ready messages whose lists make the exclusion set.
+    /// The freeze request: the Ready messages whose lists make the exclusion set. Its
+    /// `proofs_root` is not read when the certificate has none (a protocol 12 freeze).
     pub request: Option<FreezeRequest>,
     /// Complaint proofs held in memory by `(index, package digest)`: one valid one per
     /// excluded package is enough.
@@ -95,6 +101,9 @@ pub struct VerifiedOutcome {
     pub excluded: usize,
     pub partials: usize,
     pub state: ElectionState,
+    /// The freeze certificate binds the counted bodies (`proofs_root`); `false` for an election
+    /// frozen under protocol 12, whose bodies are read by the addresses the hub lists.
+    pub bodies_bound_by_freeze: bool,
 }
 
 /// The verified log a check leaves for the receipt answers.
@@ -240,7 +249,7 @@ fn verify_data(
     }
     let mut s = Stream::begin(&vks, trusted, served(data), check)?;
     for envelopes in &data.batches {
-        s.batch(envelopes)?;
+        s.batch(envelopes, None)?;
     }
     for (n, needs) in s.settle()? {
         let envelopes = usize::try_from(n)
@@ -250,7 +259,53 @@ fn verify_data(
         let prove = s.revisit(n, &needs, envelopes)?;
         prove_held(&mut s, prove, &held.complaints)?;
     }
-    s.finish()
+    let missing = check_held_bodies(&s, data)?;
+    let done = s.finish()?;
+    match missing {
+        Some(digest) => Err(VerifyError::BodyMissing { digest }),
+        None => Ok(done),
+    }
+}
+
+/// Offline, with a validator: each counted package's proof from its held envelope, then
+/// `proofs_root` over the bodies they make. Returns the first counted package held without one.
+fn check_held_bodies(s: &Stream<'_>, data: &ElectionData) -> Result<Option<Digest>, VerifyError> {
+    let Some(v) = s.validator() else {
+        return Ok(None);
+    };
+    let bodies = s.counted_bodies();
+    let held = bodies
+        .iter()
+        .map(|b| {
+            let env = usize::try_from(b.batch_no)
+                .ok()
+                .and_then(|n| data.batches.get(n)?.get(usize::try_from(b.position).ok()?));
+            env.map(|e| (b, e))
+                .ok_or(VerifyError::BatchDataMismatch(b.batch_no))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let hashes = parallel::map(&held, s.threads, |(b, env)| match env.validity_proof {
+        None => Ok(None),
+        Some(_) => {
+            s.check_body(v, b, env)?;
+            held_body_hash(env).map(Some).ok_or(VerifyError::BadBody {
+                digest: b.digest,
+                reason: "does not encode".into(),
+            })
+        }
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
+    if let Some((b, _)) = bodies.iter().zip(&hashes).find(|(_, h)| h.is_none()) {
+        return Ok(Some(b.digest));
+    }
+    if let Some(root) = s.proofs_root() {
+        let pairs = (bodies.iter().zip(hashes)).filter_map(|(b, h)| Some((b.digest, h?)));
+        if proofs_root_of(pairs) != root {
+            return Err(TallyError::ProofsRootMismatch.into());
+        }
+    }
+    Ok(None)
 }
 
 fn served(data: &ElectionData) -> Served<'_> {
@@ -358,6 +413,7 @@ impl From<Stop> for SdkError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub phase: Phase,
+    /// Batches, or in [`Phase::Proofs`] counted bodies.
     pub batches_done: u32,
     pub batches_total: u32,
     /// Ballot proofs checked so far; 0 without a validator.
@@ -377,6 +433,8 @@ pub enum Phase {
     Batches,
     /// The batches read again for superseded and excluded packages.
     Revisit,
+    /// The counted packages' bodies, with a validator.
+    Proofs,
 }
 
 /// What [`verify_election_with`] checks with: [`CheckOptions::new`] and the fields to set.
@@ -598,6 +656,7 @@ async fn verify_online(
         validator: tally.validator,
     };
     let ballot_proofs = check.validator.is_some();
+    let max_body = max_body_len(params);
     let served = Served {
         key_set: &key_set,
         census: &census,
@@ -615,12 +674,9 @@ async fn verify_online(
         batches_total: u32::try_from(log.len()).unwrap_or(u32::MAX),
         proofs_checked: 0,
     };
-    while let Some(envelopes) = batches.next().await? {
-        cpu(|| s.batch(&envelopes))?;
+    while let Some((envelopes, listed)) = batches.next().await? {
+        cpu(|| s.batch(&envelopes, Some(&listed)))?;
         done.batches_done += 1;
-        if ballot_proofs {
-            done.proofs_checked += envelopes.len() as u64;
-        }
         if let Some(f) = progress {
             f(done);
         }
@@ -632,7 +688,7 @@ async fn verify_online(
     done.batches_done = 0;
     done.batches_total = u32::try_from(plan.len()).unwrap_or(u32::MAX);
     for (n, needs) in &plan {
-        let envelopes = again
+        let (envelopes, _) = again
             .next()
             .await?
             .ok_or(SdkError::InvalidInput("a planned batch was not fetched"))?;
@@ -644,7 +700,24 @@ async fn verify_online(
             f(done);
         }
     }
+    let missing = match s.validator() {
+        Some(v) => {
+            let mut bodies = Bodies {
+                client,
+                id,
+                max: max_body,
+                progress,
+                done,
+            };
+            bodies.check(&s, v).await?
+        }
+        None => None,
+    };
     let (outcome, view) = cpu(|| s.finish())?;
+    // A refutation found anywhere above is the answer before a missing body is.
+    if let Some(digest) = missing {
+        return Err(VerifyError::BodyMissing { digest }.into());
+    }
     // An empty log's head is the checked genesis, the final manifest's head (gate G7).
     let log_head = log.last().map_or(manifest.manifest_head, |e| e.log_head);
     Ok(Proven {
@@ -750,8 +823,11 @@ struct Prefetch {
     id: ElectionId,
     ballot_proofs: bool,
     todo: std::vec::IntoIter<u32>,
-    inflight: VecDeque<rt::Task<Result<Vec<BallotEnvelope>, SdkError>>>,
+    inflight: VecDeque<rt::Task<Result<BatchRead, SdkError>>>,
 }
+
+/// A batch's envelopes and the body address the hub lists for each.
+type BatchRead = (Vec<BallotEnvelope>, Vec<Digest>);
 
 impl Prefetch {
     fn new(client: &HubClient, id: &ElectionId, ballot_proofs: bool, numbers: Vec<u32>) -> Self {
@@ -772,16 +848,19 @@ impl Prefetch {
             let (client, id, proofs) = (self.client.clone(), self.id, self.ballot_proofs);
             self.inflight.push_back(rt::spawn(async move {
                 if proofs {
-                    client.batch(&id, n).await.map(|r| r.envelopes)
+                    client
+                        .batch(&id, n)
+                        .await
+                        .map(|r| (r.envelopes, r.body_hashes))
                 } else {
-                    client.batch_packages(&id, n).await.map(|r| r.envelopes)
+                    (client.batch_packages(&id, n).await).map(|r| (r.envelopes, r.body_hashes))
                 }
             }));
         }
     }
 
-    /// The next batch's envelopes, `None` past the last.
-    async fn next(&mut self) -> Result<Option<Vec<BallotEnvelope>>, SdkError> {
+    /// The next batch, `None` past the last.
+    async fn next(&mut self) -> Result<Option<BatchRead>, SdkError> {
         let Some(mut task) = self.inflight.pop_front() else {
             return Ok(None);
         };
@@ -789,6 +868,177 @@ impl Prefetch {
         self.fill();
         Ok(Some(envelopes))
     }
+}
+
+/// Bodies fetched at once: the hub's default public seats (`--body-reads`); on wasm32 fewer, as
+/// each may hold a proof of up to 4 MiB.
+#[cfg(not(target_arch = "wasm32"))]
+const BODY_WINDOW: usize = 8;
+#[cfg(target_arch = "wasm32")]
+const BODY_WINDOW: usize = 4;
+
+/// Each of `hashes` read from the body route, at most [`BODY_WINDOW`] at once.
+async fn fetch_bodies(
+    client: &HubClient,
+    id: &ElectionId,
+    max: usize,
+    hashes: &[Digest],
+) -> Result<Vec<Option<Vec<u8>>>, SdkError> {
+    let mut out = Vec::with_capacity(hashes.len());
+    for chunk in hashes.chunks(BODY_WINDOW) {
+        let read = futures_util::future::join_all(chunk.iter().map(|h| client.body(id, h, max)));
+        for r in read.await {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+/// The body listed for package `digest`, opened against its address.
+fn open_listed(
+    digest: &Digest,
+    listed: &Digest,
+    body: &[u8],
+    max: usize,
+) -> Result<BallotEnvelope, VerifyError> {
+    open_body(body, listed, None, max).map_err(|e| VerifyError::BadBody {
+        digest: *digest,
+        reason: e.to_string(),
+    })
+}
+
+/// The online check of the counted packages' bodies, as [`Bodies::check`] says.
+struct Bodies<'c, 'p> {
+    client: &'c HubClient,
+    id: &'c ElectionId,
+    max: usize,
+    progress: Option<OnProgress<'p>>,
+    done: Progress,
+}
+
+impl Bodies<'_, '_> {
+    /// Each counted body read by the address the hub lists, opened and its proof checked, then
+    /// `proofs_root` recomputed from those addresses; the paths are read only on a mismatch.
+    /// Returns the first counted package whose body is not served.
+    async fn check(
+        &mut self,
+        s: &Stream<'_>,
+        v: &dyn BallotValidator,
+    ) -> Result<Option<Digest>, Stop> {
+        let bodies = s.counted_bodies();
+        let listed = bodies
+            .iter()
+            .map(|b| b.listed.ok_or(VerifyError::BatchDataMismatch(b.batch_no)))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.done.phase = Phase::Proofs;
+        self.done.batches_done = 0;
+        self.done.batches_total = u32::try_from(bodies.len()).unwrap_or(u32::MAX);
+        let mut missing = BTreeSet::new();
+        let mut first_missing = None;
+        let step = BODY_WINDOW * 2;
+        for (part, hashes) in bodies.chunks(step).zip(listed.chunks(step)) {
+            let read = fetch_bodies(self.client, self.id, self.max, hashes).await?;
+            let items: Vec<_> = part.iter().zip(hashes).zip(&read).collect();
+            let checked = cpu(|| {
+                parallel::map(&items, s.threads, |((b, h), body)| match body {
+                    Some(bytes) => s.check_body(v, b, &open_listed(&b.digest, h, bytes, self.max)?),
+                    None => Ok(()),
+                })
+            });
+            for ((b, body), r) in part.iter().zip(&read).zip(checked) {
+                r?;
+                if body.is_none() {
+                    missing.insert(b.digest);
+                    first_missing.get_or_insert(b.digest);
+                } else {
+                    self.done.proofs_checked += 1;
+                }
+            }
+            self.done.batches_done = self
+                .done
+                .batches_done
+                .saturating_add(u32::try_from(part.len()).unwrap_or(u32::MAX));
+            if let Some(f) = self.progress {
+                f(self.done);
+            }
+        }
+        if let Some(root) = s.proofs_root() {
+            let pairs = bodies.iter().zip(&listed).map(|(b, h)| (b.digest, *h));
+            if proofs_root_of(pairs) != root {
+                return Err(self
+                    .substituted(&bodies, &listed, &root, &missing)
+                    .await?
+                    .into());
+            }
+        }
+        Ok(first_missing)
+    }
+
+    /// The first counted package (log order) whose listed body, checked above, is not the leaf
+    /// its `proofs_path` proves under `root`; a root no path explains is `ProofsRootMismatch`.
+    async fn substituted(
+        &self,
+        bodies: &[CountedBody],
+        listed: &[Digest],
+        root: &Digest,
+        missing: &BTreeSet<Digest>,
+    ) -> Result<VerifyError, SdkError> {
+        let count = u64::try_from(bodies.len()).unwrap_or(u64::MAX);
+        let todo: Vec<_> = (bodies.iter().zip(listed))
+            .filter(|(b, _)| !missing.contains(&b.digest))
+            .collect();
+        for chunk in todo.chunks(BODY_WINDOW) {
+            let read = futures_util::future::join_all(
+                chunk
+                    .iter()
+                    .map(|(b, _)| self.client.counted(self.id, &b.digest)),
+            )
+            .await;
+            for ((b, h), r) in chunk.iter().zip(read) {
+                // A route that serves no usable path names nothing; the mismatch still stands.
+                let served = match r {
+                    Ok(r) => r.body,
+                    Err(SdkError::Api(e)) if e.code == ErrorCode::NotFound => None,
+                    Err(SdkError::Decode(_) | SdkError::Http { status: 404, .. }) => None,
+                    Err(e) => return Err(e),
+                };
+                if let Some(leaf) = served
+                    && leaf.body_hash != **h
+                    && verify_path(root, count, &b.digest, &leaf.body_hash, &leaf.proofs_path)
+                {
+                    return Ok(VerifyError::Substituted { digest: b.digest });
+                }
+            }
+        }
+        Ok(TallyError::ProofsRootMismatch.into())
+    }
+}
+
+/// Sets each envelope's proof from the body listed for it, when the hub serves one; the body
+/// must hold that same envelope.
+async fn attach_proofs(
+    client: &HubClient,
+    id: &ElectionId,
+    max: usize,
+    envelopes: &mut [BallotEnvelope],
+    listed: &[Digest],
+) -> Result<(), SdkError> {
+    let read = fetch_bodies(client, id, max, listed).await?;
+    for ((env, h), body) in envelopes.iter_mut().zip(listed).zip(read) {
+        let Some(bytes) = body else { continue };
+        let digest = pkg_digest(&env.package);
+        let mut opened = open_listed(&digest, h, &bytes, max)?;
+        let proof = opened.validity_proof.take();
+        if opened != *env {
+            return Err(VerifyError::BadBody {
+                digest,
+                reason: "holds another envelope".into(),
+            }
+            .into());
+        }
+        env.validity_proof = proof;
+    }
+    Ok(())
 }
 
 /// `GET /freeze` and the Ready messages it names, at most ν distinct indices.
@@ -811,6 +1061,12 @@ async fn fetch_freeze(
             }
             let readys =
                 futures_util::future::try_join_all(ix.iter().map(|&i| client.ready(id, i))).await?;
+            // A protocol 12 summary has no proofs root: the certificate's absence of one decides,
+            // and the request's is then not read (`check::requested_freeze`).
+            let summary = FreezeSummary {
+                proofs_root: Some(summary.proofs_root.unwrap_or_default()),
+                ..summary
+            };
             Some(summary.with_readys(readys).ok_or(SdkError::InvalidInput(
                 "hub served Ready messages of other indices",
             ))?)
@@ -899,8 +1155,9 @@ pub async fn fetch_election_data(
     fetch_data(client, id, false).await
 }
 
-/// [`fetch_election_data`], every batch with its ballot proofs when `ballot_proofs`. The log's
-/// chain and each batch's `D_b` are checked first, so a broken log costs no batch download.
+/// [`fetch_election_data`], with `ballot_proofs` every envelope with the proof of the body the hub
+/// lists for it, if it still holds one. The log's chain and each batch's `D_b` are checked
+/// first, so a broken log costs no batch download.
 async fn fetch_data(
     client: &HubClient,
     id: &ElectionId,
@@ -915,15 +1172,22 @@ async fn fetch_data(
     let log = client.log(id).await?.entries;
     check_chain(&key_set, &manifest, &log)?;
     let threads = parallel::threads(MAX_PROOF_THREADS);
+    let max = max_body_len(&key_set.params);
     let numbers = log.iter().map(|e| e.batch_no).collect();
     let mut fetch = Prefetch::new(client, id, ballot_proofs, numbers);
     let mut batches = Vec::with_capacity(log.len());
     for entry in &log {
-        let envelopes = fetch
+        let (mut envelopes, listed) = fetch
             .next()
             .await?
             .ok_or(SdkError::InvalidInput("a logged batch was not fetched"))?;
         cpu(|| check_batch(&key_set.params, entry, &envelopes, threads))?;
+        if listed.len() != envelopes.len() {
+            return Err(VerifyError::BatchDataMismatch(entry.batch_no).into());
+        }
+        if ballot_proofs {
+            attach_proofs(client, id, max, &mut envelopes, &listed).await?;
+        }
         batches.push(envelopes);
     }
     // A CSP election has no census: its ballots carry their credentials.

@@ -1,5 +1,6 @@
-//! The binary against a local hub: the election recorded from a real hub and wardens
-//! (`wardens-sdk-wasm/tests/fixtures`, without its ballot proofs), served route by route.
+//! The binary against a local hub: the election recorded from a real protocol 12 hub and
+//! wardens (`wardens-sdk-wasm/tests/fixtures`, without its ballot proofs), served route by route
+//! as the upgraded hub serves it (`common::upgrade_protocol_12`).
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -7,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-use common::{serve, static_routes, warden_sk};
+use common::{serve, static_routes, upgrade_protocol_12, warden_sk};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::wire::{ElectionInfo, decode, encode, routes};
 use wardens_sdk::Transcript;
@@ -61,6 +62,7 @@ async fn verified_with(edit: impl FnOnce(&mut Transcript, String)) -> Fixture {
         "../../wardens-sdk-wasm/tests/fixtures/verified.transcript"
     ))
     .unwrap();
+    upgrade_protocol_12(&mut t);
     let meta: serde_json::Value = serde_json::from_str(include_str!(
         "../../wardens-sdk-wasm/tests/fixtures/verified.json"
     ))
@@ -128,7 +130,10 @@ async fn verify_election_checks_the_ballot_proofs_unless_told_not_to() {
     );
     assert_eq!(
         r["warnings"],
-        serde_json::json!(["ballot proofs not checked"])
+        serde_json::json!([
+            "ballot proofs not checked",
+            "bodies not bound by the freeze"
+        ])
     );
 
     let id: [u8; 32] = unhex(&f.id).try_into().unwrap();
@@ -148,8 +153,32 @@ async fn verify_election_checks_the_ballot_proofs_unless_told_not_to() {
     assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
     assert_eq!(
         r["warnings"],
-        serde_json::json!(["ballot proofs not checked"])
+        serde_json::json!([
+            "ballot proofs not checked",
+            "bodies not bound by the freeze"
+        ])
     );
+}
+
+/// AC17: an election frozen before protocol 13 verifies, and the report says its bodies are not
+/// bound by the freeze; with its proofs asked for, a counted body the hub does not serve gives
+/// `incomplete` `body_missing` (exit 2), never `refuted`.
+#[tokio::test]
+async fn cli_report_shows_bodies_bound_by_freeze() {
+    let f = verified().await;
+    let dir = tempdir("bound");
+    let trusted = write(&dir, "trusted.txt", &f.trusted);
+    let (code, r) = cli(verify_election_args(&f, &trusted, &["--no-proofs"])).await;
+    assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
+    assert_eq!(r["bodiesBoundByFreeze"], false, "{r}");
+    let (code, r) = cli(verify_election_args(&f, &trusted, &[])).await;
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (2, Some("incomplete")),
+        "{r}"
+    );
+    assert_eq!(r["errorCode"], "body_missing", "{r}");
+    assert!(r["bodiesBoundByFreeze"].is_null(), "{r}");
 }
 
 /// A trusted list without the committee does not verify the election.

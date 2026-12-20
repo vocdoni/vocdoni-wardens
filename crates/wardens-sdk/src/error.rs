@@ -71,10 +71,19 @@ pub enum VerifyError {
     DuplicateRecord(u8),
     #[error("batch {batch_no} position {position}: package digest or (voter_id, nonce) repeats")]
     RepeatedPackage { batch_no: u32, position: u32 },
-    #[error("a ballot audit needs the ballot proof of every logged package")]
-    MissingBallotProofs,
     #[error("batch {batch_no}: {reason}")]
     BallotProof { batch_no: u32, reason: String },
+    /// No body is served for a counted package: no verdict on its proof (`incomplete`).
+    #[error("body of counted package {} not served", hex::encode(.digest))]
+    BodyMissing { digest: [u8; 32] },
+    /// The hub lists a body for a counted package other than the one the freeze bound, and that
+    /// body's proof verifies.
+    #[error("counted package {} listed with a body other than the frozen one", hex::encode(.digest))]
+    Substituted { digest: [u8; 32] },
+    /// The body served for a counted package does not hash to its address, does not decode, or
+    /// is not that package signed by its voter.
+    #[error("body of counted package {}: {reason}", hex::encode(.digest))]
+    BadBody { digest: [u8; 32], reason: String },
     /// A logged package whose voter is not in the census or did not sign it.
     #[error("batch {batch_no} position {position}: {error:?}")]
     Ineligible {

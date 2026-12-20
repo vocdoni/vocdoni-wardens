@@ -81,8 +81,8 @@ mod js;
 pub mod report;
 pub mod verify;
 pub use report::{
-    BALLOT_PROOFS_NOT_CHECKED, CheckKind, Consistency, RECEIPT_NOT_OF_ELECTION, ReceiptReport,
-    Report, ReportCode, TrustSource, Verdict,
+    BALLOT_PROOFS_NOT_CHECKED, BODIES_NOT_BOUND, CheckKind, Consistency, PROOFS_COUNTED_ONLY,
+    RECEIPT_NOT_OF_ELECTION, ReceiptReport, Report, ReportCode, TrustSource, Verdict,
 };
 pub use verify::{
     Checkers, check_receipt, check_receipt_bytes, check_receipt_code, verify_election,
