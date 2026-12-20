@@ -311,7 +311,8 @@ pin a `sha-` tag. The explorer image also serves trusted-wardens lists given as
 volume; the voting app image does the same with `VOTINGAPP_TRUSTED_LIST_<NAME>`.
 
 Against a running hub, `node scripts/testnet-smoke.mjs <hub url> <trusted list>` runs one
-census election through the TypeScript SDK and checks the verified result, and
+yes/no census election with proven ballots through the TypeScript SDK and checks the verified
+result per statement, and
 `node scripts/testnet-populate.mjs <hub url> <trusted list> <out dir>` fills it with elections of
 different shapes.
 
@@ -463,11 +464,11 @@ starts the network and runs the compose profile `e2e`:
   through the native `wardens-cli`;
 - `e2e-explorer` runs the explorer's Playwright suite against the explorer on that data, in strict
   mode (a skipped test fails the run). Its container uses host networking (`network_mode: host`),
-  so the browser reaches the hubs at the same `localhost` URLs as the explorer's presets. On Docker
+  so the browser reaches the hub at the same `localhost` URL as the explorer's preset. On Docker
   Desktop (macOS, Windows) host networking must be enabled in its settings, or this step cannot
-  reach the hubs;
+  reach the hub;
 - `e2e-gate` then runs an election in each access mode (links, e-mail through
-  the gate's outbox, open with gate credentials) with a revote, its results read by question and
+  the gate's outbox, open with gate credentials) with a revote, its results read per layout and
   its receipts checked by verification code (`packages/wardens-sdk-js/test/e2e/gate.test.ts`);
 - `e2e-votingapp` runs the voting app's Playwright suite (`apps/votingapp/e2e`), strict too: each
   access mode from the editor to the result, with a revote and an accessibility check (axe-core)
