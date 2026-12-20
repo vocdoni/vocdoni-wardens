@@ -38,7 +38,8 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
                 offer_backoff: Duration::from_millis(500),
                 offer_backoff_max: Duration::from_secs(5),
             },
-        ),
+        )
+        .batches_of(10),
     )
     .await;
     let all = [1, 2, 3];

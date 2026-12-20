@@ -33,7 +33,8 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
                 offer_backoff: Duration::from_millis(500),
                 offer_backoff_max: Duration::from_secs(5),
             },
-        ),
+        )
+        .batches_of(7),
     )
     .await;
     let census: Vec<u32> = (0..30).collect();

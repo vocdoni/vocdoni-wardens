@@ -34,7 +34,7 @@ fn timeouts() -> HubTimeouts {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_e01_happy_path_nu3_theta2_50_voters() {
-    let c = Cluster::start("e01", ClusterConfig::new(3, timeouts())).await;
+    let c = Cluster::start("e01", ClusterConfig::new(3, timeouts()).batches_of(10)).await;
     // The SDK fills the committee: connected trusted wardens in ascending WardenId order.
     let now = now_s();
     let spec = ElectionSpec {

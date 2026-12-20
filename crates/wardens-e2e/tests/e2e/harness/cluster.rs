@@ -127,6 +127,8 @@ pub struct ClusterConfig {
     pub groups: bool,
     /// Last edit of the hub's config, for limits no other field sets.
     pub tweak_hub: Option<fn(&mut HubConfig)>,
+    /// The hub's `batch_fill`: ready rows that form a batch at once.
+    pub batch_fill: Option<u32>,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -166,6 +168,17 @@ impl ClusterConfig {
             proving_slots: None,
             groups: false,
             tweak_hub: None,
+            batch_fill: None,
+        }
+    }
+
+    /// Each submission of `n` envelopes logged as one batch: rows turn ready one by one as the
+    /// wardens check their bodies, so a batch waits for `n` of them (SPEC.md "Batches").
+    pub fn batches_of(self, n: u32) -> ClusterConfig {
+        ClusterConfig {
+            batch_fill: Some(n),
+            batch_linger: super::util::sc(Duration::from_secs(30)),
+            ..self
         }
     }
 }
@@ -318,6 +331,7 @@ impl Cluster {
             hub_config.group_loopback_http = true;
             hub_config.group_amend_lead = Duration::ZERO;
         }
+        hub_config.batch_fill = cfg.batch_fill;
         if let Some(tweak) = cfg.tweak_hub {
             tweak(&mut hub_config);
         }
@@ -904,6 +918,36 @@ impl Cluster {
             }
         })
         .await;
+    }
+
+    /// Queues `envelopes` and waits for each one's fate (SPEC.md "Batches": a row that more
+    /// than ν − q members found failing its checks is refused `CustodyRefused` with no offer).
+    pub async fn settle(&self, e: &Election, envelopes: Vec<BallotEnvelope>) -> Vec<Fate> {
+        let digests = (envelopes.iter())
+            .map(|x| wardens_sdk::receipt(&e.params, x))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("digests");
+        let once = RetryPolicy {
+            attempts: 1,
+            backoff: Duration::ZERO,
+        };
+        (self.sequencer().enqueue(&e.keys, envelopes, once).await).expect("queued");
+        (self.sequencer())
+            .wait_logged(&e.params, &digests, Duration::from_secs(120))
+            .await
+            .expect("fates")
+    }
+
+    /// Whether warden `i` stored a package of digest `digest`.
+    pub fn warden_holds(&self, i: usize, digest: &wardens_protocol::Digest) -> bool {
+        self.warden_db(i)
+            .query_row(
+                "SELECT COUNT(*) FROM packages WHERE pkg_digest = ?1",
+                [digest.as_slice()],
+                |r| r.get::<_, i64>(0),
+            )
+            .expect("packages")
+            > 0
     }
 
     pub async fn close(&self, e: &Election) -> ElectionState {

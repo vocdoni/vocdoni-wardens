@@ -177,37 +177,25 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
         other => panic!("expected BatchRejected, got {other:?}"),
     }
     let mut ballots = build_ballots(&e.keys, &votes).await;
-    // A proof made for other bytes.
+    // A proof made for other bytes: every warden fails that body, so the hub refuses it with no
+    // offer (SPEC.md "Batches") and logs the others in batch 0.
     ballots[2].validity_proof = ballots[1].validity_proof.clone();
-    c.refused_by_custody(&e, ballots.clone()).await;
-    for i in 1..=3 {
-        assert_eq!(
-            stored_packages(&c, i),
-            0,
-            "warden {i} stored a refused batch"
+    let bad = wardens_sdk::receipt(&e.params, &ballots[2]).unwrap();
+    let fates = c.settle(&e, ballots).await;
+    assert_eq!(
+        fates[2],
+        wardens_sdk::Fate::Refused(AdmissionError::CustodyRefused)
+    );
+    for k in [0, 1, 3] {
+        assert!(
+            matches!(fates[k], wardens_sdk::Fate::Logged { batch_no: 0, .. }),
+            "{fates:?}"
         );
     }
-    // Split until the bad envelope is offered alone (SPEC.md "Ingest queue"): the others are
-    // logged, the first of them in batch 0 (the log did not move), and it is refused.
-    let bad = wardens_sdk::receipt(&e.params, &ballots[2]).unwrap();
-    ballots.remove(2);
-    let r = submit_retrying(&c, &e, ballots).await.unwrap();
-    assert!(
-        r.fates
-            .iter()
-            .any(|f| matches!(f, wardens_sdk::Fate::Logged { batch_no: 0, .. })),
-        "{:?}",
-        r.fates
-    );
-    let fate = c
-        .sequencer()
-        .wait_logged(&e.params, &[bad], Duration::from_secs(120))
-        .await
-        .unwrap();
-    assert_eq!(
-        fate,
-        [wardens_sdk::Fate::Refused(AdmissionError::CustodyRefused)]
-    );
+    for i in 1..=3 {
+        assert!(!c.warden_holds(i, &bad), "warden {i} stored a refused body");
+        assert_eq!(stored_packages(&c, i), 3, "warden {i}");
+    }
     c.shutdown().await;
 }
 
