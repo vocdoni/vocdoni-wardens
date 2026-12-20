@@ -1,7 +1,7 @@
 import { fireEvent, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { ResultCheck as Check } from '~api/useResultCheck'
-import { CHECKED, SELF_CHECKED } from '~lib/check'
+import { CHECKED, PROOFS_NOT_CHECKED, SELF_CHECKED } from '~lib/check'
 import { renderUi } from '~test/render'
 import { ResultCheck } from './ResultCheck'
 
@@ -11,15 +11,28 @@ const retry = () => undefined
 
 describe('ResultCheck', () => {
   it('says in plain words that the totals were checked', () => {
-    const { container } = show({ status: 'done', outcome: { kind: 'checked' }, retry })
+    const { container } = show({ status: 'done', outcome: { kind: 'checked', proofs: true, warnings: [] }, retry })
     expect(outcome()).toBe('checked')
     expect(screen.getByText(CHECKED)).toBeTruthy()
     expect(CHECKED).toMatch(/^Checked by your browser: these totals are the sum of the counted ballots$/)
     expect(container.textContent).toMatch(/added it up again/)
+    expect(screen.getByTestId('proofs-line').getAttribute('data-proofs')).toBe('checked')
+    expect(screen.getByTestId('proofs-line').textContent).toMatch(/Ballot proofs checked\..*this page checked each one/)
+    expect(screen.queryByTestId('check-warnings')).toBeNull()
+  })
+
+  it('says plainly that ballot proofs were not checked when the verifier skipped them, with its warnings', () => {
+    const warnings = ['ballot proofs not checked']
+    const { container } = show({ status: 'done', outcome: { kind: 'checked', proofs: false, warnings }, retry })
+    expect(screen.getByTestId('proofs-line').getAttribute('data-proofs')).toBe('not-checked')
+    expect(container.textContent).toContain(PROOFS_NOT_CHECKED)
+    expect(PROOFS_NOT_CHECKED).toMatch(/^Ballot proofs were not checked by this page\./)
+    expect(screen.getByTestId('check-warnings').textContent).toBe('The check reported: ballot proofs not checked.')
+    expect(container.textContent).not.toMatch(/this page checked each one/)
   })
 
   it('never calls a check against the hub itself checked or verified', () => {
-    const { container } = show({ status: 'done', outcome: { kind: 'self' }, retry })
+    const { container } = show({ status: 'done', outcome: { kind: 'self', proofs: true, warnings: [] }, retry })
     expect(outcome()).toBe('self')
     expect(screen.getByText(SELF_CHECKED)).toBeTruthy()
     expect(SELF_CHECKED).toMatch(/^Consistent with this hub’s own data, not independently checked$/)

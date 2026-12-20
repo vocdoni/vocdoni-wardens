@@ -1,7 +1,13 @@
-import type { Report, VerificationPlan } from '@vocdoni/wardens-sdk'
+import { MAX_BALLOTS_WITH_PROOFS, type Report, type VerificationPlan } from '@vocdoni/wardens-sdk'
 
 export const CHECKED = 'Checked by your browser: these totals are the sum of the counted ballots'
 export const SELF_CHECKED = 'Consistent with this hub’s own data, not independently checked'
+export const PROOFS_CHECKED = 'Every counted ballot carries a proof that it follows the voting rules, and this page checked each one.'
+export const PROOFS_NOT_CHECKED =
+  'Ballot proofs were not checked by this page. The voting service and the wardens check them before a ballot is stored; this page only added the ballots up.'
+
+/** Whether the page's check also verifies every ballot proof: only up to the SDK's browser limit. */
+export const checksProofs = (ballotCount: number): boolean => ballotCount <= MAX_BALLOTS_WITH_PROOFS
 
 /** Above this download the check waits for a click: a phone on mobile data should not fetch it unasked. */
 export const AUTO_CHECK_BYTES = 5_000_000
@@ -17,11 +23,18 @@ export const checkStart = (plan: Pick<VerificationPlan, 'allowed' | 'estimatedBy
 
 const sameTally = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((v, i) => v === b[i])
 
+/** What a check covered beyond the count: the ballot proofs, and what the verifier left out. */
+export interface Coverage {
+  proofs: boolean
+  /** The report's warnings, as the verifier wrote them ("ballot proofs not checked"). */
+  warnings: string[]
+}
+
 /** What a finished check lets the results say. `differs` carries the totals the check itself computed. */
 export type CheckOutcome =
-  | { kind: 'checked' }
+  | ({ kind: 'checked' } & Coverage)
   /** Anchored on the hub's own wardens list: never called checked or verified. */
-  | { kind: 'self' }
+  | ({ kind: 'self' } & Coverage)
   | { kind: 'differs'; tally: string[] }
   | { kind: 'refuted'; reason: string }
   | { kind: 'incomplete'; reason: string }
@@ -32,7 +45,8 @@ export const checkOutcome = (report: Report, published: readonly string[]): Chec
   if (report.verdict === 'refuted') return { kind: 'refuted', reason }
   if (report.verdict !== 'verified' || report.state !== 'finished' || report.tally === null) return { kind: 'incomplete', reason }
   if (!sameTally(report.tally, published)) return { kind: 'differs', tally: report.tally }
-  return report.trustSource === 'hub' ? { kind: 'self' } : { kind: 'checked' }
+  const coverage: Coverage = { proofs: report.ballotProofsChecked, warnings: report.warnings }
+  return { kind: report.trustSource === 'hub' ? 'self' : 'checked', ...coverage }
 }
 
 /** "about 1.2 MB": a download size for a reader, never exact. */

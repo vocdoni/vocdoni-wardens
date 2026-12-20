@@ -3,16 +3,16 @@ import { useQueryClient } from '@tanstack/react-query'
 import type { ElectionDetail, MetadataDocument } from '@vocdoni/wardens-sdk'
 import { Notice, useHub } from '@vocdoni/wardens-ui'
 import { useEffect, useState } from 'react'
-import { LuCheck, LuSend } from 'react-icons/lu'
+import { LuCheck, LuRotateCw, LuSend } from 'react-icons/lu'
 import { actionErrorText } from '~api/actionErrors'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
 import { hubQuery } from '~config/hubParam'
 import { Plain } from '~components/help/Plain'
-import { answerLabels, ballotProblem, emptyAnswers, rememberedAnswers, type Answer } from '~lib/answers'
+import { answerProblem, answerSummary, ballotView, emptyText, rememberedAnswer, type Answer } from '~lib/answers'
 import { localTime } from '~lib/format'
 import { defaultHub } from '~sdk/defaultHub'
 import type { Anchor } from '~sdk/signers'
-import { castAnswers, openVoterKey, phasesFor, refusalText, RESUME_WAIT_MS, waitStored, type VotePhase } from '~sdk/vote'
+import { castAnswers, openVoterKey, phasesFor, PROVING_SLOW_MS, refusalText, RESUME_WAIT_MS, sealFailure, SEAL_FAILURES, waitStored, type VotePhase } from '~sdk/vote'
 import { voteLink } from '~store/elections'
 import { forgetChoices, loadLastVote, loadOpenKey, saveLastVote, saveOpenKey, type LastVote } from '~store/voter'
 import { CodeCard } from './CodeCard'
@@ -56,24 +56,46 @@ const SuccessDisc = () => (
   </Box>
 )
 
-/** The ballot of an open vote: questions as cards, one Vote action, the sending steps, then the code. */
+/** How long the proving step has run, in whole seconds; it ticks only while the page is free to draw. */
+const ProvingNote = () => {
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    const started = Date.now()
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 500)
+    return () => clearInterval(timer)
+  }, [])
+  return (
+    <Text as='span' display='block' fontSize='sm' fontWeight='normal' color='fg.muted' data-testid='proving-note' data-seconds={seconds}>
+      {seconds * 1000 >= PROVING_SLOW_MS
+        ? 'Still working: a slower device takes longer. Keep this page open.'
+        : 'Your device does this work itself, so nobody else sees your choices.'}{' '}
+      {seconds >= 2 && (
+        <Text as='span' fontFamily='mono'>
+          {seconds} s
+        </Text>
+      )}
+    </Text>
+  )
+}
+
+/** The ballot of an open vote: its options as cards, one Vote action, the sending steps, then the code. */
 export const Ballot = ({ election, doc, anchor, voter }: Props) => {
   const { hubUrl } = useHub()
   const queryClient = useQueryClient()
   const { electionId } = election
-  const questions = doc.metadata.questions
+  const ballot = ballotView(doc)
   const open = voter.mode === 'open'
   const [last, setLast] = useState<LastVote | undefined>(() =>
     voter.voterId ? loadLastVote(storage(), hubUrl, electionId, voter.voterId) : undefined
   )
-  const [answers, setAnswers] = useState<Answer[]>(() => emptyAnswers(questions))
+  const [answer, setAnswer] = useState<Answer>([])
   // A returning voter sees what they hold first, and opens the ballot to change it.
   const [stage, setStage] = useState<'edit' | 'sending' | 'done'>(() => (last ? 'done' : 'edit'))
-  const [phase, setPhase] = useState<VotePhase>('sealing')
+  const [phase, setPhase] = useState<VotePhase>('rules')
   const [phases, setPhases] = useState<VotePhase[]>(() => phasesFor(false))
   const [prefilled, setPrefilled] = useState(false)
-  const [error, setError] = useState<string>()
-  const [sent, setSent] = useState<Answer[]>()
+  const [error, setError] = useState<{ title: string; text: string; retry?: boolean }>()
+  const [sent, setSent] = useState<Answer>()
   const [forgotten, setForgotten] = useState(false)
 
   // A queued ballot is followed until the wardens store it or the hub refuses it, also after a reload.
@@ -109,7 +131,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
     }
   }, [waiting, linkSeed, linkId, hubUrl, anchor, electionId])
 
-  const problem = ballotProblem(questions, answers)
+  const problem = answerProblem(ballot, answer)
   const query = hubQuery(hubUrl, defaultHub())
   const explorer = explorerLinks(readExplorerUrl(), query)
   const until = localTime(election.end)
@@ -120,7 +142,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
     // A browser that already holds its pass skips the robot check, so the list does not promise one.
     const needsPass = open && !loadOpenKey(storage(), hubUrl, electionId)?.credential
     setPhases(phasesFor(needsPass))
-    setPhase(needsPass ? 'robot' : 'sealing')
+    setPhase(needsPass ? 'robot' : 'rules')
     setStage('sending')
     try {
       let seed: string
@@ -136,7 +158,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
       }
       let sent: { code: string; pkgDigest: string }
       try {
-        sent = await castAnswers({ hubUrl, anchor, electionId, paramsHex: election.paramsHex, doc, answers, seed, credential, onPhase: setPhase })
+        sent = await castAnswers({ hubUrl, anchor, electionId, paramsHex: election.paramsHex, doc, answer, seed, credential, onPhase: setPhase })
       } catch (err) {
         // A pass the hub refused is dropped, so the next try asks the gate for a new one.
         const stored = open ? loadOpenKey(storage(), hubUrl, electionId) : undefined
@@ -147,20 +169,22 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
       const vote: LastVote = {
         code: sent.code,
         at: Date.now(),
-        answers,
+        answer,
         ...(last ? { replaced: true } : {}),
         pkgDigest: sent.pkgDigest,
         state: 'queued',
       }
       saveLastVote(storage(), hubUrl, electionId, id, vote)
       setLast(vote)
-      setSent(answers)
+      setSent(answer)
       setForgotten(false)
       setStage('done')
       window.scrollTo({ top: 0 })
       void queryClient.invalidateQueries({ queryKey: [hubUrl, 'election', electionId] })
     } catch (err) {
-      setError(actionErrorText(err))
+      // A device that could not prove keeps the choices and offers the same send again.
+      const failure = sealFailure(err)
+      setError(failure ? { ...SEAL_FAILURES[failure], retry: true } : { title: 'Your vote was not sent', text: actionErrorText(err) })
       setStage('edit')
     }
   }
@@ -172,16 +196,17 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
           Sending your vote
         </Heading>
         <Text color='fg.muted' mb={4}>
-          Keep this page open. It takes a few seconds.
+          Keep this page open. Your ballot is sealed and <Plain id='proof'>proven</Plain> on this device before it leaves it,
+          which takes a few seconds and longer on an older phone.
         </Text>
-        <PhaseList phases={phases} current={phase} />
+        <PhaseList phases={phases} current={phase} detail={phase === 'proving' ? <ProvingNote /> : undefined} />
       </Box>
     )
   }
 
   if (stage === 'done' && last) {
     const openKey = open ? loadOpenKey(storage(), hubUrl, electionId) : undefined
-    const kept = rememberedAnswers(questions, last.answers)
+    const kept = rememberedAnswer(ballot, last.answer)
     const shown = sent ?? kept
     return (
       <Stack gap={6} data-testid='voted'>
@@ -208,20 +233,9 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
             <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={2}>
               {sent ? 'What you sent' : 'Your vote now'}
             </Text>
-            <Stack gap={3}>
-              {questions.map((q, i) => (
-                <Box key={i}>
-                  <Text fontSize='sm' color='fg.muted' overflowWrap='anywhere'>
-                    {q.title}
-                  </Text>
-                  <Text fontWeight='bold' overflowWrap='anywhere'>
-                    {q.type === 'ranked'
-                      ? answerLabels(q, shown[i] ?? []).map((label, n) => `${n + 1}. ${label}`).join(', ')
-                      : answerLabels(q, shown[i] ?? []).join(', ')}
-                  </Text>
-                </Box>
-              ))}
-            </Stack>
+            <Text fontWeight='bold' overflowWrap='anywhere' data-testid='sent-choices'>
+              {answerSummary(ballot, shown)}
+            </Text>
             <Text fontSize='xs' color='fg.muted' mt={3}>
               Remembered on this device only, so you can see it or change it later. Your ballot itself travelled sealed. On a
               shared device, you can remove your choices from it; your verification code stays.
@@ -289,7 +303,7 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
             variant='outline'
             onClick={() => {
               setSent(undefined)
-              setAnswers(kept ?? emptyAnswers(questions))
+              setAnswer(kept ?? [])
               setPrefilled(Boolean(kept))
               setStage('edit')
             }}
@@ -308,29 +322,28 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
         <Box mb={6}>
           <Notice status='info' title='You are changing your vote'>
             <span data-testid='change-note'>
-              {prefilled ? 'Your last vote is filled in; change what you want and vote again.' : 'Answer the questions again.'}
+              {prefilled ? 'Your last vote is filled in; change what you want and vote again.' : 'Fill in the ballot again.'}
             </span>{' '}
             The vote you send now replaces the one you sent before.
           </Notice>
         </Box>
       )}
-      <Stack gap={10}>
-        {questions.map((q, i) => (
-          <QuestionCard
-            key={i}
-            index={i}
-            total={questions.length}
-            question={q}
-            answer={answers[i] ?? []}
-            onChange={(answer) => setAnswers((all) => all.map((a, n) => (n === i ? answer : a)))}
-          />
-        ))}
-      </Stack>
+      <QuestionCard title={doc.metadata.title} ballot={ballot} answer={answer} onChange={setAnswer} />
 
       {error && (
         <Box mt={6}>
-          <Notice status='error' title='Your vote was not sent'>
-            {error}
+          <Notice
+            status='error'
+            title={error.title}
+            action={
+              error.retry ? (
+                <Button size='sm' onClick={() => void vote()} disabled={Boolean(problem)} flexShrink={0} data-testid='retry-vote'>
+                  <LuRotateCw /> Try again
+                </Button>
+              ) : undefined
+            }
+          >
+            <span data-testid='vote-error'>{error.text}</span>
           </Notice>
         </Box>
       )}
@@ -338,10 +351,10 @@ export const Ballot = ({ election, doc, anchor, voter }: Props) => {
       <ActionBar
         note={
           problem
-            ? questions.length > 1
-              ? `Answer every question to vote. ${problem}`
-              : problem
-            : last
+            ? problem
+            : emptyText(ballot, answer)
+              ? (emptyText(ballot, answer) as string)
+              : last
               ? 'This replaces your earlier vote.'
               : `You can change your vote until ${until}.`
         }

@@ -10,6 +10,7 @@ import {
   TrustAnchorError,
   WaitTimeoutError,
   WardensError,
+  WasmError,
 } from '@vocdoni/wardens-sdk'
 
 /**
@@ -72,6 +73,11 @@ export const actionErrorText = (err: unknown): string => {
   if (err instanceof ElectionNotReadyError) return 'The vote is not ready yet: it is still being set up. Try again in a minute.'
   if (err instanceof ElectionFailedError) return `The vote failed (${err.failure}).`
   if (err instanceof WaitTimeoutError) return 'Gave up waiting. It may still get there: this page keeps checking.'
+  if (err instanceof WasmError) {
+    return err.reason === 'trap' || err.reason === 'worker'
+      ? 'This device could not finish the work, most likely for lack of free memory. Close other tabs or apps and try again.'
+      : 'The code this page needs did not load. Check your connection and try again.'
+  }
   if (err instanceof WardensError) return `${err.message} (${err.code})`
   return err instanceof Error ? err.message : String(err)
 }

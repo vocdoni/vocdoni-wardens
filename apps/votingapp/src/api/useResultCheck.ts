@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { planVerification } from '@vocdoni/wardens-sdk'
 import { retryQuery as retry, useHub } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
-import { checkOutcome, checkStart, sizeText, type CheckOutcome } from '~lib/check'
+import { checkOutcome, checksProofs, checkStart, sizeText, type CheckOutcome } from '~lib/check'
 import { useAnchor } from '~sdk/useAnchor'
 
 /** Where the page's own check of a finished vote stands. */
@@ -17,7 +17,8 @@ export type ResultCheck =
 
 /**
  * Runs the SDK's whole-election check on a finished vote: by itself when the download is small,
- * on a click when it is not. Without a trusted list the hub is checked against itself only.
+ * on a click when it is not, with every ballot proof up to the SDK's browser limit. Without a
+ * trusted list the hub is checked against itself only.
  */
 export const useResultCheck = (electionId: string, published: readonly string[] | undefined): ResultCheck | undefined => {
   const { hubUrl, sdk, trust } = useHub()
@@ -38,10 +39,11 @@ export const useResultCheck = (electionId: string, published: readonly string[] 
   const start = plan.data ? checkStart(plan.data) : undefined
   const run = useQuery({
     // The anchor is part of the question: a result under another list is another answer.
-    queryKey: [hubUrl, 'check', electionId, anchor],
+    queryKey: [hubUrl, 'check', electionId, anchor, plan.data?.ballotCount],
     queryFn: async ({ signal }) => {
       await sdk.init()
-      return sdk.verifyElection(electionId, { signal, selfConsistency: anchor === 'hub' })
+      const checkBallotProofs = checksProofs(plan.data?.ballotCount ?? Infinity)
+      return sdk.verifyElection(electionId, { signal, selfConsistency: anchor === 'hub', checkBallotProofs })
     },
     enabled: enabled && anchor !== undefined && (start === 'auto' || (start === 'ask' && asked)),
     staleTime: Infinity,

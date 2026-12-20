@@ -1,4 +1,4 @@
-import { Box, Button, Dialog, Flex, Grid, Heading, Portal, SimpleGrid, Skeleton, Stack, Text } from '@chakra-ui/react'
+import { Box, Button, Dialog, Flex, Grid, Portal, SimpleGrid, Skeleton, Stack, Text } from '@chakra-ui/react'
 import { useQueryClient } from '@tanstack/react-query'
 import { isId } from '@vocdoni/wardens-sdk'
 import {
@@ -25,7 +25,7 @@ import { ResultsBlock } from '~components/results/ResultsBlock'
 import { explorerLinks, readExplorerUrl } from '~config/explorer'
 import { hubQuery } from '~config/hubParam'
 import { committeeText, localTime, notVotedText } from '~lib/format'
-import { ruleText } from '~lib/answers'
+import { ballotView, layoutSummary } from '~lib/answers'
 import { DESCRIPTION_MISMATCH, shortName } from '~lib/results'
 import { DESCRIPTION_NOT_STORED, retryDescription, shareState } from '~lib/sharing'
 import { defaultHub } from '~sdk/defaultHub'
@@ -167,7 +167,7 @@ const ManagePage = () => {
             </Button>
           }
         >
-          The vote exists, but the voting service did not take its title and questions. Until it does, voters cannot see the ballot.
+          The vote exists, but the voting service did not take its title and ballot. Until it does, voters cannot see the ballot.
           {uploadError && <Text mt={1}>{uploadError}</Text>}
         </Notice>
       )}
@@ -253,22 +253,14 @@ const ManagePage = () => {
 
             {doc && (
               <PageSection title='Ballot'>
-                <Stack gap={4}>
-                  {doc.metadata.questions.map((question, i) => (
-                    <Box key={i}>
-                      <Heading as='h3' size='sm' fontFamily='body' fontWeight='bold' overflowWrap='anywhere'>
-                        {question.title}
-                      </Heading>
-                      <Text fontSize='xs' color='fg.muted' mb={1}>
-                        {question.type === 'single' ? 'Single choice' : question.type === 'multiple' ? `Multiple choice: ${ruleText(question).toLowerCase().replace(/\.$/, '')}` : 'Ranking'}
-                        {question.blank ? ', with a blank vote' : ''}
-                      </Text>
-                      <Text fontSize='sm' color='fg.muted' overflowWrap='anywhere'>
-                        {question.options.map((o) => o.title).join(' · ')}
-                      </Text>
-                    </Box>
-                  ))}
-                </Stack>
+                <Text fontSize='xs' color='fg.muted' mb={1} data-testid='ballot-summary'>
+                  {layoutSummary(ballotView(doc))}
+                </Text>
+                <Text fontSize='sm' color='fg.muted' overflowWrap='anywhere'>
+                  {ballotView(doc)
+                    .options.map((o) => o.title)
+                    .join(' · ')}
+                </Text>
               </PageSection>
             )}
 

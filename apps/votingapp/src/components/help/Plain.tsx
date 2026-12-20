@@ -31,10 +31,10 @@ export const PLAIN = {
     term: 'The vote that counts',
     definition: 'You can vote again while voting is open. Only your last vote is counted, and the earlier ones are marked as replaced.',
   },
-  basic: {
-    term: 'Basic vote',
+  proof: {
+    term: 'Ballot proof',
     definition:
-      'The simple kind of vote, called a stock election. Nobody can see inside a sealed ballot, and here nothing proves that each one was filled in by the rules, so the result relies on the voters using an honest app.',
+      'A mathematical proof, made on the voter’s device and sent with the sealed ballot, that the ballot follows the voting rules. It shows nothing about the choices inside.',
   },
   'test-network': {
     term: 'Test network',

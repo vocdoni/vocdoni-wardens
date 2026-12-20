@@ -13,8 +13,8 @@ export interface OpenKey {
 export interface LastVote {
   code: string
   at: number
-  /** The choices of that ballot, by question. They stay on this device, to show and pre-fill a change of vote. */
-  answers?: number[][]
+  /** The choices of that ballot. They stay on this device, to show and pre-fill a change of vote. */
+  answer?: number[]
   /** This ballot replaced an earlier one, whose code now reads as replaced. */
   replaced?: boolean
   /** Its package digest, to follow it after a reload. */
@@ -76,13 +76,13 @@ export const loadLastVote = (
 ): LastVote | undefined => {
   const vote = load(storage).votes[voteKey(hubUrl, electionId, voterId)]
   if (!isRecord(vote) || typeof vote.code !== 'string' || typeof vote.at !== 'number') return undefined
-  const { answers } = vote
-  const listed = Array.isArray(answers) && answers.every((a) => Array.isArray(a) && a.every((i) => Number.isInteger(i)))
+  const { answer } = vote
+  const listed = Array.isArray(answer) && answer.every((i) => Number.isInteger(i))
   const state = vote.state === 'queued' || vote.state === 'stored' || vote.state === 'refused' ? vote.state : undefined
   return {
     code: vote.code,
     at: vote.at,
-    ...(listed ? { answers: answers as number[][] } : {}),
+    ...(listed ? { answer: answer as number[] } : {}),
     ...(vote.replaced === true ? { replaced: true } : {}),
     ...(typeof vote.pkgDigest === 'string' ? { pkgDigest: vote.pkgDigest } : {}),
     ...(state ? { state } : {}),
@@ -106,7 +106,7 @@ export const forgetChoices = (storage: StorageLike | undefined, hubUrl: string, 
   const vote = loadLastVote(storage, hubUrl, electionId, voterId)
   if (!vote) return undefined
   const kept: LastVote = { ...vote }
-  delete kept.answers
+  delete kept.answer
   saveLastVote(storage, hubUrl, electionId, voterId, kept)
   return kept
 }
