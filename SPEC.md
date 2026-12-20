@@ -336,8 +336,9 @@ counted set, it decapsulates each one again, adds up the shares per field and th
 vectors, and publishes the aggregate `(S_i, R_i)`: its *partial*. If even one counted package is
 missing or does not open, it MUST publish an *abstain* instead. A sum over fewer packages would be
 wrong, so the warden sits out. The hub computes the commitment sums of the counted set itself and
-MUST refuse any partial that does not open them (see [the aggregate check](#61-aggregate-check)). When the
-hub has θ valid partials it interpolates the tally from
+MUST refuse any partial that does not open them (see [the aggregate check](#61-aggregate-check)). After the
+θ-th valid partial the hub waits, up to `partial_grace` ([Election states](#24-election-states)), for the other
+connected wardens' partials, so the cross-check below runs; then it interpolates the tally from
 the θ sums with the lowest warden indices. With more than θ sums stored by then it checks that the extra ones lie
 on the same polynomial and marks the result `Consistent`. With exactly θ there is no other point to
 compare against, and the result is marked `NoCrossCheck`. If the sums disagree, no tally is
@@ -397,6 +398,7 @@ configured or extended, runs past it. The timers are hub flags:
 | `nack_grace` | 10 s | After a custody quorum, the longest wait for connected wardens that have not answered, so a slow warden's NACK counts; a batch commits as soon as all have answered, and a warden silent for `silent_batches` (3) batches in a row is not waited for until it answers in time |
 | `reconnect_grace` | 30 s | Close: a disconnected warden counts as down this long after its last message. Admission: a warden disconnected for less than this may still ack the offer in flight |
 | `progress_stall` | 60 s | Close: progress keeps a warden waited for only if its count went down within this |
+| `partial_grace` | 60 s | After the θ-th valid partial the hub finishes as soon as every committee member has a stored partial, abstain or refused partial, or has been disconnected for longer than `reconnect_grace` (after a hub restart every member counts as connected for that long); otherwise at the θ-th's time plus the larger of `partial_grace` and twice the time from the close (`TallyStart`) to the θ-th partial, never past the tally deadline. The later partials run the cross-check behind `Inconsistent` (`Consistent` instead of `NoCrossCheck`). The θ-th's time is stored, so a restarted hub resumes the wait. The hub logs the grace used, the members waited for and the partial count |
 | `tally_deadline` | 1 h | From entering `Closing` until a result exists, never past `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first. A close request that waits for held packages enters `Closing` later, so the result can come up to twice this after the request. It bounds the wardens' re-opening of the counted set ([Lattice code](#142-lattice-code)), the acks and the aggregate checks; it SHOULD stay above `ready_deadline` plus that time. The organizer can extend it, up to `MAX_TALLY_DEADLINE` (24 h) |
 
 The hub does not check the SHOULDs above; the operator sets the timers consistently.
@@ -1749,10 +1751,11 @@ digest, signed under the tag `partial-aggregate`; the signed body covers `S_i`,
 computes the commitment sums of its own counted set, once per election, and checks each partial in
 this order: the signature, the stored manifest head and exclusion digest, its own counted-set digest
 against the certified one, then the opening with its own count ([aggregate check](#61-aggregate-check)). A partial that fails is recorded in
-`rejected_partials` with its reason and counts as absent. The hub finishes as soon as θ valid
-aggregates are in: an aggregate that opens the commitment sum needs no other to cross-check it, so
-the result is `NoCrossCheck` unless more arrived at once. Every θ valid aggregates give the same
-tally. A certified counted set that is empty needs no aggregate. An abstain carries no aggregate,
+`rejected_partials` with its reason and counts as absent. An aggregate that opens the commitment
+sum needs no other to give the tally, but the hub waits after the θ-th valid aggregate for the other
+connected wardens' (`partial_grace`), so the cross-check behind `Inconsistent` runs: the result is
+`Consistent` with more than θ, `NoCrossCheck` with exactly θ. Every θ valid aggregates give the
+same tally. A certified counted set that is empty needs no aggregate. An abstain carries no aggregate,
 and it is not a zero share.
 
 #### 7.2.6 Verification
@@ -2304,7 +2307,7 @@ in three batches with two revotes, every warden with its own `StarkValidator`. S
 envelopes are refused at admission first: another voter's proof, no proof, a flipped proof bit, a
 valid proof for a weight other than the census weight, a voter outside the census and a bad voter
 signature. It then checks a freeze with all five Ready messages and four acks, the checked
-aggregates (the tally finishes on the θ-th), `verify_verified_election`, `Counted` for every
+aggregates (the hub waits after the θ-th for the others), `verify_verified_election`, `Counted` for every
 voter's last receipt, `NotCounted(Superseded)` for the overwritten ones and `NotFound` for a
 random digest, each with the SDK's ballot audit, which a mirror's altered ballot proof fails.
 Further runs cover: ν = 16, θ = 9 with weights and revotes; all ten θ-subsets of the five
@@ -2785,7 +2788,8 @@ it has once ready: the read or the write origins, none for the session. A ready 
 `{"status":"ok"}`. Meanwhile the hub logs the step at `info` every 10 s with its rows done, rate
 and time left. A start-up that fails stops listening, waits at most 5 s for open requests and
 exits non-zero with its own error, its data directory unlocked. The hub's timeouts are flags:
-`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs` and `--tally-deadline-secs`, with the close
+`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs` and
+`--partial-grace-secs`, with the close
 timers of [Binaries and the ballot policy](#133-binaries-and-the-ballot-policy). The ingest queue has `--max-batch`, `--batch-fill`,
 `--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
 `--admission-wait-ms`, `--max-queued-ballots`,

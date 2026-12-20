@@ -193,7 +193,9 @@ warden vacuum --data-dir $D/w1              # no election may still hold a seed;
 Each needs free space of twice the file. `GET /explorer/v1/metrics` reports per batch the phase
 times and per warden the time each custody offer waited and took to write, and the hub logs a
 summary every minute. Timers worth knowing at scale: `--nack-grace-secs` (10) bounds the
-wait for slower wardens after a custody quorum, and `--close-guard-secs` (300) / `--close-guard-floor` (20 ballots/s)
+wait for slower wardens after a custody quorum, `--partial-grace-secs` (60) the wait after the
+θ-th partial for the other connected wardens, whose partials cross-check the tally, and
+`--close-guard-secs` (300) / `--close-guard-floor` (20 ballots/s)
 start refusing ballots near the end that could not be logged before the close drain ends.
 
 ## Production binaries and the ballot policy

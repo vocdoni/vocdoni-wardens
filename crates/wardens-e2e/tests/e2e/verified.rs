@@ -16,6 +16,7 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
         ceremony_timeout: sc(Duration::from_secs(30)),
         report_timeout: sc(Duration::from_secs(10)),
         tally_deadline: sc(Duration::from_secs(120)),
+        partial_grace: sc(Duration::from_millis(300)),
         tick: Duration::from_millis(200),
         auth_timeout: sc(Duration::from_secs(60)),
         ready_deadline: sc(Duration::from_secs(60)),

@@ -18,6 +18,7 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),
+                partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 // All 8 wardens sign their SLH-DSA challenge responses at once on this host. On
                 // 4 vCPUs that can take over 10 s, and then every retry round times out together.

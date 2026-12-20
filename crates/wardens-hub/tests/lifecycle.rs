@@ -477,6 +477,9 @@ async fn verified(
     verified_with(name, seed, tallies, |_| {}).await
 }
 
+/// Wardens 1 and 2 publish on the freeze; 3 and 4 stay connected and silent.
+const LATE_PAIR: [Tally; 4] = [Tally::Partial, Tally::Partial, Tally::Silent, Tally::Silent];
+
 /// The verified config of [`verified`], tweaked before the hub starts.
 async fn verified_with(
     name: &str,
@@ -529,27 +532,117 @@ async fn vote_and_close(
         .await;
 }
 
+/// Wardens 1 and 2 publish at once, 3 and 4 only once they reconnect: the hub waits after the
+/// θ-th valid aggregate for the connected members, whose partials cross-check the result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_finishes_on_the_theta_th_valid_aggregate() {
-    let (c, mut org, vks) = verified("life_verified_theta", 200, [Tally::Partial; 4]).await;
+async fn the_hub_waits_for_the_connected_members_after_the_theta_th_partial() {
+    let (mut c, mut org, vks) = verified_with("life_grace_all", 200, LATE_PAIR, |cfg| {
+        cfg.timeouts.partial_grace = Duration::from_secs(60);
+    })
+    .await;
     vote_and_close(&c, &mut org, &vks).await;
+    wait_tally_inputs(&c, &org, 2, 0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
+    let addr = c.addr();
+    for w in &mut c.wardens[2..] {
+        w.set_behavior(|b| b.tally = Tally::Partial);
+        w.reconnect(addr).await;
+    }
     let started = std::time::Instant::now();
     let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
     assert_eq!(info.state, ElectionState::Finished);
     assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "waited for the grace"
+        started.elapsed() < Duration::from_secs(30),
+        "finished on the last answer, not at the bound"
     );
     let r = result(&c, &org).await;
+    assert_eq!(indices(&r), vec![1, 2, 3, 4]);
     let res = r.result.as_ref().unwrap();
     assert_eq!(
         (res.tally.clone(), res.consistency),
-        (vec![6, 4], Consistency::NoCrossCheck)
+        (vec![6, 4], Consistency::Consistent)
     );
-    // Finished on the second valid aggregate: the later ones found the election terminal.
-    assert_eq!(r.partials.len(), 2);
     #[cfg(feature = "test-hooks")]
     assert_eq!(c.hub.as_ref().unwrap().sums_built(), 1);
+    c.kill().await;
+}
+
+/// Two members connected and silent: waited for until `partial_grace` after the θ-th valid
+/// aggregate, then the result stands on θ partials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_connected_members_are_waited_for_until_the_bound() {
+    let grace = Duration::from_secs(3);
+    let (c, mut org, vks) = verified_with("life_grace_bound", 203, LATE_PAIR, |cfg| {
+        cfg.timeouts.partial_grace = grace;
+    })
+    .await;
+    vote_and_close(&c, &mut org, &vks).await;
+    wait_tally_inputs(&c, &org, 2, 0).await;
+    let seen = std::time::Instant::now();
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    // The θ-th was stored at most one poll before it was seen.
+    assert!(
+        seen.elapsed() + Duration::from_secs(1) >= grace,
+        "finished before the bound"
+    );
+    let r = result(&c, &org).await;
+    assert_eq!(indices(&r), vec![1, 2]);
+    assert_eq!(r.result.unwrap().consistency, Consistency::NoCrossCheck);
+    c.kill().await;
+}
+
+/// A member that disconnects is waited for only `reconnect_grace` (2 s here), not the whole
+/// `partial_grace`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_down_is_not_waited_for() {
+    let (mut c, mut org, vks) = verified_with("life_grace_down", 204, LATE_PAIR, |cfg| {
+        cfg.timeouts.partial_grace = Duration::from_secs(60);
+    })
+    .await;
+    vote_and_close(&c, &mut org, &vks).await;
+    wait_tally_inputs(&c, &org, 2, 0).await;
+    for w in &mut c.wardens[2..] {
+        w.disconnect();
+    }
+    let started = std::time::Instant::now();
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "waited the grace"
+    );
+    let r = result(&c, &org).await;
+    assert_eq!(indices(&r), vec![1, 2]);
+    assert_eq!(r.result.unwrap().consistency, Consistency::NoCrossCheck);
+    c.kill().await;
+}
+
+/// A hub restarted during the grace reads the stored θ-th time and keeps waiting: the members
+/// that answer after the restart still cross-check the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_during_the_grace_resumes_the_wait() {
+    let grace = |cfg: &mut wardens_hub::HubConfig| {
+        verified_config(cfg);
+        cfg.timeouts.partial_grace = Duration::from_secs(60);
+    };
+    let (mut c, mut org, vks) = verified_with("life_grace_restart", 205, LATE_PAIR, grace).await;
+    vote_and_close(&c, &mut org, &vks).await;
+    wait_tally_inputs(&c, &org, 2, 0).await;
+    c.restart(grace).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
+    let addr = c.addr();
+    for w in &mut c.wardens[2..] {
+        w.set_behavior(|b| b.tally = Tally::Partial);
+        w.reconnect(addr).await;
+    }
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    let r = result(&c, &org).await;
+    assert_eq!(indices(&r), vec![1, 2, 3, 4]);
+    assert_eq!(r.result.unwrap().consistency, Consistency::Consistent);
     c.kill().await;
 }
 

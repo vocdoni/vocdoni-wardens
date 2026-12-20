@@ -144,6 +144,10 @@ pub struct HubArgs {
     /// Tally deadline after close (default 3600).
     #[arg(long)]
     pub tally_deadline_secs: Option<u64>,
+    /// Least wait after the theta-th partial for the other connected members, whose partials
+    /// cross-check the result (default 60).
+    #[arg(long)]
+    pub partial_grace_secs: Option<u64>,
     /// A NACKed package without a valid complaint is offered again after this (default 120).
     #[arg(long)]
     pub quarantine_timeout_secs: Option<u64>,
@@ -349,6 +353,7 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     secs(args.report_timeout_secs, &mut t.report_timeout);
     secs(args.ready_deadline_secs, &mut t.ready_deadline);
     secs(args.tally_deadline_secs, &mut t.tally_deadline);
+    secs(args.partial_grace_secs, &mut t.partial_grace);
     secs(args.quarantine_timeout_secs, &mut t.quarantine_timeout);
     secs(args.nack_grace_secs, &mut t.nack_grace);
     secs(args.reconnect_grace_secs, &mut t.reconnect_grace);
