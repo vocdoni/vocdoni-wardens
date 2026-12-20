@@ -83,17 +83,6 @@ export const GLOSSARY = {
     definition:
       'A mathematical proof, carried by every ballot, that it follows the ballot rules. It shows nothing about the vote itself.',
   },
-  // `stock` and `verified` stay only until the explorer stops reading them.
-  stock: {
-    term: 'Stock election',
-    definition:
-      'A basic election: the count can be checked, but nothing proves each ballot followed the voting rules. The result relies on the voters’ apps filling ballots in correctly.',
-  },
-  verified: {
-    term: 'Verified election',
-    definition:
-      'An election where every ballot carries a mathematical proof that it follows the ballot rules. The proof shows nothing about the vote itself.',
-  },
   'trusted-wardens': {
     term: 'Trusted wardens list',
     definition:

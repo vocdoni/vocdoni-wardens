@@ -30,10 +30,3 @@ export const ElectionStateTag = ({ state, failure }: { state: ElectionState; fai
     </Tag.Root>
   )
 }
-
-/** Kept only until the explorer stops importing it: every election is verified. */
-export const ModeTag = ({ verified }: { verified: boolean }) => (
-  <Tag.Root colorPalette={verified ? 'purple' : 'gray'} variant={verified ? 'subtle' : 'outline'}>
-    <Tag.Label>{verified ? 'Verified mode' : 'Stock'}</Tag.Label>
-  </Tag.Root>
-)
