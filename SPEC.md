@@ -3932,9 +3932,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   `--max-live-elections`); a creation over either cap gets `InvalidState` (409).
 - By default at most 1,024 packages per batch (`max_batch`, `DEFAULT_MAX_BATCH`; the
   simulator raises the hub's limit to its `--batch` if that is larger), and never more than 4,096
-  (`MAX_BATCH_PACKAGES`, which wardens enforce whatever the hub's setting); the 48 MiB byte cap
-  below binds long before either (about 70 ballots of 8 fields at ν = 5 with their proofs). A request is capped
-  the same way, so every batch formed from the queue fits. The ingest queue's caps (per election,
+  (`MAX_BATCH_PACKAGES`, which wardens enforce whatever the hub's setting); the 60 MiB byte cap
+  below counts envelopes without their proofs, so 1,024 fit at ν = 5. A request is capped by
+  `MAX_BODY_BYTES` of whole bodies, so every batch formed from the queue fits. The ingest queue's caps (per election,
   per hub, per voter) are in [Ingest queue](#65-ingest-queue); a request over the election's or
   the hub's gets 503 `Busy` with a random 2-5 s `Retry-After` before its body is decoded. The SDK
   backs off exponentially with jitter. `RetryPolicy::default()` sleeps at most 60 s in total
@@ -3986,9 +3986,10 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   of wardens and the SDKs. The reservation is best effort: a browser's `no-cors` request to a
   plain-http hub sends none of these headers, and any client can omit them. A page can therefore
   still hold the unreserved seats, and nothing stops a script from holding all of them.
-- Every batch, in every election, takes at most 48 MiB of envelopes with framing
-  (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::enqueue_batches`
-  splits a larger submission. At ν = 16 and 16 fields that is about 260 packages without proofs.
+- Every batch, in every election, takes at most 60 MiB of envelopes without their proofs, with
+  framing (`MAX_BATCH_BYTES`, `batch_public_bytes`), so its catch-up response stays under 64 MiB;
+  `Sequencer::enqueue_batches` cuts a larger submission at `MAX_BODY_BYTES`. At ν = 16 and 16
+  fields that is about 325 packages.
   The shared batch check refuses a larger batch (`BatchCheckError::TooLarge`) for every caller: the
   hub, a warden's custody offer and catch-up, before any envelope is checked.
 - A voter cap `N` (census size or `max_voters`) of at most 10^6, each weight in `1..=2^32-1`
@@ -4007,10 +4008,10 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   available, under its own trust assumption. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
   Paginated catch-up is future work.
 - Verified elections: a ballot proof takes at most 4 MiB (`MAX_PROOF_BYTES`), and a batch's
-  envelopes (packages, voter keys, signatures and proofs) at most 48 MiB with framing
-  (`MAX_BATCH_BYTES`); the hub refuses a larger batch with `BatchTooLarge` before admission. So each
-  catch-up batch response, certificate included, stays under the warden's 64 MiB response limit; a
-  custody offer over 8 MiB travels in chunks (below). Catch-up fetches one batch per request; only
+  envelopes without their proofs at most 60 MiB with framing (`MAX_BATCH_BYTES`); the hub refuses a
+  larger batch with `BatchTooLarge` before admission. So each catch-up batch response, certificate
+  included, stays under the warden's 64 MiB response limit, and proofs travel one body at a time on
+  the body route; a custody offer over 8 MiB travels in chunks (below). Catch-up fetches one batch per request; only
   the log itself is fetched whole (above). The proof cap bounds what decoding a proof can build
   ([STARK security](#11-stark-security), "Untrusted input").
 - A warden re-opens the counted set at the tally, about 1.44 ms of CPU per counted package as
@@ -4079,10 +4080,22 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   of hub egress to the wardens plus residual × s_p per verifier, and residual × t_c of checking
   each. Raise `proving_slots` or `ready_deadline` (and `tally_deadline` with it) for a larger
   margin.
-- Bandwidth. Every warden downloads every package with its ballot proof, so hub egress is about ν ×
-  (the package plus the ballot proof) per ballot (ν = 5 with the ballot STARK's 0.6 MB proofs at 8
-  fields and a 57 KB package: about 3.3 MB per ballot, about 330 GB for 100,000 ballots), and every
-  auditor also downloads one complaint proof per excluded package.
+- Bandwidth. Every warden reads every body once, from its mirrors or the hub, so hub egress is at
+  most ν bodies per ballot, less what the mirrors serve (ν = 5 with the ballot STARK's 0.6 MB proofs
+  at 8 fields and a 57 KB package: about 3.3 MB per ballot, about 330 GB for 100,000 ballots), and
+  every auditor also downloads one complaint proof per excluded package.
+- Body fetches at a warden. Sources are the `--body-mirror` list in order, then the hub, which is
+  never skipped; every request carries the fetch token, hex, in `wardens-fetch`. A read takes at
+  most the announced length (refusing a `Content-Length` that differs), follows no redirect, and
+  ends after 10 s without a byte or 60 s in all. A mirror that serves a wrong length or address,
+  or stalls, is skipped 60 s, doubling to 10 min while it keeps failing; its 404 or error moves on
+  to the next source. The hub's 404 or 410 drops the item at once; a wrong body from the hub is
+  read once more, then that digest is `Unavailable`. At most 16 fetches run per election and 64 on
+  the warden, offered items before announced ones, so the buffers stay under 64 ×
+  `max_body_len`. An election holds at most `ANNOUNCE_WINDOW` announced items queued or in flight,
+  and under 2 GiB free nothing is pre-fetched; announced items over the window, longer than the
+  params' `max_body_len`, or under the disk floor are reported `Unavailable` without a read and
+  fetched on the offer.
 - Wardens and the hub verify the ballot proofs of a batch on up to `MAX_PROOF_THREADS` (32)
   threads, fewer on a machine with fewer cores (about 2 ms per proof); the reported failure is the
   lowest failing position.
