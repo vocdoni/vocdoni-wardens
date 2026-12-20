@@ -144,9 +144,15 @@ pub fn decode_proof_as(bytes: &[u8], version: u8) -> Result<BatchProof<Config>, 
     if !is_canonical_length(&proof, body) {
         return Err(WireError::NonCanonical);
     }
-    check_batch_caps(&proof.commitments, digests)?;
-    check_caps(&proof.opening_proof.1.commit_phase_commits, digests)?;
+    check_proof_caps(&proof, digests)?;
     Ok(proof)
+}
+
+/// Every commitment of `p`, of the batch and of every FRI round, is a cap of exactly `digests`
+/// digests (`2^cap_height` of the profile it was proved under).
+pub fn check_proof_caps(p: &BatchProof<Config>, digests: usize) -> Result<(), WireError> {
+    check_batch_caps(&p.commitments, digests)?;
+    check_caps(&p.opening_proof.1.commit_phase_commits, digests)
 }
 
 /// postcard-decodes a proof from the front of `body`, refusing before it is built any proof that

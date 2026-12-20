@@ -542,6 +542,49 @@ fn wire_is_strict() {
     ));
 }
 
+/// Each commitment, of the batch and of every FRI round, re-encoded as its own digest followed
+/// by 1 or 31 more (p3 reads only the first) is refused by the decoder.
+#[test]
+fn a_commitment_with_extra_cap_digests_is_refused() {
+    type Proof = p3_batch_stark::BatchProof<wardens_circuit::config::Config>;
+    type Cap = p3_batch_stark::config::Commitment<wardens_circuit::config::Config>;
+    let (p, proof) = proved();
+    let honest = decode_proof(proof).unwrap();
+    let rounds = honest.opening_proof.1.commit_phase_commits.len();
+    let mut slots: Vec<fn(&mut Proof) -> &mut Cap> = vec![
+        |p| &mut p.commitments.main,
+        |p| &mut p.commitments.quotient_chunks,
+        |p| p.commitments.random.as_mut().unwrap(),
+    ];
+    if honest.commitments.permutation.is_some() {
+        slots.push(|p| p.commitments.permutation.as_mut().unwrap());
+    }
+    slots.extend((0..rounds).map(|k| -> fn(&mut Proof) -> &mut Cap {
+        match k {
+            0 => |p| &mut p.opening_proof.1.commit_phase_commits[0],
+            _ => |p| p.opening_proof.1.commit_phase_commits.last_mut().unwrap(),
+        }
+    }));
+    for (i, slot) in slots.iter().enumerate() {
+        for extra in [1, 31] {
+            let mut padded = decode_proof(proof).unwrap();
+            let cap = slot(&mut padded);
+            let mut digests = cap.roots().to_vec();
+            digests.extend(std::iter::repeat_n([7u8; 32], extra));
+            *cap = Cap::new(digests);
+            let bytes = encode_proof(&padded).unwrap();
+            assert!(
+                matches!(
+                    decode_proof(&bytes),
+                    Err(ComplaintError::Wire("a commitment is not a one-digest cap"))
+                ),
+                "slot {i}, {extra} extra"
+            );
+            assert!(verify_public(p, &bytes).is_err());
+        }
+    }
+}
+
 /// A valid proof relabelled with a reserved complaint version, `0x64` or `0xC4` (batch PoW 1).
 #[test]
 fn old_complaint_proof_version_is_refused() {
