@@ -392,11 +392,7 @@ fn ok_heavy<T: Serialize>(app: &AppState, v: &T, seat: OwnedSemaphorePermit) -> 
 /// [`ok_heavy`] of a value already encoded.
 fn ok_heavy_bytes(app: &AppState, body: Vec<u8>, seat: OwnedSemaphorePermit) -> ApiResult {
     let len = body.len();
-    let rate = app.config.heavy_write_rate.max(1);
-    let secs = u64::try_from(len).unwrap_or(u64::MAX) / rate;
-    let end = tokio::time::Instant::now()
-        + app.config.heavy_write_timeout
-        + std::time::Duration::from_secs(secs);
+    let end = write_deadline(app, len);
     let headers = [
         (
             header::CONTENT_TYPE,
@@ -405,6 +401,23 @@ fn ok_heavy_bytes(app: &AppState, body: Vec<u8>, seat: OwnedSemaphorePermit) -> 
         (header::CONTENT_LENGTH, HeaderValue::from(len)),
     ];
     Ok((headers, heavy_body(body, end, seat)).into_response())
+}
+
+/// When a response of `len` bytes that holds a seat must be written by: `heavy_write_timeout`
+/// plus its size at `heavy_write_rate`.
+fn write_deadline(app: &AppState, len: usize) -> tokio::time::Instant {
+    let rate = app.config.heavy_write_rate.max(1);
+    let secs = u64::try_from(len).unwrap_or(u64::MAX) / rate;
+    tokio::time::Instant::now()
+        + app.config.heavy_write_timeout
+        + std::time::Duration::from_secs(secs)
+}
+
+/// A response body of `bytes` that holds `seat` until hyper took its last frame, the client is
+/// gone or the write deadline of its size passed (the body route's seats).
+pub(crate) fn seated_body<S: Send + 'static>(app: &AppState, bytes: Vec<u8>, seat: S) -> Body {
+    let end = write_deadline(app, bytes.len());
+    heavy_body(bytes, end, seat)
 }
 
 /// The frames of a heavy response not yet taken by hyper, and whether the writer gave up.
@@ -424,9 +437,10 @@ impl HeavyFeed {
 /// A body fed `body` by a writer task, the only owner of `body`: each frame is a copy, so a
 /// frame hyper still holds pins 64 KiB, not the response. At `end` the writer drops the queued
 /// frame, `body` and `seat` together, and the body yields an error so hyper ends the connection.
-fn heavy_body<B>(body: B, end: tokio::time::Instant, seat: OwnedSemaphorePermit) -> Body
+fn heavy_body<B, S>(body: B, end: tokio::time::Instant, seat: S) -> Body
 where
     B: AsRef<[u8]> + Send + 'static,
+    S: Send + 'static,
 {
     use std::sync::atomic::Ordering;
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);

@@ -770,6 +770,12 @@ impl HubHandle {
         self.app.purge_wake.notify_one();
     }
 
+    /// Takes every database reader until the guard drops (`Db::hold_readers`).
+    #[cfg(feature = "test-hooks")]
+    pub async fn hold_readers(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.app.db.hold_readers().await
+    }
+
     /// How many tampered catch-up ciphertext answers this hub served.
     #[cfg(feature = "test-hooks")]
     pub fn tampered_served(&self) -> u64 {

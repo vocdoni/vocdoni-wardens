@@ -383,3 +383,100 @@ async fn the_route_takes_no_reader_seat_of_its_own() {
     assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 8);
     c.kill().await;
 }
+
+/// A GET of a body that sends its request and never reads the answer.
+#[cfg(feature = "test-hooks")]
+async fn stalled_get(
+    addr: std::net::SocketAddr,
+    eid: &ElectionId,
+    hash: &Digest,
+) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let path = routes::body(eid, hash);
+    let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// R16, slowloris: a reader that stops reading holds its seat only until the write deadline of
+/// the body's size (`heavy_write_timeout` plus its size at `heavy_write_rate`), not until it
+/// disconnects; the seat comes back while it stays connected.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_stops_reading_loses_its_seat_at_the_write_deadline() {
+    let store = Arc::new(Double::default());
+    // Larger than what loopback sockets buffer, so the stalled response cannot finish.
+    let (big, bytes) = blob(48 << 20, 9);
+    store.put(big, BodyRead::Present(bytes));
+    let (small, sb) = blob(100, 10);
+    store.put(small, BodyRead::Present(sb));
+    let (c, org) = with_store("body_route_slowloris", &store, false, |cfg| {
+        cfg.body_reads = 1;
+        cfg.heavy_write_timeout = Duration::from_secs(3);
+        cfg.heavy_write_rate = u64::MAX;
+    })
+    .await;
+    let (a, eid) = (c.addr(), org.eid());
+    let stalled = stalled_get(a, &eid, &big).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        get_body(a, &eid, &small, None).await.status,
+        503,
+        "the stalled reader holds the one public seat"
+    );
+    let served = wait_for(Duration::from_secs(15), || async {
+        (get_body(a, &eid, &small, None).await.status == 200).then_some(())
+    })
+    .await;
+    assert!(served.is_some(), "the seat comes back at the deadline");
+    drop(stalled);
+    c.kill().await;
+}
+
+/// SPEC.md "Body route" (pre-flight F3): with every database reader taken, the route still
+/// serves a logged body from its file, while a route that reads the database waits.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_body_route_answers_with_the_reader_pool_exhausted() {
+    let c = Cluster::start("body_route_no_readers", 4, |_| {}).await;
+    let mut org = Org::new(12, &ElectionSpec::new(4, 2, 3, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let envs: Vec<BallotEnvelope> = (0..3).map(|v| org.ballot(&vks, v, &[1, 1])).collect();
+    c.http
+        .submit_logged(&org.params, &batch_of(org.eid(), envs.clone()))
+        .await;
+    let eid = org.eid();
+    let held = c.hub.as_ref().unwrap().hold_readers().await;
+    assert!(held.is_some(), "the hub has a reader pool");
+    // The log is read on a reader: it cannot answer now.
+    let http = c.http.clone();
+    let log = tokio::spawn(async move { http.get(&routes::log(&eid)).await.0 });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !log.is_finished(),
+        "a database read answered without a reader"
+    );
+    for e in &envs {
+        let public = BallotEnvelope {
+            validity_proof: e.validity_proof.clone(),
+            ..org.public(e)
+        };
+        let hash = body_hash(&body_bytes(&public).unwrap());
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            get_body(c.addr(), &eid, &hash, None),
+        )
+        .await
+        .expect("the body route answers without a reader");
+        assert_eq!(got.status, 200);
+        assert_eq!(body_hash(&got.bytes), hash);
+    }
+    drop(held);
+    assert_eq!(
+        log.await.unwrap(),
+        200,
+        "the log answers once a reader is back"
+    );
+    c.kill().await;
+}

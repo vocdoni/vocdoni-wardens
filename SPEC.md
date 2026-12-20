@@ -3124,7 +3124,9 @@ residual bound under [Proven complaints](#10-proven-complaints).
   hub-wide `--body-read-rate` (default 16 MiB/s); the rest of the time `--body-read-rate-idle`
   (default unlimited). Over a limit the answer is 503 with `Retry-After`, counted in
   `body_reads_rejected_total{pool}`, and served bytes in `egress_bytes{member}` and
-  `egress_public_bytes`.
+  `egress_public_bytes`. A body response keeps its seat as a heavy response does (below): until
+  it is written, its client goes away, or `heavy_write_timeout` plus its size at
+  `heavy_write_rate` passes, so a reader that stops reading frees its seat at that deadline.
 - A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
   the batch size, and one more signature for each complaint upload and progress report. One warden acks at most about `cores / 0.12` batches per second across all its
   elections, so use large batches (256 or more) and give each warden its own machine.

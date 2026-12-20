@@ -3968,6 +3968,7 @@ impl Drop for Lent<'_> {
 struct Readers {
     idle: Mutex<Vec<Connection>>,
     permits: Arc<tokio::sync::Semaphore>,
+    total: u32,
 }
 
 /// The hub's single writing connection behind a mutex, and a small pool of read-only ones for
@@ -4042,6 +4043,7 @@ impl Db {
                 Arc::new(Readers {
                     idle: Mutex::new(readers),
                     permits: Arc::new(tokio::sync::Semaphore::new(n)),
+                    total: u32::try_from(n).unwrap_or(u32::MAX),
                 })
             }),
             ..Db::new(conn, dead)
@@ -4063,6 +4065,14 @@ impl Db {
             checkpoint_delay: Some(d),
             ..self
         }
+    }
+
+    /// Test hook: takes every reader of the pool until the guard drops, as reads that never end
+    /// would; `None` without a pool.
+    #[cfg(feature = "test-hooks")]
+    pub async fn hold_readers(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let r = self.readers.as_ref()?;
+        r.permits.clone().acquire_many_owned(r.total).await.ok()
     }
 
     /// A read on a read-only connection, which sees the last committed state and never waits

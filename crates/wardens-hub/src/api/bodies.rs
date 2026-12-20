@@ -3,12 +3,10 @@
 //! with a live fetch token keep seats of their own; every other read shares the public seats and
 //! rate.
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -27,8 +25,6 @@ pub const MEMBER_SEATS: usize = 16;
 
 const UNLOGGED_CACHE: &str = "public, max-age=3600";
 const LOGGED_CACHE: &str = "public, max-age=31536000, immutable";
-/// Bytes handed to the connection per poll of a served body.
-const CHUNK: usize = 64 * 1024;
 /// Longest `Retry-After` of a rate refusal.
 const MAX_RETRY_AFTER: u64 = 30;
 
@@ -124,7 +120,9 @@ impl BodySeats {
     }
 }
 
-/// A seat held until the response body is dropped.
+/// A seat held until the response is written, its client gone or its write deadline passed
+/// (`heavy_write_timeout` plus its size at `heavy_write_rate`), so a reader that stops reading
+/// does not keep it.
 enum Seat {
     Public {
         _permit: OwnedSemaphorePermit,
@@ -226,7 +224,7 @@ async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Ser
             } else {
                 LOGGED_CACHE
             };
-            let mut resp = Response::new(held(bytes, seat));
+            let mut resp = Response::new(super::seated_body(app, bytes, seat));
             let h = resp.headers_mut();
             h.insert(
                 header::CONTENT_TYPE,
@@ -262,17 +260,4 @@ fn public_seat(app: &AppState, pool: ReadPool) -> Result<(Seat, bool), Response>
     }
     let seat = app.body_seats.public_seat().ok_or_else(|| refuse(1))?;
     Ok((seat, rate.is_some()))
-}
-
-/// The bytes as a stream that keeps `seat` until it is dropped, so a seat is busy while the
-/// client still reads.
-fn held(bytes: Vec<u8>, seat: Seat) -> Body {
-    let stream = futures_util::stream::unfold((Bytes::from(bytes), seat), |(mut b, seat)| async {
-        if b.is_empty() {
-            return None;
-        }
-        let chunk = b.split_to(b.len().min(CHUNK));
-        Some((Ok::<_, Infallible>(chunk), (b, seat)))
-    });
-    Body::from_stream(stream)
 }
