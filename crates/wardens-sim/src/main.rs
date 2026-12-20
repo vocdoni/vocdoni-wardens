@@ -402,6 +402,7 @@ async fn run(args: RunArgs) -> Result<Report> {
     let outcome = drive(&args, &layout, &cluster, &plan, &mut m).await;
     if let Backend::InProcess(r) = &cluster.backend {
         m.open_nodes = r.open_time();
+        m.warden_bodies = Some(r.bodies());
     }
     cluster.shutdown().await;
     let outcome = outcome?;

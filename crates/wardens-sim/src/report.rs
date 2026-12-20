@@ -228,6 +228,24 @@ impl Report {
                 a.packages, a.sums_ms, a.check_ms
             );
         }
+        if let Some(b) = &m.warden_bodies {
+            let t = &b.sum;
+            let labeled = t.labeled_bodies();
+            let _ = writeln!(
+                s,
+                "| warden bodies ({} wardens) | {} fetched, {} fetch failures, verified set {} entries, {} evictions; {} |",
+                b.wardens,
+                t.bodies_fetched_total,
+                t.body_fetch_failures_total,
+                t.verified_set_entries,
+                t.verified_set_evictions_total,
+                if labeled.is_empty() {
+                    "no labeled count"
+                } else {
+                    &labeled
+                }
+            );
+        }
         let _ = writeln!(
             s,
             "| ack latency per batch | p50 {:.0} ms, p95 {:.0} ms (n = {} batches, submit to verified certificate, includes SLH-DSA signing) |",
@@ -316,6 +334,20 @@ mod tests {
                 build_wall_secs: 1.5,
                 open_nodes: Some(open.clone()),
                 open_bench: Some(open),
+                warden_bodies: Some({
+                    let mut b = crate::metrics::WardenBodies::default();
+                    let mut w = wardens_node::metrics::Snapshot {
+                        bodies_fetched_total: 7,
+                        body_fetch_failures_total: 1,
+                        verified_set_entries: 3,
+                        ..Default::default()
+                    };
+                    w.bodies_fetched[1] = 7;
+                    w.body_fetch_failures[0][3] = 1;
+                    b.add(&w);
+                    b.add(&w);
+                    b
+                }),
                 aggregate_bench: Some(crate::metrics::AggregateBench {
                     packages: 1000,
                     sums_ms: 12.5,
@@ -360,6 +392,9 @@ mod tests {
             "expected tally: [1, 2]",
             "hub tally: [1, 2]",
             "verify_verified_election: passed",
+            "| warden bodies (2 wardens) | 14 fetched, 2 fetch failures, verified set 6 entries",
+            "bodies_fetched_total{source=hub}=14",
+            "body_fetch_failures_total{source=mirror,reason=address}=2",
         ] {
             assert!(md.contains(needle), "missing {needle:?} in\n{md}");
         }

@@ -8,7 +8,7 @@ use wardens_daemons::hub::{self, Hub, HubArgs};
 use wardens_daemons::warden::{self, RunArgs, Warden};
 use wardens_node::identity;
 
-use crate::metrics::OpenTime;
+use crate::metrics::{OpenTime, WardenBodies};
 use crate::{Cluster, ClusterOpts, hub_argv, write_lists};
 
 pub struct Running {
@@ -32,6 +32,15 @@ impl Running {
             p50_us: None,
             p95_us: None,
         })
+    }
+
+    /// The body counters of every running warden, summed.
+    pub fn bodies(&self) -> WardenBodies {
+        let mut b = WardenBodies::default();
+        for w in &self.wardens {
+            b.add(&w.warden.metrics());
+        }
+        b
     }
 
     pub async fn shutdown(self) {

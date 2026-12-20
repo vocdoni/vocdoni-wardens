@@ -52,6 +52,33 @@ pub struct AggregateBench {
     pub check_ms: f64,
 }
 
+/// The wardens' body counters (`WardenHandle::metrics`), summed over the running wardens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WardenBodies {
+    pub wardens: usize,
+    /// The sum of every warden's snapshot: labeled fetches, failures and the verified set.
+    pub sum: wardens_node::metrics::Snapshot,
+}
+
+impl WardenBodies {
+    pub fn add(&mut self, s: &wardens_node::metrics::Snapshot) {
+        let t = &mut self.sum;
+        self.wardens += 1;
+        t.bodies_fetched_total += s.bodies_fetched_total;
+        t.body_fetch_failures_total += s.body_fetch_failures_total;
+        for (a, b) in t.bodies_fetched.iter_mut().zip(s.bodies_fetched) {
+            *a += b;
+        }
+        for (ra, rb) in t.body_fetch_failures.iter_mut().zip(s.body_fetch_failures) {
+            for (a, b) in ra.iter_mut().zip(rb) {
+                *a += b;
+            }
+        }
+        t.verified_set_entries += s.verified_set_entries;
+        t.verified_set_evictions_total += s.verified_set_evictions_total;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metrics {
     pub package_bytes: usize,
@@ -63,6 +90,8 @@ pub struct Metrics {
     pub build_wall_secs: f64,
     pub open_nodes: Option<OpenTime>,
     pub open_bench: Option<OpenTime>,
+    /// In-process runs only: a separate warden process opens no metrics socket.
+    pub warden_bodies: Option<WardenBodies>,
     pub aggregate_bench: Option<AggregateBench>,
     pub ack_ms: Vec<f64>,
     pub ballots: usize,
