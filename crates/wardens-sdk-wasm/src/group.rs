@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use wardens_ballot::validator::PolicyValidator;
 use wardens_circuit::validator::StarkValidator;
-use wardens_complaint::wardens::WardensComplaintVerifier;
+use wardens_complaint::wardens::AuditingComplaintVerifier;
 use wardens_protocol::group::{
     AmendCause, CoveredShard, GroupAmend, GroupManifest, RULE_HASH, ShardCode, ShardRecord,
     UrlPolicy, group_transcript, manifest_digest, shard_of,
@@ -394,7 +394,7 @@ pub async fn verify_group(
         Err(e) => return GroupReport::error(e),
     };
     // Each shard's policy is registered in it once bound to the shard's params.
-    let (complaints, validator) = (WardensComplaintVerifier, StarkValidator::auditing());
+    let (complaints, validator) = (AuditingComplaintVerifier::new(), StarkValidator::auditing());
     let validator: Option<&dyn PolicyValidator> = check_ballot_proofs.then_some(&validator);
     let opts = GroupOptions {
         parallel: parallel.max(1),

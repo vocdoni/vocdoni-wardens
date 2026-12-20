@@ -59,7 +59,7 @@ fn versions_name_every_protocol_constant_and_error() {
     assert_eq!(v["packageVersion"], 8);
     assert_eq!(v["envelopeVersion"], 2);
     assert_eq!(v["policyVersion"], 3);
-    assert_eq!(v["proofSuite"], "b6c5");
+    assert_eq!(v["proofSuite"], "b6c6");
     assert_eq!(v["clockSkew"], 300);
     assert_eq!(v["caps"]["maxCensusWeight"], "4294967295");
     assert_eq!(v["caps"]["maxPolicyBytes"], 8192);

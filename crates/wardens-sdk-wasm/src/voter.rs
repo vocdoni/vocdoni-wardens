@@ -13,7 +13,7 @@ use wardens_ballot::mode::{BallotError, BallotMode, check_ballot};
 use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
 use wardens_circuit::circuit::{ElectionCircuit, ProveError};
 use wardens_circuit::voter::build_unsigned;
-use wardens_complaint::wardens::WardensComplaintVerifier;
+use wardens_complaint::wardens::AuditingComplaintVerifier;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::Credential;
 use wardens_protocol::crypto::{UserPublicKey, os_rng};
@@ -811,7 +811,7 @@ pub fn verify_rejection(
 ) -> Result<String, Error> {
     let env: BallotEnvelope = decode(envelope).map_err(envelope_err)?;
     let digest = full_pkg_digest(&keys.keys.params, &env.package).map_err(envelope_err)?;
-    let v = WardensComplaintVerifier;
+    let v = AuditingComplaintVerifier::new();
     wardens_sdk::verify_rejection(&keys.keys, &env.package, index, proof, &v)
         .map_err(|e| verification("rejection", e.to_string()))?;
     json(&RejectionJson {

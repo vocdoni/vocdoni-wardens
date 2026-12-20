@@ -937,6 +937,8 @@ impl Ctx<'_> {
         if let Some(v) = self.opts.validator {
             v.register(&policy).map_err(|e| shard(&e.to_string()))?;
         }
+        // Its suite decides which complaint proofs the shard takes.
+        (self.complaints.bind_policy(params, &bytes)).map_err(|e| shard(&e.to_string()))?;
         Ok(policy)
     }
 }
