@@ -44,14 +44,15 @@ pub struct FriProfile {
 }
 
 /// The ballot proof's profile: blowup 64, 4-to-1 folding to 16 coefficients, commit-phase
-/// grinding and caps of 32 digests. `num_queries` is the smallest count passing
-/// `security_bound_holds_on_supported_shapes` (proven >= `MIN_PROVEN_LDR_BITS`).
+/// grinding and caps of 32 digests. Queries and grinding are the cheapest passing
+/// `security_bound_holds_on_supported_shapes` (proven >= `MIN_PROVEN_LDR_BITS` under DKT26 and
+/// BCHKS25).
 pub const P64X4: FriProfile = FriProfile {
     name: "P64x4",
     log_blowup: 6,
     num_queries: 28,
-    query_pow_bits: 20,
-    commit_pow_bits: 6,
+    query_pow_bits: 21,
+    commit_pow_bits: 9,
     cap_height: 5,
     log_final_poly_len: 4,
     max_log_arity: 2,
@@ -90,7 +91,7 @@ pub const LOG_BLOWUP: usize = P16.log_blowup;
 pub const NUM_QUERIES: usize = P16.num_queries;
 /// The ballot proof's batch PoW: it lifts the batched-openings term, which binds the proven
 /// bound and no query can raise.
-pub const BALLOT_BATCH_POW_BITS: usize = 18;
+pub const BALLOT_BATCH_POW_BITS: usize = 21;
 pub const LEGACY_BALLOT_BATCH_POW_BITS: usize = 16;
 /// The ballot proof's proven list-decoding floor (SPEC.md "STARK security").
 #[cfg(test)]
@@ -109,10 +110,9 @@ const _: () = assert!(
 /// p3-fri 0.8.0 rejects fewer than `Challenge::DIMENSION` random codewords.
 pub const NUM_RANDOM_CODEWORDS: usize = 2;
 pub const SALT_ELEMS: usize = 2;
-/// The hiding budget needs `height >= 2 * (queries + 2 * opening points)` per table: 64 for
-/// the ballot's 28 queries. With 4-to-1 folding each query also opens 3 sibling values of the
-/// combined codeword; the random codewords mask them (about 232 equations on 512 unknowns at
-/// 128 rows).
+/// Per table the hiding budget needs `height >= 2 * (queries + 2 * opening points)`. On the
+/// combined codeword FRI reveals `16 + queries * sum(arity - 1)` values against the random
+/// codeword's `2 * tallest` unknowns (`ring_has_all_four_tables` checks both).
 pub const MIN_TABLE_HEIGHT: usize = 128;
 
 /// Seed of the public setup config. Preprocessed traces are public and the verifier must
@@ -404,7 +404,7 @@ mod tests {
 
     use super::*;
     use crate::circuit::{ElectionCircuit, VerifyError};
-    use crate::security::{Instance, bounds, measured_instance_at};
+    use crate::security::{Instance, Mca, bounds, measured_instance_at, proven};
     use crate::stark::StarkError;
     use crate::statement::{CircuitError, Statement};
     use crate::wire::{decode_proof, encode_proof};
@@ -537,9 +537,9 @@ mod tests {
         conj >= 100.0 && ldr >= MIN_PROVEN_LDR_BITS
     }
 
-    /// Conjectured >= 100 bits and the profile's proven list-decoding floor on the real
-    /// tables, LogUp fingerprint term included, at all 27 shapes; one query fewer fails at some
-    /// shape. Both ballot profiles: the legacy one still verifies earlier elections.
+    /// Conjectured >= 100 bits and the proven floor on the real tables, LogUp term included, at
+    /// all 27 shapes; one query fewer fails at some shape. The ballot profile clears the floor
+    /// under both MCA theorems, the legacy one (verification only) under DKT26.
     #[test]
     fn security_bound_holds_on_supported_shapes() {
         let mut cases: Vec<(String, [Instance; 2])> = SHAPES
@@ -554,40 +554,76 @@ mod tests {
         }
         assert_eq!(cases.len(), 27);
         let profiles = [
-            (BALLOT_PROFILE, fri_parameters(())),
-            (LEGACY_BALLOT_PROFILE, legacy_fri_parameters(())),
+            (
+                BALLOT_PROFILE,
+                fri_parameters(()),
+                &[Mca::Dkt26, Mca::Bchks25][..],
+            ),
+            (
+                LEGACY_BALLOT_PROFILE,
+                legacy_fri_parameters(()),
+                &[Mca::Dkt26][..],
+            ),
         ];
-        for (k, (profile, fri)) in profiles.into_iter().enumerate() {
+        for (k, (profile, fri, required)) in profiles.into_iter().enumerate() {
             let name = profile.name;
             let (regime, grinding) = (fri.security_regime(), fri.grinding_sites());
             let fewer = FriRegime {
                 num_queries: profile.num_queries - 1,
                 ..regime
             };
-            let (mut fewer_fails, mut min_ldr, mut min_conj) = (false, f64::MAX, f64::MAX);
+            let mut fewer_fails = false;
+            let (mut min_conj, mut worst) = (f64::MAX, [(f64::MAX, f64::MAX); 2]);
             for (label, i) in &cases {
                 let i = &i[k];
-                let (conj, ldr, conj_by, ldr_by, logup) = bounds(&regime, &grinding, i);
+                let (conj, ldr, conj_by, _, logup) = bounds(&regime, &grinding, i);
+                let acc = [Mca::Dkt26, Mca::Bchks25].map(|mca| proven(&regime, &grinding, i, mca));
+                assert!(
+                    (acc[0].weakest - ldr).abs() < 1e-9,
+                    "{name} {label}: DKT26 {} differs from p3-security {ldr}",
+                    acc[0].weakest
+                );
                 eprintln!(
-                    "{name} {label}: conj {conj:.2} (binding {conj_by}), \
-                     proven ldr {ldr:.2} (binding {ldr_by}), logup {logup:.2}; {} constraints, \
-                     {} batched, 2^{} rows, {} interactions of width <= {}",
+                    "{name} {label}: conj {conj:.2} (binding {conj_by}), proven DKT26 {:.2} \
+                     (m {}, {}; summed {:.2}), BCHKS25 {:.2} (m {}, {}; summed {:.2}), logup \
+                     {logup:.2}; {} constraints, {} batched, 2^{} rows",
+                    acc[0].weakest,
+                    acc[0].m,
+                    acc[0].binding,
+                    acc[0].summed,
+                    acc[1].weakest,
+                    acc[1].m,
+                    acc[1].binding,
+                    acc[1].summed,
                     i.air.num_constraints,
                     i.shape.num_batched_functions,
                     i.shape.log_trace_length - 1,
-                    i.logup.num_interactions,
-                    i.logup.max_message_width,
                 );
                 assert!(conj >= 100.0, "{name} {label}: conjectured {conj}");
                 assert!(
-                    ldr >= MIN_PROVEN_LDR_BITS,
-                    "{name} {label}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
+                    i.shape.log_trace_length <= 10,
+                    "{label}: a table above 512 rows"
                 );
-                (min_ldr, min_conj) = (min_ldr.min(ldr), min_conj.min(conj));
-                let (conj, ldr, ..) = bounds(&fewer, &grinding, i);
-                fewer_fails |= !passes(conj, ldr);
+                for (w, a) in worst.iter_mut().zip(&acc) {
+                    *w = (w.0.min(a.weakest), w.1.min(a.summed));
+                }
+                for &mca in required {
+                    let p = acc[mca as usize].weakest;
+                    assert!(
+                        p >= MIN_PROVEN_LDR_BITS,
+                        "{name} {label}: proven {p} < {MIN_PROVEN_LDR_BITS} under {mca:?}"
+                    );
+                }
+                min_conj = min_conj.min(conj);
+                let (conj, ..) = bounds(&fewer, &grinding, i);
+                fewer_fails |= (required.iter())
+                    .any(|&mca| !passes(conj, proven(&fewer, &grinding, i, mca).weakest));
             }
-            eprintln!("{name}: worst proven ldr {min_ldr:.2}, worst conjectured {min_conj:.2}");
+            eprintln!(
+                "{name}: worst conjectured {min_conj:.2}; worst proven DKT26 {:.2} (summed {:.2}), \
+                 BCHKS25 {:.2} (summed {:.2})",
+                worst[0].0, worst[0].1, worst[1].0, worst[1].1
+            );
             assert!(
                 fewer_fails,
                 "{name}: {} queries also pass",
@@ -614,7 +650,7 @@ mod tests {
         let fri = fri_parameters(());
         assert_eq!(
             (BALLOT_PROFILE.name, shape(&fri), MIN_PROVEN_LDR_BITS),
-            ("P64x4", (6, 28, 20, 18, 6, 4, 2), 100.0)
+            ("P64x4", (6, 28, 21, 21, 9, 4, 2), 100.0)
         );
         assert_eq!(
             (
@@ -641,7 +677,7 @@ mod tests {
         );
         assert_eq!(
             fri.security_regime().commit_pow_bits,
-            6,
+            9,
             "the commit PoW reaches the FRI regime"
         );
     }
