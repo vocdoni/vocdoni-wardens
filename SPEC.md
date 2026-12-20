@@ -1412,12 +1412,28 @@ is answered 202 too. A crash before the answer leaves the client to send again a
 `AlreadyQueued`.
 
 **Batches.** Each election's worker forms batches from its queue, one in custody at a time, and
-only while at least `quorum_q` committee members are connected. After a failed offer, or after a
+only while at least `quorum_q` committee members are connected. After each enqueue commit the
+worker announces the new rows to every connected member (`EnvelopesAvailable`: package digest,
+`body_hash` and length in `seq` order, with `first_seq` the oldest unlogged row), at most
+`MAX_ANNOUNCE_ITEMS` (1,024) rows a push and `MAX_PUSHES_PER_SEC` (4) pushes a second per member,
+never a row at or past `first_seq + ANNOUNCE_WINDOW`, also while a batch is in custody; a member
+that connects gets the unlogged rows inside the window again. An announcement is a hint: it is
+queued only while the member's session queue keeps 8 free slots, else dropped and counted, so it
+never displaces an offer or a commit nor closes a session, and no answer is awaited. A member's
+`EnvelopesChecked` marks each row announced to it as verified, or failed with its code; digests not
+announced to that member are ignored. The marks live in memory only (a restart costs the ready
+wait) and go with the row when it leaves the queue. After a failed offer, or after a
 restart, the rows marked `offered` are offered again in the same order (`batch_pos`), so `D_b` is
-the same and a warden that acked it sends its stored ack. Otherwise the batch is the oldest
-`queued` rows, up to `max_batch` and `MAX_BATCH_BYTES` (`envelope_bytes` of the public form, the
-`bytes` column); a batch below `--batch-fill` (default `max_batch`) waits until its oldest row is
-`--batch-linger-ms` (250 ms) old. Several envelopes of one voter may share a batch, in `seq` order.
+the same and a warden that acked it sends its stored ack. Otherwise the batch is the longest run of
+the oldest `queued` rows, in `seq` order with no gap, each verified by at least q connected members
+(not necessarily the same ones), up to `max_batch` and `MAX_BATCH_BYTES` (`envelope_bytes` of the
+public form, the `bytes` column); if the oldest row is not verified by q members `--ready-wait-ms`
+(2 s) after its announcement, the oldest rows are offered anyway and the wardens fetch them on the
+offer. Readiness is never trusted for safety: each warden checks its own set at the offer. A batch
+of verified rows below `--batch-fill` (default `max_batch`) waits until its oldest row is
+`--batch-linger-ms` (250 ms) old. A row that more than ν − q members report failing with
+`BadSignature` or `BatchRejected` is refused `CustodyRefused` without an offer; `InvalidState` and
+`Unavailable` never refuse a row. Several envelopes of one voter may share a batch, in `seq` order.
 Right before the offer the worker repeats the order-dependent checks of the old synchronous path
 per row against the log and the quarantine as they are (only this worker changes them for its
 election), and the marking transaction then removes the rows found logged or refused: a row
@@ -1425,7 +1441,8 @@ already logged leaves the queue, and a row whose nonce is used or quarantined, w
 quarantined, whose voter has `max_rejected_per_voter` rejections, whose `cast_at` its voter's
 logged or held packages or an earlier row of the batch outrank, or whose new voter is over the cap
 leaves it with its ciphertexts and a refusal record (`ingest_refused`). A row whose ciphertexts in
-`cts` are damaged is refused `CustodyRefused` the same way and logged at `error`. A refusal never
+`cts` or whose body are damaged is refused `CustodyRefused` the same way and logged at `error`;
+one whose body the hub cannot read at that moment (an I/O error on its own check) stays queued. A refusal never
 deletes the ciphertexts of a digest that the log or the quarantine holds. While a batch is in
 custody the worker reads the next window; it re-reads the rows' state before the offer, so a refusal
 or a terminal state in between wins. A commit (`commit_batch`) takes its rows out of the queue in
@@ -1449,6 +1466,17 @@ three times alone is refused `CustodyRefused` and logged at `error` with the war
 refusal. Each new composition backs off from 1 s again. So, whatever the backlog, an envelope the
 committee refuses keeps the others out for at most `3 × (ceil(log2 max_batch) + 1)` failed offers
 (33 at 1,024), each composition backing off from 1 s.
+
+`BodiesMissing` (a member could not fetch the bodies it names within `OFFER_FETCH_WAIT`) is a
+delivery fault. The answer counts as an answer, not as silence: after the quorum the hub does not
+wait `nack_grace` for its member, and once such answers leave q acks out of reach the offer ends,
+backs off and offers the same rows again in the same order, so members that acked re-send their
+stored ack. It never counts towards isolating an envelope, never halves a batch and never refuses
+one, but for the hub's own check: when more than ν − q members name one body (`BodiesMissing`, or
+`Unavailable` in their report) in three offers in a row, the hub hashes its copy. A copy missing,
+short or not hashing to `body_hash` is the hub's fault: it counts `body_corrupt_total`, logs at
+`error`, refuses that row `CustodyRefused` and offers the rest of the batch next; an intact copy
+refuses nothing.
 
 **Close.** The election stops taking ballots at the first of: the organizer's close accepted, `now
 >= end`. From then the enqueue transaction refuses every request (`NotOpen`), and the trigger
