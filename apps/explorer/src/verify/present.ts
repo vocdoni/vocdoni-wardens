@@ -1,4 +1,4 @@
-import { isReceiptParamsMismatch } from '@vocdoni/wardens-sdk'
+import { BALLOT_PROOFS_NOT_CHECKED, isReceiptParamsMismatch } from '@vocdoni/wardens-sdk'
 import type { VerificationReport } from '~types/api'
 
 export type Tone = 'green' | 'orange' | 'red' | 'gray' | 'blue'
@@ -40,6 +40,34 @@ export const NOT_COUNTED_LABEL = 'Checked: this ballot is not counted'
 
 export const RECEIPT_MISMATCH_LABEL = "This receipt does not match the election's signed parameters"
 
+/** A proof-checking run that found no policy to check the proofs against: the SDK makes it `incomplete`. */
+export const NO_POLICY_LABEL = 'Incomplete: the ballot proofs could not be checked'
+const NO_POLICY_ERROR = 'without the ballot proofs it was asked to check'
+
+/** Whether an `incomplete` report is a proof-checking run on an election whose hub serves no policy. */
+export const isNoPolicy = (report: Pick<VerificationReport, 'verdict' | 'checkKind' | 'error'>): boolean =>
+  report.verdict === 'incomplete' && report.checkKind === 'fullWithProofs' && (report.error ?? '').includes(NO_POLICY_ERROR)
+
+/** The caveat of a pass that did not check the ballot proofs; it starts with the SDK's warning. */
+export const PROOFS_NOT_CHECKED_NOTE =
+  `${BALLOT_PROOFS_NOT_CHECKED.charAt(0).toUpperCase()}${BALLOT_PROOFS_NOT_CHECKED.slice(1)} in this browser: ballot ` +
+  'validity rests on the hub and the wardens, who check each proof when a ballot arrives. Tick “Check every ballot ' +
+  'proof” to check them yourself.'
+
+/** What checking every ballot proof adds per ballot, measured in a browser. */
+export const PROOF_BYTES_PER_BALLOT = 600_000
+export const PROOF_MS_PER_BALLOT = 3
+
+/** The extra download and work of checking the proofs of `ballots` ballots. */
+export const proofCost = (ballots: number) => ({ bytes: ballots * PROOF_BYTES_PER_BALLOT, ms: ballots * PROOF_MS_PER_BALLOT })
+
+/** A rough duration in words: "under a second", "about 12 seconds", "about 3 minutes". */
+export const roughly = (ms: number) => {
+  if (ms < 1_000) return 'under a second'
+  if (ms < 90_000) return `about ${Math.round(ms / 1_000)} seconds`
+  return `about ${Math.round(ms / 60_000)} minutes`
+}
+
 export const trustSourceLabel = (source: VerificationReport['trustSource']): string =>
   source === 'user'
     ? 'your trusted-wardens list'
@@ -55,7 +83,7 @@ const SCOPE_NOTE =
   'A pass covers the counted set this hub served and authenticated. It does not show that every election is ' +
   'listed here, or that every submitted ballot was admitted.'
 
-// The stock or verified caveat comes from the report's authenticated params, never the JSON API.
+// What a pass covers: the anchor, the kind of check and whether the ballot proofs were checked here.
 const passNotes = (report: VerificationReport): Pick<VerdictView, 'notes' | 'auditorNotes' | 'caveat'> => {
   const notes: string[] = []
   let caveat: string | undefined
@@ -69,21 +97,11 @@ const passNotes = (report: VerificationReport): Pick<VerdictView, 'notes' | 'aud
   if (report.checkKind === 'light') {
     notes.push('The quick check cannot tell why a ballot is not counted. The full check can.')
     auditorNotes.push('The light check relies on fewer than r dishonest wardens.')
-  } else if (report.verifiedElection === false) {
-    caveat =
-      'Not covered: whether each ballot followed the ballot rules. In this kind of election (a stock election) ' +
-      'nothing proves that, and the wardens are trusted on which ballots they left out of the count.'
+  } else if (!report.ballotProofsChecked) {
+    caveat = PROOFS_NOT_CHECKED_NOTE
     notes.push(caveat)
-    auditorNotes.push(
-      'Stock election: ballot validity and exclusions have weaker guarantees. Nothing proves that each ballot is ' +
-        'well formed, and the wardens’ exclusions are trusted by design (SPEC §15.2).'
-    )
-  } else if (report.verifiedElection === true && !report.ballotProofsChecked) {
-    notes.push(
-      'Ballot proofs were not re-checked here, so ballot validity rests on the wardens, who check each proof on ' +
-        'admission. Tick “Check every ballot proof” to re-check them yourself.'
-    )
-  } else if (report.ballotProofsChecked) {
+    auditorNotes.push('Ballot proofs not checked by this run: the hub and every warden checked them on admission.')
+  } else {
     notes.push('Every ballot’s validity proof was re-checked in this browser.')
   }
   notes.push(SCOPE_PLAIN)
@@ -167,6 +185,16 @@ export const presentReport = (report: VerificationReport): VerdictView => {
       return { ...base, tone: 'gray', label: 'Cancelled', summary: 'The check was stopped before it finished.' }
     default:
       // Receipts are unsigned, so a mismatch says nothing against the hub: a warning, never red.
+      if (isNoPolicy(report)) {
+        return {
+          ...base,
+          tone: 'gray',
+          label: NO_POLICY_LABEL,
+          summary:
+            'This hub serves no ballot policy for this election, so its ballot proofs cannot be checked against one. ' +
+            'This says nothing about the count: run the check without “Check every ballot proof” to check it.',
+        }
+      }
       if (isReceiptParamsMismatch(report)) {
         return {
           ...base,

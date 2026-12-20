@@ -1,10 +1,9 @@
-import type { ElectionMetadata, QuestionResult, TimelineStep as ApiTimelineStep } from '@vocdoni/wardens-sdk'
+import type { BallotLayout, LayoutKind, LayoutResult, MetadataDocument, TimelineStep as ApiTimelineStep } from '@vocdoni/wardens-sdk'
 import { plural, utc, type ResultRow, type StepStatus, type TimelineStep } from '@vocdoni/wardens-ui'
 import type { ElectionDetail, ElectionState, VerificationReport } from '~types/api'
 
 /** The sentences the design fixes word for word. Tests and both apps rely on them. */
 export const TEXT = {
-  stock: 'Ballots are not proven valid in this election: a dishonest voter could have changed these totals.',
   inconsistent: 'These totals do not add up: at least one ballot broke the voting rules.',
   mismatch: "This election's description does not match its settings",
   checked: 'checked by your browser: these totals are the sum of the counted ballots',
@@ -12,7 +11,6 @@ export const TEXT = {
   matches: 'matches the published results',
   foreignHub: 'This link names a hub this site does not use',
   organizer: 'written by the organizer; bound to this election id, checked',
-  rules: "ballot rules were checked by the voter's app, not proven",
   devices: "as stated by voters' devices",
 } as const
 
@@ -59,76 +57,127 @@ export const resultMark = (report: VerificationReport | undefined): ResultMark =
 export const sameTally = (a: string[] | null | undefined, b: string[] | null | undefined) =>
   Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
 
-export interface QuestionView {
-  title: string
-  description: string
-  type: QuestionResult['type']
+/** One statement of a `yesno` layout: how many approved it, and how many counted ballots did not. */
+export interface StatementView {
+  id: string
+  label: string
+  description?: string
+  yes: string
+  /** Counted ballots minus `yes`: a ballot cannot tell a rejection from a blank, so never "No". */
+  notApproved: string
+  /** Of the counted ballots, as a fraction; `null` without ballots. */
+  share: number | null
+}
+
+/** The election's one ballot read per its layout. */
+export interface LayoutView {
+  kind: LayoutKind
   /** What a voter could pick, in words. */
   rule: string
   consistent: boolean
-  /** Bars for a consistent question. Empty otherwise: a broken total is never drawn. Ranked ones come best first. */
+  /** Bars for a consistent `single`, `multiple` or `ranked` layout. Empty otherwise: a broken total is never drawn. Ranked ones come best first. */
   rows: ResultRow[]
-  /** Who has the most, or that it is a tie, in a sentence. Only for a finished, consistent question with votes. */
+  /** A consistent `yesno` layout's statements. */
+  statements: StatementView[]
+  /** Fields shown together (`groupSize`): a presentation hint no check reads. */
+  groupSize: number | null
+  /** Who has the most, or that it is a tie, in a sentence. Only for a finished, consistent choice layout with votes. */
   outcome?: string
-  /** Every option with its exact total, for the table of a question that does not add up. */
+  /** Every field with its exact total, for a tally that does not add up. */
   raw: { label: string; value: string }[]
 }
 
 export const BLANK_LABEL = 'Blank vote'
+export const NOT_APPROVED_LABEL = 'Did not approve'
 
 const UNITS = { ranked: ['point', 'points'], votes: ['vote', 'votes'] } as const
 
 const listOf = (names: string[]) => (names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`)
 
 // "Most", never "winner": the explorer does not know the rule the organizer decides by.
-const outcomeOf = (type: QuestionResult['type'], leaders: { label: string }[], top: bigint) => {
-  const [one, many] = UNITS[type === 'ranked' ? 'ranked' : 'votes']
+const outcomeOf = (kind: LayoutKind, leaders: { label: string }[], top: bigint) => {
+  const [one, many] = UNITS[kind === 'ranked' ? 'ranked' : 'votes']
   const amount = plural(Number(top), one, many)
   if (leaders.length === 1) return `Most ${many}: ${leaders[0].label}, with ${amount}.`
   return `Tie for the most ${many}: ${listOf(leaders.map((l) => l.label))}, with ${amount} each.`
 }
 
-const ruleOf = (q: ElectionMetadata['questions'][number]) => {
-  if (q.type === 'single') return 'One choice'
-  if (q.type === 'ranked') return 'Ranking'
-  const min = q.min ?? 1
-  const max = q.max ?? q.options.length
-  return min === max ? `Pick ${min}` : `Pick ${min} to ${max}`
+/** The options of a layout, or the statements of a `yesno` one. */
+export const choicesOf = (layout: BallotLayout) => (layout.type === 'yesno' ? layout.statements : layout.options)
+
+/** What a voter could pick, in words, from the checked document's layout. */
+export const layoutRule = (layout: BallotLayout): string => {
+  switch (layout.type) {
+    case 'single':
+      return layout.blank ? 'One choice, or a blank vote' : 'One choice'
+    case 'multiple':
+      if (layout.min === layout.max) return `Pick ${layout.min}`
+      return layout.min === 0 ? `Pick up to ${layout.max}` : `Pick ${layout.min} to ${layout.max}`
+    case 'ranked':
+      return 'Ranking: points per option'
+    case 'yesno':
+      return `Approve any of ${layout.statements.length} statements`
+  }
+}
+
+/** The layout's name, for the parameters. */
+export const LAYOUT_NAMES: Record<LayoutKind, string> = {
+  single: 'Single choice',
+  multiple: 'Multiple choice',
+  ranked: 'Ranking (Borda points)',
+  yesno: 'Yes/no statements',
 }
 
 /**
- * Joins the organizer's questions with their decoded totals. `finished` allows a leader: the one
- * option with the most, never the blank one and never a tie, which `outcome` names instead.
+ * Joins the checked document's layout with its decoded totals. `finished` allows a leader: the
+ * one option with the most, never the blank one and never a tie, which `outcome` names instead.
  */
-export const questionViews = (metadata: ElectionMetadata, results: QuestionResult[], finished: boolean): QuestionView[] =>
-  metadata.questions.map((q, i) => {
-    const result = results[i]
-    const options = (result?.options ?? []).map((o, j) => ({
-      label: q.options[j]?.title ?? BLANK_LABEL,
-      description: q.options[j]?.description || undefined,
-      blank: j >= q.options.length,
-      value: o.value,
+export const layoutView = (doc: Pick<MetadataDocument, 'metadata' | 'layout'>, result: LayoutResult, finished: boolean): LayoutView => {
+  const layout = doc.metadata.layout
+  const choices = choicesOf(layout)
+  const kind = layout.type
+  const options = result.options.map((o, j) => ({
+    label: choices[j]?.title ?? BLANK_LABEL,
+    description: choices[j]?.description || undefined,
+    blank: j >= choices.length,
+    value: o.value,
+    share: o.share,
+    notApproved: o.notApproved,
+  }))
+  const consistent = result.consistent && result.kind === kind
+  const base = {
+    kind,
+    rule: layoutRule(layout),
+    consistent,
+    groupSize: doc.layout.groupSize,
+    raw: options.map((o) => ({ label: o.label, value: o.value.toString() })),
+  }
+  if (kind === 'yesno') {
+    const statements = options.map((o, j) => ({
+      id: String(j),
+      label: o.label,
+      description: o.description,
+      yes: o.value.toString(),
+      notApproved: (o.notApproved ?? 0n).toString(),
+      share: o.share,
     }))
-    const consistent = result?.consistent === true
-    const named = options.filter((o) => !o.blank)
-    const top = named.reduce((max, o) => (o.value > max ? o.value : max), 0n)
-    const leaders = named.filter((o) => o.value === top)
-    const leader = finished && consistent && top > 0n && leaders.length === 1 ? leaders[0] : undefined
-    // Number() is safe here only: a consistent total is at most the ballots counted times a small rank.
-    const rows = options.map((o, j) => ({ id: String(j), label: o.label, description: o.description, value: Number(o.value), leader: o === leader }))
-    // Points read as a ranking, so the list is one: best first, ties in ballot order.
-    if (q.type === 'ranked') rows.sort((a, b) => b.value - a.value)
-    return {
-      title: q.title,
-      description: q.description,
-      type: q.type,
-      rule: ruleOf(q),
-      consistent,
-      rows: consistent ? rows : [],
-      outcome: finished && consistent && top > 0n ? outcomeOf(q.type, leaders, top) : undefined,
-      raw: options.map((o) => ({ label: o.label, value: o.value.toString() })),
-    }
-  })
+    return { ...base, rows: [], statements: consistent ? statements : [] }
+  }
+  const named = options.filter((o) => !o.blank)
+  const top = named.reduce((max, o) => (o.value > max ? o.value : max), 0n)
+  const leaders = named.filter((o) => o.value === top)
+  const leader = finished && consistent && top > 0n && leaders.length === 1 ? leaders[0] : undefined
+  // Number() is safe here only: a consistent total is at most the ballots counted times a small rank.
+  const rows = options.map((o, j) => ({ id: String(j), label: o.label, description: o.description, value: Number(o.value), leader: o === leader }))
+  // Points read as a ranking, so the list is one: best first, ties in ballot order.
+  if (kind === 'ranked') rows.sort((a, b) => b.value - a.value)
+  return {
+    ...base,
+    rows: consistent ? rows : [],
+    statements: [],
+    outcome: finished && consistent && top > 0n ? outcomeOf(kind, leaders, top) : undefined,
+  }
+}
 
 const RANK: Record<ElectionState, number> = { key_ceremony: 0, ready: 1, closing: 2, tallying: 3, finished: 4, failed: -1 }
 // A tally timeout can strike while closing or tallying; the state does not say which.

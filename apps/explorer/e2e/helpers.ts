@@ -1,5 +1,5 @@
 import { expect, type APIRequestContext, type Page } from '@playwright/test'
-import { MOCK, type HubUnderTest } from './env'
+import { HUB, MOCK, type HubUnderTest } from './env'
 
 const ID = /[0-9a-f]{64}/
 
@@ -108,6 +108,14 @@ export const openElection = async (page: Page, state = 'finished'): Promise<stri
   return ID.exec(page.url())![0]
 }
 
+/** Opens the hub's election without a description (the SDK e2e's census one), or the newest finished one. */
+export const openCensusElection = async (page: Page): Promise<string> => {
+  if (!HUB.electionId) return openElection(page)
+  await page.goto(`/elections/${HUB.electionId}`)
+  await expect(page.getByTestId('election-title')).toBeVisible()
+  return HUB.electionId
+}
+
 /** Reopens the election page with the automatic check off, as the hub alone reports it. */
 export const withoutAutoCheck = async (page: Page) => {
   await page.goto(`${page.url().split('?')[0]}?check=manual`)
@@ -135,8 +143,8 @@ export const tallyIn = async (page: Page, label: string) => {
 }
 
 /**
- * A verified election's tally as shown under `label`: decoded into ballot fields, with the packed
- * lanes in a collapsed detail. `authenticated` is whether a check, not the hub, vouches for it.
+ * A tally as shown under `label`: decoded into ballot fields, with the packed lanes in a
+ * collapsed detail. `authenticated` is whether a check, not the hub, vouches for it.
  */
 export const decodedTallyIn = async (page: Page, label: string, lanesLabel: string) => {
   const box = page.getByTestId('tally-decoded').filter({ has: page.getByLabel(label) })

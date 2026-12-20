@@ -11,15 +11,15 @@ The theme, layout, generic components and hub and trust handling live in [`@vocd
 Two kinds of information are on screen, and the UI keeps them apart:
 
 - **Reported by the hub.** Every list, figure and status comes from the hub's JSON API as it is. A hub can show anything. These sections carry a "Reported by the hub" label.
-- **Checked by the verifier.** "Verify this election" and "Check a receipt" download the election's data and check it in a Web Worker: the log chain, the wardens' custody certificates, each ballot's eligibility, the exclusions and the tally. The verdict is `verified`, `refuted`, `incomplete`, `not closed yet` or `cancelled`, and it belongs to that one run. A finished election whose check downloads at most 4 MB is checked as its page opens; a larger one waits for the button, and `?check=manual` opens any election unchecked. A receipt whose election parameters are not the ones the trusted wardens and the organizer signed is shown as "This receipt does not match the election's signed parameters", in the warning colour: receipts are unsigned, so it says nothing against the hub: changing the hub, the election, the trusted list or the proof option removes it.
+- **Checked by the verifier.** "Verify this election" and "Check a receipt" download the election's data and check it in a Web Worker: the log chain, the wardens' custody certificates, each ballot's eligibility, the exclusions and the tally. Checking every ballot proof again is optional ("Check every ballot proof"): it adds about 0.6 MB to download and 3 ms of work per ballot, and the page states that estimate before the run. A pass without it carries the warning "Ballot proofs not checked" (the hub and every warden checked each proof on admission). A proof check on an election whose hub serves no ballot policy ends `incomplete`, and the page says why. The verdict is `verified`, `refuted`, `incomplete`, `not closed yet` or `cancelled`, and it belongs to that one run. A finished election whose check downloads at most 4 MB is checked as its page opens; a larger one waits for the button, and `?check=manual` opens any election unchecked. A receipt whose election parameters are not the ones the trusted wardens and the organizer signed is shown as "This receipt does not match the election's signed parameters", in the warning colour: receipts are unsigned, so it says nothing against the hub: changing the hub, the election, the trusted list or the proof option removes it.
 
-### Verified elections: fields and lanes
+### Fields, lanes and layouts
 
-A verified election packs its ballot's fields into lanes: the `numFields` and `maxValue` of its signed parameters, the partial sums and every tally are the lanes'. The explorer shows the ballot instead. It reads the election's policy from the hub (`GET /v1/elections/{id}/policy`) and decodes the lanes in WASM (`sdk.verifier.decodeTally`, `sdk.verifier.describePolicy`):
+Every election is verified: each ballot carries a proof that it follows the election's ballot policy. An election packs its ballot's fields into lanes: the `numFields` and `maxValue` of its signed parameters, the partial sums and every tally are the lanes'. The explorer shows the ballot instead. It reads the election's policy from the hub (`GET /v1/elections/{id}/policy`) and decodes the lanes in WASM (`sdk.verifier.decodeTally`, `sdk.verifier.describePolicy`, and `decodeTally` for a description):
 
-- The Result section decodes the published tally with the hub's policy and says so: it is the hub's word.
-- A check's report decodes its own tally only with a policy of the parameters the check authenticated.
-- Parameters show the ballot's fields, value range and rules from the policy, and the signed numbers as "Packed lanes" and "Lane maximum".
+- An election with a description is read per its layout ([SPEC.md 4.5](../../SPEC.md)): `single` (votes and shares, the blank vote last), `multiple` (shares of the counted ballots; how many picked none is not known), `ranked` (Borda points, never an instant-runoff or Condorcet winner) and `yesno` (per statement the approvals and "did not approve", never a "No" count). A description's `groupSize` only groups the statements on screen.
+- Without one, the Result section decodes the published tally into fields with the hub's policy and says so: it is the hub's word. A check's report decodes its own tally only with a policy of the parameters the check authenticated.
+- Parameters show the layout, the ballot mode of the policy (fields, value range, sums, weighting, maximum voter weight) and its rules, and the signed numbers as "Packed lanes" and "Lane maximum".
 
 The packed lanes stay one click away. If the policy cannot be read or does not decode, the lanes are shown and named as lanes.
 
@@ -41,16 +41,16 @@ A verdict is also only as honest as the site that served you this code. If you n
 
 - The browser refuses elections above 100,000 ballots, or 2,000 when every ballot proof is checked, and shows the equivalent `wardens-cli` command. The limit is a browser tab's memory: the SDK in Node and `wardens-cli` have none.
 - A pass covers the counted set the hub served and authenticated. It does not show that every election is listed, or that every submitted ballot was admitted.
-- Stock (unverified) elections have weaker guarantees for ballot validity and exclusions; the report says so (SPEC §15.2).
 - The hub sees which ballot you check and from which address. The "Check your vote" page keeps the verification code in the URL fragment (`/verify#<code>`; the older `/verify#<electionId>/<pkgDigest>` still works), so the site hosting the explorer does not.
 
 ## Pages
 
 - **Dashboard** (`/`): hub figures, elections by state, the wardens and who is online, the latest elections by title, and the way into "How it works".
-- **How it works** (`/how-it-works`): the path of a vote, one election step by step, what a check can and cannot prove, stock against verified elections, and the glossary. Every technical word on the site opens its definition where it is used.
+- **How it works** (`/how-it-works`): the path of a vote, one election step by step, what a check can and cannot prove, the four ballot layouts and how their results read, and the glossary. Every technical word on the site opens its definition where it is used.
 - **Election** (`/elections/<id>`, tab in `?tab=`): the title and description (shown only when they open against the election id), then Results, Participation, Committee, Log and Technical. The totals are drawn once, in the result block; a check marks that block and never adds a second tally.
 - **Check your vote** (`/verify`): takes a verification code, an old `id/digest` link or a receipt file, and shows the ballot's path: sent, logged in a batch, counted. The page answers for one code at a time: a new code in the box or after the `#` drops the previous answer and its checks, and the page prints the code it is answering for.
 - **Wardens** (`/wardens`, `/wardens/<id>`): the registry, and for each warden its connection, the elections it guards and its part in each.
+- **Group** (`/groups/<id>?digest=<manifest digest>`): the shards of an election group, their totals per field as their hubs serve them, and "Verify group", whose verdict is complete, incomplete (the totals are then a partial sum) or error.
 
 A link may carry `?hub=<url>` on the election and verify pages. It is followed only to a hub in the configured list; any other gets "This link names a hub this site does not use". On a hub older than schema 17 the missing data (titles, step times, activity, warden pages) reads "not available".
 
@@ -73,9 +73,9 @@ pnpm e2e             # Playwright against a deployed explorer and real hubs
 pnpm screenshots     # page gallery, light/dark, desktop/phone, into SCREENSHOT_DIR
 ```
 
-`pnpm e2e` reads `EXPLORER_URL`, `STOCK_HUB_URL`, `VERIFIED_HUB_URL`, `STOCK_TRUSTED_URL`, `VERIFIED_TRUSTED_URL`, and optionally `VERIFIED_RECEIPT_FILE`, `STOCK_TALLY`, `VERIFIED_TALLY` and `E2E_DEMO_FILE` (the SDK e2e's `demo.json`) (see `e2e/env.ts`). The hub URLs must be the ones the browser can reach. `docker/e2e.sh` runs it on the test network with `E2E_STRICT=1`, which requires all of them and fails the run on any skipped test; its Playwright container uses host networking, which Docker Desktop must have enabled ([Docker test network](../../README.md#docker-test-network)).
+`pnpm e2e` reads `EXPLORER_URL`, `HUB_URL`, `TRUSTED_URL`, and optionally `RECEIPT_FILE` and `E2E_DEMO_FILE` (the SDK e2e's `demo.json`: the census election and one election per layout) (see `e2e/env.ts`). The hub URL must be the one the browser can reach. `docker/e2e.sh` runs it on the test network with `E2E_STRICT=1`, which requires all of them and fails the run on any skipped test; its Playwright container uses host networking, which Docker Desktop must have enabled ([Docker test network](../../README.md#docker-test-network)).
 
-The mock hubs (`src/mocks`) are a stock hub at `http://localhost:8700` and a verified hub at `http://localhost:8701` with elections in every state, a failed inconsistent election, revotes, exclusions, complaints, quarantined and rejected ballots, an election too large to verify, and elections whose scripted verifier answers `refuted` and `incomplete`. They are left out of normal builds.
+The mock hubs (`src/mocks`) are a test hub at `http://localhost:8700` and a second hub at `http://localhost:8701` (an older schema) with elections in every state, one per layout, a failed inconsistent election, revotes, exclusions, complaints, quarantined and rejected ballots, an election too large to verify, elections whose policy is not served, and elections whose scripted verifier answers `refuted` and `incomplete`. They are left out of normal builds.
 
 ### The verifier
 
@@ -95,4 +95,4 @@ The hub URL is taken, in this order, from: the reader's choice in the hub menu (
 
 ## Docker
 
-`docker/webapp.Dockerfile` with `--build-arg APP=explorer` (repository root) builds the verifier, the SDK and this app and serves it with nginx on port 8080, configured by the two runtime variables above. `docker/compose.hub.yml` runs it beside one hub, and `docker/compose.testnet.yml` runs a stock and a verified hub with their wardens and the explorer, with both hubs preset and their trusted lists served at `/trusted/stock.txt` and `/trusted/verified.txt` as operator lists. The test network uses throwaway keys and no TLS, for development and tests only ([Docker test network](../../README.md#docker-test-network)).
+`docker/webapp.Dockerfile` with `--build-arg APP=explorer` (repository root) builds the verifier, the SDK and this app and serves it with nginx on port 8080, configured by the two runtime variables above. `docker/compose.hub.yml` runs it beside one hub, and `docker/compose.testnet.yml` runs one hub with its wardens and the explorer, with the hub preset and its trusted list served at `/trusted/hub.txt` as the operator's list. The test network uses throwaway keys and no TLS, for development and tests only ([Docker test network](../../README.md#docker-test-network)).

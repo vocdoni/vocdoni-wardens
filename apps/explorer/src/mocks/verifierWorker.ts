@@ -2,7 +2,7 @@
  * A scripted stand-in for the SDK's runtime worker (`VITE_VERIFY_MOCK=1`, see ~mocks/install): it
  * speaks the runtime's message protocol and answers from the fixtures. It verifies nothing.
  */
-import { TrustAnchorError, parseTrustedWardens } from '@vocdoni/wardens-sdk'
+import { BALLOT_PROOFS_NOT_CHECKED, TrustAnchorError, parseTrustedWardens } from '@vocdoni/wardens-sdk'
 import { sha256Hex } from '~mocks/sha256'
 import {
   ballotAt,
@@ -85,12 +85,13 @@ const respond = (call: MockVerifierCall) => {
   const light = call.kind === 'checkReceipt'
   const hub: MockHub | undefined = mockHub(call.hubUrl)
   const e = hub?.elections.find((x) => x.electionId === call.electionId)
-  const proofs = Boolean(e?.verified && call.checkBallotProofs)
+  // As the verifier: an election whose hub serves no policy has no proofs to check against.
+  const noPolicy = call.checkBallotProofs && !light && e?.policy === null
+  const proofs = call.checkBallotProofs && !light && !noPolicy
   const base = {
     hubUrl: call.hubUrl,
     electionId: call.electionId,
     paramsDigest: null as string | null,
-    verifiedElection: null as boolean | null,
     manifestHead: null as string | null,
     state: null as string | null,
     tally: null as string[] | null,
@@ -99,6 +100,7 @@ const respond = (call: MockVerifierCall) => {
     partials: null as number | null,
     checkKind: light ? 'light' : proofs ? 'fullWithProofs' : 'full',
     ballotProofsChecked: false,
+    warnings: [] as string[],
     receipt: null as ReturnType<typeof receiptOf> | ReturnType<typeof lightReceiptOf> | null,
     trustSource: call.trustSource,
     trustListSha256: call.trustSource === 'hub' ? null : sha256Hex(call.trustedListText),
@@ -132,9 +134,7 @@ const respond = (call: MockVerifierCall) => {
     }
   }
 
-  base.verifiedElection = e.verified
   if (light) {
-    if (!e.verified) return answer('incomplete', { error: 'the light check needs a verified election' })
     if (call.expectedParamsHex !== paramsHexOf(e)) return receiptMismatch()
     if (e.state !== 'finished') return answer('notClosed')
     return answer('verified', {
@@ -169,12 +169,19 @@ const respond = (call: MockVerifierCall) => {
         manifestHead: mockHex(`${e.key}/manifest`),
         partials: e.partials.length,
         excludedCount: e.excluded.length,
+        ballotProofsChecked: proofs,
+        warnings: proofs ? [] : [BALLOT_PROOFS_NOT_CHECKED],
         bytesReceived: bytes,
       },
       steps
     )
   }
   if (e.state !== 'finished') return answer('notClosed', { bytesReceived: 2_048 }, Math.min(steps, 1))
+  const warnings = proofs
+    ? []
+    : noPolicy
+      ? [`${BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election`]
+      : [BALLOT_PROOFS_NOT_CHECKED]
 
   return answer(
     'verified',
@@ -186,6 +193,7 @@ const respond = (call: MockVerifierCall) => {
       excludedCount: e.excluded.length,
       partials: e.partials.length,
       ballotProofsChecked: proofs,
+      warnings,
       receipt: call.pkgDigest ? receiptOf(e, call.pkgDigest, call.expectedParamsHex !== undefined) : null,
       bytesReceived: bytes,
     },
@@ -219,9 +227,12 @@ const policyView = (bytes: Uint8Array, lanes: BigUint64Array | null) => {
     rulesDigest: mockHex(`${e.key}/rules`),
     paramsDigest: mockParamsDigest(e),
     ...e.policy,
-    fieldTally: lanes === null ? null : e.fieldTally,
+    fieldTally: lanes === null ? null : fieldsOf(e, lanes),
   })
 }
+
+/** The fields `lanes` decode to: the fixture's, or the lanes themselves under a one-field-a-lane policy. */
+const fieldsOf = (e: MockElection, lanes: BigUint64Array) => e.fieldTally ?? Array.from(lanes, String)
 
 class Refused extends Error {
   constructor(
@@ -232,48 +243,53 @@ class Refused extends Error {
   }
 }
 type Doc = NonNullable<MockElection['metadata']>['doc']
+// `MetadataLayout`: the document's ballot as the checks read it.
 const layoutOf = (doc: Doc) => {
-  let first = 0
-  const questions = doc.questions.map((q) => {
-    const fields = q.options.length + (q.blank ? 1 : 0)
-    const multiple = q.type === 'multiple'
-    const at = { kind: q.type, first, fields, blank: Boolean(q.blank) }
-    first += fields
-    return { ...at, min: multiple ? (q.min ?? 1) : q.type === 'ranked' ? fields : 1, max: multiple ? (q.max ?? fields) : q.type === 'ranked' ? fields : 1 }
-  })
-  const maxValue = Math.max(...doc.questions.map((q) => (q.type === 'ranked' ? q.options.length - 1 : 1)))
-  return { numFields: first, maxValue, questions }
+  const l = doc.layout
+  const choices = l.type === 'yesno' ? l.statements.length : l.options.length
+  const blank = l.type === 'single' && Boolean(l.blank)
+  const [min, max] = l.type === 'multiple' ? [l.min, l.max] : l.type === 'ranked' ? [choices, choices] : l.type === 'yesno' ? [0, choices] : [1, 1]
+  return { kind: l.type, choices, blank, min, max, numFields: choices + (blank ? 1 : 0), groupSize: doc.groupSize ?? null }
 }
-// `metadata_open`: the fixture's document for the election it is stored for, unless it is the forged one.
-const metadataOpen = (bytes: Uint8Array, electionId: string) => {
+// `metadata_open`: the fixture's document for the election it is stored for, under its own policy, unless it is the forged one.
+const metadataOpen = (bytes: Uint8Array, policy: Uint8Array, electionId: string) => {
   const e = mockMetadataElection(electionId)
   const text = new TextDecoder().decode(bytes)
   if (!e?.metadata || e.metadata.tampered || text !== JSON.stringify(e.metadata.doc)) {
     throw new Refused('verification', 'metadata_mismatch')
   }
+  if (mockPolicyElection(policy) !== e) throw new Refused('verification', 'policy')
   return JSON.stringify({ metadata: e.metadata.doc, layout: layoutOf(e.metadata.doc) })
 }
-// `tally_decode`: the sum checks of SPEC.md "Election metadata", on exact integers.
-const tallyDecode = (bytes: Uint8Array, tally: BigUint64Array, counted: bigint) => {
+// `tally_decode`: the lanes decoded with the policy, then the sum checks of SPEC.md 4.5 per layout, on exact integers.
+const tallyDecode = (bytes: Uint8Array, policy: Uint8Array, tally: BigUint64Array, counted: bigint) => {
   const doc = JSON.parse(new TextDecoder().decode(bytes)) as Doc
-  return JSON.stringify(
-    layoutOf(doc).questions.map((q) => {
-      const values = Array.from(tally.slice(q.first, q.first + q.fields))
-      const sum = values.reduce((a, b) => a + b, 0n)
-      const n = BigInt(q.fields)
-      const cap = q.kind === 'ranked' ? counted * (n - 1n) : counted
-      const sums =
-        q.kind === 'single'
-          ? sum === counted
-          : q.kind === 'ranked'
-            ? sum === (counted * n * (n - 1n)) / 2n
-            : sum >= counted * BigInt(q.min) && sum <= counted * BigInt(q.max)
-      const consistent = sums && values.every((v) => v <= cap)
-      const whole = q.kind === 'single' ? sum : counted
-      const share = (v: bigint) => (!consistent || q.kind === 'ranked' || whole === 0n ? null : Number(v) / Number(whole))
-      return { kind: q.kind, blank: q.blank, consistent, options: values.map((v) => ({ value: v.toString(), share: share(v) })) }
-    })
-  )
+  const e = mockPolicyElection(policy)
+  if (!e) throw new Refused('verification', 'policy')
+  const l = layoutOf(doc)
+  const values = fieldsOf(e, tally).map(BigInt)
+  const sum = values.reduce((a, b) => a + b, 0n)
+  const n = BigInt(l.numFields)
+  const cap = l.kind === 'ranked' ? counted * (n - 1n) : counted
+  const sums =
+    l.kind === 'single'
+      ? sum === counted
+      : l.kind === 'ranked'
+        ? sum === (counted * n * (n - 1n)) / 2n
+        : sum >= counted * BigInt(l.min) && sum <= counted * BigInt(l.max)
+  const consistent = values.length === l.numFields && sums && values.every((v) => v <= cap)
+  const whole = l.kind === 'single' ? sum : counted
+  const share = (v: bigint) => (!consistent || l.kind === 'ranked' || whole === 0n ? null : Number(v) / Number(whole))
+  return JSON.stringify({
+    kind: l.kind,
+    blank: l.blank,
+    consistent,
+    options: values.map((v) => ({
+      value: v.toString(),
+      share: share(v),
+      notApproved: l.kind === 'yesno' ? (counted - v).toString() : null,
+    })),
+  })
 }
 const codeDecode = (code: string) => {
   const parts = mockCodeParts(code.trim())
@@ -308,8 +324,8 @@ const some = (value: unknown) => (typeof value === 'string' ? value : undefined)
 const run = async (id: number, op: string, args: unknown[]): Promise<unknown> => {
   if (op === 'receipt_check') return receiptCheck(args[0] as string)
   if (op === 'policy_view') return policyView(args[0] as Uint8Array, args[1] as BigUint64Array | null)
-  if (op === 'metadata_open') return metadataOpen(args[0] as Uint8Array, args[2] as string)
-  if (op === 'tally_decode') return tallyDecode(args[0] as Uint8Array, args[2] as BigUint64Array, args[3] as bigint)
+  if (op === 'metadata_open') return metadataOpen(args[0] as Uint8Array, args[2] as Uint8Array, args[3] as string)
+  if (op === 'tally_decode') return tallyDecode(args[0] as Uint8Array, args[2] as Uint8Array, args[3] as BigUint64Array, args[4] as bigint)
   if (op === 'receipt_code_decode') return JSON.stringify(codeDecode(args[0] as string))
   if (op === 'receipt_code_resolve') return codeResolve(args[0] as string)
   if (op === 'trusted_describe') {

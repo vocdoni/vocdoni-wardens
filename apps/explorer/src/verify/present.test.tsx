@@ -1,11 +1,22 @@
 import { ChakraProvider } from '@chakra-ui/react'
 import { cleanup, render, screen, within } from '@testing-library/react'
+import { BALLOT_PROOFS_NOT_CHECKED } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '@vocdoni/wardens-ui'
 import type { VerificationReport } from '~types/api'
 import { REPLACED_ADVICE, REPLACED_NEXT, REPLACED_ORGANIZER } from '~verify/journey'
-import { NOT_COUNTED_LABEL, RECEIPT_MISMATCH_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
+import {
+  NO_POLICY_LABEL,
+  NOT_COUNTED_LABEL,
+  PROOFS_NOT_CHECKED_NOTE,
+  RECEIPT_MISMATCH_LABEL,
+  SELF_CONSISTENCY_LABEL,
+  isNoPolicy,
+  presentReport,
+  proofCost,
+  roughly,
+} from '~verify/present'
 
 const BIG = '76861433640456465'
 
@@ -14,7 +25,6 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   hubUrl: 'http://a.test:8700',
   electionId: 'e1'.repeat(32),
   paramsDigest: 'p1'.repeat(32),
-  verifiedElection: true,
   manifestHead: 'm1'.repeat(32),
   state: 'finished',
   tally: [BIG, '3'],
@@ -23,6 +33,8 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   partials: null,
   checkKind: 'full',
   ballotProofsChecked: false,
+  // The SDK attaches it to every full pass that did not check the proofs.
+  warnings: [BALLOT_PROOFS_NOT_CHECKED],
   receipt: null,
   trustSource: 'user',
   trustListSha256: 'ab'.repeat(32),
@@ -111,28 +123,65 @@ describe('report presentation', () => {
     expect(screen.queryByLabelText('What this check covers')).toBeNull()
   })
 
-  it('states the weaker guarantees of each kind of pass, from the authenticated params', () => {
+  it('states what each kind of pass covers, in plain words and in the protocol’s terms', () => {
     const notes = (r: VerificationReport) => presentReport(r).notes.join(' ')
     const audit = (r: VerificationReport) => presentReport(r).auditorNotes.join(' ')
-    // Plain words first; the protocol's own terms are kept for the auditors' disclosure.
-    expect(notes(report({ verifiedElection: false }))).toMatch(/Not covered: whether each ballot followed the ballot rules/)
-    expect(notes(report({ verifiedElection: false }))).not.toMatch(/SPEC|well formed|custody/)
-    expect(audit(report({ verifiedElection: false }))).toMatch(/Stock election: ballot validity and exclusions have weaker guarantees/)
-    expect(notes(report())).toMatch(/ballot validity rests on the wardens/)
-    expect(notes(report({ checkKind: 'fullWithProofs', ballotProofsChecked: true }))).toMatch(/proof was re-checked/)
+    expect(notes(report())).toMatch(/^Ballot proofs not checked in this browser: ballot validity rests on the hub and the wardens/)
+    expect(audit(report())).toMatch(/Ballot proofs not checked by this run/)
+    const proven = report({ checkKind: 'fullWithProofs', ballotProofsChecked: true, warnings: [] })
+    expect(notes(proven)).toMatch(/proof was re-checked/)
+    expect(notes(proven)).not.toMatch(/not checked/)
     expect(notes(report({ checkKind: 'light' }))).toMatch(/cannot tell why/)
     expect(audit(report({ checkKind: 'light' }))).toMatch(/fewer than r dishonest wardens/)
     for (const r of [report(), report({ checkKind: 'light' }), report({ trustSource: 'hub' })]) {
       expect(notes(r)).toMatch(/It cannot show that the hub lists every election, or that it logged every ballot sent to it/)
       expect(audit(r)).toMatch(/does not show that every election is listed here, or that every submitted ballot was admitted/)
+      expect(notes(r) + audit(r)).not.toMatch(/stock/i)
     }
     expect(notes(report({ trustSource: 'hub' }))).toMatch(/A hub that lies about its wardens passes this check/)
-    // Without authenticated params no stock-or-verified caveat is guessed.
-    expect(notes(report({ verifiedElection: null })) + audit(report({ verifiedElection: null }))).not.toMatch(/stock election|rests on the wardens/i)
+  })
+
+  it('a pass without the ballot proofs says "ballot proofs not checked" (AC13)', () => {
+    show(report())
+    expect(screen.getByTestId('verdict-caveat').textContent).toBe(PROOFS_NOT_CHECKED_NOTE)
+    expect(screen.getByTestId('verification-report').textContent?.toLowerCase()).toContain('ballot proofs not checked')
+    expect(screen.getByTestId('report-warnings').textContent).toBe(BALLOT_PROOFS_NOT_CHECKED)
+    cleanup()
+    show(report({ checkKind: 'fullWithProofs', ballotProofsChecked: true, warnings: [] }))
+    expect(screen.queryByTestId('verdict-caveat')).toBeNull()
+    expect(screen.getByTestId('verification-report').textContent).not.toMatch(/proofs not checked/i)
+    expect(screen.getByTestId('verification-report').textContent).toContain('Whole election, every ballot proof')
+  })
+
+  it('a proof check on an election whose hub serves no policy is incomplete, and says why', () => {
+    const noPolicy = report({
+      verdict: 'incomplete',
+      checkKind: 'fullWithProofs',
+      state: null,
+      tally: null,
+      warnings: [],
+      error: 'the verifier returned a malformed report (verified without the ballot proofs it was asked to check)',
+    })
+    expect(isNoPolicy(noPolicy)).toBe(true)
+    const badge = show(noPolicy)
+    expect(badge.textContent).toBe(NO_POLICY_LABEL)
+    expect(badge.dataset.tone).toBe('gray')
+    expect(screen.getByTestId('verification-report').textContent).toContain('This hub serves no ballot policy for this election')
+    expect(screen.queryByTestId('check-match')).toBeNull()
+    // Another incomplete run, or the same words without proofs asked, stays a plain incomplete.
+    expect(presentReport({ ...noPolicy, checkKind: 'full' }).label).toBe('Incomplete')
+    expect(presentReport({ ...noPolicy, error: 'log: the connection closed' }).label).toBe('Incomplete')
+  })
+
+  it('estimates what checking the ballot proofs costs before it runs', () => {
+    expect(proofCost(10)).toEqual({ bytes: 6_000_000, ms: 30 })
+    expect(roughly(proofCost(10).ms)).toBe('under a second')
+    expect(roughly(proofCost(2_000).ms)).toBe('about 6 seconds')
+    expect(roughly(proofCost(100_000).ms)).toBe('about 5 minutes')
   })
 
   it('keeps the summary of a pass free of protocol terms', () => {
-    expect(presentReport(report({ verifiedElection: false })).summary).not.toMatch(/custody|certificate|counted set|params/)
+    expect(presentReport(report()).summary).not.toMatch(/custody|certificate|counted set|params/)
     expect(presentReport(report({ checkKind: 'light' })).summary).not.toMatch(/freeze|params/)
   })
 
@@ -163,16 +212,16 @@ describe('report presentation', () => {
   })
 
   it('a replaced ballot is said before the verdict, which is labelled as the election’s', () => {
-    const badge = show(report({ receipt: receipt(), verifiedElection: false }))
+    const badge = show(report({ receipt: receipt() }))
     const fate = screen.getByTestId('receipt-fate')
     expect(fate.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(screen.getByTestId('verdict-scope').textContent).toBe('The election as a whole')
     expect(within(fate).getByTestId('replaced-next').textContent).toBe(REPLACED_NEXT)
     // The one thing to do comes last, and only for a voter who did not vote again.
     expect(fate.lastElementChild?.previousElementSibling?.textContent).toBe(REPLACED_ORGANIZER)
-    // The limit of a stock pass sits with the verdict, once, not in the small print under it.
-    expect(screen.getByTestId('verdict-caveat').textContent).toMatch(/^Not covered: whether each ballot followed the ballot rules/)
-    expect(screen.getByLabelText('What this check covers').textContent).not.toMatch(/Not covered/)
+    // The limit of a pass without proofs sits with the verdict, once, not in the small print under it.
+    expect(screen.getByTestId('verdict-caveat').textContent).toMatch(/^Ballot proofs not checked/)
+    expect(screen.getByLabelText('What this check covers').textContent).not.toMatch(/Ballot proofs not checked/)
   })
 
   it('an excluded ballot stays a red "Not counted", with no revote advice', () => {

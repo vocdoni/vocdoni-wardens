@@ -10,7 +10,7 @@ export interface WardenFacts {
   sampled: number
   published: boolean
   abstained: boolean
-  /** Verified elections: its part in freezing the counted set. `undefined` when there is no freeze. */
+  /** Its part in freezing the counted set. `undefined` when there is no freeze yet. */
   freeze?: { ready: boolean; ack: boolean }
   complaints: number
 }
@@ -97,12 +97,10 @@ export const CommitteeTab = ({ election, result }: Props) => {
             <strong>Sum published</strong>: after voting closes, each warden publishes its piece of the result (its{' '}
             <Term id='partial-sum'>partial sum</Term>). Any {election.theta} of the {election.nu} give the totals.
           </li>
-          {election.verified && (
-            <li>
-              <strong>Freeze</strong>: before counting, the wardens sign the <Term id='counted-set'>counted set</Term>, so
-              it cannot change afterwards.
-            </li>
-          )}
+          <li>
+            <strong>Freeze</strong>: before counting, the wardens sign the <Term id='counted-set'>counted set</Term>, so
+            it cannot change afterwards.
+          </li>
           <li>
             <strong>Complaints</strong>: a warden files a <Term id='complaint'>complaint</Term> when it cannot open its
             share of a ballot.

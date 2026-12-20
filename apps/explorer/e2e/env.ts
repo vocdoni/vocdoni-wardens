@@ -3,88 +3,96 @@
  * environment; with E2E_MOCK=1 they default to the mock hubs that `vite` serves.
  *
  *   EXPLORER_URL            the explorer (playwright.config.ts)
- *   STOCK_HUB_URL           the stock hub, as the browser reaches it
- *   VERIFIED_HUB_URL        the verified hub, as the browser reaches it
- *   STOCK_TRUSTED_URL       URL of the stock hub's trusted-wardens list
- *   VERIFIED_TRUSTED_URL    URL of the verified hub's trusted-wardens list
- *   VERIFIED_RECEIPT_FILE   path of a receipt file of a counted ballot on the verified hub
- *   STOCK_TALLY             expected tally of the stock hub's newest finished election, "5,3"
- *   VERIFIED_TALLY          the same for the verified hub
- *   E2E_DEMO_FILE           demo.json of the SDK e2e: per hub the election id, tally (and the
- *                           verified one's decoded field tally) and revote
- *   E2E_DESCRIBED_FILE     votingapp-elections.json of the voting app's suite: the elections it made, one per access mode
+ *   HUB_URL                 the hub, as the browser reaches it
+ *   TRUSTED_URL             URL of the hub's trusted-wardens list
+ *   RECEIPT_FILE            path of a receipt file of a counted ballot
+ *   E2E_DEMO_FILE           demo.json of the SDK e2e: the census election (id, lanes, field tally,
+ *                           revote) and one election per layout in census and CSP mode
+ *   E2E_DESCRIBED_FILE      votingapp-elections.json of the voting app's suite: the elections it made, one per access mode
  *   E2E_STRICT              1: every value above is required, and a skipped test fails the run
  */
 import { readFileSync } from 'node:fs'
-import { MOCK_HUBS, mockElection, mockReceipt, mockTrustedListUrl } from '../src/mocks/fixtures'
+import { MOCK_HUBS, mockElection, mockReceipt, mockTrustedListUrl, pkgDigestAt, type MockHub } from '../src/mocks/fixtures'
 
 export const MOCK = process.env.E2E_MOCK === '1'
 export const STRICT = process.env.E2E_STRICT === '1'
 
-const [mockStock, mockVerified] = MOCK_HUBS
+const [mockMain, mockSecond] = MOCK_HUBS
 const env = (name: string) => process.env[name] || undefined
 
-/** What the SDK e2e ran on one hub (packages/wardens-sdk-js/test/e2e/network.test.ts). */
-interface DemoElection {
+export type Layout = 'single' | 'multiple' | 'ranked' | 'yesno'
+
+/** demo.json of the SDK e2e (packages/wardens-sdk-js/test/e2e/network.test.ts). */
+interface Demo {
+  census: { electionId: string; tally: string[]; fieldTally: string[] | null; revote: { first: string; final: string } }
+  layouts: LayoutElection[]
+}
+/** An election of one layout, finished, with its tally per field. */
+export interface LayoutElection {
+  layout: Layout
+  eligibility: 'census' | 'csp'
   electionId: string
-  tally: string[]
-  /** The verified election's tally per ballot field; `tally` is then its packed lanes. */
-  fieldTally?: string[] | null
-  revote: { first: string; final: string }
+  fieldTally: string[]
 }
 const demoFile = env('E2E_DEMO_FILE')
-const demo = demoFile
-  ? (JSON.parse(readFileSync(demoFile, 'utf8')) as Record<'stock' | 'verified', DemoElection>)
-  : undefined
-
-const tally = (name: string, mock: string[] | null, fromDemo?: DemoElection) =>
-  env(name)?.split(',') ?? fromDemo?.tally ?? (MOCK ? (mock ?? undefined) : undefined)
+const demo = demoFile ? (JSON.parse(readFileSync(demoFile, 'utf8')) as Demo) : undefined
 
 export interface HubUnderTest {
-  name: 'stock' | 'verified'
+  name: string
   url: string
-  verified: boolean
   trustedListUrl?: string
-  /** Tally of the newest finished election, when known: per field, or per packed lane when verified. */
-  tally?: string[]
-  /** The verified hub's tally decoded into its ballot fields, when known. */
-  fieldTally?: string[]
-  /** The newest finished election and its revote (first and final ballot), when known. */
+  /** A finished election without a description, when known: its packed lanes, its fields and its revote. */
   electionId?: string
+  tally?: string[]
+  fieldTally?: string[]
   revote?: { first: string; final: string }
 }
 
-export const STOCK: HubUnderTest = {
-  name: 'stock',
-  url: env('STOCK_HUB_URL') ?? mockStock.url,
-  verified: false,
-  trustedListUrl: env('STOCK_TRUSTED_URL') ?? (MOCK ? mockTrustedListUrl(mockStock) : undefined),
-  tally: tally('STOCK_TALLY', mockElection(mockStock, 'main').tally, demo?.stock),
-  electionId: demo?.stock.electionId,
-  revote: demo?.stock.revote,
+const mockCensus = mockElection(mockMain, 'main')
+
+export const HUB: HubUnderTest = {
+  name: 'test',
+  url: env('HUB_URL') ?? mockMain.url,
+  trustedListUrl: env('TRUSTED_URL') ?? (MOCK ? mockTrustedListUrl(mockMain) : undefined),
+  electionId: demo?.census.electionId ?? (MOCK ? mockCensus.electionId : undefined),
+  tally: demo?.census.tally ?? (MOCK ? (mockCensus.tally ?? undefined) : undefined),
+  fieldTally: demo?.census.fieldTally ?? (MOCK ? (mockCensus.fieldTally ?? undefined) : undefined),
+  revote:
+    demo?.census.revote ??
+    (MOCK ? { first: pkgDigestAt(mockCensus, mockCensus.revotes[0].old), final: pkgDigestAt(mockCensus, mockCensus.revotes[0].new) } : undefined),
 }
 
-export const VERIFIED: HubUnderTest = {
-  name: 'verified',
-  url: env('VERIFIED_HUB_URL') ?? mockVerified.url,
-  verified: true,
-  trustedListUrl: env('VERIFIED_TRUSTED_URL') ?? (MOCK ? mockTrustedListUrl(mockVerified) : undefined),
-  tally: tally('VERIFIED_TALLY', mockElection(mockVerified, 'main').tally, demo?.verified),
-  fieldTally: demo?.verified.fieldTally ?? (MOCK ? (mockElection(mockVerified, 'main').fieldTally ?? undefined) : undefined),
-  electionId: demo?.verified.electionId,
-  revote: demo?.verified.revote,
-}
+/** The mock's second hub, for the cases that need two: none on the test network. */
+export const SECOND: HubUnderTest | undefined = MOCK
+  ? { name: 'second', url: mockSecond.url, trustedListUrl: mockTrustedListUrl(mockSecond) }
+  : undefined
 
-export const HUBS = [STOCK, VERIFIED]
+/** A mock hub as the helpers take one. */
+export const asHub = (h: MockHub): HubUnderTest => ({ name: h.name, url: h.url, trustedListUrl: mockTrustedListUrl(h) })
+
+const MOCK_LAYOUTS: [Layout, string][] = [
+  ['single', 'board'],
+  ['multiple', 'projects'],
+  ['ranked', 'days'],
+  ['yesno', 'motions'],
+]
+
+/** One finished election per layout: the SDK e2e's eight, or the mock's four. */
+export const LAYOUTS: LayoutElection[] =
+  demo?.layouts ??
+  (MOCK
+    ? MOCK_LAYOUTS.map(([layout, key]) => {
+        const e = mockElection(mockMain, key)
+        return { layout, eligibility: e.eligibility, electionId: e.electionId, fieldTally: e.fieldTally ?? (e.tally as string[]) }
+      })
+    : [])
 
 if (STRICT) {
   const required = {
     EXPLORER_URL: env('EXPLORER_URL'),
-    STOCK_HUB_URL: env('STOCK_HUB_URL'),
-    VERIFIED_HUB_URL: env('VERIFIED_HUB_URL'),
-    STOCK_TRUSTED_URL: STOCK.trustedListUrl,
-    VERIFIED_TRUSTED_URL: VERIFIED.trustedListUrl,
-    VERIFIED_RECEIPT_FILE: env('VERIFIED_RECEIPT_FILE'),
+    HUB_URL: env('HUB_URL'),
+    TRUSTED_URL: HUB.trustedListUrl,
+    RECEIPT_FILE: env('RECEIPT_FILE'),
     E2E_DEMO_FILE: demo,
   }
   const missing = Object.entries(required).filter(([, value]) => !value)
@@ -114,9 +122,9 @@ export const described = (): DescribedElection[] => {
   return JSON.parse(readFileSync(file, 'utf8')) as DescribedElection[]
 }
 
-/** A receipt of a counted ballot on the verified hub, as JSON text, or `undefined` when none is given. */
-export const verifiedReceipt = (): string | undefined => {
-  const file = env('VERIFIED_RECEIPT_FILE')
+/** A receipt of a counted ballot, as JSON text, or `undefined` when none is given. */
+export const countedReceipt = (): string | undefined => {
+  const file = env('RECEIPT_FILE')
   if (file) return readFileSync(file, 'utf8')
-  return MOCK ? JSON.stringify(mockReceipt(mockElection(mockVerified, 'main'), [2, 1])) : undefined
+  return MOCK ? JSON.stringify(mockReceipt(mockCensus, [2, 1])) : undefined
 }

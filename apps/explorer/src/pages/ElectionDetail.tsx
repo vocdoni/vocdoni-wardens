@@ -3,7 +3,7 @@ import { isId } from '@vocdoni/wardens-sdk'
 import { count, describeError, Notice, PageSection, percent, plural, QueryError, Term, useHub } from '@vocdoni/wardens-ui'
 import { LuInbox, LuPercent, LuShield, LuUsers } from 'react-icons/lu'
 import { Link as RouterLink, useParams, useSearchParams } from 'react-router'
-import { useElection, useFieldTally, useMetadata, useQuestionResults, useResult } from '~api/hooks'
+import { useElection, useFieldTally, useLayoutResult, useMetadata, useResult } from '~api/hooks'
 import { CommitteeTab } from '~components/election/CommitteeTab'
 import { ElectionMissing } from '~components/election/ElectionChrome'
 import { ElectionHeader } from '~components/election/ElectionHeader'
@@ -57,10 +57,10 @@ const ElectionDetailPage = () => {
   const hubTally = result.data?.tally ?? null
   const tally = mark && check.report ? check.report.tally : hubTally
   const matches = mark && result.data ? sameTally(tally, hubTally) : undefined
-  const fields = useFieldTally(electionId, tally, election?.verified === true, mark ? check.report?.paramsDigest : undefined)
+  const fields = useFieldTally(electionId, tally, mark ? check.report?.paramsDigest : undefined)
   const counted = check.report?.receipt?.countedTotal ?? result.data?.countedCount
   const doc = metadata.status === 'ok' ? metadata.doc : undefined
-  const questions = useQuestionResults(electionId, doc, election?.paramsHex ?? '', tally, counted)
+  const read = useLayoutResult(electionId, doc, tally, counted)
 
   if (hubParam.switching) return <Loading />
   if (!isId(electionId)) return <ElectionMissing reason='An election id is 64 hexadecimal characters.' />
@@ -169,10 +169,10 @@ const ElectionDetailPage = () => {
             ) : (
               <ResultBlock
                 election={election}
-                metadata={doc?.metadata}
+                doc={doc}
                 tally={tally}
-                results={questions.results}
-                decoding={metadata.status === 'loading' || questions.pending}
+                result={read.result}
+                decoding={metadata.status === 'loading' || read.pending}
                 fields={fields}
                 counted={counted}
                 mark={mark}
@@ -235,7 +235,7 @@ const ElectionDetailPage = () => {
               For auditors: the settings the organizer signed, the keys and fingerprints, and the pieces the totals were
               opened from. The <Term id='params-digest'>params digest</Term> of a check fixes all of these settings at once.
             </Text>
-            <ParamsPanel election={election} />
+            <ParamsPanel election={election} metadata={metadata} />
             {result.data && <PartialsPanel election={election} result={result.data} />}
           </Grid>
         </Tabs.Content>

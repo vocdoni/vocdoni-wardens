@@ -6,8 +6,8 @@ const mock = process.env.E2E_MOCK === '1'
 const strict = process.env.E2E_STRICT === '1'
 const output = process.env.E2E_OUTPUT_DIR
 const MOCK_PORT = Number(process.env.E2E_MOCK_PORT ?? 3100)
-const MOCK_STOCK = 'http://localhost:8700'
-const MOCK_VERIFIED = 'http://localhost:8701'
+const MOCK_MAIN = 'http://localhost:8700'
+const MOCK_SECOND = 'http://localhost:8701'
 
 export default defineConfig({
   testDir: './e2e',
@@ -55,8 +55,8 @@ export default defineConfig({
         env: {
           VITE_API_MOCK: '1',
           VITE_VERIFY_MOCK: '1',
-          VITE_HUB_URL: MOCK_STOCK,
-          VITE_HUBS: `Stock hub=${MOCK_STOCK}|${MOCK_STOCK}/mock/trusted.txt,Verified hub=${MOCK_VERIFIED}|${MOCK_VERIFIED}/mock/trusted.txt`,
+          VITE_HUB_URL: MOCK_MAIN,
+          VITE_HUBS: `Test hub=${MOCK_MAIN}|${MOCK_MAIN}/mock/trusted.txt,Second hub=${MOCK_SECOND}|${MOCK_SECOND}/mock/trusted.txt`,
         },
       }
     : undefined,
