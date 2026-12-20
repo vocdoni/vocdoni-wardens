@@ -1,6 +1,6 @@
 //! What the warden's record commits cost (plan M2): package bodies and `validated` rows
 //! committed in groups, with one 4 MB custody transaction a second interleaved. Ignored: run
-//! in release on the target disk (`VERIFIED_SET_COST_DIR`, default the temp dir).
+//! in release on the target disk (`WARDENS_COST_DIR`).
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -82,6 +82,7 @@ fn run(
     let t0 = Instant::now();
     let due = |i: u64| t0 + Duration::from_secs_f64(i as f64 / RATE as f64);
     let (mut commits, mut ingest) = (Vec::new(), Vec::new());
+    let mut done_at = 0.0;
     let stop = std::sync::atomic::AtomicBool::new(false);
     let custodies = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -160,9 +161,10 @@ fn run(
             }
             drop(c);
         }
+        done_at = t0.elapsed().as_secs_f64();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     });
-    let elapsed = t0.elapsed().as_secs_f64();
+    let elapsed = done_at;
     Outcome {
         rate: total as f64 / elapsed,
         commit_p50: pct(&mut commits, 50),
@@ -175,10 +177,11 @@ fn run(
 #[test]
 #[ignore = "minutes and several GB of disk: run in release, by hand"]
 fn record_group_cost() {
-    let dir = std::env::var("VERIFIED_SET_COST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("record-cost");
+    let dir = PathBuf::from(
+        std::env::var("WARDENS_COST_DIR")
+            .expect("WARDENS_COST_DIR: a directory on the disk under test"),
+    )
+    .join("record-cost");
     std::fs::create_dir_all(&dir).unwrap();
     let secs: u64 = std::env::var("VERIFIED_SET_COST_SECS")
         .ok()
