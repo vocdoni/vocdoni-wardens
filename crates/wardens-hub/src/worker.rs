@@ -154,6 +154,8 @@ pub struct WorkerHandle {
     pub cmds: mpsc::Sender<ElectionCmd>,
     /// Notified after envelopes of this election are queued.
     pub queued: Arc<Notify>,
+    /// What the body route reads of this election (committee, voting window).
+    pub(crate) body: Arc<crate::api::BodyGate>,
     stats: Arc<std::sync::Mutex<QueueStats>>,
 }
 
@@ -189,6 +191,7 @@ pub fn spawn_worker(app: AppState, eid: ElectionId) -> WorkerHandle {
     let handle = WorkerHandle {
         cmds: ctx,
         queued: Arc::new(Notify::new()),
+        body: Default::default(),
         stats: Default::default(),
     };
     app.insert_worker(eid, handle.clone());
@@ -545,6 +548,7 @@ impl Worker {
     async fn run(&mut self) {
         let queued = self.handle.queued.clone();
         while !self.state.is_terminal() {
+            self.publish_body_gate();
             #[cfg(feature = "test-hooks")]
             self.handle.set_stats(|s| s.steps += 1);
             // The queue's timers mean nothing once the election takes no ballot: a passed one
@@ -1163,6 +1167,18 @@ impl Worker {
             let _ = w.send(Ok(self.state));
         }
         Ok(())
+    }
+
+    /// Tells the body route the committee and, while `Ready`, when the close drain ends.
+    fn publish_body_gate(&self) {
+        let until = if self.state == ElectionState::Ready {
+            self.drain_end()
+        } else {
+            0
+        };
+        self.handle
+            .body
+            .publish(&self.params.committee, self.params.start, until);
     }
 
     /// When the election stopped taking ballots (unix ms): the organizer close or `end`,

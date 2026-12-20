@@ -3117,6 +3117,14 @@ residual bound under [Proven complaints](#10-proven-complaints).
   start-up (`body_corrupt_total`), and the WAL checkpoints of the checkpoint task, its `RESTART`s
   and those the writer forced ([Ingest queue](#65-ingest-queue)). Each batch is logged at `debug`, and the totals
   of each minute at `info`, the writer holds with them.
+- Body reads (`GET /bodies/{body_hash}`, [Body route](#body-route)) take no database reader and no
+  heavy-read seat. A committee member's fetch token holds at most 16 seats per election, ν × 16 per
+  election in all; every other read, and a member's beyond 16, shares `--body-reads` seats (default
+  8) and, while an election on the hub is between its `start` and the end of its close drain, a
+  hub-wide `--body-read-rate` (default 16 MiB/s); the rest of the time `--body-read-rate-idle`
+  (default unlimited). Over a limit the answer is 503 with `Retry-After`, counted in
+  `body_reads_rejected_total{pool}`, and served bytes in `egress_bytes{member}` and
+  `egress_public_bytes`.
 - A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
   the batch size, and one more signature for each complaint upload and progress report. One warden acks at most about `cores / 0.12` batches per second across all its
   elections, so use large batches (256 or more) and give each warden its own machine.
@@ -3185,6 +3193,19 @@ not readable by the API at all ([Reads](#reads)).
 [ballot order](#64-ballot-order). `excluded` is `null` until an exclusion set or a freeze exists,
 and `counted` is `null` until the election is finished; it is true for a package that is final for
 its voter and not excluded. These flags are what the hub computes, not a verified result.
+
+#### Body route
+
+`GET /v1/elections/{id}/bodies/{body_hash}` serves a ballot body (envelope, then proof) by its
+address from the hub's body store alone, plus the worker handles' committee and window, never the
+database. 200 carries the bytes with `Content-Length`; 410 means the proof was purged; 404 a body
+the hub does not hold, also one it deleted at once (a refused, dropped or rejected envelope); 400 a
+malformed id or hash; 503 with `Retry-After` is a seat or rate limit ([Sizing under
+load](#134-sizing-under-load)). `Cache-Control` is `public, max-age=3600` while the body is not
+logged yet, `public, max-age=31536000, immutable` once it is, and `no-store` on every 4xx and 5xx.
+The hub keeps the unlogged hashes in memory, so a body logged a moment ago can still carry the
+short header. The route holds no ciphertext (a body is the envelope and its proof) and has no
+listing.
 
 #### Conventions
 
@@ -3871,6 +3892,12 @@ and its readers cannot open the `cts` table, so it does not widen the ciphertext
 A voter who checks a receipt through the light check or the `/ballots/{pkgDigest}` route tells the
 hub which package she asks about, and her address if she connects directly; the explorer keeps
 the ids in the URL fragment so the site that serves its code does not see them.
+
+A ballot body is public by its address (`GET /bodies/{body_hash}`, [Body route](#body-route)):
+anyone who knows or guesses a `body_hash` reads that voter's envelope and proof, which are the
+public data of the log. A cache or mirror may keep a logged body for a year, also after the hub
+purges its proof (owner decision 4); the route serves no ciphertext, so the cached copy adds
+nothing to the ciphertext exposure above.
 
 ### 15.4 Secrets and backups
 

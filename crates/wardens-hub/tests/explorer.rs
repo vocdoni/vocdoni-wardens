@@ -1175,6 +1175,18 @@ async fn no_explorer_answer_holds_a_ciphertext() {
     }
     let doc = ex.raw("/openapi.json").await;
     bodies.push(("/openapi.json".into(), doc.raw, doc.body));
+    // The body route too: a stored body is the envelope and its proof, never a ciphertext.
+    for (i, x) in b.iter().enumerate() {
+        let hash = wardens_protocol::body::body_hash(
+            &wardens_protocol::body::body_bytes(&org.public(x)).unwrap(),
+        );
+        let (status, raw) = c.http.get(&routes::body(&org.eid(), &hash)).await;
+        assert!(status == 200 || status == 404, "body {i}: {status}");
+        if i < 2 {
+            assert_eq!(status, 200, "a logged body is served");
+        }
+        bodies.push((format!("body route {i}"), raw, Value::Null));
+    }
     let covered: BTreeSet<&str> = answers
         .iter()
         .map(|(r, _)| *r)

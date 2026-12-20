@@ -40,6 +40,8 @@ use crate::{AppState, now_ms, now_secs, sessions, store};
 mod bodies;
 mod groups;
 
+pub use bodies::{BodyGate, BodySeats};
+
 /// The read router (every `GET` but the session, the explorer API included, under `cors`) merged
 /// with the `POST`s (under `write_cors`) and the warden WebSocket, which never carries CORS headers.
 pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLayer>) -> Router {

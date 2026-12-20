@@ -1,36 +1,278 @@
-//! `GET /v1/elections/{id}/bodies/{body_hash}` (SPEC.md "Admission rules"): a ballot body by
-//! its address, from the body store alone. No listing.
+//! `GET /v1/elections/{id}/bodies/{body_hash}` (SPEC.md "Body route"): a ballot body by its
+//! address, from the body store and the in-memory worker handles alone, never from `Db`. Members
+//! with a live fetch token keep seats of their own; every other read shares the public seats and
+//! rate.
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::IntoResponse;
-use wardens_protocol::wire::{self, ErrorCode, parse_hex32};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use wardens_protocol::wire::{self, ErrorCode, FETCH_TOKEN_HEADER, parse_hex32};
+use wardens_protocol::{ElectionId, WardenId};
 
-use super::{ApiResult, blocking, err, parse_id};
-use crate::AppState;
+use super::{ApiErr, blocking, err, parse_id};
 use crate::bodies::BodyRead;
+use crate::metrics::ReadPool;
+use crate::{AppState, now_ms};
 
-/// 200 with the bytes, 410 once the proof is purged, 404 for no such body.
+/// Seats of one member's token in one election; with at most ν members, the election's pool is
+/// ν × this.
+pub const MEMBER_SEATS: usize = 16;
+
+const UNLOGGED_CACHE: &str = "public, max-age=3600";
+const LOGGED_CACHE: &str = "public, max-age=31536000, immutable";
+/// Bytes handed to the connection per poll of a served body.
+const CHUNK: usize = 64 * 1024;
+/// Longest `Retry-After` of a rate refusal.
+const MAX_RETRY_AFTER: u64 = 30;
+
+/// What a worker tells the route about its election: the committee and when it takes ballots.
+#[derive(Default)]
+pub struct BodyGate {
+    committee: OnceLock<(Vec<WardenId>, i64)>,
+    /// End of the close drain (unix ms) while the election is `Ready`, else 0.
+    voting_until_ms: AtomicI64,
+}
+
+impl BodyGate {
+    pub(crate) fn publish(&self, committee: &[WardenId], start_s: u64, until_ms: i64) {
+        let start_ms = i64::try_from(start_s.saturating_mul(1000)).unwrap_or(i64::MAX);
+        self.committee
+            .get_or_init(|| (committee.to_vec(), start_ms));
+        self.voting_until_ms.store(until_ms, Ordering::Relaxed);
+    }
+
+    fn has_member(&self, w: &WardenId) -> bool {
+        self.committee.get().is_some_and(|(c, _)| c.contains(w))
+    }
+
+    /// True between `start` and the end of the close drain.
+    pub(crate) fn voting(&self, now: i64) -> bool {
+        self.committee.get().is_some_and(|(_, start)| {
+            *start <= now && now < self.voting_until_ms.load(Ordering::Relaxed)
+        })
+    }
+}
+
+/// The route's seats and rate. Public seats are a semaphore; members' seats count per token
+/// holder and election; the rate is a hub-wide byte bucket that may go into debt, so a body
+/// larger than one second's worth still passes.
+pub struct BodySeats {
+    public: Arc<Semaphore>,
+    members: Arc<Mutex<HashMap<(ElectionId, WardenId), usize>>>,
+    rate: Mutex<Bucket>,
+}
+
+struct Bucket {
+    balance: f64,
+    at: Instant,
+}
+
+impl BodySeats {
+    pub fn new(public: usize) -> BodySeats {
+        BodySeats {
+            public: Arc::new(Semaphore::new(public)),
+            members: Default::default(),
+            rate: Mutex::new(Bucket {
+                balance: 1.0,
+                at: Instant::now(),
+            }),
+        }
+    }
+
+    fn member_seat(&self, key: (ElectionId, WardenId)) -> Option<Seat> {
+        let mut m = self.members.lock().unwrap_or_else(|p| p.into_inner());
+        let n = m.entry(key).or_insert(0);
+        if *n >= MEMBER_SEATS {
+            return None;
+        }
+        *n += 1;
+        Some(Seat::Member(self.members.clone(), key))
+    }
+
+    fn public_seat(&self) -> Option<Seat> {
+        self.public
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(|_permit| Seat::Public { _permit })
+    }
+
+    /// `Err(seconds)` while the bucket is in debt at `rate` bytes/s.
+    fn admit(&self, rate: u64) -> Result<(), u64> {
+        let mut b = self.rate.lock().unwrap_or_else(|p| p.into_inner());
+        let rate = rate.max(1) as f64;
+        let now = Instant::now();
+        let dt = now.duration_since(b.at).as_secs_f64();
+        b.at = now;
+        b.balance = (b.balance + rate * dt).min(rate);
+        if b.balance > 0.0 {
+            return Ok(());
+        }
+        Err(((-b.balance / rate).ceil() as u64).clamp(1, MAX_RETRY_AFTER))
+    }
+
+    fn charge(&self, bytes: usize) {
+        let mut b = self.rate.lock().unwrap_or_else(|p| p.into_inner());
+        b.balance -= bytes as f64;
+    }
+}
+
+/// A seat held until the response body is dropped.
+enum Seat {
+    Public {
+        _permit: OwnedSemaphorePermit,
+    },
+    Member(
+        Arc<Mutex<HashMap<(ElectionId, WardenId), usize>>>,
+        (ElectionId, WardenId),
+    ),
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        if let Seat::Member(m, key) = self {
+            let mut m = m.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(n) = m.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    m.remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// 200 with the bytes, 410 once the proof is purged, 404 for no such body, 503 over a limit.
+/// Every 4xx and 5xx carries `no-store`, so a mirror never caches a miss.
 pub(super) async fn get_body(
     State(app): State<AppState>,
     Path((id, hash)): Path<(String, String)>,
-) -> ApiResult {
-    let eid = parse_id(&id)?;
-    let hash = parse_hex32(&hash)
-        .map_err(|_| err(ErrorCode::BadRequest, "body hash must be 64 hex digits"))?;
+    headers: HeaderMap,
+) -> Response {
+    let mut resp = serve(&app, &id, &hash, &headers)
+        .await
+        .unwrap_or_else(|r| r);
+    if resp.status().as_u16() >= 400 {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+/// The answer, or the refusal as a response.
+type Served = Result<Response, Response>;
+
+fn refusal(e: ApiErr) -> Response {
+    e.into_response()
+}
+
+async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Served {
+    let eid = parse_id(id).map_err(refusal)?;
+    let hash = parse_hex32(hash).map_err(|_| {
+        refusal(err(
+            ErrorCode::BadRequest,
+            "body hash must be 64 hex digits",
+        ))
+    })?;
+    let handle = app.worker(&eid);
+    let member = headers
+        .get(FETCH_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_hex32(v).ok())
+        .and_then(|t| app.sessions.member_of_token(&t))
+        .filter(|m| handle.as_ref().is_some_and(|h| h.body.has_member(m)));
+    // A member over its seats takes a public one.
+    let member_seat = member.and_then(|m| app.body_seats.member_seat((eid, m)));
+    let (seat, limited, served_to) = match member_seat {
+        Some(s) => (s, false, member),
+        None => {
+            let pool = if member.is_some() {
+                ReadPool::Member
+            } else {
+                ReadPool::Public
+            };
+            let (seat, limited) = public_seat(app, pool)?;
+            (seat, limited, None)
+        }
+    };
     let bodies = app.bodies.clone();
-    let read = blocking(move || bodies.read(&eid, &hash))
-        .await?
-        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    let (read, unlogged) = blocking(move || {
+        let read = bodies.read(&eid, &hash)?;
+        let unlogged = matches!(read, BodyRead::Present(_)) && bodies.unlogged(&eid, &hash);
+        std::io::Result::Ok((read, unlogged))
+    })
+    .await
+    .map_err(refusal)?
+    .map_err(|e| refusal(err(ErrorCode::Internal, e.to_string())))?;
     match read {
-        BodyRead::Present(bytes) => Ok((
-            [(
+        BodyRead::Present(bytes) => {
+            let len = bytes.len();
+            match served_to {
+                Some(m) => app.metrics.egress(&m, len as u64),
+                None => app.metrics.egress_public(len as u64),
+            }
+            if limited {
+                app.body_seats.charge(len);
+            }
+            let cache = if unlogged {
+                UNLOGGED_CACHE
+            } else {
+                LOGGED_CACHE
+            };
+            let mut resp = Response::new(held(bytes, seat));
+            let h = resp.headers_mut();
+            h.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(wire::CONTENT_TYPE),
-            )],
-            bytes,
-        )
-            .into_response()),
+            );
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+            Ok(resp)
+        }
         BodyRead::Purged => Ok(StatusCode::GONE.into_response()),
-        BodyRead::Missing => Err(err(ErrorCode::NotFound, "no such body")),
+        BodyRead::Missing => Err(refusal(err(ErrorCode::NotFound, "no such body"))),
     }
+}
+
+/// A public seat and whether the shared rate applies (while ballots are taken or drained, else
+/// only `--body-read-rate-idle`). `Retry-After` is 1 s over the seats and the time the rate
+/// needs to pay off its debt over the rate.
+fn public_seat(app: &AppState, pool: ReadPool) -> Result<(Seat, bool), Response> {
+    let rate = if app.any_voting(now_ms()) {
+        Some(app.config.body_read_rate)
+    } else {
+        app.config.body_read_rate_idle
+    };
+    let refuse = |secs: u64| {
+        app.metrics.body_read_rejected(pool);
+        let mut resp = refusal(err(ErrorCode::Busy, "body reads are at their limit"));
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        resp
+    };
+    if let Some(rate) = rate {
+        app.body_seats.admit(rate).map_err(refuse)?;
+    }
+    let seat = app.body_seats.public_seat().ok_or_else(|| refuse(1))?;
+    Ok((seat, rate.is_some()))
+}
+
+/// The bytes as a stream that keeps `seat` until it is dropped, so a seat is busy while the
+/// client still reads.
+fn held(bytes: Vec<u8>, seat: Seat) -> Body {
+    let stream = futures_util::stream::unfold((Bytes::from(bytes), seat), |(mut b, seat)| async {
+        if b.is_empty() {
+            return None;
+        }
+        let chunk = b.split_to(b.len().min(CHUNK));
+        Some((Ok::<_, Infallible>(chunk), (b, seat)))
+    });
+    Body::from_stream(stream)
 }
