@@ -237,7 +237,7 @@
     "paramsVersion": 5,
     "policyVersion": 3,
     "proofSuite": "b6c5",
-    "protocolVersion": 12,
+    "protocolVersion": 13,
     "routes": {
       "batch": "/v1/elections/{id}/batches/{n}",
       "batchDigests": "/v1/elections/{id}/batches/{n}/digests",

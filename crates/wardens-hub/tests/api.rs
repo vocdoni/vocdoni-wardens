@@ -314,7 +314,7 @@ async fn raw_post(
         format!("Content-Length: {len}")
     };
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\n{framing}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 13\r\n{framing}\r\nConnection: close\r\n\r\n"
     );
     let mut first_chunk = vec![0u8; 1 << 20];
     first_chunk[..first.len()].copy_from_slice(first);
@@ -458,7 +458,7 @@ async fn post_head_only(
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 13\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     stream

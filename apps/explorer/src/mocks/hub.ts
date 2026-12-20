@@ -313,7 +313,7 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
       failed: count('failed'),
     }
     return ok<HubInfo>({
-      protocolVersion: 12,
+      protocolVersion: 13,
       envelopeVersion: 2,
       hubSchemaVersion: hub.schema,
       wardens: hub.wardens.length,

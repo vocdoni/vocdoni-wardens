@@ -54,7 +54,7 @@ fn assert_err(r: Result<impl std::fmt::Debug, Error>, kind: Kind, reason: &str) 
 #[test]
 fn versions_name_every_protocol_constant_and_error() {
     let v = parse(&versions().unwrap());
-    assert_eq!(v["protocolVersion"], 12);
+    assert_eq!(v["protocolVersion"], 13);
     assert_eq!(v["paramsVersion"], 5);
     assert_eq!(v["packageVersion"], 8);
     assert_eq!(v["envelopeVersion"], 2);

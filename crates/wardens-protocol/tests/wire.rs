@@ -162,11 +162,10 @@ fn largest_package() -> usize {
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 12 is verified-only (no exclusion report or set, the policy in `CreateElection`);
-    // 1 to 11 were used before.
-    assert_eq!(PROTOCOL_VERSION, 12);
+    // version 13 carries ballot proofs of profile P64x4 (`0xB6`); 1 to 12 were used before.
+    assert_eq!(PROTOCOL_VERSION, 13);
     assert_eq!(wardens_protocol::wire::PROTOCOL_HEADER, "wardens-protocol");
-    for old in 1..=11u16 {
+    for old in 1..=12u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }

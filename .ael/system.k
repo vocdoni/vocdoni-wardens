@@ -378,6 +378,15 @@ ael.Decision("verified_only_elections") {
     rejected_alternatives = {policy_directories = "No app or script can create elections when every hub and warden needs a file installed first.", dropping_the_flag_bit = "Changes every params digest and election id for no gain."}
 }
 
+ael.Decision("ballot_profile_p64x4") {
+    title = "Ballot proofs under FRI profile P64x4"
+    statement = "New ballot proofs use blowup 64, 4-to-1 folding, commit-phase grinding and caps of 32 digests (proof version 0xB6, protocol 13); P16x4 proofs of earlier elections are verified by auditors only."
+    rationale = "Proofs a third smaller cut the hub's bandwidth and disk, and the profile keeps at least 100 proven bits under both the DKT26 and the BCHKS25 correlated-agreement bounds."
+    governs = [ref.component("circuit"), ref.component("ballot"), ref.component("sdk_wasm")]
+    motivated_by = [ref.requirement("universal_verifiability")]
+    rejected_alternatives = {keep_p16x4 = "Proofs of about 600 KB make every warden's download the ingest bottleneck.", proven_bits_under_dkt26_only = "The claim would rest on one recent preprint."}
+}
+
 # ---------------------------------------------------------------------------------------------
 # Behavior
 # ---------------------------------------------------------------------------------------------

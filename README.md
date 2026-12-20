@@ -152,7 +152,7 @@ finish them with the previous build or wipe the data directory (`wardens-hub --c
 (hub) and 17 (warden) do not go back: the downgrade commands for them are not provided and refuse.
 The previous hub release cannot open schema 22; older steps are in
 [versions](SPEC.md#132-signals-timeouts-and-versions). Never replace a warden's `warden.db`. The
-hub, every warden, the SDKs and the web apps speak protocol 12 together. Upgrade only while no
+hub, every warden, the SDKs and the web apps speak protocol 13 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
 Before a hub rollout, run `wardens-hub --check-upgrade --data-dir ...` (stopped) to see the

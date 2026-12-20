@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use common::{Election, election, forge_partial, hub_routes, shifted_sums, warden_sk};
-use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
+use wardens_ballot::params::{
+    LEGACY_PROOF_SUITES, MAX_POLICY_LEN, PROOF_SUITE, StarkElectionParams,
+};
 use wardens_ballot::testing::DigestBoundProof;
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::Fp;
@@ -101,24 +103,41 @@ struct Verified {
     trusted: String,
 }
 
+fn recorded(bytes: &[u8], json: &str) -> Verified {
+    let meta: serde_json::Value = serde_json::from_str(json).unwrap();
+    let s = |k: &str| meta[k].as_str().unwrap().to_string();
+    Verified {
+        transcript: Transcript::decode(bytes).unwrap(),
+        id: s("electionId"),
+        params_hex: s("paramsHex"),
+        tally: (meta["tally"].as_array().unwrap().iter())
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect(),
+        counted: s("counted"),
+        superseded: s("superseded"),
+        trusted: s("trusted"),
+    }
+}
+
+/// The election recorded under the current ballot profile.
 fn verified() -> &'static Verified {
     static V: OnceLock<Verified> = OnceLock::new();
     V.get_or_init(|| {
-        let bytes = include_bytes!("fixtures/verified.transcript");
-        let meta: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/verified.json")).unwrap();
-        let s = |k: &str| meta[k].as_str().unwrap().to_string();
-        Verified {
-            transcript: Transcript::decode(bytes).unwrap(),
-            id: s("electionId"),
-            params_hex: s("paramsHex"),
-            tally: (meta["tally"].as_array().unwrap().iter())
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect(),
-            counted: s("counted"),
-            superseded: s("superseded"),
-            trusted: s("trusted"),
-        }
+        recorded(
+            include_bytes!("fixtures/verified.transcript"),
+            include_str!("fixtures/verified.json"),
+        )
+    })
+}
+
+/// The election recorded before stage 2, under the P16x4 suite (`0xB5`) at protocol 12.
+fn legacy() -> &'static Verified {
+    static V: OnceLock<Verified> = OnceLock::new();
+    V.get_or_init(|| {
+        recorded(
+            include_bytes!("fixtures/legacy-p16x4.transcript"),
+            include_str!("fixtures/legacy-p16x4.json"),
+        )
     })
 }
 
@@ -304,6 +323,36 @@ async fn a_verified_transcript_verifies_with_the_sdk_tally() {
     let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.superseded)).await;
     let got = r.receipt.unwrap();
     assert_eq!((got.final_for_voter, got.counted), (Some(false), false));
+}
+
+/// An election recorded under the P16x4 suite still verifies in full, with its tally and
+/// receipt.
+#[tokio::test]
+async fn a_p16x4_election_still_verifies_after_stage_2() {
+    let v = legacy();
+    let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
+    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+    assert_eq!(r.tally, Some(v.tally.clone()));
+    assert!(r.receipt.unwrap().counted);
+}
+
+/// With ballot proofs asked, the policy of either suite registers with the auditing validator
+/// (`StarkValidator::new` would refuse the legacy one); the recordings hold no ballot proof, so
+/// the run then stops on the first missing one.
+#[tokio::test]
+async fn either_ballot_suite_registers_for_an_audit() {
+    for (v, suite) in [
+        (verified(), PROOF_SUITE),
+        (legacy(), LEGACY_PROOF_SUITES[0]),
+    ] {
+        let policy = &v.transcript.responses[&routes::policy(&id_bytes(&v.id))].1;
+        assert_eq!(StarkElectionParams::decode(policy).unwrap().suite(), suite);
+        let r = run(&v.transcript, &v.id, &v.trusted, true, None).await;
+        assert_eq!(r.check_kind, CheckKind::FullWithProofs, "{r:?}");
+        let error = r.error.clone().unwrap_or_default();
+        assert!(!error.starts_with("policy:"), "{suite:02x?}: {r:?}");
+        assert_ne!(r.verdict, Verdict::Verified, "{r:?}");
+    }
 }
 
 /// One partial altered: re-signed by its warden in the memory election (the aggregate no longer

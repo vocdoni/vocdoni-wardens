@@ -428,7 +428,7 @@ async fn the_close_waits_until_no_package_is_held() {
         let (addr, path) = (s.c.addr(), routes::batches(&eid));
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\nContent-Length: 1048576\r\n\r\n"
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 13\r\nContent-Length: 1048576\r\n\r\n"
         );
         stream.write_all(head.as_bytes()).await.unwrap();
         let mut status = [0u8; 12];

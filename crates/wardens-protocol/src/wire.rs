@@ -21,7 +21,7 @@ use crate::{Digest, ElectionId, WardenId};
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election. Clients send it
 /// with every ballot submission in [`PROTOCOL_HEADER`].
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 /// HTTP header of `POST /v1/elections` and `POST /v1/elections/{id}/batches` holding
 /// [`PROTOCOL_VERSION`] in decimal: a request without it, or with another value, is refused
 /// before its body is read.
