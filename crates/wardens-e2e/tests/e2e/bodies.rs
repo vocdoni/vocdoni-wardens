@@ -432,7 +432,7 @@ async fn a_protocol_12_election_passes_the_sdk_verifier_after_the_migration() {
         .unwrap()
         .expect("the stored policy");
     let policy = wardens_ballot::params::StarkElectionParams::decode(&policy).unwrap();
-    let auditor = DigestBoundProof::new();
+    let auditor = DigestBoundProof::auditing();
     wardens_ballot::validator::PolicyValidator::register(&auditor, &policy).unwrap();
     let out = wardens_sdk::verify_verified_election(
         &client,

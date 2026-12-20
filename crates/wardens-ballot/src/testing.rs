@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::mode::BallotMode;
 use crate::packing::wardens_shape;
-use crate::params::{PROOF_SUITE, StarkElectionParams, ballot_rules};
+use crate::params::{LEGACY_PROOF_SUITES, PROOF_SUITE, StarkElectionParams, ballot_rules};
 use crate::validator::{PolicyValidator, matches_policy};
 
 /// The circuit tests pass each ballot's weight to the prover and verifier themselves, so the
@@ -290,11 +290,21 @@ pub fn with_fake_proof(params: &ElectionParams, mut env: BallotEnvelope) -> Ball
 #[derive(Default)]
 pub struct DigestBoundProof {
     policies: RwLock<HashMap<ElectionId, StarkElectionParams>>,
+    auditing: bool,
 }
 
 impl DigestBoundProof {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An auditor's: it also serves the policies of [`LEGACY_PROOF_SUITES`], as
+    /// `StarkValidator::auditing` does.
+    pub fn auditing() -> Self {
+        Self {
+            auditing: true,
+            ..Self::default()
+        }
     }
 
     /// Registered elections.
@@ -317,7 +327,16 @@ impl DigestBoundProof {
     fn policy(&self, params: &ElectionParams) -> Result<StarkElectionParams, ValidityError> {
         let p = (self.read().get(&params.election_id).cloned())
             .ok_or_else(|| ValidityError::Invalid("election not registered".into()))?;
-        matches_policy(&p, params, &[PROOF_SUITE])?;
+        let legacy = self.auditing && LEGACY_PROOF_SUITES.contains(&p.suite());
+        matches_policy(
+            &p,
+            params,
+            if legacy {
+                &LEGACY_PROOF_SUITES
+            } else {
+                &[PROOF_SUITE]
+            },
+        )?;
         Ok(p)
     }
 }
@@ -545,6 +564,31 @@ mod tests {
         assert!(v.register(&rival).is_err(), "another policy");
         v.unregister(&params.election_id);
         assert!(v.is_empty() && v.serves(params).is_err());
+    }
+
+    /// A policy of the legacy suite is served by the auditing fake only, as by
+    /// `StarkValidator::auditing`.
+    #[test]
+    fn only_the_auditing_fake_serves_a_legacy_policy() {
+        let f = fx();
+        let mut w = f.policy.wardens.clone();
+        w.ballot_rules = crate::params::rules_digest_for(
+            LEGACY_PROOF_SUITES[0],
+            &f.policy.mode,
+            f.policy.max_weight,
+            f.policy.packing(),
+        );
+        let legacy = StarkElectionParams::new(w, f.policy.mode, f.policy.max_weight).unwrap();
+        assert_eq!(legacy.suite(), LEGACY_PROOF_SUITES[0]);
+        let (current, auditor) = (DigestBoundProof::new(), DigestBoundProof::auditing());
+        for v in [&current, &auditor] {
+            v.register(&legacy).unwrap();
+        }
+        assert!(current.serves(&legacy.wardens).is_err());
+        auditor.serves(&legacy.wardens).unwrap();
+        let both = DigestBoundProof::auditing();
+        both.register(&f.policy).unwrap();
+        both.serves(&f.policy.wardens).unwrap();
     }
 
     /// The test policy keeps the params' field count, one field per lane, at any voter cap.
