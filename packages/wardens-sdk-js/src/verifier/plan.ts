@@ -3,7 +3,13 @@ import type { CallOptions } from '../config';
 import { WardensError } from '../errors';
 import type { Hex } from '../types';
 import { normalizeId } from '../utils/hex';
-import { ballotLimit, cliCommandFor, withinLimit, type VerificationPlan } from './limits';
+import {
+  PROOF_BYTES_PER_BALLOT,
+  ballotLimit,
+  cliCommandFor,
+  withinLimit,
+  type VerificationPlan,
+} from './limits';
 
 /** The election is over the size limit of the wasm verifier; run `plan.cliCommand` instead. */
 export class VerificationLimitError extends WardensError {
@@ -48,6 +54,9 @@ export const planVerification = async (
     } catch {
       // The estimate is a courtesy; the plan stands without it.
     }
+  }
+  if (estimatedBytes !== null && checkBallotProofs) {
+    estimatedBytes += election.ballotCount * PROOF_BYTES_PER_BALLOT;
   }
 
   return {

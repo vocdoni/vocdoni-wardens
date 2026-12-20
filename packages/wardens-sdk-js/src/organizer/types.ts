@@ -165,8 +165,9 @@ export interface ElectionResultInfo {
   partials: number[];
   abstains: number[];
   /**
-   * 'hub': as the hub states it. 'verified': a check against the trusted list gave `verified`
-   * and its tally equals the published one; a self-consistency check never does.
+   * 'hub': as the hub states it. 'verified': a check against the trusted list passed and its tally
+   * equals the published one; it covers the ballot proofs only if `report.ballotProofsChecked`
+   * (pass `verify: { checkBallotProofs: true }`). A self-consistency check is never 'verified'.
    */
   trust: 'hub' | 'verified';
   report: Report | null;

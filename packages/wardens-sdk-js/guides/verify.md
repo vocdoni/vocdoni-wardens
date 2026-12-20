@@ -45,7 +45,7 @@ A report belongs to the run that produced it. Do not show it next to another hub
 | `notClosed` | The election has no manifest yet, or is not tallied. |
 | `cancelled` | The `signal` was aborted. |
 
-`checkBallotProofs: true` also checks every ballot's validity proof. It is much slower (about a second a ballot) and has a lower size limit, so it is off by default in the browser; a `verified` report without it carries the warning `ballot proofs not checked`: every other check passed, but each ballot's validity rests on the hub and the wardens that checked it. Show the warning with the verdict. With `checkBallotProofs: true` and no policy served (an election finished before policies were stored), the run is `incomplete`. `wardens-cli verify election` checks the proofs unless `--no-proofs`.
+`checkBallotProofs: true` also checks every ballot's validity proof. Each proof adds about 600 kB to download (`PROOF_BYTES_PER_BALLOT`) and about 9 ms of work on a desktop (`PROOF_MS_PER_BALLOT`, more on a phone), so the check has a lower size limit, so it is off by default in the browser; a `verified` report without it carries the warning `ballot proofs not checked`: every other check passed, but each ballot's validity rests on the hub and the wardens that checked it. Show the warning with the verdict. With `checkBallotProofs: true` and no policy served (an election finished before policies were stored), the run is `incomplete`. `wardens-cli verify election` checks the proofs unless `--no-proofs`.
 
 ## The fields of an election
 

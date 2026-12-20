@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  PROOF_BYTES_PER_BALLOT,
   ReceiptError,
   TrustAnchorError,
   VerificationLimitError,
@@ -233,7 +234,15 @@ describe('verifier wrapper', () => {
     await expect(proofs.sdk.verifyElection(ID_A)).resolves.toMatchObject({ verdict: 'verified' });
     await expect(
       planVerification(proofs.sdk.api, HUB, ID_A, { checkBallotProofs: true })
-    ).resolves.toMatchObject({ allowed: false, ballotCount: 2_001, estimatedBytes: 2000 * 2_001 });
+    ).resolves.toMatchObject({
+      allowed: false,
+      ballotCount: 2_001,
+      estimatedBytes: 2_001 * (2000 + PROOF_BYTES_PER_BALLOT),
+    });
+    // The served sizes leave the proofs out; a check without them downloads none.
+    await expect(planVerification(proofs.sdk.api, HUB, ID_A)).resolves.toMatchObject({
+      estimatedBytes: 2000 * 2_001,
+    });
   });
 
   it('runs elections over the browser limit natively', async () => {

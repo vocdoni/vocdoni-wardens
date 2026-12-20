@@ -53,7 +53,7 @@ for await (const s of sdk.organizer.watchElection(electionId, { timeoutMs: 600_0
 }
 ```
 
-`waitForReady` polls until the key set is ready (default 120 s), checks it against your list and the organizer's signature, and throws `ElectionFailedError` if the election failed. Pass `expectedParamsHex` to pin the params you expect; without it the SDK pins those it created, if it created the election. `waitForResult` polls until the tally (default 300 s); `{ verify: true }` also runs a full check, and `result.trust` is `verified` only if that check passed with your list and its tally equals the published one.
+`waitForReady` polls until the key set is ready (default 120 s), checks it against your list and the organizer's signature, and throws `ElectionFailedError` if the election failed. Pass `expectedParamsHex` to pin the params you expect; without it the SDK pins those it created, if it created the election. `waitForResult` polls until the tally (default 300 s); `{ verify: true }` also runs a full check, and `result.trust` is `verified` only if that check passed with your list and its tally equals the published one. `verified` covers the count; it covers the ballot proofs only if `result.report.ballotProofsChecked`, so pass `{ verify: { checkBallotProofs: true } }` to check them too.
 
 ```typescript
 import { WardensSDK } from '@vocdoni/wardens-sdk';

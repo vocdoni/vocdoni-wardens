@@ -26,8 +26,9 @@ export const CHECK_KINDS: readonly CheckKind[] = ['full', 'fullWithProofs', 'lig
 /** Options of `verifyElection`. */
 export interface VerifyOptions extends CallOptions {
   /**
-   * Also check every ballot's validity proof. Default false (it costs seconds per ballot in a
-   * browser); a report without them carries the warning `BALLOT_PROOFS_NOT_CHECKED`.
+   * Also check every ballot's validity proof. Default false (each adds about
+   * `PROOF_BYTES_PER_BALLOT` to download and `PROOF_MS_PER_BALLOT` of work); a report without
+   * them carries the warning `BALLOT_PROOFS_NOT_CHECKED`.
    */
   checkBallotProofs?: boolean;
   /** A full Receipt pins its params; a bare digest is an unpinned lookup. */
