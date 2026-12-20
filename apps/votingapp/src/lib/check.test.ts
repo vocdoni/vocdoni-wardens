@@ -1,13 +1,12 @@
 import type { Report } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
-import { AUTO_CHECK_BYTES, checkOutcome, checkStart, sizeText } from './check'
+import { AUTO_CHECK_BYTES, checkOutcome, checksProofs, checkStart, sizeText } from './check'
 
 const report = (over: Partial<Report> = {}): Report => ({
   verdict: 'verified',
   hubUrl: 'http://localhost:8700',
   electionId: 'aa'.repeat(32),
   paramsDigest: null,
-  verifiedElection: false,
   manifestHead: null,
   state: 'finished',
   tally: ['1', '2'],
@@ -15,7 +14,8 @@ const report = (over: Partial<Report> = {}): Report => ({
   excludedCount: 0,
   partials: 2,
   checkKind: 'full',
-  ballotProofsChecked: false,
+  ballotProofsChecked: true,
+  warnings: [],
   receipt: null,
   trustSource: 'config',
   trustListSha256: 'ff',
@@ -43,12 +43,23 @@ describe('checkStart', () => {
 
 describe('checkOutcome', () => {
   it('marks the totals checked only with a trusted list and the same numbers', () => {
-    expect(checkOutcome(report(), ['1', '2'])).toEqual({ kind: 'checked' })
-    expect(checkOutcome(report({ trustSource: 'user' }), ['1', '2'])).toEqual({ kind: 'checked' })
+    expect(checkOutcome(report(), ['1', '2'])).toEqual({ kind: 'checked', proofs: true, warnings: [] })
+    expect(checkOutcome(report({ trustSource: 'user' }), ['1', '2'])).toEqual({ kind: 'checked', proofs: true, warnings: [] })
+  })
+
+  it('carries whether the ballot proofs were checked and the report’s warnings', () => {
+    const skipped = report({ ballotProofsChecked: false, warnings: ['ballot proofs not checked'] })
+    expect(checkOutcome(skipped, ['1', '2'])).toEqual({ kind: 'checked', proofs: false, warnings: ['ballot proofs not checked'] })
+    expect(checkOutcome({ ...skipped, trustSource: 'hub' }, ['1', '2'])).toEqual({ kind: 'self', proofs: false, warnings: ['ballot proofs not checked'] })
+  })
+
+  it('checks every ballot proof only up to the browser limit', () => {
+    expect(checksProofs(2_000)).toBe(true)
+    expect(checksProofs(2_001)).toBe(false)
   })
 
   it('never calls a hub-anchored check checked', () => {
-    expect(checkOutcome(report({ trustSource: 'hub' }), ['1', '2'])).toEqual({ kind: 'self' })
+    expect(checkOutcome(report({ trustSource: 'hub' }), ['1', '2'])).toEqual({ kind: 'self', proofs: true, warnings: [] })
   })
 
   it('reports other totals than the published ones, whatever the anchor', () => {

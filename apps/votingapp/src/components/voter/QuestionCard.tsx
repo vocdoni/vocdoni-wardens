@@ -1,53 +1,39 @@
-import { Box, Button, Flex, Heading, Stack, Text } from '@chakra-ui/react'
-import type { MetadataQuestion } from '@vocdoni/wardens-sdk'
+import { Box, Button, Flex, Stack, Text } from '@chakra-ui/react'
 import { LuCheck, LuRotateCcw } from 'react-icons/lu'
-import { answerProblem, blankIndex, fullText, optionLocked, ruleText, tapOption, type Answer } from '~lib/answers'
+import { answerProblem, blankIndex, emptyText, fullText, optionLocked, ruleText, tapOption, type Answer, type BallotView } from '~lib/answers'
 import { ChoiceCard, RankCard } from './OptionCard'
 
 interface Props {
-  /** 0-based position, shown as "Question 2 of 3" when the vote has several. */
-  index: number
-  total: number
-  question: MetadataQuestion
+  /** The vote's title, which is the question: it names the group of options. */
+  title: string
+  ballot: BallotView
   answer: Answer
   disabled?: boolean
   onChange: (answer: Answer) => void
 }
 
-/** One question of the ballot: its text, its rule in words, its options as cards and what is left to do. */
-export const QuestionCard = ({ index, total, question: q, answer, disabled, onChange }: Props) => {
-  const problem = answerProblem(q, answer)
-  const tap = (i: number) => onChange(tapOption(q, answer, i))
-  const name = `question-${index}`
+/** The ballot's one question: its rule in words, its options or statements as cards and what is left to do. */
+export const QuestionCard = ({ title, ballot: b, answer, disabled, onChange }: Props) => {
+  const problem = answerProblem(b, answer)
+  const tap = (i: number) => onChange(tapOption(b, answer, i))
+  const note = fullText(b, answer)
+  const empty = emptyText(b, answer)
   return (
-    <Box as='section' aria-labelledby={`${name}-title`} data-testid='question' data-valid={problem ? undefined : ''}>
-      {total > 1 && (
-        <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
-          Question <Text as='span' fontFamily='mono'>{index + 1}</Text> of <Text as='span' fontFamily='mono'>{total}</Text>
-        </Text>
-      )}
-      <Heading id={`${name}-title`} as='h2' size='xl' overflowWrap='anywhere'>
-        {q.title}
-      </Heading>
-      {q.description && (
-        <Text mt={2} color='fg.muted' whiteSpace='pre-wrap' overflowWrap='anywhere'>
-          {q.description}
-        </Text>
-      )}
-      <Flex justify='space-between' align='center' gap={3} mt={3} mb={3} minH='28px'>
+    <Box as='section' aria-label='Your ballot' data-testid='question' data-layout={b.kind} data-valid={problem ? undefined : ''}>
+      <Flex justify='space-between' align='center' gap={3} mb={3} minH='28px'>
         <Text fontSize='sm' color='fg.muted' data-testid='question-rule'>
-          {ruleText(q)}
+          {ruleText(b)}
         </Text>
-        {q.type === 'ranked' && answer.length > 0 && !disabled && (
+        {b.kind === 'ranked' && answer.length > 0 && !disabled && (
           <Button size='xs' variant='ghost' onClick={() => onChange([])} flexShrink={0}>
             <LuRotateCcw /> Start over
           </Button>
         )}
       </Flex>
 
-      <Stack gap={2.5} role={q.type === 'single' ? 'radiogroup' : 'group'} aria-labelledby={`${name}-title`}>
-        {q.options.map((option, i) =>
-          q.type === 'ranked' ? (
+      <Stack gap={2.5} role={b.kind === 'single' ? 'radiogroup' : 'group'} aria-label={title}>
+        {b.options.map((option, i) =>
+          b.kind === 'ranked' ? (
             <RankCard
               key={i}
               title={option.title}
@@ -60,37 +46,39 @@ export const QuestionCard = ({ index, total, question: q, answer, disabled, onCh
           ) : (
             <ChoiceCard
               key={i}
-              type={q.type === 'single' ? 'radio' : 'checkbox'}
-              name={name}
+              type={b.kind === 'single' ? 'radio' : 'checkbox'}
+              name='ballot'
               title={option.title}
               description={option.description}
               checked={answer.includes(i)}
-              locked={optionLocked(q, answer, i)}
+              locked={optionLocked(b, answer, i)}
               disabled={disabled}
               onChange={() => tap(i)}
             />
           )
         )}
-        {q.blank && q.type !== 'ranked' && (
+        {b.blank && (
           <ChoiceCard
-            type={q.type === 'single' ? 'radio' : 'checkbox'}
-            name={name}
+            type='radio'
+            name='ballot'
             title='Blank vote'
             description='Take part without choosing any option.'
-            checked={answer.includes(blankIndex(q))}
+            checked={answer.includes(blankIndex(b))}
             quiet
             disabled={disabled}
-            onChange={() => tap(blankIndex(q))}
+            onChange={() => tap(blankIndex(b))}
           />
         )}
       </Stack>
 
-      <Flex align='center' gap={1.5} mt={2.5} fontSize='sm' color={problem ? 'fg.muted' : 'primary'} role='status' data-testid='question-status'>
+      <Flex align='center' gap={1.5} mt={2.5} fontSize='sm' color={problem || empty ? 'fg.muted' : 'primary'} role='status' data-testid='question-status'>
         {problem ? (
           answer.length > 0 && problem
+        ) : empty ? (
+          empty
         ) : (
           <>
-            <LuCheck aria-hidden /> Ready{fullText(q, answer) ? `. ${fullText(q, answer)}` : ''}
+            <LuCheck aria-hidden /> Ready{note ? `. ${note}` : ''}
           </>
         )}
       </Flex>

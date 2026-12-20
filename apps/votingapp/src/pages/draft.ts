@@ -1,9 +1,8 @@
-import type { AccessMode, MetadataDraft, MetadataQuestion, QuestionType } from '@vocdoni/wardens-sdk'
+import type { AccessMode, BallotLayout, LayoutKind, MetadataDraft } from '@vocdoni/wardens-sdk'
 
-export const MAX_QUESTIONS = 8
 export const MIN_OPTIONS = 2
 export const MAX_OPTIONS = 12
-export const MAX_FIELDS = 64
+export const MAX_STATEMENTS = 64
 export const MAX_LINK_VOTERS = 50
 export const MAX_EMAILS = 50
 export const MAX_OPEN_VOTERS = 1_000_000
@@ -14,22 +13,18 @@ export interface OptionDraft {
   description: string
 }
 
-export interface QuestionDraft {
-  title: string
-  description: string
-  type: QuestionType
-  options: OptionDraft[]
-  /** Multiple choice only. */
-  min: number
-  max: number
-  /** Not for ranked questions. */
-  blank: boolean
-}
-
+/** One vote is one question: its title, one layout and that layout's options or statements. */
 export interface Draft {
   title: string
   description: string
-  questions: QuestionDraft[]
+  layout: LayoutKind
+  /** The options, or the statements of a yes/no list: kept when the layout changes. */
+  options: OptionDraft[]
+  /** Multiple choice only: `min` 0 lets a voter select none. */
+  min: number
+  max: number
+  /** Single choice only. */
+  blank: boolean
   /** A `datetime-local` value, in the organizer's time zone. */
   end: string
   access: AccessMode
@@ -44,17 +39,10 @@ export interface Draft {
   quorumQ: string
 }
 
-export const newOption = (): OptionDraft => ({ title: '', description: '' })
+/** The editor's part of a draft: what `BallotEditor` reads and changes. */
+export type BallotDraft = Pick<Draft, 'layout' | 'options' | 'min' | 'max' | 'blank'>
 
-export const newQuestion = (): QuestionDraft => ({
-  title: '',
-  description: '',
-  type: 'single',
-  options: [newOption(), newOption()],
-  min: 1,
-  max: 2,
-  blank: false,
-})
+export const newOption = (): OptionDraft => ({ title: '', description: '' })
 
 const pad = (n: number) => String(n).padStart(2, '0')
 
@@ -65,7 +53,11 @@ export const toLocalInput = (date: Date) =>
 export const initialDraft = (now = new Date()): Draft => ({
   title: '',
   description: '',
-  questions: [newQuestion()],
+  layout: 'single',
+  options: [newOption(), newOption()],
+  min: 1,
+  max: 2,
+  blank: false,
   end: toLocalInput(new Date(now.getTime() + 24 * 3600_000)),
   access: 'links',
   voterCount: '5',
@@ -93,31 +85,37 @@ export const isEmail = (text: string) => EMAIL.test(text) && new TextEncoder().e
 
 const chars = (text: string) => [...text].length
 
-/** How many ballot fields the questions take: one per option, the blank option included. */
-export const fieldCount = (questions: readonly QuestionDraft[]) =>
-  questions.reduce((sum, q) => sum + q.options.length + (q.blank && q.type !== 'ranked' ? 1 : 0), 0)
+/** The most options a layout takes: 64 statements, 12 options otherwise. */
+export const maxOptions = (layout: LayoutKind) => (layout === 'yesno' ? MAX_STATEMENTS : MAX_OPTIONS)
 
-/** The limits of a multiple choice question, kept inside `1 ≤ min ≤ max ≤ options`. */
-export const clampLimits = (q: Pick<QuestionDraft, 'min' | 'max' | 'options'>): { min: number; max: number } => {
-  const n = q.options.length
-  const max = Math.min(Math.max(q.max, 1), n)
-  return { min: Math.min(Math.max(q.min, 1), max), max }
+/** "option" or "statement": what a layout's lines are called. */
+export const itemWord = (layout: LayoutKind) => (layout === 'yesno' ? 'statement' : 'option')
+
+/** The limits of a multiple choice ballot, kept inside `0 ≤ min ≤ max ≤ options` with `max ≥ 1`. */
+export const clampLimits = (d: Pick<BallotDraft, 'min' | 'max' | 'options'>): { min: number; max: number } => {
+  const n = d.options.length
+  const max = Math.min(Math.max(d.max, 1), n)
+  return { min: Math.min(Math.max(d.min, 0), max), max }
 }
 
-/** The question with one option more. The limits stay as the organizer set them. */
-export const addOption = (q: QuestionDraft): QuestionDraft => ({ ...q, options: [...q.options, newOption()] })
+/** The ballot with one option more. The limits stay as the organizer set them. */
+export const addOption = <T extends BallotDraft>(d: T): T => ({ ...d, options: [...d.options, newOption()] })
 
-/** The question without option `index`, its limits pulled back inside the options that are left. */
-export const removeOption = (q: QuestionDraft, index: number): QuestionDraft => {
-  const options = q.options.filter((_, n) => n !== index)
-  return { ...q, options, ...clampLimits({ ...q, options }) }
+/** The ballot without option `index`, its limits pulled back inside the options that are left. */
+export const removeOption = <T extends BallotDraft>(d: T, index: number): T => {
+  const options = d.options.filter((_, n) => n !== index)
+  return { ...d, options, ...clampLimits({ ...d, options }) }
 }
 
 /** A new lower or upper limit; the other one follows when they would cross. */
-export const setLimit = (q: QuestionDraft, which: 'min' | 'max', value: number): QuestionDraft => {
-  const n = q.options.length
-  const v = Math.min(Math.max(value, 1), n)
-  return which === 'min' ? { ...q, min: v, max: Math.max(clampLimits(q).max, v) } : { ...q, max: v, min: Math.min(clampLimits(q).min, v) }
+export const setLimit = <T extends BallotDraft>(d: T, which: 'min' | 'max', value: number): T => {
+  const n = d.options.length
+  if (which === 'min') {
+    const min = Math.min(Math.max(value, 0), n)
+    return { ...d, min, max: Math.max(clampLimits(d).max, min, 1) }
+  }
+  const max = Math.min(Math.max(value, 1), n)
+  return { ...d, max, min: Math.min(clampLimits(d).min, max) }
 }
 
 /** What is wrong with the draft in the organizer's words, or nothing. The SDK checks it again. */
@@ -125,22 +123,16 @@ export const checkDraft = (d: Draft, now = Date.now()): string | undefined => {
   if (!d.title.trim()) return 'Give the vote a title.'
   if (chars(d.title.trim()) > 120) return 'The title is at most 120 characters.'
   if (chars(d.description) > 4000) return 'The description is at most 4,000 characters.'
-  if (d.questions.length < 1 || d.questions.length > MAX_QUESTIONS) return `A vote has 1 to ${MAX_QUESTIONS} questions.`
-  for (const [i, q] of d.questions.entries()) {
-    const name = d.questions.length > 1 ? `Question ${i + 1}` : 'The question'
-    if (!q.title.trim()) return `${name} needs a title.`
-    if (chars(q.title.trim()) > 200) return `${name}: the title is at most 200 characters.`
-    if (chars(q.description) > 2000) return `${name}: the description is at most 2,000 characters.`
-    if (q.options.length < MIN_OPTIONS || q.options.length > MAX_OPTIONS) {
-      return `${name} needs ${MIN_OPTIONS} to ${MAX_OPTIONS} options.`
-    }
-    if (q.options.some((o) => !o.title.trim())) return `${name}: every option needs a name.`
-    if (q.options.some((o) => chars(o.title.trim()) > 120)) return `${name}: an option name is at most 120 characters.`
-    if (q.options.some((o) => chars(o.description) > 1000)) return `${name}: an option description is at most 1,000 characters.`
-    const titles = q.options.map((o) => o.title.trim().toLowerCase())
-    if (new Set(titles).size !== titles.length) return `${name}: two options have the same name.`
+  const item = itemWord(d.layout)
+  const most = maxOptions(d.layout)
+  if (d.options.length < MIN_OPTIONS || d.options.length > most) {
+    return d.layout === 'yesno' ? `A yes/no list has ${MIN_OPTIONS} to ${most} statements.` : `The question needs ${MIN_OPTIONS} to ${most} options.`
   }
-  if (fieldCount(d.questions) > MAX_FIELDS) return `All questions together can have at most ${MAX_FIELDS} options.`
+  if (d.options.some((o) => !o.title.trim())) return d.layout === 'yesno' ? 'Every statement needs its text.' : 'Every option needs a name.'
+  if (d.options.some((o) => chars(o.title.trim()) > 120)) return `The text of ${item === 'option' ? 'an option' : 'a statement'} is at most 120 characters.`
+  if (d.options.some((o) => chars(o.description) > 1000)) return `The description of ${item === 'option' ? 'an option' : 'a statement'} is at most 1,000 characters.`
+  const titles = d.options.map((o) => o.title.trim().toLowerCase())
+  if (new Set(titles).size !== titles.length) return `Two ${item}s have the same text.`
 
   const end = Date.parse(d.end)
   if (Number.isNaN(end)) return 'Choose when voting ends.'
@@ -171,20 +163,20 @@ export const checkDraft = (d: Draft, now = Date.now()): string | undefined => {
   return undefined
 }
 
-const question = (q: QuestionDraft): MetadataQuestion => ({
-  title: q.title.trim(),
-  description: q.description.trim(),
-  type: q.type,
-  options: q.options.map((o) => ({ title: o.title.trim(), description: o.description.trim() })),
-  ...(q.type === 'multiple' ? clampLimits(q) : {}),
-  ...(q.blank && q.type !== 'ranked' ? { blank: true } : {}),
-})
+/** The ballot the SDK takes its mode from (`modeOfLayout`): only the fields its layout has. */
+export const draftLayout = (d: BallotDraft): BallotLayout => {
+  const options = d.options.map((o) => ({ title: o.title.trim(), description: o.description.trim() }))
+  if (d.layout === 'single') return { type: 'single', options, ...(d.blank ? { blank: true } : {}) }
+  if (d.layout === 'multiple') return { type: 'multiple', options, ...clampLimits(d) }
+  if (d.layout === 'ranked') return { type: 'ranked', options }
+  return { type: 'yesno', statements: options }
+}
 
 /** The description the SDK binds to the election id. `gate` goes in for open access only. */
 export const draftToMetadata = (d: Draft, gateUrl?: string): MetadataDraft => ({
   title: d.title.trim(),
   description: d.description.trim(),
-  questions: d.questions.map(question),
+  layout: draftLayout(d),
   access: d.access,
   ...(d.access === 'open' && gateUrl ? { gate: gateUrl } : {}),
 })

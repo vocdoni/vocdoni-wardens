@@ -44,20 +44,34 @@ export const useDescription = (electionId: string | undefined) => {
   })
 }
 
-/** The tally read by question. `counted` is the number of ballots the result is made of. */
-export const useDecodedTally = (
-  doc: MetadataDocument | undefined,
-  paramsHex: string | undefined,
-  tally: readonly string[] | null | undefined,
-  counted: number | undefined
-) =>
+/** The published tally read per option of the document's layout. `counted` is the number of ballots it is made of. */
+export const useDecodedTally = (doc: MetadataDocument | undefined, tally: readonly string[] | null | undefined, counted: number | undefined) =>
   useQuery({
-    queryKey: ['decoded', paramsHex, tally, counted],
-    queryFn: () => decodeTally(doc as MetadataDocument, paramsHex as string, tally as string[], counted as number),
-    enabled: Boolean(doc && paramsHex && tally && counted !== undefined),
+    queryKey: ['decoded', doc?.paramsHex, tally, counted],
+    queryFn: () => decodeTally(doc as MetadataDocument, tally as string[], counted as number),
+    enabled: Boolean(doc && tally && counted !== undefined),
     staleTime: Infinity,
     retry: false,
   })
+
+/**
+ * The published tally unpacked with the hub's own policy, for an election without a usable
+ * description: one number per ballot field, on the hub's word. `null` when it cannot be read.
+ */
+export const useFieldTally = (electionId: string, tally: readonly string[] | null | undefined, enabled: boolean) => {
+  const { hubUrl, sdk } = useHub()
+  return useQuery({
+    queryKey: [hubUrl, 'field-tally', electionId, tally],
+    queryFn: async ({ signal }) => {
+      await sdk.init()
+      const decoded = await sdk.verifier.decodeTally(electionId, tally as string[], { signal })
+      return decoded ? decoded.fields.map(String) : null
+    },
+    enabled: enabled && Boolean(tally),
+    staleTime: Infinity,
+    retry: false,
+  })
+}
 
 /** The gate's `/config`: `null` when it did not answer, `undefined` while loading or without a gate. */
 export const useGateConfig = (gateUrl: string | undefined, enabled = true) => {

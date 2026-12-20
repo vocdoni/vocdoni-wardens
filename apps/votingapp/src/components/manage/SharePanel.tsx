@@ -9,7 +9,7 @@ import { CopyField } from '~components/voter/CopyField'
 import { GATE_DOWN, gateOffer, readGateUrl } from '~config/gate'
 import { hubQuery } from '~config/hubParam'
 import { useGateConfig } from '~api/hooks'
-import { randomAnswers } from '~lib/answers'
+import { ballotView, randomAnswer } from '~lib/answers'
 import { GETTING_READY } from '~lib/format'
 import type { ShareState } from '~lib/sharing'
 import { defaultHub } from '~sdk/defaultHub'
@@ -110,7 +110,7 @@ export const SharePanel = ({ stored, share, anchor, doc }: Props) => {
           electionId: stored.electionId,
           paramsHex: stored.paramsHex,
           doc,
-          answers: randomAnswers(doc.metadata.questions),
+          answer: randomAnswer(ballotView(doc)),
           seed: voter.seed,
         })
       }
@@ -136,7 +136,7 @@ export const SharePanel = ({ stored, share, anchor, doc }: Props) => {
       <PageSection title={title} subtitle={subtitle} data-testid='share-panel' data-share={share}>
         <Text fontSize='sm' color='fg.muted'>
           {stored.access === 'email' ? 'Invitations can be sent' : 'The link appears here'} once the description is stored: voters
-          who arrived before would find a vote without questions.
+          who arrived before would find a vote without a ballot.
         </Text>
       </PageSection>
     )

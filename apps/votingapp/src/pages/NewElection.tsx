@@ -2,7 +2,7 @@ import { Box, Button, Collapsible, Flex, Grid, Input, SimpleGrid, Stack, Text, T
 import { bytesToHex, ElectionSubmissionError, type ElectionConfig } from '@vocdoni/wardens-sdk'
 import { Notice, PageHeader, useHub, useInfo } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
-import { LuChevronDown, LuPlus } from 'react-icons/lu'
+import { LuChevronDown } from 'react-icons/lu'
 import { useNavigate } from 'react-router'
 import { actionErrorText } from '~api/actionErrors'
 import { useGateConfig } from '~api/hooks'
@@ -10,7 +10,7 @@ import { AccessCards } from '~components/editor/AccessCards'
 import { Field } from '~components/editor/Field'
 import { Plain } from '~components/help/Plain'
 import { committeeText, localTime } from '~lib/format'
-import { QuestionEditor } from '~components/editor/QuestionEditor'
+import { BallotEditor } from '~components/editor/BallotEditor'
 import { TrustBlock } from '~components/hub/TrustBlock'
 import { gateOffer, readGateUrl } from '~config/gate'
 import {
@@ -20,8 +20,6 @@ import {
   int,
   MAX_EMAILS,
   MAX_LINK_VOTERS,
-  MAX_QUESTIONS,
-  newQuestion,
   parseEmails,
   toLocalInput,
   type Draft,
@@ -60,7 +58,6 @@ const NewElectionPage = () => {
   const text = (key: 'title' | 'description' | 'voterCount' | 'emails' | 'maxVoters' | 'nu' | 'theta' | 'quorumQ' | 'end') =>
     (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => set(key, e.target.value)
 
-  const verifiedHub = info.data?.verified === true
   const problem = checkDraft(draft)
   const busy = stage !== undefined
   const emails = parseEmails(draft.emails)
@@ -113,6 +110,8 @@ const NewElectionPage = () => {
             quorumQ: int(draft.quorumQ),
             end,
             eligibility,
+            // One vote per voter; the SDK takes the ballot mode from the layout and sends the policy.
+            ballot: { maxWeight: 1 },
             metadata: draftToMetadata(draft, gateUrl),
           })
         )
@@ -133,54 +132,23 @@ const NewElectionPage = () => {
 
   return (
     <Box maxW='1120px' mx='auto'>
-      <PageHeader title='New vote' subtitle='Write the questions, choose who can vote and share the link. Voters need no account.' />
-
-      {verifiedHub && (
-        <Box mb={6}>
-          <Notice status='warning' title='This voting service only runs verified elections'>
-            This app cannot create them. Pick another service in the menu at the top right.
-          </Notice>
-        </Box>
-      )}
+      <PageHeader title='New vote' subtitle='Write the question, choose who can vote and share the link. Voters need no account.' />
 
       <Grid gap={6} templateColumns={{ base: 'minmax(0, 1fr)', lg: 'minmax(0, 1fr) 380px' }} alignItems='start'>
         <Stack gap={6}>
           <Stack gap={4} {...panel}>
-            <Field label='Title' htmlFor='vote-title'>
-              <Input id='vote-title' size='lg' placeholder='For example: Annual assembly 2027' value={draft.title} maxLength={120} onChange={text('title')} />
+            <Field label='Title' htmlFor='vote-title' hint='The question voters answer, or the heading of a yes/no list.'>
+              <Input id='vote-title' size='lg' placeholder='For example: Which day for the annual assembly?' value={draft.title} maxLength={120} onChange={text('title')} />
             </Field>
             <Field label='Description' htmlFor='vote-description' hint='Optional. Plain text: links and formatting are shown as written.'>
               <Textarea id='vote-description' rows={3} placeholder='What is this vote about?' value={draft.description} maxLength={4000} onChange={text('description')} />
             </Field>
           </Stack>
 
-          {draft.questions.map((q, i) => (
-            <QuestionEditor
-              key={i}
-              index={i}
-              total={draft.questions.length}
-              question={q}
-              onChange={(next) => set('questions', draft.questions.map((x, n) => (n === i ? next : x)))}
-              onRemove={draft.questions.length > 1 ? () => set('questions', draft.questions.filter((_, n) => n !== i)) : undefined}
-            />
-          ))}
-
-          <Flex align='center' gap={3} wrap='wrap'>
-            <Button
-              variant='outline'
-              disabled={draft.questions.length >= MAX_QUESTIONS}
-              onClick={() => set('questions', [...draft.questions, newQuestion()])}
-              data-testid='add-question'
-            >
-              <LuPlus /> Add a question
-            </Button>
-            <Text fontSize='sm' color='fg.muted'>
-              {draft.questions.length >= MAX_QUESTIONS ? `A vote has at most ${MAX_QUESTIONS} questions.` : 'Voters answer all the questions in one ballot.'}
-            </Text>
-          </Flex>
+          <BallotEditor draft={draft} onChange={setDraft} />
         </Stack>
 
-        {/* Sticky beside a long list of questions; it scrolls on its own when it is taller than the screen. */}
+        {/* Sticky beside a long list of options; it scrolls on its own when it is taller than the screen. */}
         <Stack gap={6} position={{ lg: 'sticky' }} top={{ lg: '88px' }} maxH={{ lg: 'calc(100dvh - 104px)' }} overflowY={{ lg: 'auto' }} p={{ lg: '2px' }}>
           <Stack gap={4} {...panel}>
             <Field label='Voting ends' htmlFor='vote-end' hint='You can also close voting earlier by hand.'>
@@ -300,14 +268,13 @@ const NewElectionPage = () => {
                 {error}
               </Notice>
             )}
-            <Button size='lg' onClick={() => void create()} disabled={!anchor || verifiedHub || busy} loading={busy} loadingText={stage} data-testid='create'>
+            <Button size='lg' onClick={() => void create()} disabled={!anchor || busy} loading={busy} loadingText={stage} data-testid='create'>
               Create the vote
             </Button>
             <Text fontSize='xs' color='fg.muted'>
               A vote cannot be edited after it is created. This is a demo on a <Plain id='test-network'>test network</Plain>:
-              fine for informal choices like a rehearsal day. Votes made here are <Plain id='basic'>basic votes</Plain> and
-              their keys stay unencrypted in this browser: do not use this app for a real election, one that is binding or
-              could be disputed.
+              fine for informal choices like a rehearsal day. The keys of this vote stay unencrypted in this browser: do not
+              use this app for a real election, one that is binding or could be disputed.
             </Text>
           </Stack>
         </Stack>

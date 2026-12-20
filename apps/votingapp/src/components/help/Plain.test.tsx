@@ -15,7 +15,7 @@ describe('plain words', () => {
     expect(PLAIN['trusted-list'].definition).toMatch(/\(the hub\)/)
     expect(PLAIN['invitation-service'].definition).toMatch(/called the gate/)
     expect(PLAIN.setup.definition).toMatch(/key ceremony/)
-    expect(PLAIN.basic.definition).toMatch(/stock election/)
+    expect(PLAIN.proof.definition).toMatch(/made on the voter’s device.*shows nothing about the choices/)
   })
 
   it('keeps the exact wording in the page behind a disclosure', () => {

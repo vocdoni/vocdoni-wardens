@@ -1,63 +1,67 @@
+import { modeOfLayout } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
-import { addOption, checkDraft, clampLimits, draftToMetadata, fieldCount, initialDraft, isEmail, newQuestion, parseEmails, removeOption, setLimit, type Draft, type QuestionDraft } from './draft'
+import { addOption, checkDraft, clampLimits, draftLayout, draftToMetadata, initialDraft, isEmail, parseEmails, removeOption, setLimit, type Draft } from './draft'
 
 const NOW = Date.parse('2026-12-18T10:00:00Z')
 
-const question = (change: Partial<QuestionDraft> = {}): QuestionDraft => ({
-  ...newQuestion(),
-  title: ' Who chairs? ',
-  options: [
-    { title: ' Ana ', description: ' Current chair ' },
-    { title: 'Li', description: '' },
-    { title: 'Sam', description: '' },
-  ],
-  ...change,
-})
+const named = (...titles: string[]) => titles.map((title) => ({ title, description: '' }))
 
 const draft = (change: Partial<Draft> = {}): Draft => ({
   ...initialDraft(new Date(NOW)),
-  title: ' Assembly ',
-  description: ' Two questions.\nRead both. ',
-  questions: [question()],
+  title: ' Who chairs? ',
+  description: ' One question.\nRead it. ',
+  options: [{ title: ' Ana ', description: ' Current chair ' }, ...named('Li', 'Sam')],
   ...change,
 })
 
 describe('draftToMetadata', () => {
   it('trims every text and keeps line breaks inside a description', () => {
-    const meta = draftToMetadata(draft())
-    expect(meta).toEqual({
-      title: 'Assembly',
-      description: 'Two questions.\nRead both.',
-      questions: [
-        {
-          title: 'Who chairs?',
-          description: '',
-          type: 'single',
-          options: [
-            { title: 'Ana', description: 'Current chair' },
-            { title: 'Li', description: '' },
-            { title: 'Sam', description: '' },
-          ],
-        },
-      ],
+    expect(draftToMetadata(draft())).toEqual({
+      title: 'Who chairs?',
+      description: 'One question.\nRead it.',
+      layout: {
+        type: 'single',
+        options: [
+          { title: 'Ana', description: 'Current chair' },
+          { title: 'Li', description: '' },
+          { title: 'Sam', description: '' },
+        ],
+      },
       access: 'links',
     })
   })
 
-  it('writes min and max for multiple choice only, inside the options', () => {
-    const multiple = draftToMetadata(draft({ questions: [question({ type: 'multiple', min: 2, max: 9 })] })).questions[0]
-    expect(multiple).toMatchObject({ type: 'multiple', min: 2, max: 3 })
-    const single = draftToMetadata(draft({ questions: [question({ type: 'single', min: 2, max: 3 })] })).questions[0]
+  it('writes min and max for multiple choice only, inside the options, and lets min be 0', () => {
+    expect(draftLayout(draft({ layout: 'multiple', min: 2, max: 9 }))).toMatchObject({ type: 'multiple', min: 2, max: 3 })
+    expect(draftLayout(draft({ layout: 'multiple', min: 0, max: 2 }))).toMatchObject({ type: 'multiple', min: 0, max: 2 })
+    const single = draftLayout(draft({ layout: 'single', min: 2, max: 3 }))
     expect(single).not.toHaveProperty('min')
     expect(single).not.toHaveProperty('max')
   })
 
-  it('keeps the blank option for single and multiple and drops it for a ranking', () => {
-    const of = (type: QuestionDraft['type']) => draftToMetadata(draft({ questions: [question({ type, blank: true })] })).questions[0]
-    expect(of('single').blank).toBe(true)
-    expect(of('multiple').blank).toBe(true)
-    expect(of('ranked')).not.toHaveProperty('blank')
-    expect(draftToMetadata(draft()).questions[0]).not.toHaveProperty('blank')
+  it('keeps the blank option for single choice only', () => {
+    expect(draftLayout(draft({ blank: true }))).toMatchObject({ type: 'single', blank: true })
+    expect(draftLayout(draft())).not.toHaveProperty('blank')
+    for (const layout of ['multiple', 'ranked', 'yesno'] as const) expect(draftLayout(draft({ layout, blank: true }))).not.toHaveProperty('blank')
+  })
+
+  it('writes a yes/no list as statements', () => {
+    expect(draftLayout(draft({ layout: 'yesno', options: named(' Approve the budget ', 'Renew the board') }))).toEqual({
+      type: 'yesno',
+      statements: named('Approve the budget', 'Renew the board'),
+    })
+  })
+
+  it('gives each layout the ballot mode of SPEC.md 4.5, as the SDK derives it', () => {
+    const mode = (change: Partial<Draft>) => {
+      const m = modeOfLayout(draftLayout(draft(change)))
+      return [m.numFields, Number(m.maxValue), m.uniqueValues, Number(m.minValueSum), Number(m.maxValueSum)]
+    }
+    expect(mode({ layout: 'single' })).toEqual([3, 1, false, 1, 1])
+    expect(mode({ layout: 'single', blank: true })).toEqual([4, 1, false, 1, 1])
+    expect(mode({ layout: 'multiple', min: 0, max: 2 })).toEqual([3, 1, false, 0, 2])
+    expect(mode({ layout: 'ranked' })).toEqual([3, 2, true, 3, 3])
+    expect(mode({ layout: 'yesno', options: named(...Array.from({ length: 64 }, (_, i) => `S${i}`)) })).toEqual([64, 1, false, 0, 64])
   })
 
   it('names the gate for open access and for nothing else', () => {
@@ -74,20 +78,27 @@ describe('checkDraft', () => {
     expect(checkDraft(draft({ access: 'open', maxVoters: '500' }), NOW)).toBeUndefined()
   })
 
-  it('names what is missing', () => {
-    expect(checkDraft(draft({ title: ' ' }), NOW)).toMatch(/title/)
-    expect(checkDraft(draft({ questions: [question({ title: '' })] }), NOW)).toMatch(/needs a title/)
-    expect(checkDraft(draft({ questions: [question({ options: [{ title: 'A', description: '' }] })] }), NOW)).toMatch(/2 to 12 options/)
-    expect(checkDraft(draft({ questions: [question({ options: [{ title: 'A', description: '' }, { title: ' ', description: '' }] })] }), NOW)).toMatch(/every option needs a name/)
-    expect(checkDraft(draft({ questions: [question({ options: [{ title: 'A', description: '' }, { title: 'a ', description: '' }] })] }), NOW)).toMatch(/same name/)
+  it('accepts each of the four layouts', () => {
+    expect(checkDraft(draft({ layout: 'multiple', min: 0, max: 3 }), NOW)).toBeUndefined()
+    expect(checkDraft(draft({ layout: 'ranked' }), NOW)).toBeUndefined()
+    expect(checkDraft(draft({ layout: 'yesno', options: named(...Array.from({ length: 64 }, (_, i) => `S${i}`)) }), NOW)).toBeUndefined()
   })
 
-  it('bounds questions, options and ballot fields', () => {
-    expect(checkDraft(draft({ questions: Array.from({ length: 9 }, () => question()) }), NOW)).toMatch(/1 to 8 questions/)
-    const twelve = Array.from({ length: 12 }, (_, i) => ({ title: `O${i}`, description: '' }))
-    // 6 questions of 12 options are 72 fields: over the 64 a ballot can carry.
-    expect(checkDraft(draft({ questions: Array.from({ length: 6 }, () => question({ options: twelve })) }), NOW)).toMatch(/at most 64 options/)
-    expect(fieldCount([question({ blank: true }), question({ type: 'ranked', blank: true })])).toBe(7)
+  it('names what is missing', () => {
+    expect(checkDraft(draft({ title: ' ' }), NOW)).toMatch(/title/)
+    expect(checkDraft(draft({ options: named('A') }), NOW)).toMatch(/2 to 12 options/)
+    expect(checkDraft(draft({ options: named('A', ' ') }), NOW)).toMatch(/Every option needs a name/)
+    expect(checkDraft(draft({ options: named('A', 'a ') }), NOW)).toMatch(/Two options have the same text/)
+    expect(checkDraft(draft({ layout: 'yesno', options: named('A', ' ') }), NOW)).toMatch(/Every statement needs its text/)
+  })
+
+  it('bounds options at 12 and the statements of a yes/no list at 64', () => {
+    const lines = (n: number) => named(...Array.from({ length: n }, (_, i) => `O${i}`))
+    expect(checkDraft(draft({ options: lines(12) }), NOW)).toBeUndefined()
+    for (const layout of ['single', 'multiple', 'ranked'] as const) expect(checkDraft(draft({ layout, options: lines(13) }), NOW)).toMatch(/2 to 12 options/)
+    expect(checkDraft(draft({ layout: 'yesno', options: lines(13) }), NOW)).toBeUndefined()
+    expect(checkDraft(draft({ layout: 'yesno', options: lines(65) }), NOW)).toMatch(/2 to 64 statements/)
+    expect(checkDraft(draft({ layout: 'yesno', options: lines(1) }), NOW)).toMatch(/2 to 64 statements/)
   })
 
   it('refuses an end that is past or too far', () => {
@@ -123,30 +134,36 @@ describe('helpers', () => {
     expect(isEmail(`${'a'.repeat(250)}@x.org`)).toBe(false)
   })
 
-  it('keeps the limits of a multiple choice question in range', () => {
-    expect(clampLimits(question({ min: 0, max: 0 }))).toEqual({ min: 1, max: 1 })
-    expect(clampLimits(question({ min: 3, max: 2 }))).toEqual({ min: 2, max: 2 })
-    expect(clampLimits(question({ min: 1, max: 99 }))).toEqual({ min: 1, max: 3 })
+  it('keeps the limits of a multiple choice ballot in range: 0 ≤ min ≤ max ≤ options, max ≥ 1', () => {
+    expect(clampLimits(draft({ min: 0, max: 0 }))).toEqual({ min: 0, max: 1 })
+    expect(clampLimits(draft({ min: -1, max: 2 }))).toEqual({ min: 0, max: 2 })
+    expect(clampLimits(draft({ min: 3, max: 2 }))).toEqual({ min: 2, max: 2 })
+    expect(clampLimits(draft({ min: 1, max: 99 }))).toEqual({ min: 1, max: 3 })
   })
 })
 
-describe('limits of a multiple choice question', () => {
-  const q = question({ type: 'multiple', min: 1, max: 3 })
+describe('limits of a multiple choice ballot', () => {
+  const d = draft({ layout: 'multiple', min: 1, max: 3 })
 
   it('stay as set when an option is added', () => {
-    expect(addOption(q)).toMatchObject({ min: 1, max: 3 })
-    expect(addOption(q).options).toHaveLength(4)
+    expect(addOption(d)).toMatchObject({ min: 1, max: 3 })
+    expect(addOption(d).options).toHaveLength(4)
   })
 
   it('are clamped for good when an option is removed', () => {
-    const smaller = removeOption(q, 0)
+    const smaller = removeOption(d, 0)
     expect(smaller).toMatchObject({ min: 1, max: 2 })
     expect(addOption(smaller)).toMatchObject({ min: 1, max: 2 })
   })
 
   it('never cross and never leave the options', () => {
-    expect(setLimit(q, 'min', 9)).toMatchObject({ min: 3, max: 3 })
-    expect(setLimit({ ...q, min: 2 }, 'max', 1)).toMatchObject({ min: 1, max: 1 })
-    expect(setLimit(q, 'max', 0)).toMatchObject({ min: 1, max: 1 })
+    expect(setLimit(d, 'min', 9)).toMatchObject({ min: 3, max: 3 })
+    expect(setLimit({ ...d, min: 2 }, 'max', 1)).toMatchObject({ min: 1, max: 1 })
+    expect(setLimit(d, 'max', 0)).toMatchObject({ min: 1, max: 1 })
+  })
+
+  it('take a minimum of 0, "may select none", and never a maximum of 0', () => {
+    expect(setLimit(d, 'min', 0)).toMatchObject({ min: 0, max: 3 })
+    expect(setLimit({ ...d, min: 0 }, 'max', 0)).toMatchObject({ min: 0, max: 1 })
   })
 })

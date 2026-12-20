@@ -20,6 +20,7 @@ const REQUIRED: GlossaryId[] = [
   'csp',
   'census',
   'open-mode',
+  'ballot-proof',
   'stock',
   'verified',
   'trusted-wardens',
