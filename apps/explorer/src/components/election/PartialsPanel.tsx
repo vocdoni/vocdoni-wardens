@@ -12,7 +12,7 @@ const CONSISTENCY: Record<string, string> = {
 const names = (election: ElectionDetail, indexes: number[] | null) =>
   indexes === null ? '—' : indexes.length === 0 ? 'none yet' : indexes.map((i) => memberName(election.committee, i)).join(', ')
 
-/** The pieces the totals were opened from: each warden's partial sum and, when verified, the freeze. */
+/** The pieces the totals were opened from: the freeze and each warden's partial sum. */
 export const PartialsPanel = ({ election, result }: { election: ElectionDetail; result: ResultDetail }) => (
   <PageSection
     title='How the totals were opened'
@@ -31,7 +31,7 @@ export const PartialsPanel = ({ election, result }: { election: ElectionDetail; 
             <Table.Header>
               <Table.Row>
                 <Table.ColumnHeader>Warden</Table.ColumnHeader>
-                <Table.ColumnHeader>{election.verified ? 'Sums per packed lane' : 'Sums per field'}</Table.ColumnHeader>
+                <Table.ColumnHeader>Sums per packed lane</Table.ColumnHeader>
                 <Table.ColumnHeader>Counted set</Table.ColumnHeader>
               </Table.Row>
             </Table.Header>
@@ -75,24 +75,18 @@ export const PartialsPanel = ({ election, result }: { election: ElectionDetail; 
           )}
         </DetailRow>
       )}
-      {election.verified && (
-        <>
-          <DetailRow label='Freeze: ready'>{names(election, result.freeze?.readyIndices ?? null)}</DetailRow>
-          <DetailRow label='Freeze: acknowledged'>{names(election, result.freeze?.ackIndices ?? null)}</DetailRow>
-          <DetailRow label='Counted set digest'>
-            <HashDisplay value={result.freeze?.countedSetDigest ?? null} copyLabel='Counted set digest' />
-          </DetailRow>
-          <DetailRow label='Commitment sums digest'>
-            <HashDisplay value={result.freeze?.sumsDigest ?? null} copyLabel='Commitment sums digest' />
-          </DetailRow>
-        </>
-      )}
+      <DetailRow label='Freeze: ready'>{names(election, result.freeze?.readyIndices ?? null)}</DetailRow>
+      <DetailRow label='Freeze: acknowledged'>{names(election, result.freeze?.ackIndices ?? null)}</DetailRow>
+      <DetailRow label='Counted set digest'>
+        <HashDisplay value={result.freeze?.countedSetDigest ?? null} copyLabel='Counted set digest' />
+      </DetailRow>
+      <DetailRow label='Commitment sums digest'>
+        <HashDisplay value={result.freeze?.sumsDigest ?? null} copyLabel='Commitment sums digest' />
+      </DetailRow>
     </DetailGrid>
-    {election.verified && (
-      <Text fontSize='xs' color='fg.muted' mt={3}>
-        In a verified election the wardens freeze the counted set before tallying: each signs the set and its commitment
-        sums, and each partial sum must open those sums.
-      </Text>
-    )}
+    <Text fontSize='xs' color='fg.muted' mt={3}>
+      The wardens freeze the counted set before tallying: each signs the set and its commitment sums, and each partial
+      sum must open those sums.
+    </Text>
   </PageSection>
 )

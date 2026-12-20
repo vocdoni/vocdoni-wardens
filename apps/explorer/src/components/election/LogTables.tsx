@@ -109,9 +109,7 @@ export const ExclusionsTable = ({ election }: { election: ElectionDetail }) => {
         <PaginationControls page={page} totalPages={q.data.pagination.lastPage + 1} onChange={setPage} />
       )}
       <Text fontSize='xs' color='fg.muted' mt={3}>
-        {election.verified
-          ? 'In a verified election every exclusion needs a complaint proof from a warden.'
-          : 'In a stock election exclusions are trusted by design: a warden’s report is enough, and a verifier checks only that the set is the union of signed reports.'}
+        Every exclusion needs a complaint proof from a warden.
       </Text>
     </>
   )

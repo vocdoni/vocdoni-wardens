@@ -5,7 +5,7 @@
  */
 import { expect, test } from '@playwright/test'
 import { expectAccessible } from './axe'
-import { described, STOCK } from './env'
+import { described, HUB } from './env'
 import { openTab } from './helpers'
 
 test.use({ viewport: { width: 1440, height: 900 } })
@@ -56,7 +56,7 @@ for (const e of elections) {
       await expect(page.getByTestId('result-block')).toHaveCount(1)
       await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'checked', { timeout: 150_000 })
       await expect(page.getByTestId('result-block')).toHaveCount(1)
-      const api = (await (await request.get(`${STOCK.url}/explorer/v1/elections/${e.electionId}`)).json()) as { ballotCount: number; voterCount: number }
+      const api = (await (await request.get(`${HUB.url}/explorer/v1/elections/${e.electionId}`)).json()) as { ballotCount: number; voterCount: number }
       expect([api.voterCount, api.ballotCount]).toEqual([e.voters, e.ballots])
       await openTab(page, 'Participation')
       const figure = (name: string) => page.getByTestId(`figure-${name}`).getByTestId('figure-value')

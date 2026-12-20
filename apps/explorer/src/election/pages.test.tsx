@@ -15,7 +15,7 @@ import { partLabel } from '~pages/WardenDetail'
 import type { BallotDetail, WardenInfo } from '~types/api'
 import { journeySteps, REPLACED_ADVICE, REPLACED_ORGANIZER } from '~verify/journey'
 
-const [stock, verified] = MOCK_HUBS
+const [mainHub, second] = MOCK_HUBS
 
 describe('a link that names a hub', () => {
   const configured = ['http://localhost:8700', 'https://hub.example.org']
@@ -174,26 +174,26 @@ describe('mock hubs of both schema versions, read through the SDK', () => {
   beforeAll(() => installMockHubs())
 
   it('a schema 17 hub serves titles, timelines, activity, counted ballots and warden pages', async () => {
-    const { api } = new WardensSDK({ hubUrl: stock.url })
-    const board = mockElection(stock, 'board')
+    const { api } = new WardensSDK({ hubUrl: mainHub.url })
+    const board = mockElection(mainHub, 'board')
     const list = await api.elections.list({ limit: 10 })
-    expect(list.elections.find((e) => e.electionId === board.electionId)?.title).toBe('Board election 2026')
-    expect(list.elections.find((e) => e.electionId === mockElection(stock, 'main').electionId)?.title).toBeNull()
+    expect(list.elections.find((e) => e.electionId === board.electionId)?.title).toBe('Board chair 2026')
+    expect(list.elections.find((e) => e.electionId === mockElection(mainHub, 'main').electionId)?.title).toBeNull()
     const detail = await api.elections.get(board.electionId)
     expect(detail.timeline?.map((s) => s.step)).toEqual(['created', 'ready', 'closing', 'tallying', 'finished'])
     expect((await api.elections.result(board.electionId)).countedCount).toBe(7)
     const activity = await api.elections.activity(board.electionId, { buckets: 12 })
     expect(activity?.counts.reduce((a, b) => a + b, 0)).toBe(detail.ballotCount)
     const [first] = (await api.wardens.list()).wardens
-    expect(first).toMatchObject({ electionCount: stock.elections.length, connected: true })
+    expect(first).toMatchObject({ electionCount: mainHub.elections.length, connected: true })
     expect((await api.wardens.get(first.wardenId))?.displayName).toBe(first.displayName)
-    expect((await api.elections.list({ warden: first.wardenId })).pagination.totalItems).toBe(stock.elections.length)
-    expect(await api.elections.metadata(mockElection(stock, 'main').electionId)).toBeNull()
+    expect((await api.elections.list({ warden: first.wardenId })).pagination.totalItems).toBe(mainHub.elections.length)
+    expect(await api.elections.metadata(mockElection(mainHub, 'main').electionId)).toBeNull()
   })
 
   it('a schema 16 hub lacks them all, and the SDK answers null or leaves the field out', async () => {
-    const { api } = new WardensSDK({ hubUrl: verified.url })
-    const main = mockElection(verified, 'main')
+    const { api } = new WardensSDK({ hubUrl: second.url })
+    const main = mockElection(second, 'main')
     expect((await api.info()).hubSchemaVersion).toBe(16)
     const detail = await api.elections.get(main.electionId)
     expect(detail.title).toBeUndefined()
@@ -209,7 +209,7 @@ describe('mock hubs of both schema versions, read through the SDK', () => {
   })
 
   it('a mock verification code holds its three digests', () => {
-    const main = mockElection(verified, 'main')
+    const main = mockElection(second, 'main')
     const code = mockReceiptCode(main, [2, 1])
     expect(code).toMatch(/^[A-Za-z0-9_-]{130}$/)
     expect(mockCodeParts(code)).toEqual({

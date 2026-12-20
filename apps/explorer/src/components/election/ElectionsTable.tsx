@@ -1,5 +1,5 @@
 import { Link, Table, Text } from '@chakra-ui/react'
-import { count, ElectionStateTag, ModeTag, RelativeTime } from '@vocdoni/wardens-ui'
+import { count, ElectionStateTag, RelativeTime } from '@vocdoni/wardens-ui'
 import type { ReactNode } from 'react'
 import { Link as RouterLink } from 'react-router'
 import { TableRowsSkeleton } from '~components/shared/LoadingSkeleton'
@@ -33,7 +33,6 @@ export const ElectionsTable = ({ elections, loading, rows = 8, extra }: Props) =
             <Table.ColumnHeader>Election</Table.ColumnHeader>
             <Table.ColumnHeader>State</Table.ColumnHeader>
             {extra && <Table.ColumnHeader>{extra.label}</Table.ColumnHeader>}
-            <Table.ColumnHeader display={wide}>Kind</Table.ColumnHeader>
             <Table.ColumnHeader textAlign='end' display={medium}>
               People who voted
             </Table.ColumnHeader>
@@ -59,9 +58,6 @@ export const ElectionsTable = ({ elections, loading, rows = 8, extra }: Props) =
                   <ElectionStateTag state={e.state} />
                 </Table.Cell>
                 {extra && <Table.Cell>{extra.cell(e)}</Table.Cell>}
-                <Table.Cell display={wide}>
-                  <ModeTag verified={e.verified} />
-                </Table.Cell>
                 <Table.Cell textAlign='end' fontFamily='mono' display={medium}>
                   {count(e.voterCount)}
                 </Table.Cell>

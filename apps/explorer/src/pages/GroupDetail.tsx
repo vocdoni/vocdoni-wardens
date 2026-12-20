@@ -1,18 +1,41 @@
-import { Box, Button, Code, Heading, Input, Stack, Table, Text } from '@chakra-ui/react'
+import { Box, Button, Checkbox, Code, Heading, Input, Stack, Table, Text } from '@chakra-ui/react'
 import { useQuery } from '@tanstack/react-query'
 import {
   ExplorerApi,
+  WardensSDK,
   decodeReceiptCode,
   fetchGroup,
   isId,
   verifyGroup,
   type GroupReport,
+  type WardensRuntime,
 } from '@vocdoni/wardens-sdk'
-import { Notice, PageHeader, PageSection, QueryError, retryQuery as retry, useHub } from '@vocdoni/wardens-ui'
+import { bytes, Notice, PageHeader, PageSection, plural, QueryError, retryQuery as retry, useHub } from '@vocdoni/wardens-ui'
 import { useState } from 'react'
 import { Link as RouterLink, useLocation, useParams, useSearchParams } from 'react-router'
-import { digestOrigin, servedSum, shardOfElection, shardRow, siteHub, type ShardRow } from '~group/present'
+import { TechnicalDetails } from '~components/shared/TechnicalDetails'
+import { digestOrigin, groupTotals, servedSum, shardOfElection, shardRow, siteHub, type ShardRow } from '~group/present'
+import { proofCost, roughly } from '~verify/present'
 import { verifierRuntime } from '~verify/runtime'
+
+const VERDICTS: Record<GroupReport['verdict'], string> = {
+  complete: 'Complete: every shard checked',
+  incomplete: 'Incomplete: some shards are not covered',
+  error: 'Error: the group could not be checked',
+}
+
+/** A shard's lanes per ballot field, with the policy its own hub serves; `null` when it serves none. */
+const shardFields = async (url: string, electionId: string, lanes: string[], runtime: WardensRuntime | undefined, signal: AbortSignal) => {
+  const sdk = new WardensSDK({ hubUrl: url, runtime })
+  try {
+    await sdk.init()
+    return (await sdk.verifier.decodeTally(electionId, lanes, { signal }))?.fields ?? null
+  } catch {
+    return null
+  } finally {
+    await sdk.destroy()
+  }
+}
 
 /**
  * A group of shard elections (SPEC.md "Election groups"): the manifest the link pins
@@ -60,7 +83,8 @@ const GroupDetailPage = () => {
               const api = new ExplorerApi({ hubUrl: url })
               const detail = await api.elections.get(now.electionId, { signal })
               const result = await api.elections.result(now.electionId, { signal }).catch(() => null)
-              return shardRow(g, i, detail, result, result ? null : 'result embargoed until the end')
+              const fields = result?.tally ? await shardFields(url, now.electionId, result.tally, runtime, signal) : null
+              return shardRow(g, i, detail, result, result ? null : 'result embargoed until the end', fields)
             } catch (err) {
               last = err instanceof Error ? err.message : 'unreachable'
             }
@@ -90,12 +114,15 @@ const GroupDetailPage = () => {
 
   const [report, setReport] = useState<GroupReport | null>(null)
   const [checking, setChecking] = useState(false)
+  const [proofs, setProofs] = useState(false)
   const anchor = trust.resolved.status === 'ready' ? trust.resolved.text : null
   const check = async () => {
     if (!anchor) return
     setChecking(true)
     try {
-      setReport(await verifyGroup(hubUrl, groupId, digest, anchor, { runtime, allowedHubs: anyHub ? undefined : configured }))
+      setReport(
+        await verifyGroup(hubUrl, groupId, digest, anchor, { runtime, checkBallotProofs: proofs, allowedHubs: anyHub ? undefined : configured }),
+      )
     } finally {
       setChecking(false)
     }
@@ -103,6 +130,9 @@ const GroupDetailPage = () => {
 
   if (!isId(groupId)) return <Notice status='warning'>This is not a group id.</Notice>
   const sum = rows.data ? servedSum(rows.data) : null
+  const ballots = (rows.data ?? []).reduce((n, r) => n + (r.ballots ?? 0), 0)
+  const cost = proofCost(ballots)
+  const totals = report && report.verdict !== 'error' ? groupTotals(report.outcome) : null
   return (
     <Stack gap={6} data-testid='group-page'>
       <PageHeader title='Group of elections' />
@@ -147,7 +177,7 @@ const GroupDetailPage = () => {
                 <Table.ColumnHeader>State</Table.ColumnHeader>
                 <Table.ColumnHeader>Ballots</Table.ColumnHeader>
                 <Table.ColumnHeader>Voters</Table.ColumnHeader>
-                <Table.ColumnHeader>Tally</Table.ColumnHeader>
+                <Table.ColumnHeader>Totals per field</Table.ColumnHeader>
               </Table.Row>
             </Table.Header>
             <Table.Body>
@@ -163,7 +193,9 @@ const GroupDetailPage = () => {
                   <Table.Cell>{r.state ?? '—'}</Table.Cell>
                   <Table.Cell>{r.ballots ?? '—'}</Table.Cell>
                   <Table.Cell>{r.size}</Table.Cell>
-                  <Table.Cell>{r.tally ? r.tally.join(' / ') : (r.note ?? '—')}</Table.Cell>
+                  <Table.Cell>
+                    {r.fields ? r.fields.join(' / ') : r.tally ? 'no policy served: lanes only' : (r.note ?? '—')}
+                  </Table.Cell>
                 </Table.Row>
               ))}
             </Table.Body>
@@ -175,7 +207,7 @@ const GroupDetailPage = () => {
           )}
           {sum && sum.shards > 0 && (
             <Text mt={3} fontSize='sm' data-testid='group-served-sum'>
-              Sum as served by {sum.shards} of {group.data.shards.length} shards:{' '}
+              Sum per field as served by {sum.shards} of {group.data.shards.length} shards:{' '}
               {sum.totals.map(String).join(' / ')}. Hub-reported: run "Verify group".
             </Text>
           )}
@@ -184,6 +216,17 @@ const GroupDetailPage = () => {
       {group.data && (
         <PageSection title='Verify'>
           <Stack gap={3}>
+            <Checkbox.Root checked={proofs} disabled={checking} onCheckedChange={(e) => setProofs(e.checked === true)}>
+              <Checkbox.HiddenInput />
+              <Checkbox.Control />
+              <Checkbox.Label>
+                Check every ballot proof
+                <Text as='span' display='block' fontSize='xs' color='fg.muted' fontWeight='normal' data-testid='group-proof-cost'>
+                  Optional. For {plural(ballots, 'ballot')}: about {bytes(cost.bytes)} more to download and {roughly(cost.ms)} of
+                  work in this browser.
+                </Text>
+              </Checkbox.Label>
+            </Checkbox.Root>
             <Box>
               <Button size='sm' onClick={() => void check()} disabled={!anchor || checking} loading={checking}>
                 Verify group
@@ -195,16 +238,30 @@ const GroupDetailPage = () => {
               )}
             </Box>
             {report && (
-              <Box data-testid='group-report'>
-                <Text>Verdict: {report.verdict}</Text>
+              <Stack gap={2} data-testid='group-report' data-verdict={report.verdict}>
+                <Text fontWeight='bold' data-testid='group-verdict'>
+                  {VERDICTS[report.verdict]}
+                </Text>
                 {report.error && <Text>Error: {report.error}</Text>}
-                {report.verdict === 'incomplete' && (
-                  <Text fontSize='sm'>Partial: the totals below cover only some shards; they are not the result.</Text>
+                {totals && (
+                  <Text fontSize='sm' data-testid='group-totals'>
+                    {report.verdict === 'complete' ? 'Totals per field' : 'Partial sums per field, of the covered shards only: not the result'}:{' '}
+                    {totals.join(' / ')}
+                  </Text>
                 )}
-                <Code display='block' whiteSpace='pre-wrap' fontSize='xs'>
-                  {JSON.stringify(report.outcome, null, 2)}
-                </Code>
-              </Box>
+                {report.warnings.length > 0 && (
+                  <Box as='ul' pl={5} m={0} listStyleType='disc' fontSize='sm' data-testid='group-warnings'>
+                    {report.warnings.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </Box>
+                )}
+                <TechnicalDetails title='For auditors: the whole outcome'>
+                  <Code display='block' whiteSpace='pre-wrap' fontSize='xs'>
+                    {JSON.stringify(report.outcome, null, 2)}
+                  </Code>
+                </TechnicalDetails>
+              </Stack>
             )}
             <Heading as='h3' size='sm'>
               Find a ballot

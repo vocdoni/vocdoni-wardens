@@ -13,7 +13,7 @@ const share = (value: string, max: bigint): number => {
 }
 
 /**
- * One total per ballot field, or per packed lane of a verified election (`unit`). Without a
+ * One total per ballot field, or per packed lane (`unit`). Without a
  * description a field has no name: what field 0 means is the organizer's convention. Values stay
  * exact decimal strings; only the bar length is approximate.
  */

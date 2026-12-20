@@ -225,6 +225,15 @@ export const ReportView = ({ report, matchesPublished }: Props) => {
           {report.consistency && <DetailRow label='Partial sums'>{CONSISTENCY[report.consistency]}</DetailRow>}
           {report.excludedCount !== null && <DetailRow label='Excluded ballots'>{report.excludedCount}</DetailRow>}
           <DetailRow label='Data received'>{bytes(report.bytesReceived)}</DetailRow>
+          {report.warnings.length > 0 && (
+            <DetailRow label='Warnings'>
+              <Box as='ul' pl={4} m={0} listStyleType='disc' data-testid='report-warnings'>
+                {report.warnings.map((w) => (
+                  <li key={w}>{w}</li>
+                ))}
+              </Box>
+            </DetailRow>
+          )}
           {report.manifestHead && (
             <DetailRow label='Manifest head'>
               <HashDisplay value={report.manifestHead} copyLabel='Manifest head' />

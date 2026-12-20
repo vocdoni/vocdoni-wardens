@@ -144,7 +144,6 @@ const summaryOf = (hub: MockHub, e: MockElection): ElectionSummary => ({
   numFields: e.numFields,
   maxValue: e.maxValue,
   eligibility: e.eligibility,
-  verified: e.verified,
   organizerPk: mockHex(`${hub.url}/organizer`).repeat(4),
   batchCount: batchCount(e),
   ballotCount: ballotCount(e),
@@ -167,13 +166,13 @@ const detailOf = (hub: MockHub, e: MockElection): ElectionDetail => {
       maxValue: e.maxValue,
       start: e.start,
       end: e.end,
-      flags: e.verified ? 1 : 0,
+      flags: 1,
       organizerPk: summary.organizerPk,
       eligibility:
         e.eligibility === 'census'
           ? { type: 'census', root: mockHex(`${e.key}/census`), size: e.censusSize ?? Math.max(voterCount(e), 8) }
           : { type: 'csp', cspPk: mockHex(`${e.key}/csp`).repeat(2), maxVoters: 1000 },
-      ballotRules: e.verified ? mockHex(`${e.key}/rules`) : '00'.repeat(32),
+      ballotRules: mockHex(`${e.key}/rules`),
       committee: hub.wardens.map((w) => w.wardenId),
     },
     paramsHex: paramsHexOf(e),
@@ -312,10 +311,9 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
       failed: count('failed'),
     }
     return ok<HubInfo>({
-      protocolVersion: 11,
+      protocolVersion: 12,
       envelopeVersion: 2,
       hubSchemaVersion: hub.schema,
-      verified: hub.verified,
       wardens: hub.wardens.length,
       wardensConnected: hub.wardens.filter((w) => w.connected).length,
       elections,
@@ -372,7 +370,7 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
 /** Answers a GET of `path` (with its query) on a mock hub, or `undefined` for a path it does not serve. */
 export const answerMockHub = (hub: MockHub, path: string, params: URLSearchParams): MockAnswer | undefined => {
   if (path === '/mock/trusted.txt') return { status: 200, body: null, text: mockTrustedList(hub) }
-  // The one `/v1` route the explorer reads itself: a verified election's policy file.
+  // The one `/v1` route the explorer reads itself: an election's ballot policy.
   const policy = /^\/v1\/elections\/([0-9a-f]{64})\/policy$/.exec(path)
   if (policy) {
     const found = hub.elections.find((e) => e.electionId === policy[1] && e.policy !== null)

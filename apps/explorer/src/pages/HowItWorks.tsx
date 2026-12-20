@@ -14,7 +14,7 @@ import {
   LuSigma,
 } from 'react-icons/lu'
 import { Link as RouterLink } from 'react-router'
-import { TEXT } from '~election/present'
+import { LAYOUT_NAMES } from '~election/present'
 
 const Stage = ({ n, icon: Icon, title, children }: { n: number; icon: IconType; title: string; children: ReactNode }) => (
   <Flex as='li' gap={4} align='flex-start' data-testid='walk-step'>
@@ -129,47 +129,51 @@ const HowItWorksPage = () => (
       </SimpleGrid>
     </PageSection>
 
-    <PageSection title='Stock and verified elections' subtitle='There are two kinds of election. Every election page says which one it is.'>
+    <PageSection title='Ballots and how results read' subtitle='Every ballot proves it follows the rules. An election has one of four layouts.'>
+      <Text fontSize='sm' mb={4} maxW='3xl'>
+        Each ballot carries a proof that it follows the <Term id='ballot-rules'>ballot rules</Term>, without showing the
+        vote: a ballot that breaks them is refused, so a cheating voter cannot change the totals. The hub and every warden
+        check each proof, and your browser can check them all again.
+      </Text>
       <Table.ScrollArea>
-        <Table.Root size='md' variant='outline' minW='560px' css={{ '& td': { whiteSpace: 'normal', verticalAlign: 'top' } }} aria-label='Stock and verified elections compared' data-testid='modes-table'>
+        <Table.Root size='md' variant='outline' minW='560px' css={{ '& td': { whiteSpace: 'normal', verticalAlign: 'top' } }} aria-label='Ballot layouts and how their results read' data-testid='layouts-table'>
           <Table.Header>
             <Table.Row>
-              <Table.ColumnHeader />
-              <Table.ColumnHeader>
-                <Term id='stock'>Stock</Term>
-              </Table.ColumnHeader>
-              <Table.ColumnHeader>
-                <Term id='verified'>Verified</Term>
-              </Table.ColumnHeader>
+              <Table.ColumnHeader>Layout</Table.ColumnHeader>
+              <Table.ColumnHeader>A voter</Table.ColumnHeader>
+              <Table.ColumnHeader>The result</Table.ColumnHeader>
             </Table.Row>
           </Table.Header>
           <Table.Body>
             <Table.Row>
-              <Table.Cell fontWeight='bold'>Is each ballot proven valid?</Table.Cell>
-              <Table.Cell>No. The voter&rsquo;s app is trusted to fill it in by the rules.</Table.Cell>
-              <Table.Cell>Yes. Each ballot carries a proof that it follows the <Term id='ballot-rules'>ballot rules</Term>.</Table.Cell>
+              <Table.Cell fontWeight='bold'>{LAYOUT_NAMES.single}</Table.Cell>
+              <Table.Cell>Picks one of 2 to 12 options, or a blank vote when the organizer offers one.</Table.Cell>
+              <Table.Cell>Votes per option and blank votes, with their shares.</Table.Cell>
             </Table.Row>
             <Table.Row>
-              <Table.Cell fontWeight='bold'>Can a cheating voter change the totals?</Table.Cell>
-              <Table.Cell>Yes, with a modified app. The count would still add up.</Table.Cell>
-              <Table.Cell>No. A ballot that breaks the rules is refused.</Table.Cell>
+              <Table.Cell fontWeight='bold'>{LAYOUT_NAMES.multiple}</Table.Cell>
+              <Table.Cell>Picks between a minimum and a maximum of the options.</Table.Cell>
+              <Table.Cell>Votes per option, each as a share of the ballots. How many ballots picked none is not known.</Table.Cell>
             </Table.Row>
             <Table.Row>
-              <Table.Cell fontWeight='bold'>Can the count be re-checked?</Table.Cell>
-              <Table.Cell>Yes.</Table.Cell>
-              <Table.Cell>Yes, and every ballot proof too.</Table.Cell>
+              <Table.Cell fontWeight='bold'>{LAYOUT_NAMES.ranked}</Table.Cell>
+              <Table.Cell>Puts every option in order.</Table.Cell>
+              <Table.Cell>
+                Points per option: first place gets one point fewer than the number of options, last gets 0 (a Borda count).
+                Not an instant-runoff or a Condorcet result.
+              </Table.Cell>
             </Table.Row>
             <Table.Row>
-              <Table.Cell fontWeight='bold'>Good for</Table.Cell>
-              <Table.Cell>Groups where voters are known and trusted to use the normal app.</Table.Cell>
-              <Table.Cell>Elections where a voter might try to cheat.</Table.Cell>
+              <Table.Cell fontWeight='bold'>{LAYOUT_NAMES.yesno}</Table.Cell>
+              <Table.Cell>Approves any of 2 to 64 statements.</Table.Cell>
+              <Table.Cell>
+                Per statement, how many approved it and how many counted ballots did not. A ballot does not tell a rejection
+                from a blank, so the second number is never a count of &ldquo;no&rdquo; votes.
+              </Table.Cell>
             </Table.Row>
           </Table.Body>
         </Table.Root>
       </Table.ScrollArea>
-      <Text fontSize='sm' color='fg.muted' mt={4} maxW='3xl' data-testid='stock-sentence'>
-        That is why every stock election on this site carries the sentence: &ldquo;{TEXT.stock}&rdquo;
-      </Text>
     </PageSection>
 
     <Flex gap={3} wrap='wrap'>

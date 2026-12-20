@@ -1,12 +1,13 @@
 /**
- * Fixtures of two hubs, a stock one and a verified one, for development and tests without a
- * network. Every id is derived from a label, so the data is the same on every run.
+ * Fixtures of two hubs for development and tests without a network. Every election is verified:
+ * it has a ballot policy, and its tally is in packed lanes. Every id is derived from a label, so
+ * the data is the same on every run.
  */
 import { sha256Hex } from '~mocks/sha256'
 import type { ElectionState } from '~types/api'
 
-export const STOCK_HUB = 'http://localhost:8700'
-export const VERIFIED_HUB = 'http://localhost:8701'
+export const MAIN_HUB = 'http://localhost:8700'
+export const SECOND_HUB = 'http://localhost:8701'
 
 export const mockHex = (label: string) => sha256Hex(`wardens-explorer-mock/${label}`)
 
@@ -15,39 +16,48 @@ export type Coord = readonly [batchNo: number, position: number]
 /** What the mock verifier answers for an election, whatever its state says. */
 export type MockVerifierOutcome = 'refuted' | 'incomplete' | 'trap'
 
-/** A verified election's policy as the mock's `policy_view` describes it (u64 values as decimal strings). */
+/** An election's ballot mode, as the policy carries it (u64 values as decimal strings). */
+export interface MockMode {
+  numFields: number
+  minValue: string
+  maxValue: string
+  uniqueValues: boolean
+  costExponent: number
+  maxValueSum: string
+  minValueSum: string
+  costFromWeight: boolean
+  weighted: boolean
+}
+
+/** An election's policy as the mock's `policy_view` describes it. */
 export interface MockPolicy {
   maxWeight: string
-  mode: {
-    numFields: number
-    minValue: string
-    maxValue: string
-    uniqueValues: boolean
-    costExponent: number
-    maxValueSum: string
-    minValueSum: string
-    costFromWeight: boolean
-    weighted: boolean
-  }
+  mode: MockMode
   packing: { bits: number; slots: number; lanes: number }
 }
+
+/** A ballot layout of a description (SPEC.md "Election metadata"). */
+export type MockLayout =
+  | { type: 'single'; options: { title: string; description: string }[]; blank?: boolean }
+  | { type: 'multiple'; options: { title: string; description: string }[]; min: number; max: number }
+  | { type: 'ranked'; options: { title: string; description: string }[] }
+  | { type: 'yesno'; statements: { title: string; description: string }[] }
 
 export interface MockElection {
   key: string
   electionId: string
   state: ElectionState
   failure: 'ceremony_timeout' | 'tally_timeout' | 'inconsistent' | null
-  verified: boolean
   eligibility: 'census' | 'csp'
   nu: number
   theta: number
   quorumQ: number
-  /** The ballot's fields for a stock election, the packed lanes for a verified one. */
+  /** The packed lanes and the lane maximum: the signed params' `numFields` and `maxValue`. */
   numFields: number
   maxValue: string
-  /** Served at `/v1/elections/{id}/policy`; `null`: stock, or a verified election whose hub lost it. */
+  /** Served at `/v1/elections/{id}/policy`; `null`: an election whose hub lost it. */
   policy: MockPolicy | null
-  /** What `tally` (the lanes) decodes to with `policy`. */
+  /** What `tally` (the lanes) decodes to with `policy`; `null`: the lanes are the fields (one field a lane). */
   fieldTally: string[] | null
   start: string
   end: string
@@ -71,21 +81,14 @@ export interface MockElection {
   censusSize?: number
 }
 
-/** A description document, as `MetadataV1` (SPEC.md "Election metadata"). */
+/** A description document, version 3 (SPEC.md "Election metadata"). */
 export interface MockMetadata {
-  v: 1
+  v: 3
   salt: string
   title: string
   description: string
-  questions: {
-    title: string
-    description: string
-    type: 'single' | 'multiple' | 'ranked'
-    options: { title: string; description: string }[]
-    min?: number
-    max?: number
-    blank?: boolean
-  }[]
+  layout: MockLayout
+  groupSize?: number
   access: 'links' | 'email' | 'open'
   gate?: string
 }
@@ -100,7 +103,6 @@ export interface MockWarden {
 export interface MockHub {
   url: string
   name: string
-  verified: boolean
   /** 16: a hub before titles, timelines, activity and warden pages. */
   schema: 16 | 17
   wardens: MockWarden[]
@@ -118,52 +120,81 @@ const wardensOf = (hub: string, offline: number[] = []): MockWarden[] =>
 
 const at = (minutesAgo: number) => new Date(Date.UTC(2026, 11, 16, 12, 0, 0) - minutesAgo * 60_000).toISOString().replace('.000Z', 'Z')
 
+const MODE: MockMode = {
+  numFields: 2,
+  minValue: '0',
+  maxValue: '1',
+  uniqueValues: false,
+  costExponent: 1,
+  maxValueSum: '1',
+  minValueSum: '1',
+  costFromWeight: false,
+  weighted: false,
+}
+
 /** Five fields of 0 to 3, weighted, three to a lane of 20-bit slots: two lanes. */
-const MOCK_POLICY: MockPolicy = {
+const WEIGHTED_POLICY: MockPolicy = {
   maxWeight: '4',
-  mode: {
-    numFields: 5,
-    minValue: '0',
-    maxValue: '3',
-    uniqueValues: false,
-    costExponent: 1,
-    maxValueSum: '6',
-    minValueSum: '1',
-    costFromWeight: false,
-    weighted: true,
-  },
+  mode: { ...MODE, numFields: 5, maxValue: '3', maxValueSum: '6', weighted: true },
   packing: { bits: 20, slots: 3, lanes: 2 },
 }
 
-const election = (hub: string, key: string, over: Partial<MockElection>): MockElection => ({
-  key: `${hub}/${key}`,
-  electionId: mockHex(`${hub}/election/${key}`),
-  state: 'finished',
-  failure: null,
-  verified: hub === 'verified',
-  eligibility: hub === 'verified' ? 'census' : 'csp',
-  nu: 3,
-  theta: 2,
-  quorumQ: 2,
-  numFields: 2,
-  maxValue: hub === 'verified' ? '13194152456204' : '1',
-  policy: hub === 'verified' ? MOCK_POLICY : null,
-  fieldTally: null,
-  start: at(600),
-  end: at(540),
-  batches: [],
-  revotes: [],
-  excluded: [],
-  complaints: [],
-  quarantined: [],
-  rejected: [],
-  tally: null,
-  consistency: null,
-  partials: [],
-  abstains: [],
-  freeze: null,
-  ...over,
-})
+/** A policy of one field a lane, so the lanes are the fields. */
+const flat = (mode: Partial<MockMode>, maxWeight = '1'): MockPolicy => {
+  const m = { ...MODE, ...mode }
+  return { maxWeight, mode: m, packing: { bits: 20, slots: 1, lanes: m.numFields } }
+}
+
+/** The ballot mode of a layout (SPEC.md 4.5 table), as the SDK's `modeOfLayout` derives it. */
+export const mockModeOf = (layout: MockLayout): Partial<MockMode> => {
+  const n = layout.type === 'yesno' ? layout.statements.length : layout.options.length + (layout.type === 'single' && layout.blank ? 1 : 0)
+  switch (layout.type) {
+    case 'single':
+      return { numFields: n, maxValue: '1', minValueSum: '1', maxValueSum: '1' }
+    case 'multiple':
+      return { numFields: n, maxValue: '1', minValueSum: String(layout.min), maxValueSum: String(layout.max) }
+    case 'ranked':
+      return { numFields: n, maxValue: String(n - 1), uniqueValues: true, minValueSum: String((n * (n - 1)) / 2), maxValueSum: String((n * (n - 1)) / 2) }
+    case 'yesno':
+      return { numFields: n, maxValue: '1', minValueSum: '0', maxValueSum: String(n) }
+  }
+}
+
+const election = (hub: string, key: string, over: Partial<MockElection>): MockElection => {
+  const e: MockElection = {
+    key: `${hub}/${key}`,
+    electionId: mockHex(`${hub}/election/${key}`),
+    state: 'finished',
+    failure: null,
+    eligibility: hub === 'second' ? 'census' : 'csp',
+    nu: 3,
+    theta: 2,
+    quorumQ: 2,
+    numFields: 2,
+    maxValue: '1048575',
+    policy: null,
+    fieldTally: null,
+    start: at(600),
+    end: at(540),
+    batches: [],
+    revotes: [],
+    excluded: [],
+    complaints: [],
+    quarantined: [],
+    rejected: [],
+    tally: null,
+    consistency: null,
+    partials: [],
+    abstains: [],
+    freeze: null,
+    ...over,
+  }
+  // Unless given, the policy is the description's layout, or one choice of two.
+  if (!('policy' in over)) e.policy = flat(e.metadata ? mockModeOf(e.metadata.doc.layout) : {})
+  if (!('numFields' in over) && e.policy) e.numFields = e.policy.packing.lanes
+  if (!('freeze' in over) && (e.state === 'tallying' || e.state === 'finished')) e.freeze = { ready: [1, 2, 3], acks: [1, 2, 3] }
+  return e
+}
 
 // Committee indices are 1-based, as the hub serves them.
 const agree = (sums: string[], indexes = [1, 2, 3]) => indexes.map((index) => ({ index, sums }))
@@ -171,88 +202,102 @@ const agree = (sums: string[], indexes = [1, 2, 3]) => indexes.map((index) => ({
 const BIG = '76861433640456465'
 
 const option = (title: string, description = '') => ({ title, description })
-const doc = (title: string, description: string, over: Partial<MockMetadata>): MockMetadata => ({
-  v: 1,
+const doc = (title: string, description: string, layout: MockLayout, over: Partial<MockMetadata> = {}): MockMetadata => ({
+  v: 3,
   salt: '44c2a20e9a8d938e7145e9f111578d2c',
   title,
   description,
-  questions: [],
+  layout,
   access: 'links',
   ...over,
 })
-const BOARD = doc('Board election 2026', 'Pick the next board of the neighbourhood association.\nThree questions, one ballot.', {
-  questions: [
-    {
-      title: 'Who should chair the board?',
-      description: 'One name, or a blank vote.',
-      type: 'single',
-      options: [option('Ana Soler', 'Treasurer since 2023'), option('Ben Okafor')],
-      blank: true,
-    },
-    {
-      title: 'Which projects should we fund?',
-      description: 'Pick one or two.',
-      type: 'multiple',
-      options: [option('Playground'), option('Bike parking'), option('Street trees')],
-      min: 1,
-      max: 2,
-    },
-    {
-      title: 'Rank the meeting days',
-      description: '',
-      type: 'ranked',
-      options: [option('Monday'), option('Wednesday'), option('Saturday')],
-    },
-  ],
+const CHAIR = doc('Board chair 2026', 'Pick the chair of the neighbourhood association.\nOne name, or a blank vote.', {
+  type: 'single',
+  options: [option('Ana Soler', 'Treasurer since 2023'), option('Ben Okafor'), option('Chloe Dubois')],
+  blank: true,
 })
-const GARDEN = doc('Community garden opening hours', 'An informal poll for everyone who uses the garden.', {
-  questions: [{ title: 'When should the garden open?', description: '', type: 'single', options: [option('Mornings'), option('Evenings')] }],
-  access: 'open',
-  gate: 'https://gate.example.org',
+const PROJECTS = doc('Projects to fund', 'Pick one or two projects for next year.', {
+  type: 'multiple',
+  options: [option('Playground'), option('Bike parking'), option('Street trees')],
+  min: 1,
+  max: 2,
 })
-const SNACKS = doc('Snack poll', 'Which snack for the next assembly?', {
-  questions: [{ title: 'Pick one snack', description: '', type: 'single', options: [option('Fruit'), option('Biscuits')] }],
+const DAYS = doc('Meeting day', 'Put the days in order, the best first.', {
+  type: 'ranked',
+  options: [option('Monday'), option('Wednesday'), option('Saturday')],
 })
+const MOTIONS = doc(
+  'Assembly motions',
+  'Approve any of the motions of the annual assembly.',
+  {
+    type: 'yesno',
+    statements: [
+      option('Approve the 2026 accounts'),
+      option('Raise the yearly fee', 'From 20 to 25 euros.'),
+      option('Renew the board'),
+      option('Move the assembly to spring'),
+      option('Open a second garden'),
+      option('Publish the minutes online'),
+    ],
+  },
+  { groupSize: 3 }
+)
+const GARDEN = doc(
+  'Community garden opening hours',
+  'An informal poll for everyone who uses the garden.',
+  { type: 'single', options: [option('Mornings'), option('Evenings')] },
+  { access: 'open', gate: 'https://gate.example.org' }
+)
+const SNACKS = doc('Snack poll', 'Which snack for the next assembly?', { type: 'single', options: [option('Fruit'), option('Biscuits')] })
 // A document the election id does not bind: its words must never reach the page.
-const FORGED = doc('Forged title', 'Forged description', {
-  questions: [{ title: 'Forged question', description: '', type: 'single', options: [option('Forged yes'), option('Forged no')] }],
-})
+const FORGED = doc('Forged title', 'Forged description', { type: 'single', options: [option('Forged yes'), option('Forged no')] })
 /** Above 2^53 and above any count of ballots: a field one dishonest ballot pushed near the modulus. */
 export const BROKEN_TOTAL = '18446744069414584320'
 
-const stockElections = (): MockElection[] => {
-  const e = (key: string, over: Partial<MockElection>) => election('stock', key, over)
+/** A finished election of `doc`, with the board's ballots: 9 logged, 8 voters, 1 excluded, so 7 counted. */
+const described = (e: (key: string, over: Partial<MockElection>) => MockElection, key: string, d: MockMetadata, tally: string[], minutes: number) =>
+  e(key, {
+    eligibility: 'census',
+    censusSize: 12,
+    batches: [4, 3, 2],
+    revotes: [{ old: [0, 1], new: [2, 0] }],
+    excluded: [[1, 2]],
+    tally,
+    consistency: 'consistent',
+    partials: agree(tally),
+    metadata: { doc: d },
+    start: at(minutes),
+    end: at(minutes - 60),
+  })
+
+const mainElections = (): MockElection[] => {
+  const e = (key: string, over: Partial<MockElection>) => election('main', key, over)
   const named = [
     e('open', { state: 'ready', batches: [4, 4, 4], start: at(30), end: at(-90), metadata: { doc: GARDEN } }),
     e('ceremony', { state: 'key_ceremony', start: at(-10), end: at(-130) }),
-    e('closing', { state: 'closing', batches: [5, 2], start: at(200), end: at(5) }),
+    e('closing', { state: 'closing', batches: [5, 2], start: at(200), end: at(5), freeze: { ready: [1, 2], acks: [] } }),
     e('tallying', { state: 'tallying', batches: [3, 3], start: at(260), end: at(20), partials: agree(['4', '2'], [1]) }),
+    // A weighted census election without a description, as the SDK's e2e makes one.
     e('main', {
+      eligibility: 'census',
+      policy: WEIGHTED_POLICY,
+      maxValue: '13194152456204',
       batches: [4, 3, 2],
       revotes: [{ old: [0, 1], new: [2, 0] }],
       excluded: [[1, 2]],
-      tally: ['4', '3'],
+      // Lanes: 4 + 3·2^20 + 0·2^40 and 5 + 2·2^20.
+      tally: ['3145732', '2097157'],
+      fieldTally: ['4', '3', '0', '5', '2'],
       consistency: 'consistent',
-      partials: agree(['4', '3']),
+      partials: agree(['3145732', '2097157']),
       start: at(400),
       end: at(340),
     }),
-    e('board', {
-      eligibility: 'census',
-      censusSize: 12,
-      numFields: 9,
-      maxValue: '2',
-      batches: [4, 3, 2],
-      revotes: [{ old: [0, 1], new: [2, 0] }],
-      excluded: [[1, 2]],
-      // 7 counted ballots: chair 4 + 2 + 1 blank, projects 5 + 4 + 2, ranking 21 points.
-      tally: ['4', '2', '1', '5', '4', '2', '9', '8', '4'],
-      consistency: 'consistent',
-      partials: agree(['4', '2', '1', '5', '4', '2', '9', '8', '4']),
-      metadata: { doc: BOARD },
-      start: at(460),
-      end: at(400),
-    }),
+    // 7 counted ballots each: chair 4 + 2 + 0 + 1 blank, projects 5 + 4 + 2, days 21 points.
+    described(e, 'board', CHAIR, ['4', '2', '0', '1'], 460),
+    described(e, 'projects', PROJECTS, ['5', '4', '2'], 470),
+    described(e, 'days', DAYS, ['9', '8', '4'], 480),
+    described(e, 'motions', MOTIONS, ['5', '2', '7', '0', '3', '6'], 490),
     e('broken-totals', {
       batches: [3],
       tally: [BROKEN_TOTAL, '2'],
@@ -272,7 +317,7 @@ const stockElections = (): MockElection[] => {
       end: at(530),
     }),
     e('weights', {
-      numFields: 3,
+      policy: flat({ numFields: 3, maxValue: '1', weighted: true, minValueSum: '0', maxValueSum: '1' }, BIG),
       maxValue: BIG,
       batches: [2],
       tally: [BIG, '12', '0'],
@@ -309,6 +354,7 @@ const stockElections = (): MockElection[] => {
         { index: 2, sums: ['4', '2'] },
         { index: 3, sums: ['9', '2'] },
       ],
+      freeze: { ready: [1, 2, 3], acks: [1, 2, 3] },
       start: at(1000),
       end: at(940),
     }),
@@ -336,19 +382,13 @@ const stockElections = (): MockElection[] => {
   return [...named, ...archive]
 }
 
-const verifiedElections = (): MockElection[] => {
-  const e = (key: string, over: Partial<MockElection>) => election('verified', key, over)
+const secondElections = (): MockElection[] => {
+  const e = (key: string, over: Partial<MockElection>) => election('second', key, { policy: WEIGHTED_POLICY, maxValue: '13194152456204', ...over })
   return [
     e('open', { state: 'ready', batches: [3, 3], start: at(40), end: at(-80) }),
     e('ceremony', { state: 'key_ceremony', start: at(-5), end: at(-125) }),
     e('closing', { state: 'closing', batches: [4, 1], start: at(180), end: at(4), freeze: { ready: [1, 2], acks: [] } }),
-    e('tallying', {
-      state: 'tallying',
-      batches: [3, 2],
-      start: at(240),
-      end: at(15),
-      freeze: { ready: [1, 2, 3], acks: [1, 2, 3] },
-    }),
+    e('tallying', { state: 'tallying', batches: [3, 2], start: at(240), end: at(15) }),
     e('main', {
       batches: [3, 3, 3],
       revotes: [{ old: [0, 2], new: [2, 1] }],
@@ -357,19 +397,18 @@ const verifiedElections = (): MockElection[] => {
         { index: 1, at: [1, 0], kind: 'seed', packageStatus: 'excluded' },
         { index: 2, at: [1, 1], kind: 'malformed', packageStatus: 'logged' },
       ],
-      quarantined: [mockHex('verified/main/quarantined')],
-      rejected: [{ pkgDigest: mockHex('verified/main/rejected'), rejectedBy: 1 }],
+      quarantined: [mockHex('second/main/quarantined')],
+      rejected: [{ pkgDigest: mockHex('second/main/rejected'), rejectedBy: 1 }],
       // Lanes: 4 + 3·2^20 + 0·2^40 and 5 + 2·2^20.
       tally: ['3145732', '2097157'],
       fieldTally: ['4', '3', '0', '5', '2'],
       consistency: 'consistent',
       partials: agree(['3145732', '2097157']),
-      freeze: { ready: [1, 2, 3], acks: [1, 2, 3] },
       start: at(420),
       end: at(360),
     }),
     e('many-proofs', {
-      // Its policy is not served: the tally can only be shown as lanes.
+      // Its policy is not served: the tally can only be shown as lanes, and its proofs not checked.
       policy: null,
       batches: { count: 30, k: 100 },
       tally: ['1702', '1298'],
@@ -379,20 +418,23 @@ const verifiedElections = (): MockElection[] => {
       start: at(2000),
       end: at(1400),
     }),
+    // Small, and its policy lost too: a proof check has nothing to check against.
+    e('lost-policy', {
+      policy: null,
+      batches: [3, 2],
+      tally: ['3', '2'],
+      consistency: 'consistent',
+      partials: agree(['3', '2']),
+      start: at(2300),
+      end: at(2240),
+    }),
     e('tally-timeout', { state: 'failed', failure: 'tally_timeout', batches: [2], start: at(2600), end: at(2540) }),
   ]
 }
 
 export const MOCK_HUBS: MockHub[] = [
-  { url: STOCK_HUB, name: 'Stock hub', verified: false, schema: 17, wardens: wardensOf('stock', [2]), elections: stockElections() },
-  {
-    url: VERIFIED_HUB,
-    name: 'Verified hub',
-    verified: true,
-    schema: 16,
-    wardens: wardensOf('verified', [3]),
-    elections: verifiedElections(),
-  },
+  { url: MAIN_HUB, name: 'Test hub', schema: 17, wardens: wardensOf('main', [2]), elections: mainElections() },
+  { url: SECOND_HUB, name: 'Second hub', schema: 16, wardens: wardensOf('second', [3]), elections: secondElections() },
 ]
 
 export const mockHub = (url: string) => MOCK_HUBS.find((h) => h.url === url)
@@ -464,7 +506,7 @@ export const ballotAt = (e: MockElection, coord: Coord) => {
     pkgDigest: pkgDigestAt(e, coord),
     voterId: mockHex(`${e.key}/voter/${voterCoord[0]}/${voterCoord[1]}`),
     castAt,
-    sizeBytes: (e.verified ? 21_540 : 3_412) + (offsetOf(e, coord) % 7) * 4,
+    sizeBytes: 21_540 + (offsetOf(e, coord) % 7) * 4,
     superseded,
     excluded,
     counted: e.state === 'finished' ? !superseded && excluded !== true : null,

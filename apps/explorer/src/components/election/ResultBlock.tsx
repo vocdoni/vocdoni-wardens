@@ -1,13 +1,13 @@
 import { Box, Flex, Heading, Skeleton, Stack, Table, Text } from '@chakra-ui/react'
-import type { ElectionMetadata, QuestionResult } from '@vocdoni/wardens-sdk'
-import { EmptyState, failureLabel, Notice, plural, ResultBars, Term, vizVar, type VizColor } from '@vocdoni/wardens-ui'
+import type { LayoutResult, MetadataDocument } from '@vocdoni/wardens-sdk'
+import { decimal, EmptyState, failureLabel, Notice, percent, plural, ResultBars, Term, vizVar, type VizColor } from '@vocdoni/wardens-ui'
 import type { ReactNode } from 'react'
 import type { IconType } from 'react-icons'
 import { LuBadgeCheck, LuCircleDashed, LuScale, LuTriangleAlert } from 'react-icons/lu'
 import type { FieldTally } from '~api/hooks'
 import { TallyView } from '~components/election/TallyView'
 import { HubSays } from '~components/shared/HubSays'
-import { questionViews, TEXT, type QuestionView, type ResultMark } from '~election/present'
+import { layoutView, NOT_APPROVED_LABEL, TEXT, type LayoutView, type ResultMark, type StatementView } from '~election/present'
 import type { ElectionDetail } from '~types/api'
 
 const WAITING: Record<string, string> = {
@@ -19,14 +19,14 @@ const WAITING: Record<string, string> = {
 
 const POINTS = { one: 'point', many: 'points' }
 
-/** A question whose totals fail the sum checks: the exact numbers, no bars, no shares, no leader. */
-const BrokenTotals = ({ view }: { view: QuestionView }) => (
+/** Totals that fail the sum checks: the exact numbers, no bars, no shares, no leader. */
+const BrokenTotals = ({ view, title }: { view: LayoutView; title: string }) => (
   <Stack gap={3} data-testid='broken-totals'>
     <Notice status='warning' title={TEXT.inconsistent}>
       The numbers below are what the wardens opened, shown exactly. They cannot be read as votes.
     </Notice>
     <Table.ScrollArea>
-      <Table.Root size='sm' variant='outline' aria-label={`${view.title}: reported totals`}>
+      <Table.Root size='sm' variant='outline' aria-label={`${title}: reported totals`}>
         <Table.Header>
           <Table.Row>
             <Table.ColumnHeader>Option</Table.ColumnHeader>
@@ -48,51 +48,93 @@ const BrokenTotals = ({ view }: { view: QuestionView }) => (
   </Stack>
 )
 
-const Question = ({ view, index, counted, many }: { view: QuestionView; index: number; counted: number; many: boolean }) => (
-  <Box as='section' data-testid='question' data-consistent={String(view.consistent)} data-type={view.type}>
-    <Flex align='baseline' gap={2} wrap='wrap'>
-      <Heading as='h3' size='md' overflowWrap='anywhere'>
-        {many && (
-          <Text as='span' fontFamily='mono' color='fg.muted' mr={2}>
-            {index + 1}.
-          </Text>
-        )}
-        {view.title}
-      </Heading>
-      <Text fontSize='xs' color='fg.muted' border='1px solid' borderColor='border.emphasized' borderRadius='full' px={2} py='1px'>
-        {view.rule}
-      </Text>
-    </Flex>
-    {view.description && (
-      <Text fontSize='sm' color='fg.muted' mt={1} whiteSpace='pre-wrap' overflowWrap='anywhere'>
-        {view.description}
-      </Text>
-    )}
-    {view.consistent && view.type === 'ranked' && (
+/** Groups of `size` (a description's `groupSize`), or one group: a presentation hint only. */
+const chunks = <T,>(items: T[], size: number | null): T[][] =>
+  size && size < items.length ? Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size)) : [items]
+
+/** A `yesno` layout: per statement who approved it and the rest of the counted ballots, never a "No" count. */
+const Statements = ({ statements, groupSize, title }: { statements: StatementView[]; groupSize: number | null; title: string }) => (
+  <Stack gap={4} data-testid='statements'>
+    {chunks(statements, groupSize).map((group, g) => (
+      <Table.ScrollArea key={g}>
+        <Table.Root size='sm' variant='outline' aria-label={groupSize && groupSize < statements.length ? `${title}, statements ${Number(group[0].id) + 1} to ${Number(group[group.length - 1].id) + 1}` : title}>
+          <Table.Header>
+            <Table.Row>
+              <Table.ColumnHeader>Statement</Table.ColumnHeader>
+              <Table.ColumnHeader textAlign='end'>Approved</Table.ColumnHeader>
+              <Table.ColumnHeader textAlign='end'>{NOT_APPROVED_LABEL}</Table.ColumnHeader>
+              <Table.ColumnHeader textAlign='end'>Approved by</Table.ColumnHeader>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
+            {group.map((s) => (
+              <Table.Row key={s.id} data-testid='statement' data-statement={s.id}>
+                <Table.Cell>
+                  <Text fontWeight='medium' overflowWrap='anywhere'>
+                    {s.label}
+                  </Text>
+                  {s.description && (
+                    <Text fontSize='xs' color='fg.muted'>
+                      {s.description}
+                    </Text>
+                  )}
+                </Table.Cell>
+                <Table.Cell textAlign='end' fontFamily='mono' data-testid='statement-yes'>
+                  {decimal(s.yes)}
+                </Table.Cell>
+                <Table.Cell textAlign='end' fontFamily='mono' data-testid='statement-not-approved'>
+                  {decimal(s.notApproved)}
+                </Table.Cell>
+                <Table.Cell textAlign='end' fontFamily='mono' color='fg.muted' data-testid='statement-share'>
+                  {s.share === null ? '—' : percent(s.share * 10_000, 10_000)}
+                </Table.Cell>
+              </Table.Row>
+            ))}
+          </Table.Body>
+        </Table.Root>
+      </Table.ScrollArea>
+    ))}
+    <Text fontSize='xs' color='fg.muted' data-testid='not-approved-help'>
+      Each voter approved any number of the statements. &ldquo;{NOT_APPROVED_LABEL}&rdquo; counts every counted ballot
+      that did not approve the statement: a ballot does not tell a rejection from a blank. &ldquo;Approved by&rdquo; is
+      the share of the counted ballots.
+    </Text>
+  </Stack>
+)
+
+const Layout = ({ view, title, counted }: { view: LayoutView; title: string; counted: number }) => (
+  <Box as='section' aria-label={title} data-testid='layout-result' data-consistent={String(view.consistent)} data-kind={view.kind}>
+    <Text as='span' fontSize='xs' color='fg.muted' border='1px solid' borderColor='border.emphasized' borderRadius='full' px={2} py='1px' data-testid='layout-rule'>
+      {view.rule}
+    </Text>
+    {view.consistent && view.kind === 'ranked' && (
       <Text fontSize='sm' mt={2} maxW='2xl' data-testid='points-help'>
         These are points, not votes: each voter put the {view.rows.length} options in order. First choice gets{' '}
-        {view.rows.length - 1} points, the next one point fewer, last gets 0; more points = more preferred. Listed by
-        points, best first.
+        {view.rows.length - 1} points, the next one point fewer, last gets 0; more points = more preferred. Listed by points,
+        best first. This is a Borda count: it is not an instant-runoff or a Condorcet result.
       </Text>
     )}
     {view.outcome && (
-      <Text fontSize='sm' fontWeight='medium' mt={2} data-testid='question-outcome'>
+      <Text fontSize='sm' fontWeight='medium' mt={2} data-testid='layout-outcome'>
         {view.outcome}
       </Text>
     )}
     <Box mt={3}>
       {!view.consistent ? (
-        <BrokenTotals view={view} />
-      ) : view.type === 'ranked' ? (
-        <ResultBars rows={view.rows} title={view.title} unit={POINTS} showShares={false} leaderLabel='Most points' />
+        <BrokenTotals view={view} title={title} />
+      ) : view.kind === 'yesno' ? (
+        <Statements statements={view.statements} groupSize={view.groupSize} title={title} />
+      ) : view.kind === 'ranked' ? (
+        <ResultBars rows={view.rows} title={title} unit={POINTS} showShares={false} leaderLabel='Most points' />
       ) : (
-        // A voter of a multiple-choice question picks several options, so shares are of the ballots.
-        <ResultBars rows={view.rows} title={view.title} total={view.type === 'multiple' ? counted : undefined} />
+        // A voter of a multiple-choice ballot picks several options, so shares are of the ballots.
+        <ResultBars rows={view.rows} title={title} total={view.kind === 'multiple' ? counted : undefined} />
       )}
-      {view.consistent && view.type === 'multiple' && (
+      {view.consistent && view.kind === 'multiple' && (
         <Text fontSize='xs' color='fg.muted' mt={3}>
           Voters could pick more than one option, so each percentage is the share of voters who picked that option.
-          Together they add up to more than 100%.
+          Together they can add up to more than 100%. How many ballots picked none is not known: the count only has the
+          totals per option.
         </Text>
       )}
     </Box>
@@ -135,29 +177,20 @@ const TrustRow = ({ tone, icon, topic, status, children, 'data-testid': testId }
   )
 }
 
-const SHORT: Record<'checked' | 'self' | 'none', [stock: string, verified: string]> = {
-  checked: [
-    'In short: the count adds up, but nothing proves that each ballot followed the rules.',
-    'In short: the count adds up, and every ballot carries a proof that it followed the rules.',
-  ],
-  self: [
-    'In short: not independently checked, and nothing proves that each ballot followed the rules.',
-    'In short: not independently checked yet.',
-  ],
-  none: [
-    'In short: the count is not checked yet, and nothing proves that each ballot followed the rules.',
-    'In short: the count is not checked yet.',
-  ],
+const SHORT: Record<'checked' | 'self' | 'none', string> = {
+  checked: 'In short: the count adds up, and every ballot carries a proof that it followed the rules.',
+  self: 'In short: not independently checked yet.',
+  none: 'In short: the count is not checked yet.',
 }
 
 /**
  * What a reader can rely on, in one box: the count and the ballots are two separate questions, so
- * a checked count never reads as a proof of the ballots, nor the stock warning as a failed check.
+ * a checked count never reads as a proof of the ballots.
  */
-const TrustSummary = ({ mark, verified, checking, waitsForReader }: { mark: ResultMark; verified: boolean; checking?: boolean; waitsForReader?: boolean }) => (
+const TrustSummary = ({ mark, checking, waitsForReader }: { mark: ResultMark; checking?: boolean; waitsForReader?: boolean }) => (
   <Box border='1px solid' borderColor='border.emphasized' borderRadius='md' p={4} data-testid='result-trust' aria-live='polite'>
     <Text fontWeight='bold' data-testid='trust-short'>
-      {checking && !mark ? 'Your browser is checking the count now…' : SHORT[mark ?? 'none'][verified ? 1 : 0]}
+      {checking && !mark ? 'Your browser is checking the count now…' : SHORT[mark ?? 'none']}
     </Text>
     <Stack as='ul' listStyleType='none' m={0} p={0} mt={3} gap={3}>
       {mark === 'checked' ? (
@@ -187,37 +220,24 @@ const TrustSummary = ({ mark, verified, checking, waitsForReader }: { mark: Resu
           </Text>
         </TrustRow>
       )}
-      {verified ? (
-        <TrustRow tone='good' topic='Each ballot' status='carries a proof' data-testid='ballots-proven'>
-          <Text fontSize='sm'>
-            This is a <Term id='verified'>verified election</Term>: every ballot proves that it follows the{' '}
-            <Term id='ballot-rules'>ballot rules</Term>, without showing the vote.
-          </Text>
-        </TrustRow>
-      ) : (
-        <TrustRow tone='warning' topic='Each ballot' status='not proven' data-testid='ballots-unproven'>
-          <Text fontSize='sm' fontWeight='medium'>
-            {TEXT.stock}
-          </Text>
-          <Text fontSize='sm' color='fg.muted'>
-            This is a <Term id='stock'>stock election</Term>, the basic kind: each voter&rsquo;s app is trusted to fill in
-            the ballot by the <Term id='ballot-rules'>ballot rules</Term>, for example to pick no more options than
-            allowed. Nobody can check that afterwards, in any way.
-          </Text>
-        </TrustRow>
-      )}
+      <TrustRow tone='good' topic='Each ballot' status='carries a proof' data-testid='ballots-proven'>
+        <Text fontSize='sm'>
+          Every ballot proves that it follows the <Term id='ballot-rules'>ballot rules</Term>, without showing the vote.
+          The hub and every warden checked each proof when the ballot arrived.
+        </Text>
+      </TrustRow>
     </Stack>
   </Box>
 )
 
 export interface ResultBlockProps {
-  election: Pick<ElectionDetail, 'state' | 'failure' | 'verified'>
+  election: Pick<ElectionDetail, 'state' | 'failure'>
   /** The checked description. Absent, or one that does not open: fields have no names. */
-  metadata?: ElectionMetadata
-  /** The totals to show: the hub's, or the check's once a check passed. */
+  doc?: Pick<MetadataDocument, 'metadata' | 'layout'>
+  /** The totals to show, in packed lanes: the hub's, or the check's once a check passed. */
   tally: string[] | null
-  /** `tally` read by question; `undefined` while it is decoded or when it cannot be. */
-  results?: QuestionResult[]
+  /** `tally` read per field of the layout; `undefined` while it is decoded or when it cannot be. */
+  result?: LayoutResult
   decoding?: boolean
   /** `tally` as ballot fields, for an election whose fields have no names. */
   fields: FieldTally
@@ -236,9 +256,10 @@ export interface ResultBlockProps {
  * The one place an election's totals are drawn. A check never adds a second copy: it changes the
  * mark on this block, and its numbers replace the hub's here when they differ.
  */
-export const ResultBlock = ({ election, metadata, tally, results, decoding, fields, counted, mark, checking, waitsForReader, differs }: ResultBlockProps) => {
+export const ResultBlock = ({ election, doc, tally, result, decoding, fields, counted, mark, checking, waitsForReader, differs }: ResultBlockProps) => {
   const finished = election.state === 'finished'
-  const views = metadata && results ? questionViews(metadata, results, finished) : undefined
+  const metadata = doc?.metadata
+  const view = doc && result ? layoutView(doc, result, finished) : undefined
   return (
     <Box
       as='section'
@@ -264,7 +285,7 @@ export const ResultBlock = ({ election, metadata, tally, results, decoding, fiel
       </Flex>
 
       <Stack gap={5}>
-        {tally !== null && <TrustSummary mark={mark} verified={election.verified} checking={checking} waitsForReader={waitsForReader} />}
+        {tally !== null && <TrustSummary mark={mark} checking={checking} waitsForReader={waitsForReader} />}
         {differs && (
           <Notice status='error' title='The hub reported other totals'>
             The numbers shown here are the ones your browser computed from the counted ballots. Do not rely on what this
@@ -282,12 +303,8 @@ export const ResultBlock = ({ election, metadata, tally, results, decoding, fiel
           ) : (
             <EmptyState py={6} title='No results yet' hint={WAITING[election.state] ?? 'The election has not finished.'} />
           )
-        ) : views ? (
-          <Stack gap={8} separator={<Box borderTop='1px solid' borderColor='border.muted' />}>
-            {views.map((view, i) => (
-              <Question key={i} view={view} index={i} counted={counted ?? 0} many={views.length > 1} />
-            ))}
-          </Stack>
+        ) : view && metadata ? (
+          <Layout view={view} title={metadata.title} counted={counted ?? 0} />
         ) : decoding ? (
           <Stack gap={3} aria-busy='true' aria-label='Reading the results'>
             <Skeleton height='28px' />
@@ -297,7 +314,7 @@ export const ResultBlock = ({ election, metadata, tally, results, decoding, fiel
           <Box data-testid='raw-fields'>
             <Text fontSize='sm' color='fg.muted' mb={3}>
               {metadata
-                ? 'These totals could not be matched to the questions, so they are listed by ballot field.'
+                ? 'These totals could not be matched to the options, so they are listed by ballot field.'
                 : 'The options have no names here, so the totals are listed by ballot field. Field 0 is the first box of the ballot, and what each one means is up to the organizer.'}
             </Text>
             <TallyView
@@ -323,13 +340,6 @@ export const ResultBlock = ({ election, metadata, tally, results, decoding, fiel
           </Text>
         )}
 
-        {/* With totals on the page the same sentence sits in the box above them. */}
-        {!election.verified && tally === null && (
-          <Notice status='warning' title={TEXT.stock}>
-            This is a <Term id='stock'>stock election</Term>, the basic kind: nothing proves that each ballot followed the{' '}
-            <Term id='ballot-rules'>ballot rules</Term>.
-          </Notice>
-        )}
         {metadata?.access === 'open' && (
           <Notice status='warning' title='Open poll: read these results as informal'>
             Anyone with the link could vote, and one person could vote several times from different browsers (

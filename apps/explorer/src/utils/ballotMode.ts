@@ -3,7 +3,7 @@ import { decimal } from '@vocdoni/wardens-ui'
 
 const n = (value: bigint | number) => decimal(String(value))
 
-/** The rules a verified ballot proves, one sentence each, from the policy's ballot mode. */
+/** The rules every ballot proves, one sentence each, from the policy's ballot mode. */
 export const ballotRules = ({ mode, maxWeight }: BallotPolicy): string[] => {
   const rules: string[] = []
   if (mode.uniqueValues) rules.push('Every field holds a different value.')

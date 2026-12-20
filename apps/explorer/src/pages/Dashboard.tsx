@@ -5,7 +5,6 @@ import {
   Donut,
   EmptyState,
   hubHost,
-  ModeTag,
   PageHeader,
   PageSection,
   QueryError,
@@ -70,7 +69,6 @@ const DashboardPage = () => {
     <Grid gap={6} templateColumns='minmax(0, 1fr)'>
       <PageHeader
         title={preset?.name ?? hubHost(hubUrl)}
-        badges={info.data && <ModeTag verified={info.data.verified} />}
         subtitle={
           <Text as='span'>
             A public window on the elections of the <Term id='hub'>hub</Term> at {hubHost(hubUrl)}, the server that

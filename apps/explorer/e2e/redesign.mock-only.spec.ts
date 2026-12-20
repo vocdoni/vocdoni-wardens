@@ -1,5 +1,5 @@
 /**
- * The redesigned pages against fixtures only the mock can stage: named questions, totals that do
+ * The redesigned pages against fixtures only the mock can stage: the four layouts, totals that do
  * not add up, a forged description, a hub of schema 16, verification codes and hub links.
  */
 import { expect, test, type Page } from '@playwright/test'
@@ -11,16 +11,18 @@ import {
   mockReceiptCode,
   mockTrustedList,
 } from '../src/mocks/fixtures'
-import { MOCK } from './env'
+import { glossaryTerms } from '../../../packages/wardens-ui/src/components/help/glossary'
+import { expectAccessible } from './axe'
+import { asHub, MOCK } from './env'
 import { openHubMenu, closeHubMenu, openTab, pasteTrustedList, runVerification, switchHub, useNoList } from './helpers'
 
-const [stock, verified] = MOCK_HUBS
-const hub = (h: typeof stock) => ({ name: h.verified ? ('verified' as const) : ('stock' as const), url: h.url, verified: h.verified })
+const [main, second] = MOCK_HUBS
+const hub = asHub
 
 test.skip(!MOCK, 'needs the mock hubs (E2E_MOCK=1)')
 test.use({ viewport: { width: 1440, height: 900 } })
 
-const open = async (page: Page, h: typeof stock, key: string, tab?: string) => {
+const open = async (page: Page, h: typeof main, key: string, tab?: string) => {
   await page.goto('/')
   await switchHub(page, hub(h))
   await page.goto(`/elections/${mockElection(h, key).electionId}${tab ? `?tab=${tab}` : ''}`)
@@ -29,10 +31,10 @@ const open = async (page: Page, h: typeof stock, key: string, tab?: string) => {
 
 test('the dashboard has tiles, the donut, the warden strip, titled elections and the way to "how it works"', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
-  await expect(page.getByTestId('tile-elections').getByTestId('figure-value')).toHaveText(String(stock.elections.length))
+  await switchHub(page, hub(main))
+  await expect(page.getByTestId('tile-elections').getByTestId('figure-value')).toHaveText(String(main.elections.length))
   await expect(page.getByTestId('tile-wardens').getByTestId('figure-value')).toHaveText('2 online of 3')
-  await expect(page.getByTestId('states-donut-total')).toHaveText(String(stock.elections.length))
+  await expect(page.getByTestId('states-donut-total')).toHaveText(String(main.elections.length))
   await expect(page.getByTestId('states-donut-legend-item')).toHaveCount(6)
   await expect(page.getByTestId('warden-strip').getByRole('link')).toHaveCount(3)
   await expect(page.getByTestId('warden-strip')).toContainText('online since')
@@ -40,64 +42,116 @@ test('the dashboard has tiles, the donut, the warden strip, titled elections and
   // The hub's own title where it reports one, the short id where it does not.
   const links = page.getByRole('table', { name: 'Elections' }).getByTestId('election-link')
   await expect(links.first()).toHaveText('Community garden opening hours')
-  await expect(links.nth(1)).toHaveText(`Election ${mockElection(stock, 'ceremony').electionId.slice(0, 8)}`)
+  await expect(links.nth(1)).toHaveText(`Election ${mockElection(main, 'ceremony').electionId.slice(0, 8)}`)
   await expect(page.getByTestId('how-entry')).toContainText('How it works')
   await page.goto('/elections?state=finished')
-  await expect(page.getByRole('table', { name: 'Elections' })).toContainText('Board election 2026')
+  await expect(page.getByRole('table', { name: 'Elections' })).toContainText('Board chair 2026')
 })
 
-test('results by question: names, votes, shares, points for a ranking, and one block after a check', async ({ page }) => {
+test('results per layout: votes and shares, picks of the ballots, points, and approvals that are never "No"', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
-  await pasteTrustedList(page, mockTrustedList(stock))
-  await page.goto(`/elections/${mockElection(stock, 'board').electionId}?check=manual`)
-  await expect(page.getByTestId('election-title')).toHaveText('Board election 2026')
+  await switchHub(page, hub(main))
+  await pasteTrustedList(page, mockTrustedList(main))
+  await page.goto(`/elections/${mockElection(main, 'board').electionId}?check=manual`)
+  await expect(page.getByTestId('election-title')).toHaveText('Board chair 2026')
   await expect(page.getByTestId('election-title')).toHaveAttribute('data-titled', 'true')
-  await expect(page.getByTestId('election-description')).toContainText('Pick the next board of the neighbourhood association.')
+  await expect(page.getByTestId('election-layout')).toContainText('Single choice')
+  await expect(page.getByTestId('election-description')).toContainText('Pick the chair of the neighbourhood association.')
   await expect(page.getByTestId('description-source')).toContainText('written by the organizer; bound to this election id, checked')
-  await expect(page.getByTestId('description-source')).toContainText("ballot rules were checked by the voter's app, not proven")
   await expect(page.getByTestId('voting-window')).toContainText('Voting closed')
 
   const block = page.getByTestId('result-block')
   await expect(block).toHaveCount(1)
-  const questions = block.getByTestId('question')
-  await expect(questions).toHaveCount(3)
-  const chair = questions.nth(0)
-  await expect(chair).toContainText('Who should chair the board?')
+  const chair = block.getByTestId('layout-result')
+  await expect(chair).toHaveAttribute('data-kind', 'single')
+  await expect(chair.getByTestId('layout-rule')).toHaveText('One choice, or a blank vote')
   await expect(chair.getByTestId('result-bars-row').first()).toContainText('Ana Soler')
   await expect(chair.getByTestId('result-bars-row').first()).toContainText('Most votes')
   await expect(chair.getByTestId('result-bars-value').first()).toHaveText('4 votes')
-  await expect(chair.getByTestId('result-bars-share')).toHaveText(['57%', '29%', '14%'])
+  await expect(chair.getByTestId('result-bars-share')).toHaveText(['57%', '29%', '0%', '14%'])
   await expect(chair.getByTestId('result-bars-row').last()).toContainText('Blank vote')
-  // Several picks per voter: shares are of the 7 ballots counted.
-  await expect(questions.nth(1).getByTestId('result-bars-share')).toHaveText(['71%', '57%', '29%'])
-  const ranking = questions.nth(2)
-  await expect(ranking.getByTestId('result-bars-value').first()).toHaveText('9 points')
-  await expect(ranking.getByTestId('result-bars-share')).toHaveCount(0)
-  await expect(ranking.getByTestId('points-help')).toContainText('points, not votes')
   await expect(block.getByTestId('counted-line')).toContainText('7 ballots')
-  await expect(block).toContainText('Ballots are not proven valid in this election: a dishonest voter could have changed these totals.')
   await expect(block).toContainText('Reported by the hub, not checked yet')
+  await expect(block.getByTestId('ballots-proven')).toContainText('Every ballot proves that it follows the ballot rules')
+  await expect(block).not.toContainText(/stock|not proven/i)
   // The table view holds the same numbers.
   await chair.getByTestId('result-bars-toggle-table').click()
   await expect(chair.getByRole('table')).toContainText('Ana Soler')
 
   await expect(await runVerification(page)).toHaveText('The count is correct')
   await expect(page.getByTestId('result-block')).toHaveCount(1)
-  await expect(block.getByTestId('question')).toHaveCount(3)
+  await expect(block.getByTestId('layout-result')).toHaveCount(1)
   await expect(block.getByTestId('result-mark')).toContainText('checked by your browser: these totals are the sum of the counted ballots')
   await expect(page.getByTestId('check-match')).toContainText('matches the published results')
   await expect(block).not.toContainText('not checked yet')
   // The panel holds the verdict only: no totals outside the block.
   await expect(page.getByTestId('verification-report').getByTestId('result-bars')).toHaveCount(0)
   await expect(page.getByTestId('verification-report').getByTestId('tally-value')).toHaveCount(0)
+
+  // Several picks per voter: shares are of the 7 ballots counted, and empty ballots are not claimed.
+  await page.goto(`/elections/${mockElection(main, 'projects').electionId}?check=manual`)
+  const projects = page.getByTestId('layout-result')
+  await expect(projects.getByTestId('layout-rule')).toHaveText('Pick 1 to 2')
+  await expect(projects.getByTestId('result-bars-share')).toHaveText(['71%', '57%', '29%'])
+  await expect(projects).toContainText('How many ballots picked none is not known')
+
+  // A ranking is in Borda points, best first, and never an instant-runoff winner.
+  await page.goto(`/elections/${mockElection(main, 'days').electionId}?check=manual`)
+  const days = page.getByTestId('layout-result')
+  await expect(days.getByTestId('result-bars-value')).toHaveText(['9 points', '8 points', '4 points'])
+  await expect(days.getByTestId('result-bars-share')).toHaveCount(0)
+  await expect(days.getByTestId('points-help')).toContainText('points, not votes')
+  await expect(days.getByTestId('points-help')).toContainText('not an instant-runoff or a Condorcet result')
+
+  // Yes/no statements: approved and "did not approve", in the description's groups of three.
+  await page.goto(`/elections/${mockElection(main, 'motions').electionId}?check=manual`)
+  const motions = page.getByTestId('layout-result')
+  await expect(motions.getByTestId('layout-rule')).toHaveText('Approve any of 6 statements')
+  await expect(motions.getByTestId('statements').getByRole('table')).toHaveCount(2)
+  await expect(motions.getByTestId('statement-yes')).toHaveText(['5', '2', '7', '0', '3', '6'])
+  await expect(motions.getByTestId('statement-not-approved')).toHaveText(['2', '5', '0', '7', '4', '1'])
+  await expect(motions.getByTestId('statement-share')).toHaveText(['71%', '29%', '100%', '0%', '43%', '86%'])
+  await expect(motions.getByRole('columnheader', { name: 'Did not approve' })).toHaveCount(2)
+  await expect(motions.getByRole('columnheader', { name: /^No$/ })).toHaveCount(0)
+  await expect(motions.getByTestId('layout-outcome')).toHaveCount(0)
+})
+
+test('no serious accessibility violation on the four layouts, the parameters and a report without proofs', async ({ page }) => {
+  await page.goto('/')
+  await switchHub(page, hub(main))
+  await pasteTrustedList(page, mockTrustedList(main))
+  for (const key of ['board', 'projects', 'days', 'motions']) {
+    await page.goto(`/elections/${mockElection(main, key).electionId}?check=manual`)
+    await expect(page.getByTestId('layout-result')).toBeVisible()
+    await expectAccessible(page, `/elections/:${key}`)
+  }
+  await openTab(page, 'Technical')
+  await expect(page.getByTestId('ballot-layout')).toBeVisible()
+  await expectAccessible(page, '/elections/:motions Technical')
+  await openTab(page, 'Results')
+  await runVerification(page)
+  await expect(page.getByTestId('verdict-caveat')).toBeVisible()
+  await expectAccessible(page, '/elections/:motions checked')
+})
+
+test('the parameters show the layout and the ballot policy the hub serves', async ({ page }) => {
+  await open(page, main, 'motions', 'technical')
+  const mode = page.getByTestId('ballot-mode')
+  await expect(mode.getByTestId('ballot-layout')).toHaveAttribute('data-kind', 'yesno')
+  await expect(mode.getByTestId('ballot-layout')).toHaveText('Yes/no statements: approve any of 6 statements')
+  await expect(mode.getByTestId('ballot-group-size')).toContainText('3 (a presentation hint of the description; no check reads it)')
+  await expect(mode.getByTestId('ballot-fields')).toHaveText('6')
+  await expect(mode.getByTestId('ballot-sum')).toHaveText('0 to 6')
+  await expect(mode.getByTestId('max-weight')).toHaveText('1')
+  await expect(mode).toContainText('Value per field0 to 1')
+  await expect(page.getByRole('main')).not.toContainText(/stock|not proven/i)
 })
 
 test('without a trusted list the mark says "consistent with this hub\'s own data" and never "verified"', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
+  await switchHub(page, hub(main))
   await useNoList(page)
-  await page.goto(`/elections/${mockElection(stock, 'board').electionId}`)
+  await page.goto(`/elections/${mockElection(main, 'board').electionId}?check=manual`)
   await runVerification(page, /Run a self-consistency check/)
   const mark = page.getByTestId('result-mark')
   await expect(mark).toContainText("consistent with this hub's own data, not independently checked")
@@ -108,13 +162,13 @@ test('without a trusted list the mark says "consistent with this hub\'s own data
 
 test('a refuted or incomplete check leaves the result block unmarked', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
-  await pasteTrustedList(page, mockTrustedList(stock))
+  await switchHub(page, hub(main))
+  await pasteTrustedList(page, mockTrustedList(main))
   for (const [key, verdict] of [
     ['tampered', 'Refuted'],
     ['cutoff', 'Incomplete'],
   ]) {
-    await page.goto(`/elections/${mockElection(stock, key).electionId}`)
+    await page.goto(`/elections/${mockElection(main, key).electionId}`)
     await expect(await runVerification(page)).toHaveText(verdict)
     await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
     await expect(page.getByTestId('result-mark')).toHaveCount(0)
@@ -123,8 +177,8 @@ test('a refuted or incomplete check leaves the result block unmarked', async ({ 
 })
 
 test('totals that do not add up are shown exactly, with the notice and no percentage', async ({ page }) => {
-  await open(page, stock, 'broken-totals')
-  const question = page.getByTestId('question')
+  await open(page, main, 'broken-totals')
+  const question = page.getByTestId('layout-result')
   await expect(question).toHaveAttribute('data-consistent', 'false')
   await expect(question).toContainText('These totals do not add up: at least one ballot broke the voting rules.')
   await expect(question.getByTestId('raw-total')).toHaveText([BROKEN_TOTAL, '2'])
@@ -134,18 +188,18 @@ test('totals that do not add up are shown exactly, with the notice and no percen
 })
 
 test('a description that does not match its election is never shown', async ({ page }) => {
-  const e = mockElection(stock, 'forged-description')
-  await open(page, stock, 'forged-description')
+  const e = mockElection(main, 'forged-description')
+  await open(page, main, 'forged-description')
   await expect(page.getByTestId('election-title')).toHaveText(`Election ${e.electionId.slice(0, 8)}`)
   await expect(page.getByText("This election's description does not match its settings")).toBeVisible()
   await expect(page.getByTestId('raw-fields')).toContainText('Field 0')
   await expect(page.getByTestId('raw-fields')).toContainText('Field 1')
-  await expect(page.getByTestId('question')).toHaveCount(0)
+  await expect(page.getByTestId('layout-result')).toHaveCount(0)
   await expect(page.getByRole('main')).not.toContainText('Forged')
 })
 
 test('an open poll is named as informal, and its page says until when people can vote', async ({ page }) => {
-  await open(page, stock, 'open')
+  await open(page, main, 'open')
   await expect(page.getByTestId('election-title')).toHaveText('Community garden opening hours')
   await expect(page.getByTestId('voting-window')).toContainText(/Voting until .* UTC/)
   await expect(page.getByTestId('result-block')).toContainText('Open poll: read these results as informal')
@@ -153,7 +207,7 @@ test('an open poll is named as informal, and its page says until when people can
 })
 
 test('participation: a turnout gauge for a census, a plain count for a credential service', async ({ page }) => {
-  await open(page, stock, 'board', 'participation')
+  await open(page, main, 'board', 'participation')
   const turnout = page.getByTestId('turnout')
   await expect(turnout).toHaveAttribute('data-eligibility', 'census')
   await expect(turnout.getByTestId('gauge-percent')).toHaveText('67%')
@@ -167,14 +221,14 @@ test('participation: a turnout gauge for a census, a plain count for a credentia
   await expect(page.getByText("as stated by voters' devices")).toBeVisible()
   await expect(page.getByTestId('activity-bars')).toBeVisible()
 
-  await page.goto(`/elections/${mockElection(stock, 'main').electionId}?tab=participation`)
+  await page.goto(`/elections/${mockElection(main, 'tampered').electionId}?tab=participation`)
   await expect(page.getByTestId('turnout')).toHaveAttribute('data-eligibility', 'csp')
   await expect(page.getByTestId('turnout')).toContainText('up to 1,000 may take part')
   await expect(page.getByTestId('gauge')).toHaveCount(0)
 })
 
 test('the tabs follow the address, and the committee grid leads to a warden’s page', async ({ page }) => {
-  await open(page, stock, 'board')
+  await open(page, main, 'board')
   await openTab(page, 'Committee')
   await expect(page).toHaveURL(/\?tab=committee$/)
   await page.reload()
@@ -184,15 +238,15 @@ test('the tabs follow the address, and the committee grid leads to a warden’s 
   await expect(cell.getByTestId('fact-acks')).toHaveText('Signed 3 of the last 3 batches')
   await expect(cell.getByTestId('fact-complaints')).toHaveText('No complaints')
   await cell.getByRole('link').click()
-  await expect(page).toHaveURL(new RegExp(`/wardens/${stock.wardens[0].wardenId}$`))
-  await expect(page.getByTestId('warden-name')).toHaveText(stock.wardens[0].displayName)
+  await expect(page).toHaveURL(new RegExp(`/wardens/${main.wardens[0].wardenId}$`))
+  await expect(page.getByTestId('warden-name')).toHaveText(main.wardens[0].displayName)
   // "Online" is the hub reaching it now, said not to be a mark for its work, with its last result beside it.
   await expect(page.getByTestId('warden-connected')).toContainText('Online')
   await expect(page.getByTestId('warden-connected')).not.toContainText('Connected')
   await expect(page.getByTestId('warden-since')).toContainText('Online since')
   await expect(page.getByRole('main')).toContainText('It does not show that the warden did its work correctly')
   await expect(page.getByTestId('warden-election-count').getByTestId('warden-work')).toContainText('Last result it helped publish:')
-  await expect(page.getByTestId('warden-election-count').getByTestId('figure-value')).toHaveText(String(stock.elections.length))
+  await expect(page.getByTestId('warden-election-count').getByTestId('figure-value')).toHaveText(String(main.elections.length))
   await expect(page.getByTestId('election-row')).toHaveCount(5)
   await expect(page.getByTestId('warden-part').first()).toHaveText('Storing ballots')
   const published = page.getByTestId('warden-part').filter({ hasText: 'Published its piece of the result' }).first()
@@ -202,7 +256,7 @@ test('the tabs follow the address, and the committee grid leads to a warden’s 
   // The wardens list links to the same page.
   await page.goto('/wardens')
   await expect(page.getByTestId('warden-row')).toHaveCount(3)
-  await expect(page.getByTestId('warden-elections').first()).toHaveText(`Guards ${stock.elections.length} elections`)
+  await expect(page.getByTestId('warden-elections').first()).toHaveText(`Guards ${main.elections.length} elections`)
   await expect(page.getByTestId('warden-row').first().getByTestId('warden-connection')).toHaveText('Online now')
   const work = page.getByTestId('warden-row').first().getByTestId('warden-work')
   await expect(work).toHaveAttribute('data-work', 'published')
@@ -211,8 +265,8 @@ test('the tabs follow the address, and the committee grid leads to a warden’s 
   await expect(page.getByTestId('warden-name')).toBeVisible()
 })
 
-test('a verified election’s committee shows each warden’s part in the freeze and its complaints', async ({ page }) => {
-  await open(page, verified, 'main', 'committee')
+test('the committee shows each warden’s part in the freeze and its complaints', async ({ page }) => {
+  await open(page, second, 'main', 'committee')
   const cells = page.getByTestId('committee-grid-cell')
   await expect(cells.nth(0).getByTestId('fact-freeze')).toHaveText('Freeze: ready, acknowledged')
   await expect(cells.nth(0).getByTestId('fact-complaints')).toHaveText('1 complaint')
@@ -220,9 +274,9 @@ test('a verified election’s committee shows each warden’s part in the freeze
 })
 
 test('on a hub of schema 16 what is missing reads "not available" and nothing fails', async ({ page }) => {
-  const main = mockElection(verified, 'main')
-  await open(page, verified, 'main')
-  await expect(page.getByTestId('election-title')).toHaveText(`Election ${main.electionId.slice(0, 8)}`)
+  const e = mockElection(second, 'main')
+  await open(page, second, 'main')
+  await expect(page.getByTestId('election-title')).toHaveText(`Election ${e.electionId.slice(0, 8)}`)
   await expect(page.getByTestId('election-title')).toHaveAttribute('data-titled', 'false')
   await expect(page.getByText("This election's description does not match its settings")).toHaveCount(0)
   await expect(page.getByTestId('timeline-note')).toContainText('not available on this hub')
@@ -239,7 +293,7 @@ test('on a hub of schema 16 what is missing reads "not available" and nothing fa
   await expect(page.getByTestId('warden-elections').first()).toHaveText('Elections guarded: not available')
   await expect(page.getByTestId('warden-seen').first()).toHaveText('not available')
   await page.getByTestId('warden-row').last().getByRole('link').first().click()
-  await expect(page.getByTestId('warden-name')).toHaveText(verified.wardens[2].displayName)
+  await expect(page.getByTestId('warden-name')).toHaveText(second.wardens[2].displayName)
   await expect(page.getByTestId('warden-connected')).toContainText('Offline')
   await expect(page.getByTestId('warden-since')).toContainText('Last recorded')
   await expect(page.getByTestId('warden-since')).toContainText('not available')
@@ -250,7 +304,7 @@ test('on a hub of schema 16 what is missing reads "not available" and nothing fa
 
 test('a disconnected warden’s time is labelled "last recorded"', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
+  await switchHub(page, hub(main))
   await page.goto('/wardens')
   const away = page.getByTestId('warden-row').nth(1)
   await expect(away.getByTestId('warden-connection')).toHaveAttribute('data-connected', 'false')
@@ -262,40 +316,40 @@ test('a disconnected warden’s time is labelled "last recorded"', async ({ page
 })
 
 test('a link may name a configured hub, and any other hub is refused', async ({ page }) => {
-  const main = mockElection(verified, 'main')
+  const e = mockElection(second, 'main')
   await page.goto('/')
-  await switchHub(page, hub(stock))
-  // The verified hub is in this site's list: the link switches to it and the election opens.
-  await page.goto(`/elections/${main.electionId}?hub=${encodeURIComponent(verified.url)}`)
+  await switchHub(page, hub(main))
+  // The second hub is in this site's list: the link switches to it and the election opens.
+  await page.goto(`/elections/${e.electionId}?hub=${encodeURIComponent(second.url)}`)
   await expect(page.getByTestId('election-title')).toBeVisible()
   await expect(page.getByText('This link names a hub this site does not use')).toHaveCount(0)
-  await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(verified.url)
+  await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(second.url)
   await closeHubMenu(page)
   // A hub outside the list is never followed.
-  for (const path of [`/elections/${main.electionId}`, '/verify']) {
+  for (const path of [`/elections/${e.electionId}`, '/verify']) {
     await page.goto(`${path}?hub=${encodeURIComponent('https://hub.example.org')}`)
     await expect(page.getByText('This link names a hub this site does not use')).toBeVisible()
-    await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(verified.url)
+    await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(second.url)
     await closeHubMenu(page)
   }
-  await page.goto(`/verify?hub=${encodeURIComponent(stock.url)}`)
+  await page.goto(`/verify?hub=${encodeURIComponent(main.url)}`)
   await expect(page.getByText('This link names a hub this site does not use')).toHaveCount(0)
-  await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(stock.url)
+  await expect((await openHubMenu(page)).getByTestId('current-hub')).toHaveText(main.url)
 })
 
 test('a verification code in the address is followed step by step and checked', async ({ page }) => {
-  const main = mockElection(verified, 'main')
-  const code = mockReceiptCode(main, [2, 1])
+  const e = mockElection(second, 'main')
+  const code = mockReceiptCode(e, [2, 1])
   await page.goto('/')
-  await switchHub(page, hub(verified))
-  await pasteTrustedList(page, mockTrustedList(verified))
+  await switchHub(page, hub(second))
+  await pasteTrustedList(page, mockTrustedList(second))
   await page.goto(`/verify#${code}`)
   await expect(page.getByLabel('Verification code or receipt')).toHaveValue(code)
   await expect(page.getByTestId('hub-receipt-status')).toHaveAttribute('data-status', 'logged')
   const steps = page.getByTestId('vote-journey-step')
   await expect(steps).toHaveText([/Sent/, /Stored by the wardens and logged.*in batch 2/, /Counted/])
   await expect(steps.nth(2)).toHaveAttribute('data-status', 'done')
-  await expect(page.getByTestId('receipt-election')).toContainText(`Election ${main.electionId.slice(0, 8)}`)
+  await expect(page.getByTestId('receipt-election')).toContainText(`Election ${e.electionId.slice(0, 8)}`)
   // The code carries the settings the voter saw, so the light check can run.
   await page.getByRole('button', { name: 'Run the light check' }).click()
   await expect(page.getByTestId('verdict-badge')).toHaveText('The signed list of counted ballots is genuine')
@@ -308,10 +362,10 @@ test('a verification code in the address is followed step by step and checked', 
 })
 
 test('a pasted code, an old link and a wrong text', async ({ page }) => {
-  const main = mockElection(verified, 'main')
+  const e = mockElection(second, 'main')
   await page.goto('/')
-  await switchHub(page, hub(verified))
-  await pasteTrustedList(page, mockTrustedList(verified))
+  await switchHub(page, hub(second))
+  await pasteTrustedList(page, mockTrustedList(second))
   await page.goto('/verify')
   const field = page.getByLabel('Verification code or receipt')
   await field.fill('not a code')
@@ -320,7 +374,7 @@ test('a pasted code, an old link and a wrong text', async ({ page }) => {
   await expect(page.getByTestId('vote-journey')).toHaveCount(0)
 
   // A superseded ballot: logged, then replaced by the voter's later one.
-  const code = mockReceiptCode(main, [0, 2])
+  const code = mockReceiptCode(e, [0, 2])
   await field.fill(` ${code}\n`)
   await page.getByRole('button', { name: 'Check this code' }).click()
   await expect(page).toHaveURL(new RegExp(`/verify#${code}$`))
@@ -335,7 +389,7 @@ test('a pasted code, an old link and a wrong text', async ({ page }) => {
   await expect(last.getByTestId('replaced-organizer')).toHaveText('Only if you did not change your vote yourself, let the organizer know.')
 
   // A code of other settings is the code's problem: a warning, never "refuted".
-  const other = mockReceiptCode(main, [0, 0], mockHex('some other params'))
+  const other = mockReceiptCode(e, [0, 0], mockHex('some other params'))
   await field.fill(other)
   await page.getByRole('button', { name: 'Check this code' }).click()
   await page.getByRole('button', { name: 'Run the light check' }).click()
@@ -344,21 +398,21 @@ test('a pasted code, an old link and a wrong text', async ({ page }) => {
 
   // The old link form still opens.
   await page.goto('/')
-  await page.goto(`/verify#${main.electionId}/${mockElection(verified, 'main').quarantined[0]}`)
+  await page.goto(`/verify#${e.electionId}/${e.quarantined[0]}`)
   await expect(page.getByTestId('hub-receipt-status')).toHaveAttribute('data-status', 'quarantined')
   await expect(page.getByTestId('vote-journey-step').nth(1)).toContainText('Held back, not logged yet')
 })
 
 test('every glossary term opens its help, on every page', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
-  const board = mockElection(stock, 'board').electionId
+  await switchHub(page, hub(main))
+  const board = mockElection(main, 'board').electionId
   const seen = new Set<string>()
   for (const path of [
     '/',
     '/how-it-works',
     '/wardens',
-    `/wardens/${stock.wardens[0].wardenId}`,
+    `/wardens/${main.wardens[0].wardenId}`,
     '/verify',
     `/elections/${board}`,
     `/elections/${board}?tab=participation`,
@@ -380,24 +434,25 @@ test('every glossary term opens its help, on every page', async ({ page }) => {
     }
   }
   // The words an outsider meets first are all explained somewhere.
-  for (const id of ['warden', 'hub', 'threshold', 'committee', 'stock', 'receipt', 'trusted-wardens', 'revote', 'excluded', 'census']) {
+  for (const id of ['warden', 'hub', 'threshold', 'committee', 'ballot-rules', 'receipt', 'trusted-wardens', 'revote', 'excluded', 'census']) {
     expect(seen, id).toContain(id)
   }
   await page.goto('/how-it-works')
-  await expect(page.getByTestId('glossary-list').locator('[data-glossary-entry]')).toHaveCount(25)
+  await expect(page.getByTestId('glossary-list').locator('[data-glossary-entry]')).toHaveCount(glossaryTerms.length)
 })
 
 test('a small finished election is checked as its page opens, and the result block shows the outcome', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
-  await pasteTrustedList(page, mockTrustedList(stock))
-  await page.goto(`/elections/${mockElection(stock, 'board').electionId}`)
+  await switchHub(page, hub(main))
+  await pasteTrustedList(page, mockTrustedList(main))
+  await page.goto(`/elections/${mockElection(main, 'board').electionId}`)
   // Nothing is pressed: the page starts the check and the mark follows the trusted list.
   const block = page.getByTestId('result-block')
   await expect(block).toHaveAttribute('data-mark', 'checked', { timeout: 15_000 })
   await expect(block.getByTestId('result-mark')).toContainText('checked by your browser: these totals are the sum of the counted ballots')
-  await expect(block.getByTestId('trust-short')).toHaveText('In short: the count adds up, but nothing proves that each ballot followed the rules.')
-  await expect(block.getByTestId('ballots-unproven')).toContainText('Ballots are not proven valid in this election: a dishonest voter could have changed these totals.')
+  await expect(block.getByTestId('trust-short')).toHaveText('In short: the count adds up, and every ballot carries a proof that it followed the rules.')
+  await expect(block.getByTestId('ballots-proven')).toContainText('The hub and every warden checked each proof when the ballot arrived.')
+  await expect(block.getByTestId('layout-result')).toHaveAttribute('data-consistent', 'true')
   await expect(page.getByTestId('verdict-badge')).toHaveText('The count is correct')
   await expect(page.getByTestId('auto-check')).toContainText('started this check by itself')
   await expect(page.getByRole('button', { name: 'Verify again' })).toBeEnabled()
@@ -406,9 +461,9 @@ test('a small finished election is checked as its page opens, and the result blo
 
 test('the automatic check against the hub’s own list is worded as self-consistency, never "verified"', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
+  await switchHub(page, hub(main))
   await useNoList(page)
-  await page.goto(`/elections/${mockElection(stock, 'board').electionId}`)
+  await page.goto(`/elections/${mockElection(main, 'board').electionId}`)
   const block = page.getByTestId('result-block')
   await expect(block).toHaveAttribute('data-mark', 'self', { timeout: 15_000 })
   const mark = block.getByTestId('result-mark')
@@ -421,23 +476,23 @@ test('the automatic check against the hub’s own list is worded as self-consist
 
 test('a large election, an open one and a page opened with ?check=manual wait for the reader', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(verified))
-  await pasteTrustedList(page, mockTrustedList(verified))
+  await switchHub(page, hub(second))
+  await pasteTrustedList(page, mockTrustedList(second))
   // 3,000 ballots are far above the automatic limit: the button stays, with the reason.
-  await page.goto(`/elections/${mockElection(verified, 'many-proofs').electionId}`)
+  await page.goto(`/elections/${mockElection(second, 'many-proofs').electionId}`)
   await expect(page.getByTestId('auto-check-skipped')).toContainText('only downloads up to 4.0 MB start by themselves')
   await expect(page.getByRole('button', { name: 'Verify this election' })).toBeEnabled()
   await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
   await expect(page.getByTestId('count-unchecked')).toContainText('too large to check without asking')
   await expect(page.getByTestId('verification-report')).toHaveCount(0)
 
-  await page.goto(`/elections/${mockElection(verified, 'open').electionId}`)
+  await page.goto(`/elections/${mockElection(second, 'open').electionId}`)
   await expect(page.getByTestId('nothing-to-check')).toBeVisible()
   await expect(page.getByTestId('verification-plan')).toBeVisible()
   await expect(page.getByTestId('verification-report')).toHaveCount(0)
   await expect(page.getByTestId('verification-progress')).toHaveCount(0)
 
-  await page.goto(`/elections/${mockElection(verified, 'main').electionId}?check=manual`)
+  await page.goto(`/elections/${mockElection(second, 'main').electionId}?check=manual`)
   await expect(page.getByTestId('verification-plan')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Verify this election' })).toBeEnabled()
   await expect(page.getByTestId('verification-report')).toHaveCount(0)
@@ -446,13 +501,13 @@ test('a large election, an open one and a page opened with ?check=manual wait fo
 
 test('elections of the same title are told apart by date and id, in the list and on the page', async ({ page }) => {
   await page.goto('/')
-  await switchHub(page, hub(stock))
+  await switchHub(page, hub(main))
   await page.goto('/elections')
   const rows = page.getByTestId('election-row')
   await expect(rows.first().getByTestId('election-tell')).toHaveText(/^Voting (started|starts) \d{2} \w{3} \d{4}, \d{2}:\d{2} UTC · id [0-9a-f]{8}/)
   const tells = await page.getByTestId('election-tell').allTextContents()
   expect(new Set(tells).size).toBe(tells.length)
-  const board = mockElection(stock, 'board')
+  const board = mockElection(main, 'board')
   await page.goto(`/elections/${board.electionId}?check=manual`)
   await expect(page.getByTestId('election-identity')).toContainText(/Created \d{2} \w{3} \d{4}, \d{2}:\d{2} UTC/)
   // The three counts explain each other.
