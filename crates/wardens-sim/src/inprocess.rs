@@ -71,6 +71,7 @@ pub async fn start(work: &Path, opts: &ClusterOpts) -> Result<Cluster> {
             http_timeout_secs: None,
             proving_slots: None,
             progress_interval_secs: None,
+            body_mirror: Vec::new(),
         };
         wardens.push(warden::start(&run).await.context("starting warden")?);
     }
