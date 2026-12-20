@@ -148,11 +148,7 @@ impl HttpHubApi {
             .timeout(timeout)
             .build()
             .map_err(|e| NodeError::Http(e.to_string()))?;
-        let bodies = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| NodeError::Http(e.to_string()))?;
+        let bodies = body_client()?;
         Ok(HttpHubApi {
             client,
             bodies,
@@ -212,6 +208,94 @@ async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>,
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// A body read that sees no byte for this long ends (SPEC.md "Limits").
+pub(crate) const BODY_STALL: Duration = Duration::from_secs(10);
+/// Longest body read, however steadily the bytes come.
+pub(crate) const BODY_TOTAL: Duration = Duration::from_secs(60);
+
+/// The client of body reads: no redirect is followed, so the fetch token reaches only the
+/// configured source.
+pub(crate) fn body_client() -> Result<reqwest::Client, NodeError> {
+    reqwest::Client::builder()
+        .connect_timeout(BODY_STALL)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| NodeError::Http(e.to_string()))
+}
+
+/// Why a body read gave no answer.
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    /// The source sent another length than `exact`, or more than `max` bytes.
+    Wrong(String),
+    /// No byte for [`BODY_STALL`], or not complete within [`BODY_TOTAL`].
+    Stalled,
+    Failed(NodeError),
+}
+
+/// `GET url` with the fetch token, reading at most `max` bytes; with `exact`, a
+/// `Content-Length` other than it is refused before the body is read.
+pub(crate) async fn get_body(
+    client: &reqwest::Client,
+    url: &str,
+    token: &[u8; 32],
+    max: usize,
+    exact: Option<usize>,
+) -> Result<BodyAnswer, BodyError> {
+    let stalled = |_| BodyError::Stalled;
+    let unreachable = |e: reqwest::Error| BodyError::Failed(NodeError::Unreachable(e.to_string()));
+    let read = async {
+        let send = client
+            .get(url)
+            .header(FETCH_TOKEN_HEADER, hex32(token))
+            .send();
+        let mut resp = tokio::time::timeout(BODY_STALL, send)
+            .await
+            .map_err(stalled)?
+            .map_err(unreachable)?;
+        match resp.status().as_u16() {
+            200 => {}
+            404 => return Ok(BodyAnswer::NotFound),
+            410 => return Ok(BodyAnswer::Gone),
+            503 => {
+                let secs = (resp.headers().get("retry-after"))
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                    .unwrap_or(RETRY_AFTER_SECS);
+                return Ok(BodyAnswer::Busy {
+                    retry_after: Duration::from_secs(secs),
+                });
+            }
+            s => {
+                return Err(BodyError::Failed(NodeError::Http(format!(
+                    "HTTP {s} to a body read"
+                ))));
+            }
+        }
+        if let Some(n) = resp.content_length()
+            && exact.map_or(n > max as u64, |e| n != e as u64)
+        {
+            return Err(BodyError::Wrong(format!("Content-Length {n}")));
+        }
+        let mut body = Vec::with_capacity(exact.unwrap_or(0).min(max));
+        loop {
+            let chunk = tokio::time::timeout(BODY_STALL, resp.chunk())
+                .await
+                .map_err(stalled)?
+                .map_err(unreachable)?;
+            let Some(chunk) = chunk else {
+                return Ok(BodyAnswer::Bytes(body));
+            };
+            if body.len() + chunk.len() > max {
+                return Err(BodyError::Wrong("body longer than announced".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+    };
+    tokio::time::timeout(BODY_TOTAL, read)
+        .await
+        .unwrap_or(Err(BodyError::Stalled))
 }
 
 impl HubApi for HttpHubApi {
@@ -318,29 +402,14 @@ impl HubApi for HttpHubApi {
         max: usize,
         token: &[u8; 32],
     ) -> Result<BodyAnswer, NodeError> {
-        let resp = self
-            .bodies
-            .get(format!("{}{}", self.base, routes::body(id, hash)))
-            .header(FETCH_TOKEN_HEADER, hex32(token))
-            .send()
+        let url = format!("{}{}", self.base, routes::body(id, hash));
+        get_body(&self.bodies, &url, token, max, None)
             .await
-            .map_err(|e| NodeError::Unreachable(e.to_string()))?;
-        match resp.status().as_u16() {
-            200 => Ok(BodyAnswer::Bytes(read_capped(resp, max).await?)),
-            404 => Ok(BodyAnswer::NotFound),
-            410 => Ok(BodyAnswer::Gone),
-            503 => {
-                let secs = (resp.headers().get("retry-after"))
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(RETRY_AFTER_SECS);
-                Ok(BodyAnswer::Busy {
-                    retry_after: Duration::from_secs(secs),
-                })
-            }
-            s => Err(NodeError::Http(format!(
-                "hub answered HTTP {s} to a body read"
-            ))),
-        }
+            .map_err(|e| match e {
+                BodyError::Wrong(m) => NodeError::Http(m),
+                BodyError::Stalled => NodeError::Unreachable("body read stalled".into()),
+                BodyError::Failed(e) => e,
+            })
     }
 
     fn notify(&self, msg: WardenToHub) {

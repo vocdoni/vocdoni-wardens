@@ -238,7 +238,23 @@ target/release/warden policy --data-dir $D/w1 --election <election id hex>  # wh
 `crates/wardens-daemons/tests/smoke.rs` runs one election on these entry points.
 `warden run --body-mirror <url>` (repeatable) names caches of the hub's body route, tried in
 order before the hub; each must be `https` unless its host is loopback, or the warden refuses to
-start. This build checks the list and still reads every body from the hub.
+start. A mirror that serves a wrong body or stalls is skipped for a while, and the hub is always
+the last source ([Limits](SPEC.md#155-limits)).
+
+Running a caching mirror. Any HTTP cache in front of the hub works if it:
+
+- serves `GET /v1/elections/{id}/bodies/{body_hash}` under the URL given to `--body-mirror`, and
+  forwards a miss to the hub with the request's `wardens-fetch` header, which carries the
+  warden's seats on the body route;
+- honours the hub's `Cache-Control` (a logged body is `immutable`, one not yet logged expires
+  within the hour) and never caches an error;
+- collapses concurrent misses of one address into one hub request, since every warden asks for
+  every body;
+- is reached over `https`, or on loopback on the warden's own host, so the token is not sent in
+  the clear.
+
+The warden checks every body against its address, so a mirror can delay a body but not change it.
+
 [Binaries and the ballot policy](SPEC.md#133-binaries-and-the-ballot-policy) lists the extra flags
 and the creation order; size `--proving-slots` and the deadlines from [The
 residual](SPEC.md#105-the-residual). The tally deadline can be extended by the organizer up to 24 h

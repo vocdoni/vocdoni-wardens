@@ -770,3 +770,60 @@ async fn a_hub_that_does_not_answer_is_unreachable() {
         Err(NodeError::Unreachable(_))
     ));
 }
+
+/// Spec "Warden: fetch, verify, record": `EnvelopesAvailable` is handled outside the election's
+/// queue. A ceremony stalls that queue on the hub's policy read; the announcement is still
+/// handed to the fetcher, whose report (no row yet: `Unavailable`) comes back at once.
+#[tokio::test]
+async fn envelopes_available_bypasses_the_election_queue() {
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 47);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut head = [0u8; 2048];
+                let n = tcp.peek(&mut head).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&head[..n]).to_lowercase();
+                if text.contains("upgrade: websocket") {
+                    let _ = tx.send(tcp);
+                } else if text.contains("/bodies/") {
+                    answer_http(tcp, census_route).await;
+                } else {
+                    // The ceremony's reads hang until the warden goes away.
+                    let mut buf = [0u8; 1024];
+                    while tcp.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                }
+            });
+        }
+    });
+    let hub = FakeWsHub {
+        sessions: tokio::sync::Mutex::new(rx),
+        registry: trusted_all(),
+    };
+    let handle = run(config("announce_bypass", url)).await.unwrap();
+    let (mut ws, _) = hub.accept().await;
+    send(&mut ws, 1, e.ceremony_request()).await;
+    let item = ([0xD1; 32], [0xB1; 32], 1000);
+    let announce = HubToWarden::EnvelopesAvailable {
+        election_id: e.eid(),
+        first_seq: 1,
+        items: vec![item],
+    };
+    send(&mut ws, 2, announce).await;
+    let r = timeout(Duration::from_secs(5), recv(&mut ws))
+        .await
+        .expect("a report while the ceremony is stalled");
+    assert!(r.id & (1 << 63) != 0, "warden-initiated");
+    assert_eq!(
+        r.msg,
+        WardenToHub::EnvelopesChecked {
+            election_id: e.eid(),
+            verified: vec![],
+            failed: vec![(item.0, ErrorCode::Unavailable)],
+        }
+    );
+    handle.kill().await;
+}

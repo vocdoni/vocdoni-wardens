@@ -1,53 +1,227 @@
-//! Interim body fetcher: the hub only, one body at a time, offered items before announced ones.
-//! Each body is checked ([`check_body`]) on the blocking pool and the results go to the sink in
-//! groups, at most one `verified` and one `failed` call per [`FLUSH_EVERY`].
+//! Body fetcher (SPEC.md "Warden: fetch, verify, record" and "Limits"): each `--body-mirror` in
+//! order, then the hub; offered items before announced ones, at most [`PER_ELECTION`] fetches per
+//! election and [`PER_WARDEN`] in all. Bodies are checked on the blocking pool and the results go
+//! to the sink.
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use wardens_protocol::ElectionId;
-use wardens_protocol::body::max_body_len;
-use wardens_protocol::wire::ANNOUNCE_WINDOW;
+use wardens_protocol::body::{body_hash, max_body_len};
+use wardens_protocol::wire::{ANNOUNCE_WINDOW, routes};
 
-use crate::bodies::{BodyFetcher, BodySink, Failed, Item, Verified, check_body};
+use crate::bodies::{ANY_LEN, BodyFetcher, BodySink, Failed, Item, Verified, check_body};
 use crate::config::Url;
-use crate::hub_api::{BodyAnswer, HubApi};
-use crate::store::{self, ElectionRow};
+use crate::hub_api::{BodyAnswer, BodyError, HubApi, body_client, get_body};
+use crate::store::{self, ElectionRow, MIN_FREE_BYTES};
 use crate::{Core, blocking, locked};
 
+/// Fetches running at once for one election.
+pub(crate) const PER_ELECTION: usize = 16;
+/// Fetches running at once on this warden: at most 64 bodies of `max_body_len` in memory.
+pub(crate) const PER_WARDEN: usize = 64;
+/// First skip of a mirror that served a wrong body; each fault while not skipped doubles it.
+pub(crate) const SKIP_FIRST: Duration = Duration::from_secs(60);
+pub(crate) const SKIP_MAX: Duration = Duration::from_secs(600);
 /// Two sink calls per flush keep `EnvelopesChecked` within `MAX_PUSHES_PER_SEC`.
 const FLUSH_EVERY: Duration = Duration::from_millis(500);
-/// Longest wait on a busy hub before the item is reported `Unavailable`.
+/// Longest wait on a busy hub, once per item, before the item is reported `Unavailable`.
 const MAX_BUSY_WAIT: Duration = Duration::from_secs(5);
+/// How often the dispatcher looks whether the node still lives.
+const TICK: Duration = Duration::from_secs(1);
 
+/// One election's items: offered (urgent) and announced ones, and its fetches running.
 #[derive(Default)]
-struct Queue {
-    urgent: VecDeque<(ElectionId, Item)>,
-    announced: VecDeque<(ElectionId, Item)>,
-    /// Unfetched announced items per election, at most `ANNOUNCE_WINDOW`.
-    held: HashMap<ElectionId, u64>,
+struct Lane {
+    urgent: VecDeque<Item>,
+    prefetch: VecDeque<Item>,
+    running: usize,
+    /// Announced items not fetched yet, queued or running: at most `ANNOUNCE_WINDOW`.
+    held: u64,
 }
 
-struct HubFetcher {
-    queue: Mutex<Queue>,
-    wake: Notify,
-    sink: Arc<dyn BodySink>,
+/// What waits and what runs; elections take turns.
+#[derive(Default)]
+struct Sched {
+    lanes: HashMap<ElectionId, Lane>,
+    order: VecDeque<ElectionId>,
+    total: usize,
 }
 
-impl BodyFetcher for HubFetcher {
-    fn announce(&self, eid: ElectionId, _first_seq: u64, items: Vec<Item>) {
-        let mut over = Vec::new();
-        {
-            let mut q = locked(&self.queue);
-            for item in items {
-                let held = q.held.entry(eid).or_default();
-                if *held >= ANNOUNCE_WINDOW {
-                    over.push((item, Failed::Unavailable));
+impl Sched {
+    fn lane(&mut self, eid: ElectionId) -> &mut Lane {
+        if !self.lanes.contains_key(&eid) {
+            self.order.push_back(eid);
+        }
+        self.lanes.entry(eid).or_default()
+    }
+
+    /// Queues an announced item; false over the window.
+    fn prefetch(&mut self, eid: ElectionId, item: Item) -> bool {
+        let lane = self.lane(eid);
+        if lane.held >= ANNOUNCE_WINDOW {
+            return false;
+        }
+        lane.held += 1;
+        lane.prefetch.push_back(item);
+        true
+    }
+
+    /// Queues an offered item, taking it out of the announced ones.
+    fn urgent(&mut self, eid: ElectionId, item: Item) {
+        let lane = self.lane(eid);
+        let before = lane.prefetch.len();
+        lane.prefetch.retain(|i| i.pkg_digest != item.pkg_digest);
+        lane.held -= (before - lane.prefetch.len()) as u64;
+        if !lane.urgent.contains(&item) {
+            lane.urgent.push_back(item);
+        }
+    }
+
+    /// The next item to fetch within the bounds: every urgent one before any announced one,
+    /// announced ones only with `prefetch_ok`. The flag is true for an urgent item.
+    fn next(&mut self, prefetch_ok: bool) -> Option<(ElectionId, Item, bool)> {
+        if self.total >= PER_WARDEN {
+            return None;
+        }
+        for urgent in [true, false] {
+            if !urgent && !prefetch_ok {
+                break;
+            }
+            for _ in 0..self.order.len() {
+                let eid = self.order.pop_front()?;
+                self.order.push_back(eid);
+                let lane = self.lanes.get_mut(&eid)?;
+                if lane.running >= PER_ELECTION {
                     continue;
                 }
-                *held += 1;
-                q.announced.push_back((eid, item));
+                let queue = if urgent {
+                    &mut lane.urgent
+                } else {
+                    &mut lane.prefetch
+                };
+                if let Some(item) = queue.pop_front() {
+                    lane.running += 1;
+                    self.total += 1;
+                    return Some((eid, item, urgent));
+                }
+            }
+        }
+        None
+    }
+
+    /// A fetch `next` gave out ended.
+    fn done(&mut self, eid: ElectionId, urgent: bool) {
+        self.total -= 1;
+        if let Some(lane) = self.lanes.get_mut(&eid) {
+            lane.running -= 1;
+            if !urgent {
+                lane.held -= 1;
+            }
+        }
+        self.tidy(eid);
+    }
+
+    /// Takes every queued announced item out (the disk floor).
+    fn drain_prefetch(&mut self) -> Vec<(ElectionId, Item)> {
+        let mut out = Vec::new();
+        for (eid, lane) in &mut self.lanes {
+            lane.held -= lane.prefetch.len() as u64;
+            out.extend(lane.prefetch.drain(..).map(|i| (*eid, i)));
+        }
+        out
+    }
+
+    fn forget(&mut self, eid: &ElectionId) {
+        if let Some(lane) = self.lanes.get_mut(eid) {
+            lane.held -= lane.prefetch.len() as u64;
+            lane.prefetch.clear();
+            lane.urgent.clear();
+        }
+        self.tidy(*eid);
+    }
+
+    fn tidy(&mut self, eid: ElectionId) {
+        let idle = (self.lanes.get(&eid)).is_some_and(|l| {
+            l.running == 0 && l.held == 0 && l.urgent.is_empty() && l.prefetch.is_empty()
+        });
+        if idle {
+            self.lanes.remove(&eid);
+            self.order.retain(|e| *e != eid);
+        }
+    }
+}
+
+/// A mirror's skip after wrong bodies: 60 s, doubling to 10 min while it keeps failing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Skip {
+    until: Option<Instant>,
+    next: Duration,
+}
+
+impl Default for Skip {
+    fn default() -> Self {
+        Skip {
+            until: None,
+            next: SKIP_FIRST,
+        }
+    }
+}
+
+impl Skip {
+    pub(crate) fn skipped(&self, now: Instant) -> bool {
+        self.until.is_some_and(|u| now < u)
+    }
+
+    /// A fault seen while already skipped (fetches started before the skip) does not double it.
+    pub(crate) fn fault(&mut self, now: Instant) {
+        if self.skipped(now) {
+            return;
+        }
+        self.until = Some(now + self.next);
+        self.next = (self.next * 2).min(SKIP_MAX);
+    }
+
+    pub(crate) fn good(&mut self) {
+        *self = Skip::default();
+    }
+}
+
+/// Where bodies come from: the mirrors, each with its skip, then the hub.
+struct Sources<A> {
+    mirrors: Vec<(Url, Mutex<Skip>)>,
+    client: Option<reqwest::Client>,
+    hub: A,
+}
+
+struct Fetcher<A> {
+    sched: Mutex<Sched>,
+    wake: Notify,
+    sink: Arc<dyn BodySink>,
+    sources: Arc<Sources<A>>,
+    /// Election rows read for the checks; dropped with `forget`.
+    rows: Mutex<HashMap<ElectionId, Arc<ElectionRow>>>,
+    /// The data directory, for the disk floor.
+    data_dir: Option<PathBuf>,
+}
+
+impl<A: HubApi + 'static> BodyFetcher for Fetcher<A> {
+    fn announce(&self, eid: ElectionId, _first_seq: u64, items: Vec<Item>) {
+        let disk = self.disk_ok();
+        let max = locked(&self.rows)
+            .get(&eid)
+            .map(|r| max_body_len(&r.params));
+        let mut over = Vec::new();
+        {
+            let mut s = locked(&self.sched);
+            for item in items {
+                let too_long = max.is_some_and(|m| item.len as usize > m);
+                if !disk || too_long || !s.prefetch(eid, item) {
+                    over.push((item, Failed::Unavailable));
+                }
             }
         }
         if !over.is_empty() {
@@ -57,155 +231,426 @@ impl BodyFetcher for HubFetcher {
     }
 
     fn urgent(&self, eid: ElectionId, items: Vec<Item>) {
-        locked(&self.queue)
-            .urgent
-            .extend(items.into_iter().map(|i| (eid, i)));
+        let mut s = locked(&self.sched);
+        for item in items {
+            s.urgent(eid, item);
+        }
+        drop(s);
         self.wake.notify_one();
     }
 
     fn forget(&self, eid: &ElectionId) {
-        let mut q = locked(&self.queue);
-        q.urgent.retain(|(e, _)| e != eid);
-        q.announced.retain(|(e, _)| e != eid);
-        q.held.remove(eid);
+        locked(&self.sched).forget(eid);
+        locked(&self.rows).remove(eid);
     }
 }
 
-impl HubFetcher {
-    fn next(&self) -> Option<(ElectionId, Item)> {
-        let mut q = locked(&self.queue);
-        if let Some(job) = q.urgent.pop_front() {
-            return Some(job);
+impl<A> Fetcher<A> {
+    /// False under [`MIN_FREE_BYTES`] free on the data directory: no pre-fetch.
+    fn disk_ok(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        if let Some(free) = crate::hooks::free_bytes_override() {
+            return free >= MIN_FREE_BYTES;
         }
-        let (eid, item) = q.announced.pop_front()?;
-        if let Some(n) = q.held.get_mut(&eid) {
-            *n = n.saturating_sub(1);
-        }
-        Some((eid, item))
+        let Some(dir) = &self.data_dir else {
+            return true;
+        };
+        rustix::fs::statvfs(dir)
+            .map(|s| s.f_bavail.saturating_mul(s.f_frsize) >= MIN_FREE_BYTES)
+            .unwrap_or(true)
     }
 }
 
-/// Reads `item`'s body from the hub: a wrong body is read once more, a busy hub waited for once.
+/// A body checked against its item: not the announced bytes, or the result of [`check_body`].
+enum Checked {
+    Wrong,
+    Done(Result<Verified, Failed>),
+}
+
+/// Length and address first (a wrong body is the source's fault), then [`check_body`].
+async fn check(core: &Weak<Core>, row: &Arc<ElectionRow>, item: Item, bytes: Vec<u8>) -> Checked {
+    let Some(core) = core.upgrade() else {
+        return Checked::Done(Err(Failed::Unavailable));
+    };
+    let row = row.clone();
+    blocking(move || {
+        let len_ok = item.len == ANY_LEN || bytes.len() == item.len as usize;
+        if !len_ok || body_hash(&bytes) != item.body_hash {
+            return Ok(Checked::Wrong);
+        }
+        Ok(Checked::Done(check_body(
+            &core,
+            &row,
+            &item,
+            &bytes,
+            crate::now_secs(),
+        )))
+    })
+    .await
+    .unwrap_or(Checked::Done(Err(Failed::Unavailable)))
+}
+
+fn metric(core: &Weak<Core>, fetched: bool) {
+    if let Some(core) = core.upgrade() {
+        if fetched {
+            core.metrics.body_fetched();
+        } else {
+            core.metrics.body_fetch_failed();
+        }
+    }
+}
+
+/// Reads and checks one body: each mirror not skipped, then the hub. A mirror's 404 or error
+/// moves on; only the hub's 404 or 410 drops the item. A wrong body from the hub is read once
+/// more, then the item is `Unavailable`.
 async fn fetch_one<A: HubApi>(
-    core: &Arc<Core>,
-    hub: &A,
-    row: &ElectionRow,
+    core: Weak<Core>,
+    src: Arc<Sources<A>>,
+    row: Arc<ElectionRow>,
     item: Item,
+    token: [u8; 32],
 ) -> Result<Verified, Failed> {
     let max = max_body_len(&row.params);
-    let mut busy_waited = false;
-    for _ in 0..2 {
-        let token = core.fetch_token();
-        let bytes = match hub
-            .body(&row.election_id, &item.body_hash, max, &token)
-            .await
-        {
-            Ok(BodyAnswer::Bytes(b)) => b,
-            Ok(BodyAnswer::Busy { retry_after }) if !busy_waited => {
-                core.metrics.body_fetch_failed();
-                busy_waited = true;
-                tokio::time::sleep(retry_after.min(MAX_BUSY_WAIT)).await;
+    let exact = (item.len != ANY_LEN).then_some(item.len as usize);
+    if exact.is_some_and(|n| n > max) {
+        return Err(Failed::Unavailable);
+    }
+    let cap = exact.unwrap_or(max);
+    let eid = row.election_id;
+    let path = routes::body(&eid, &item.body_hash);
+    for (url, skip) in &src.mirrors {
+        let Some(client) = &src.client else { break };
+        if locked(skip).skipped(Instant::now()) {
+            continue;
+        }
+        let at = format!("{}{path}", url.as_str().trim_end_matches('/'));
+        let fault = match get_body(client, &at, &token, cap, exact).await {
+            Ok(BodyAnswer::Bytes(b)) => match check(&core, &row, item, b).await {
+                Checked::Done(r) => {
+                    metric(&core, true);
+                    locked(skip).good();
+                    return r;
+                }
+                Checked::Wrong => "wrong body",
+            },
+            // A stall costs every item `BODY_STALL`: skipped like a wrong body.
+            Err(BodyError::Wrong(_)) => "wrong length",
+            Err(BodyError::Stalled) => "stalled",
+            Ok(answer) => {
+                metric(&core, false);
+                tracing::debug!(mirror = %url, ?answer, "body mirror: no body");
                 continue;
             }
-            // A 404 or 410 drops the item at once.
-            Ok(_) => {
-                core.metrics.body_fetch_failed();
-                return Err(Failed::Unavailable);
-            }
-            Err(_) => {
-                core.metrics.body_fetch_failed();
+            Err(BodyError::Failed(e)) => {
+                metric(&core, false);
+                tracing::debug!(mirror = %url, error = %e, "body mirror: read failed");
                 continue;
             }
         };
-        core.metrics.body_fetched();
-        let (c, r) = (core.clone(), row.clone());
-        let checked = blocking(move || Ok(check_body(&c, &r, &item, &bytes, crate::now_secs())))
-            .await
-            .unwrap_or(Err(Failed::Unavailable));
-        match checked {
-            Err(Failed::Unavailable) => continue,
-            other => return other,
+        metric(&core, false);
+        locked(skip).fault(Instant::now());
+        tracing::warn!(mirror = %url, reason = fault, "body mirror skipped");
+    }
+    let (mut tries, mut waited) = (0, false);
+    while tries < 2 {
+        match src.hub.body(&eid, &item.body_hash, cap, &token).await {
+            Ok(BodyAnswer::Bytes(b)) => match check(&core, &row, item, b).await {
+                Checked::Done(r) => {
+                    metric(&core, true);
+                    return r;
+                }
+                Checked::Wrong => tries += 1,
+            },
+            Ok(BodyAnswer::Busy { retry_after }) if !waited => {
+                waited = true;
+                metric(&core, false);
+                tokio::time::sleep(retry_after.min(MAX_BUSY_WAIT)).await;
+                continue;
+            }
+            Ok(answer) => {
+                metric(&core, false);
+                tracing::debug!(?answer, "hub: no body");
+                return Err(Failed::Unavailable);
+            }
+            Err(_) => tries += 1,
         }
+        metric(&core, false);
     }
     Err(Failed::Unavailable)
 }
 
-async fn run<A: HubApi>(core: Weak<Core>, fetcher: Weak<HubFetcher>, hub: A) {
-    let mut rows: HashMap<ElectionId, Option<ElectionRow>> = HashMap::new();
-    let mut verified: HashMap<ElectionId, Vec<Verified>> = HashMap::new();
-    let mut failed: HashMap<ElectionId, Vec<(Item, Failed)>> = HashMap::new();
+/// Checked results not yet handed to the sink.
+#[derive(Default)]
+struct Results {
+    verified: HashMap<ElectionId, Vec<Verified>>,
+    failed: HashMap<ElectionId, Vec<(Item, Failed)>>,
+    /// An offered item's result waits for no flush.
+    urgent: bool,
+}
+
+impl Results {
+    fn push(&mut self, eid: ElectionId, item: Item, r: Result<Verified, Failed>) {
+        match r {
+            Ok(v) => self.verified.entry(eid).or_default().push(v),
+            Err(why) => self.failed.entry(eid).or_default().push((item, why)),
+        }
+    }
+
+    fn flush(&mut self, sink: &dyn BodySink) {
+        for (eid, v) in self.verified.drain() {
+            sink.verified(eid, v);
+        }
+        for (eid, f) in self.failed.drain() {
+            sink.failed(eid, f);
+        }
+        self.urgent = false;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.verified.is_empty() && self.failed.is_empty()
+    }
+}
+
+type Job = (ElectionId, Item, bool);
+
+/// Hands out fetches within the bounds and collects their results until the node is gone; the
+/// fetches running then are dropped with it.
+async fn run<A: HubApi + 'static>(core: Weak<Core>, fetcher: Weak<Fetcher<A>>) {
+    let mut tasks: JoinSet<Result<Verified, Failed>> = JoinSet::new();
+    let mut jobs: HashMap<tokio::task::Id, Job> = HashMap::new();
+    let mut results = Results::default();
     let mut last_flush = tokio::time::Instant::now();
     loop {
-        let (Some(core), Some(f)) = (core.upgrade(), fetcher.upgrade()) else {
+        let (Some(c), Some(f)) = (core.upgrade(), fetcher.upgrade()) else {
             return;
         };
-        if core.is_dead() {
+        if c.is_dead() {
             return;
+        }
+        let prefetch_ok = f.disk_ok();
+        if !prefetch_ok {
+            for (eid, item) in locked(&f.sched).drain_prefetch() {
+                results.push(eid, item, Err(Failed::Unavailable));
+            }
+        }
+        loop {
+            let next = locked(&f.sched).next(prefetch_ok);
+            let Some((eid, item, urgent)) = next else {
+                break;
+            };
+            let Some(row) = election_row(&c, &f, eid).await else {
+                locked(&f.sched).done(eid, urgent);
+                results.push(eid, item, Err(Failed::Unavailable));
+                results.urgent |= urgent;
+                continue;
+            };
+            let job = fetch_one(core.clone(), f.sources.clone(), row, item, c.fetch_token());
+            jobs.insert(tasks.spawn(job).id(), (eid, item, urgent));
         }
         let due = last_flush + FLUSH_EVERY;
-        if tokio::time::Instant::now() >= due {
-            for (eid, v) in verified.drain() {
-                f.sink.verified(eid, v);
-            }
-            for (eid, x) in failed.drain() {
-                f.sink.failed(eid, x);
-            }
+        if results.urgent || (!results.is_empty() && tokio::time::Instant::now() >= due) {
+            results.flush(&*f.sink);
             last_flush = tokio::time::Instant::now();
         }
-        let Some((eid, item)) = f.next() else {
-            let pending = !verified.is_empty() || !failed.is_empty();
-            let wait = async {
-                if pending {
-                    tokio::time::sleep_until(due).await
-                } else {
-                    std::future::pending().await
+        let pending = !results.is_empty();
+        let flush_at = async move {
+            if !pending {
+                std::future::pending().await
+            } else {
+                tokio::time::sleep_until(due).await
+            }
+        };
+        drop(c);
+        tokio::select! {
+            _ = f.wake.notified() => {}
+            Some(done) = tasks.join_next_with_id() => {
+                let (id, r) = match done {
+                    Ok((id, r)) => (id, r),
+                    Err(e) => (e.id(), Err(Failed::Unavailable)),
+                };
+                if let Some((eid, item, urgent)) = jobs.remove(&id) {
+                    locked(&f.sched).done(eid, urgent);
+                    results.push(eid, item, r);
+                    results.urgent |= urgent;
                 }
-            };
-            let wake = f.wake.notified();
-            drop(core);
-            tokio::select! {
-                _ = wake => {}
-                _ = wait => {}
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
-            continue;
-        };
-        let row = match rows.get(&eid) {
-            Some(r) => r.clone(),
-            None => {
-                let r = core
-                    .db(move |c| store::election(c, &eid))
-                    .await
-                    .ok()
-                    .flatten();
-                rows.insert(eid, r.clone());
-                r
-            }
-        };
-        let Some(row) = row else {
-            continue;
-        };
-        match fetch_one(&core, &hub, &row, item).await {
-            Ok(v) => verified.entry(eid).or_default().push(v),
-            Err(why) => failed.entry(eid).or_default().push((item, why)),
+            _ = flush_at => {}
+            _ = tokio::time::sleep(TICK) => {}
         }
     }
 }
 
-/// The fetcher `lib.rs` installs. Mirrors are not read yet: every body comes from the hub.
+/// The election's row, read once; `None` for an election this warden does not hold.
+async fn election_row<A>(
+    core: &Arc<Core>,
+    f: &Fetcher<A>,
+    eid: ElectionId,
+) -> Option<Arc<ElectionRow>> {
+    if let Some(r) = locked(&f.rows).get(&eid) {
+        return Some(r.clone());
+    }
+    let row = Arc::new(core.db(move |c| store::election(c, &eid)).await.ok()??);
+    locked(&f.rows).insert(eid, row.clone());
+    Some(row)
+}
+
+/// The fetcher `lib.rs` installs: `mirrors` in order, then `hub`.
 pub(crate) fn start<A: HubApi + 'static>(
     core: &Arc<Core>,
-    _mirrors: &[Url],
+    mirrors: &[Url],
     hub: A,
     sink: Arc<dyn BodySink>,
 ) -> Arc<dyn BodyFetcher> {
-    let f = Arc::new(HubFetcher {
-        queue: Mutex::default(),
+    let client = if mirrors.is_empty() {
+        None
+    } else {
+        body_client()
+            .inspect_err(|e| tracing::error!(error = %e, "no body mirror client: hub only"))
+            .ok()
+    };
+    let data_dir = core
+        .with_db(|c| {
+            Ok(c.path()
+                .and_then(|p| std::path::Path::new(p).parent().map(Into::into)))
+        })
+        .ok()
+        .flatten();
+    let f = Arc::new(Fetcher {
+        sched: Mutex::default(),
         wake: Notify::new(),
         sink,
+        sources: Arc::new(Sources {
+            mirrors: (mirrors.iter())
+                .map(|m| (m.clone(), Mutex::default()))
+                .collect(),
+            client,
+            hub,
+        }),
+        rows: Mutex::default(),
+        data_dir,
     });
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn(run(Arc::downgrade(core), Arc::downgrade(&f), hub));
+        rt.spawn(run(Arc::downgrade(core), Arc::downgrade(&f)));
     }
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(n: u8) -> Item {
+        Item {
+            pkg_digest: [n; 32],
+            body_hash: [n; 32],
+            len: 100,
+            seq: Some(0),
+        }
+    }
+
+    /// SPEC.md "Limits": fetches for an offer run before any pre-fetch, whichever came first.
+    #[test]
+    fn urgent_items_go_before_prefetches() {
+        let mut s = Sched::default();
+        let (a, b) = ([1; 32], [2; 32]);
+        assert!(s.prefetch(a, item(1)));
+        assert!(s.prefetch(b, item(2)));
+        s.urgent(b, item(3));
+        s.urgent(a, item(4));
+        let order: Vec<u8> = std::iter::from_fn(|| s.next(true))
+            .map(|(_, i, _)| i.pkg_digest[0])
+            .collect();
+        assert_eq!(order.len(), 4);
+        assert!(
+            order[..2].contains(&3) && order[..2].contains(&4),
+            "{order:?}"
+        );
+        assert!(
+            order[2..].contains(&1) && order[2..].contains(&2),
+            "{order:?}"
+        );
+        // An offered item leaves the announced queue and its window slot.
+        let mut s = Sched::default();
+        assert!(s.prefetch(a, item(1)));
+        s.urgent(a, item(1));
+        assert_eq!(s.lanes[&a].held, 0);
+        assert_eq!(s.next(true).map(|(_, i, u)| (i, u)), Some((item(1), true)));
+        assert_eq!(s.next(true), None);
+    }
+
+    /// SPEC.md "Limits": at most 16 fetches per election and 64 per warden.
+    #[test]
+    fn at_most_16_per_election_and_64_per_warden() {
+        let mut s = Sched::default();
+        for e in 0..5u8 {
+            for n in 0..20u8 {
+                assert!(s.prefetch([e; 32], item(n)));
+            }
+        }
+        let mut per = HashMap::<ElectionId, usize>::new();
+        while let Some((eid, _, _)) = s.next(true) {
+            *per.entry(eid).or_default() += 1;
+        }
+        assert_eq!(per.values().sum::<usize>(), PER_WARDEN);
+        assert!(per.values().all(|n| *n <= PER_ELECTION), "{per:?}");
+        s.done([0; 32], false);
+        assert!(s.next(true).is_some(), "a slot freed is taken again");
+        assert_eq!(s.next(true), None);
+
+        let mut s = Sched::default();
+        for n in 0..20u8 {
+            s.urgent([9; 32], item(n));
+        }
+        assert_eq!(std::iter::from_fn(|| s.next(true)).count(), PER_ELECTION);
+    }
+
+    /// SPEC.md "Limits": under the disk floor announced items wait; offered ones go on.
+    #[test]
+    fn no_prefetch_under_the_floor_but_urgent_goes_on() {
+        let mut s = Sched::default();
+        assert!(s.prefetch([1; 32], item(1)));
+        s.urgent([1; 32], item(2));
+        assert_eq!(s.next(false).map(|(_, i, _)| i), Some(item(2)));
+        assert_eq!(s.next(false), None);
+        assert_eq!(s.drain_prefetch(), vec![([1; 32], item(1))]);
+        assert_eq!(s.lanes[&[1; 32]].held, 0);
+    }
+
+    /// SPEC.md "Limits": an item over the window is refused, and a finished one frees its slot.
+    #[test]
+    fn the_window_counts_queued_and_running_announced_items() {
+        let mut s = Sched::default();
+        let e = [1; 32];
+        for _ in 0..ANNOUNCE_WINDOW {
+            assert!(s.prefetch(e, item(1)));
+        }
+        assert!(!s.prefetch(e, item(2)));
+        let (_, _, urgent) = s.next(true).unwrap();
+        assert!(
+            !s.prefetch(e, item(2)),
+            "a running fetch still holds its slot"
+        );
+        s.done(e, urgent);
+        assert!(s.prefetch(e, item(2)));
+    }
+
+    /// SPEC.md "Limits": a mirror that served a wrong body is skipped 60 s, doubling to 10 min;
+    /// a fault seen while skipped does not double it, a good body resets it.
+    #[test]
+    fn mirror_skip_doubles_to_10_minutes() {
+        let t0 = Instant::now();
+        let mut k = Skip::default();
+        assert!(!k.skipped(t0));
+        let mut at = t0;
+        for want in [60, 120, 240, 480, 600, 600] {
+            k.fault(at);
+            k.fault(at + Duration::from_secs(1));
+            assert!(k.skipped(at + Duration::from_secs(want - 1)), "{want}");
+            assert!(!k.skipped(at + Duration::from_secs(want)), "{want}");
+            at += Duration::from_secs(want);
+        }
+        k.good();
+        k.fault(at);
+        assert!(!k.skipped(at + SKIP_FIRST));
+    }
 }
