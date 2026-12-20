@@ -519,8 +519,8 @@ async fn health() -> Response {
 /// Cheap refusals first (SPEC.md "Limits", "Ballot policy"), each before the next: the protocol
 /// header, the organizer allowlist on the leading params, the body (a policy over
 /// `MAX_POLICY_BYTES` refused), the params, the stored id, the committee's sessions, the
-/// organizer signature; only then the policy against the signed params, the census, and its
-/// registration. Election and policy are stored in one transaction.
+/// organizer signature; only then the policy against the signed params, the census, the live
+/// caps and its registration. Election and policy are stored in one transaction.
 async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: Body) -> ApiResult {
     require_protocol(&headers)?;
     let (bytes, _budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
@@ -615,6 +615,15 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     if app.dead.is_dead() {
         return Err(unavailable());
     }
+    let caps = store::LiveCaps {
+        per_organizer: app.config.max_live_elections_per_organizer,
+        total: app.config.max_live_elections,
+    };
+    // Before the costly circuit setup; creates are serialized here, and the insert checks again.
+    let pk = req.params.organizer_pk.clone();
+    app.db
+        .query(move |c| store::check_live_caps(c, &pk, caps))
+        .await?;
     // Registering builds the election circuit (matrix expansion and STARK setup).
     let validator = app.validator.clone();
     blocking(move || validator.register(&policy))
@@ -627,10 +636,6 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         policy,
     } = req;
     let (p, s, now) = (params.clone(), organizer_sig.clone(), now_ms());
-    let caps = store::LiveCaps {
-        per_organizer: app.config.max_live_elections_per_organizer,
-        total: app.config.max_live_elections,
-    };
     let inserted = app
         .db
         .write(move |c| store::insert_election(c, &p, &s, &census, &policy, now, caps))

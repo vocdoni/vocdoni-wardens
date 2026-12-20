@@ -1677,11 +1677,67 @@ async fn without_an_organizer_list_no_election_is_created() {
     }
 }
 
+/// The fake validator, counting the policies registered with it.
+struct CountsRegister(wardens_ballot::testing::DigestBoundProof, Arc<AtomicUsize>);
+
+impl wardens_protocol::validator::BallotValidator for CountsRegister {
+    fn check(
+        &self,
+        params: &wardens_protocol::params::ElectionParams,
+        package: &wardens_protocol::package::Package,
+        weight: u64,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.check(params, package, weight, proof)
+    }
+
+    fn serves(
+        &self,
+        params: &wardens_protocol::params::ElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.serves(params)
+    }
+
+    fn max_weight(&self, params: &wardens_protocol::params::ElectionParams) -> Option<u64> {
+        self.0.max_weight(params)
+    }
+
+    fn check_census(
+        &self,
+        params: &wardens_protocol::params::ElectionParams,
+        census: &[wardens_protocol::params::CensusEntry],
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.check_census(params, census)
+    }
+}
+
+impl wardens_ballot::validator::PolicyValidator for CountsRegister {
+    fn register(
+        &self,
+        policy: &wardens_ballot::params::StarkElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.register(policy)
+    }
+
+    fn unregister(&self, election_id: &wardens_protocol::ElectionId) {
+        self.0.unregister(election_id)
+    }
+}
+
+/// R44: the caps are checked before the election's circuit is set up, so a create over them
+/// never registers a policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_elections_are_capped_per_organizer_and_per_hub() {
-    let c = Cluster::start("api_live_caps", 3, |cfg| {
+    let registered = Arc::new(AtomicUsize::new(0));
+    let counter = registered.clone();
+    let c = Cluster::start("api_live_caps", 3, move |cfg| {
         cfg.max_live_elections_per_organizer = 1;
         cfg.max_live_elections = 2;
+        cfg.validator = Arc::new(CountsRegister(
+            wardens_ballot::testing::DigestBoundProof::new(),
+            counter.clone(),
+        ));
     })
     .await;
     let spec = ElectionSpec::new(3, 2, 2, 1, 3);
@@ -1704,6 +1760,7 @@ async fn live_elections_are_capped_per_organizer_and_per_hub() {
         let (s, _) = c.http.get(&routes::election(&eid)).await;
         assert_eq!(s, 404);
     }
+    assert_eq!(registered.load(Ordering::SeqCst), 2);
     c.kill().await;
 }
 
