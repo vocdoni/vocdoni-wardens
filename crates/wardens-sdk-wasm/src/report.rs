@@ -38,6 +38,8 @@ pub enum ReportCode {
     /// `incomplete`: the receipt's params are not the election's authenticated params. The
     /// receipt is unsigned, so this says nothing about the hub's data.
     ReceiptParamsMismatch,
+    /// `incomplete`: ballot proofs were asked for and the hub serves no ballot policy.
+    NoBallotPolicy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -113,6 +115,8 @@ pub struct Report {
     pub consistency: Option<Consistency>,
     pub excluded_count: Option<u64>,
     pub partials: Option<u64>,
+    /// Size of the counted set a full check rebuilt; `null` without one.
+    pub counted_count: Option<u64>,
     pub check_kind: CheckKind,
     /// Every ballot proof was checked against the bound policy, and passed.
     pub ballot_proofs_checked: bool,
@@ -149,6 +153,7 @@ impl Report {
             consistency: None,
             excluded_count: None,
             partials: None,
+            counted_count: None,
             check_kind,
             ballot_proofs_checked: false,
             warnings: Vec::new(),
@@ -183,6 +188,17 @@ impl Report {
         self.error_code = Some(ReportCode::ReceiptParamsMismatch);
     }
 
+    /// Proofs were asked for and there is no policy to check them against: no verdict.
+    pub(crate) fn no_ballot_policy(&mut self) {
+        self.stop(
+            Verdict::Incomplete,
+            format!(
+                "{BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election"
+            ),
+        );
+        self.error_code = Some(ReportCode::NoBallotPolicy);
+    }
+
     pub(crate) fn refuted(&mut self, e: VerifyError) {
         let (verdict, error) = verify_verdict(e);
         self.stop(verdict, error);
@@ -190,6 +206,7 @@ impl Report {
 
     /// A full check that passed; without its proofs it says so in `warnings`.
     pub(crate) fn proven(&mut self, c: CheckedElection, with_proofs: bool) {
+        self.counted_count = Some(c.counted);
         let o = c.outcome;
         self.verdict = Verdict::Verified;
         self.params_digest = Some(hex::encode(c.params.digest()));

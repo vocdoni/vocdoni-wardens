@@ -70,6 +70,7 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
   consistency: oneOf('consistent', 'noCrossCheck', null),
   excludedCount: nullable(isCount),
   partials: nullable(isCount),
+  countedCount: nullable(isCount),
   checkKind: oneOf(...CHECK_KINDS),
   ballotProofsChecked: isBool,
   warnings: isWarnings,
@@ -77,7 +78,7 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
   trustListSha256: nullable(isHex32),
   bytesReceived: isCount,
   error: nullable(isString),
-  errorCode: oneOf('receipt_params_mismatch', null),
+  errorCode: oneOf('receipt_params_mismatch', 'no_ballot_policy', null),
 };
 
 /**
@@ -85,6 +86,9 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
  * receipts are unsigned, so this is `incomplete`, never `refuted` (ruling R36).
  */
 export const RECEIPT_PARAMS_MISMATCH = 'receipt_params_mismatch';
+
+/** The `errorCode` of a proof-checking run on an election whose hub serves no ballot policy. */
+export const NO_BALLOT_POLICY = 'no_ballot_policy';
 
 /**
  * The warning of a full check that did not check the ballot proofs: every other check passed,
@@ -95,6 +99,10 @@ export const BALLOT_PROOFS_NOT_CHECKED = 'ballot proofs not checked';
 /** Whether the report is an `incomplete` run on a receipt that does not match the election. */
 export const isReceiptParamsMismatch = (report: Pick<Report, 'verdict' | 'errorCode'>): boolean =>
   report.verdict === 'incomplete' && report.errorCode === RECEIPT_PARAMS_MISMATCH;
+
+/** Whether the report is an `incomplete` proof-checking run that found no policy to check against. */
+export const isNoBallotPolicy = (report: Pick<Report, 'verdict' | 'errorCode'>): boolean =>
+  report.verdict === 'incomplete' && report.errorCode === NO_BALLOT_POLICY;
 
 // The error can quote the hub; it is shown to readers, so it is bounded.
 const MAX_ERROR_CHARS = 2048;
@@ -150,6 +158,7 @@ export const localReport = (
   consistency: null,
   excludedCount: null,
   partials: null,
+  countedCount: null,
   checkKind: context.checkKind,
   ballotProofsChecked: false,
   warnings: [],

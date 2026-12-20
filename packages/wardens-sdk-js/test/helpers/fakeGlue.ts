@@ -153,6 +153,7 @@ export async function verify_election(
     consistency: 'consistent',
     excludedCount: 0,
     partials: 0,
+    countedCount: 1,
     checkKind: checkBallotProofs ? 'fullWithProofs' : 'full',
     ballotProofsChecked: checkBallotProofs,
     warnings: checkBallotProofs ? [] : ['ballot proofs not checked'],

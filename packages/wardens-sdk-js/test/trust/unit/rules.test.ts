@@ -113,6 +113,7 @@ const sdkFor = (list: string | undefined) => {
         consistency: null,
         excludedCount: null,
         partials: null,
+        countedCount: null,
         checkKind: call.kind === 'checkReceipt' ? 'light' : 'full',
         ballotProofsChecked: false,
         warnings: [],

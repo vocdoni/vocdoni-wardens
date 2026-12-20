@@ -56,6 +56,7 @@ const report = (over: Partial<Report>): Report => ({
   consistency: null,
   excludedCount: null,
   partials: null,
+  countedCount: null,
   checkKind: 'full',
   ballotProofsChecked: false,
   warnings: [],

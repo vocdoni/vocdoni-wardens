@@ -19,8 +19,7 @@ use wardens_sdk::{
 };
 
 use crate::report::{
-    BALLOT_PROOFS_NOT_CHECKED, CheckKind, ReceiptReport, Report, TrustSource, Verdict,
-    awaits_tally, fetch_verdict,
+    CheckKind, ReceiptReport, Report, TrustSource, Verdict, awaits_tally, fetch_verdict,
 };
 
 /// One request, body included: a 64 MiB batch on a slow link.
@@ -28,7 +27,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The SDK's streaming check of an election against `trusted_list_text` (`hub` with an empty
 /// list: the hub's `/v1/wardens`), its ballot proofs too with `check_ballot_proofs`; a report
-/// without them warns [`BALLOT_PROOFS_NOT_CHECKED`]. `expected_params_hex` pins the params first.
+/// without them warns [`BALLOT_PROOFS_NOT_CHECKED`](crate::report::BALLOT_PROOFS_NOT_CHECKED). `expected_params_hex` pins the params first.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_election(
     hub_url: &str,
@@ -396,14 +395,7 @@ async fn election(
             }
             // No policy to check against (an election finished before policies were stored, or
             // a hub that withholds it): no verdict; `--no-proofs` audits the rest.
-            Ok(false) => {
-                return r.stop(
-                    Verdict::Incomplete,
-                    format!(
-                        "{BALLOT_PROOFS_NOT_CHECKED}: the hub serves no ballot policy for this election"
-                    ),
-                );
-            }
+            Ok(false) => return r.no_ballot_policy(),
             Err((verdict, e)) => return r.stop(verdict, e),
         }
     }

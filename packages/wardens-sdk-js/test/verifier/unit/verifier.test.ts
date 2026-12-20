@@ -29,6 +29,7 @@ const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) =
   consistency: 'consistent',
   excludedCount: 0,
   partials: 3,
+  countedCount: 2,
   checkKind:
     call.kind === 'checkReceipt' ? 'light' : call.checkBallotProofs ? 'fullWithProofs' : 'full',
   ballotProofsChecked: call.checkBallotProofs,

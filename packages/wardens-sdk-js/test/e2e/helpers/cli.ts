@@ -25,6 +25,7 @@ export const comparable = (r: Report) => ({
   consistency: r.consistency,
   excludedCount: r.excludedCount,
   partials: r.partials,
+  countedCount: r.countedCount,
   checkKind: r.checkKind,
   ballotProofsChecked: r.ballotProofsChecked,
   warnings: r.warnings,

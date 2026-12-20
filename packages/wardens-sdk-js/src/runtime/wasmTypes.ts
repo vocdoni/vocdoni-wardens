@@ -36,6 +36,7 @@ export interface Report {
   consistency: 'consistent' | 'noCrossCheck' | null;
   excludedCount: number | null;
   partials: number | null;
+  countedCount: number | null;
   checkKind: CheckKind;
   ballotProofsChecked: boolean;
   /** What the verdict does not cover, e.g. "ballot proofs not checked" (`BALLOT_PROOFS_NOT_CHECKED`). */
@@ -47,7 +48,7 @@ export interface Report {
   bytesReceived: number;
   error: string | null;
   /** Set for the reasons it names; `error` still has the text. */
-  errorCode: 'receipt_params_mismatch' | null;
+  errorCode: 'receipt_params_mismatch' | 'no_ballot_policy' | null;
 }
 export interface Progress {
   phase: 'batches' | 'revisit';

@@ -197,6 +197,7 @@ async fn a_memory_transcript_verifies_with_the_sdk_tally() {
         assert_eq!(r.manifest_head, Some(hex32(&e.data.manifest.manifest_head)));
         assert_eq!(r.excluded_count, Some(1));
         assert_eq!(r.partials, Some(sdk.partials as u64));
+        assert_eq!(r.counted_count, Some(e.counted.len() as u64));
         assert_eq!(r.trust_source, Some(TrustSource::User));
         let sha = r.trust_list_sha256.unwrap();
         assert!(sha.len() == 64 && sha != hex32(&[0; 32]));
@@ -357,12 +358,19 @@ async fn a_missing_policy_with_proofs_asked_is_incomplete() {
             (r.check_kind, r.ballot_proofs_checked),
             (CheckKind::FullWithProofs, false)
         );
-        let error = r.error.unwrap();
+        let error = r.error.clone().unwrap();
         assert!(error.starts_with(BALLOT_PROOFS_NOT_CHECKED), "{error}");
         assert!(error.contains("no ballot policy"), "{error}");
+        assert_eq!(r.error_code, Some(ReportCode::NoBallotPolicy));
+        let j: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+        assert_eq!(
+            (&j["verdict"], &j["errorCode"]),
+            (&"incomplete".into(), &"no_ballot_policy".into())
+        );
         let r = run(&t, &v.id, &v.trusted, false, None).await;
         assert_eq!(r.verdict, Verdict::Verified);
         assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
+        assert_eq!(r.error_code, None);
     }
 }
 
@@ -865,6 +873,7 @@ async fn the_report_json_has_the_spec_keys() {
             "bytesReceived",
             "checkKind",
             "consistency",
+            "countedCount",
             "electionId",
             "error",
             "errorCode",
