@@ -1,30 +1,31 @@
 //! D6.5 custody intake in the order store -> ack -> open, and D6.7 `BatchCommitted`. A
-//! protocol 13 offer names each package by digest and body address; every body is read from
-//! the hub before the offer is checked.
+//! protocol 13 offer names each package by digest and body address; it is acked only from bodies
+//! this warden verified (the verified set, `record.rs`), fetched on the offer when missing.
 use std::time::Instant;
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use wardens_crypto::{Digest, os_rng};
+use wardens_crypto::{Digest, USER_PK_LEN, USER_SIG_LEN, os_rng};
 
 use wardens_crypto::KemDecapsKey;
 use wardens_protocol::admission::{BatchCheckError, check_batch_known, check_cast_at};
 use wardens_protocol::batch::{CustodyAck, CustodyNack, batch_digest, log_head_next};
-use wardens_protocol::body::{max_body_len, open_body};
 use wardens_protocol::package::{
-    BallotEnvelope, PackageLayout, header_cast_at, kem_ct_digest, pkg_digest,
+    BallotEnvelope, ENVELOPE_VERSION, PackageLayout, header_cast_at, kem_ct_digest, pkg_digest,
 };
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{ElectionParams, Eligibility};
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{
-    ErrorCode, HubToWarden, MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, OFFER_FETCH_WAIT, WardenToHub,
-    batch_public_bytes, hex32,
+    BATCH_FRAMING_BYTES, ErrorCode, HubToWarden, MAX_BATCH_BYTES, MAX_BATCH_PACKAGES,
+    OFFER_FETCH_WAIT, WardenToHub, batch_public_bytes, hex32, public_envelope_bytes,
 };
 use wardens_protocol::{ElectionId, VoterId};
 
+use crate::bodies::{ANY_LEN, Item};
 use crate::error::NodeError;
-use crate::hub_api::{BodyAnswer, HubApi};
-use crate::store::{self, ElectionRow, PackageRow};
+use crate::hub_api::HubApi;
+use crate::record;
+use crate::store::{self, ElectionRow, HeldBody, PackageRow};
 use crate::tally::CLOSE_SKEW;
 use crate::{After, Core, Handled, Node, Outcome, blocking, check_one, locked, now_secs};
 
@@ -57,23 +58,24 @@ pub(crate) fn offered_package_digests(packages: &[Vec<u8>]) -> Vec<Digest> {
     packages.iter().map(|p| pkg_digest(p)).collect()
 }
 
-/// The offer's own ciphertexts, checked before any other work on it (SPEC.md "Custody"): one per
-/// envelope, 1,088 bytes each, each hashing to `cd_i` of this warden's slot. A failure is the
-/// hub's: the whole offer is refused, with no ack, NACK, complaint or `bad_transport`.
-pub(crate) fn check_offered_cts(
+/// The offer's own ciphertexts of the packages held (SPEC.md "Custody", step 3): 1,088 bytes
+/// each, hashing to `cd_i` of this warden's slot. A failure is the hub's: the whole offer is
+/// refused, with no ack, NACK, complaint or `bad_transport`, before `BodiesMissing`.
+pub(crate) fn check_held_cts(
     core: &Core,
     params: &ElectionParams,
     index: u8,
-    envelopes: &[BallotEnvelope],
+    held: &[Option<HeldBody>],
     cts: &[Vec<u8>],
 ) -> Result<(), NodeError> {
     if core.ct_check_off() {
         return Ok(());
     }
-    let bound = cts.len() == envelopes.len()
-        && envelopes.iter().zip(cts).all(|(e, ct)| {
+    let bound = cts.len() == held.len()
+        && held.iter().zip(cts).all(|(h, ct)| {
+            let Some(h) = h else { return true };
             let ct = wardens_crypto::Ciphertext::from_slice(ct);
-            ct.is_ok_and(|ct| cd_of(params, &e.package, index) == Some(kem_ct_digest(&ct)))
+            ct.is_ok_and(|ct| cd_of(params, &h.package, index) == Some(kem_ct_digest(&ct)))
         });
     if !bound {
         return Err(refused(
@@ -82,6 +84,24 @@ pub(crate) fn check_offered_cts(
         ));
     }
     Ok(())
+}
+
+/// `batch_public_bytes` of an offer of these public-form packages: each envelope holds a voter
+/// key and signature, and a credential signature in a CSP election (SPEC.md "Limits", P6).
+fn offer_public_bytes(params: &ElectionParams, packages: &[Vec<u8>]) -> usize {
+    let csp = matches!(params.eligibility, Eligibility::Csp { .. });
+    let stub = BallotEnvelope {
+        version: ENVELOPE_VERSION,
+        package: Vec::new(),
+        voter_pk: vec![0; USER_PK_LEN],
+        voter_sig: vec![0; USER_SIG_LEN],
+        validity_proof: None,
+        csp_sig: csp.then(|| vec![0; USER_SIG_LEN]),
+    };
+    let per = public_envelope_bytes(&stub);
+    (packages.iter()).fold(BATCH_FRAMING_BYTES, |acc, p| {
+        acc.saturating_add(per.saturating_add(p.len()))
+    })
 }
 
 /// Package rows with `pkgDigest` recomputed from the public-form bytes, stored with this
@@ -143,37 +163,47 @@ pub(crate) fn check_offer_counts(
         .ok_or_else(|| refused(ErrorCode::BadRequest, "empty batch"))
 }
 
-/// What the last offer of an election's pending batch `(batch_no, prev_head)` passed, so a
-/// re-offer of that batch after a NACK checks and opens only what changed (SPEC.md "Custody").
-/// Both sets hold the last offer's entries only, so a hub cannot grow them.
+/// Per election: what the last offer of its pending batch `(batch_no, prev_head)` opened, so a
+/// re-offer of that batch after a NACK opens only what changed (SPEC.md "Custody"), and the
+/// verified set's signal and recent failures (`record.rs`).
 #[derive(Default)]
 pub(crate) struct CheckedOffer {
     batch: (u32, Digest),
-    /// Body addresses of the last offer that passed `check_batch` and its `D_b`: an address
-    /// binds every byte of its envelope and proof.
-    bodies: HashSet<Digest>,
-    /// Package digests of the last opened offer that opened here.
+    /// Package digests of the last opened offer that opened here: its entries only, so a hub
+    /// cannot grow it.
     opened: HashSet<Digest>,
+    pub(crate) set: record::SetState,
 }
 
 impl CheckedOffer {
-    /// Entries held, for the bound's test.
+    /// Entries of the re-offer cache, for the bound's test.
     #[cfg(feature = "test-hooks")]
     pub(crate) fn len(&self) -> usize {
-        self.bodies.len() + self.opened.len()
+        self.opened.len()
     }
 }
 
 impl CheckedOffer {
     fn of(&mut self, n: u32, prev_head: Digest) -> &mut CheckedOffer {
         if self.batch != (n, prev_head) {
-            *self = CheckedOffer {
-                batch: (n, prev_head),
-                ..CheckedOffer::default()
-            };
+            self.batch = (n, prev_head);
+            self.opened.clear();
         }
         self
     }
+
+    /// Forgets the offer once its batch is committed; the set's state stays.
+    pub(crate) fn committed(&mut self) {
+        self.batch = Default::default();
+        self.opened.clear();
+    }
+}
+
+/// The bodies an offer or a caught-up batch names, by position: held in the verified set (or a
+/// pending batch), or `None`; and the first position whose body fails its check here.
+pub(crate) struct Bodies {
+    pub(crate) held: Vec<Option<HeldBody>>,
+    pub(crate) rejected: Option<(usize, ErrorCode)>,
 }
 
 /// What the custody open found.
@@ -209,9 +239,11 @@ fn nack_unopenable(
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     let eid = row.election_id;
     let opened: HashSet<Digest> = locked(&core.checked_offers)
-        .get_mut(&eid)
-        .map(|c| c.of(n, prev_head).opened.clone())
-        .unwrap_or_default();
+        .entry(eid)
+        .or_default()
+        .of(n, prev_head)
+        .opened
+        .clone();
     let opens = wardens_protocol::parallel::map(rows, threads, |r| {
         if opened.contains(&r.digest) {
             return Some(true);
@@ -319,61 +351,128 @@ fn refused(code: ErrorCode, detail: &str) -> NodeError {
 }
 
 impl<A: HubApi> Node<A> {
-    /// Each body `hashes` names, read from the hub one at a time and opened (length and address
-    /// before anything is decoded): `None` where none came by `deadline`. A wrong body, or a
-    /// failed or busy read, is tried once more; a 404 or 410 is not.
-    pub(crate) async fn fetch_bodies(
+    /// The bodies `items` (`(pkg_digest, body_hash)`) name: from the set (or, if `logged`, the
+    /// log), the others fetched first unless `!fetch` and awaited until recorded or failed, at
+    /// most `OFFER_FETCH_WAIT`. A body rejected here fails from every source.
+    pub(crate) async fn bodies_of(
         &self,
         row: &ElectionRow,
-        hashes: &[Digest],
-        deadline: Option<tokio::time::Instant>,
-    ) -> Vec<Option<BallotEnvelope>> {
-        let (eid, max) = (row.election_id, max_body_len(&row.params));
-        let one = |hash: Digest| async move {
-            for _ in 0..2 {
-                let token = self.core.fetch_token();
-                let bytes = match self.api.body(&eid, &hash, max, &token).await {
-                    Ok(BodyAnswer::Bytes(b)) => b,
-                    Ok(BodyAnswer::NotFound | BodyAnswer::Gone) => {
-                        self.core.metrics.body_fetch_failed();
-                        return None;
-                    }
-                    Ok(BodyAnswer::Busy { retry_after }) => {
-                        self.core.metrics.body_fetch_failed();
-                        tokio::time::sleep(retry_after.min(std::time::Duration::from_secs(5)))
-                            .await;
-                        continue;
-                    }
-                    Err(_) => {
-                        self.core.metrics.body_fetch_failed();
-                        continue;
-                    }
-                };
-                self.core.metrics.body_fetched();
-                let opened = blocking(move || Ok(open_body(&bytes, &hash, None, max).ok()))
-                    .await
-                    .ok()
-                    .flatten();
-                if opened.is_some() {
-                    return opened;
-                }
-            }
-            None
+        items: Vec<(Digest, Digest)>,
+        fetch: bool,
+        logged: bool,
+    ) -> Result<Bodies, NodeError> {
+        let eid = row.election_id;
+        let deadline = tokio::time::Instant::now() + OFFER_FETCH_WAIT;
+        let core = &self.core;
+        let lookup = |want: Vec<(Digest, Digest)>| {
+            core.db(move |c| store::held_bodies(c, &eid, &want, logged))
         };
-        let mut out = Vec::with_capacity(hashes.len());
-        for h in hashes {
-            let got = match deadline {
-                Some(at) => tokio::time::timeout_at(at, one(*h)).await.ok().flatten(),
-                None => one(*h).await,
-            };
-            out.push(got);
+        // Final from the first check; `InvalidState` (clock) only from this offer's own fetch.
+        let rejected = |held: &[Option<HeldBody>], since: Option<Instant>| {
+            (items.iter().zip(held).enumerate())
+                .filter(|(_, (_, h))| h.is_none())
+                .find_map(|(pos, ((_, body), _))| {
+                    let (code, at) = record::failure(core, eid, body)?;
+                    let fresh = since.is_some_and(|s| at >= s);
+                    let rejects =
+                        matches!(code, ErrorCode::BadSignature | ErrorCode::BatchRejected)
+                            || (fresh && code == ErrorCode::InvalidState);
+                    rejects.then_some((pos, code))
+                })
+        };
+        let mut held = lookup(items.clone()).await?;
+        if let Some(r) = rejected(&held, None) {
+            return Ok(Bodies {
+                held,
+                rejected: Some(r),
+            });
         }
-        out
+        let missing = |held: &[Option<HeldBody>]| -> Vec<(Digest, Digest)> {
+            (items.iter().zip(held))
+                .filter(|(_, h)| h.is_none())
+                .map(|(i, _)| *i)
+                .collect()
+        };
+        let todo = missing(&held);
+        if todo.is_empty() || !fetch {
+            return Ok(Bodies {
+                held,
+                rejected: None,
+            });
+        }
+        let changes = record::changes(core, eid);
+        let asked = Instant::now();
+        let urgent = (todo.iter())
+            .map(|&(pkg_digest, body_hash)| Item {
+                pkg_digest,
+                body_hash,
+                len: ANY_LEN,
+                seq: None,
+            })
+            .collect();
+        self.fetcher().urgent(eid, urgent);
+        loop {
+            let woken = changes.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            let todo = missing(&held);
+            if todo.is_empty() {
+                break;
+            }
+            let mut got = lookup(todo).await?.into_iter();
+            for h in held.iter_mut().filter(|h| h.is_none()) {
+                *h = got.next().flatten();
+            }
+            if let Some(r) = rejected(&held, Some(asked)) {
+                return Ok(Bodies {
+                    held,
+                    rejected: Some(r),
+                });
+            }
+            // Settled once each missing body failed after it was asked for.
+            let open = (missing(&held).into_iter())
+                .any(|(_, b)| record::failure(core, eid, &b).is_none_or(|(_, at)| at < asked));
+            if !open {
+                break;
+            }
+            tokio::select! {
+                _ = woken => {}
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            }
+        }
+        Ok(Bodies {
+            held,
+            rejected: None,
+        })
+    }
+
+    /// An offer of stored batch `n` (pending or committed, same `D_b`) must name the bodies
+    /// stored with it; otherwise `Conflict`, and no stored ack goes back (SPEC.md "Custody").
+    async fn check_same_bodies(
+        &self,
+        eid: ElectionId,
+        n: u32,
+        body_hashes: &[Digest],
+    ) -> Result<(), NodeError> {
+        let stored = self
+            .core
+            .db(move |c| store::batch_body_hashes(c, &eid, n))
+            .await?;
+        let same = stored.len() == body_hashes.len()
+            && (stored.iter().zip(body_hashes)).all(|(s, h)| s.is_none_or(|s| s == *h));
+        if !same {
+            return Err(refused(
+                ErrorCode::Conflict,
+                "batch is stored with other body addresses",
+            ));
+        }
+        Ok(())
     }
 
     /// The shortcuts that re-send a stored ack (a committed batch, an exact retransmission)
     /// check the offered ciphertexts against the stored packages of batch `n`, as the full
-    /// path checks them against the bodies (SPEC.md "Custody").
+    /// path checks them against the held bodies (SPEC.md "Custody").
     async fn check_stored_cts(
         &self,
         row: &ElectionRow,
@@ -409,6 +508,9 @@ impl<A: HubApi> Node<A> {
         .await
     }
 
+    /// SPEC.md "Custody": counts and stored bodies, the verified set (fetching what it lacks),
+    /// own ciphertexts, `BodiesMissing`, the late rule, then the order-dependent checks on the
+    /// stored bytes, open, store and ack. When the offer was read does not matter.
     pub(crate) async fn on_custody_offer(
         &self,
         eid: ElectionId,
@@ -416,7 +518,7 @@ impl<A: HubApi> Node<A> {
         prev_head: Digest,
         d_b: Digest,
         offer: Offered,
-        received: u64,
+        _received: u64,
     ) -> Handled {
         let row = self
             .core
@@ -441,8 +543,8 @@ impl<A: HubApi> Node<A> {
             ));
         }
         // SPEC.md "Custody": no ack outside the signed voting window, give or take the clock
-        // skew allowed for the close, so a hub cannot extend voting past `end`. An offer read
-        // after it is acked only as a re-admission of packages validated here in time.
+        // skew allowed for the close, so a hub cannot extend voting past `end`. After it, only
+        // packages whose bodies were verified here before it are acked (the late rule).
         let now = now_secs();
         if now.saturating_add(CLOSE_SKEW) < row.params.start {
             return Err(refused(
@@ -450,20 +552,10 @@ impl<A: HubApi> Node<A> {
                 "offer outside the voting window [start, end]",
             ));
         }
-        let late = received > row.end_time.saturating_add(CLOSE_SKEW);
-        if late {
-            let digests = digests.clone();
-            if !self
-                .core
-                .db(move |c| store::all_validated(c, &eid, &digests))
-                .await?
-            {
-                return Err(refused(
-                    ErrorCode::InvalidState,
-                    "after end + CLOSE_SKEW only packages validated here before it are acked",
-                ));
-            }
-        }
+        let deadline = row.end_time.saturating_add(CLOSE_SKEW);
+        // An election without a stored census acks nothing (its bodies cannot verify).
+        let (core, p) = (self.core.clone(), row.params.clone());
+        blocking(move || core.batch_census(&p, &[]).map(drop)).await?;
         // Preflight F13: without a genesis head, catch up first (it verifies the key set).
         let genesis = match row.genesis {
             Some(g) => g,
@@ -507,6 +599,10 @@ impl<A: HubApi> Node<A> {
                     "batch is committed with a different D_b",
                 ));
             }
+            // Only an offer whose digests bind its `D_b` is an offer of the stored batch.
+            if batch_digest(&eid, &digests) == d_b {
+                self.check_same_bodies(eid, n, &body_hashes).await?;
+            }
             self.check_stored_cts(&row, n, &digests, cts).await?;
             return match self
                 .core
@@ -520,42 +616,69 @@ impl<A: HubApi> Node<A> {
                 )),
             };
         }
-        // Exact retransmission of the stored pending offer this warden acked (preflight F13):
-        // same `(n, prev_head, D_b, K)`, and `D_b` binds the offered digests, so the stored ack
-        // is re-sent without fetching, checking or opening again.
-        let stored = self
-            .core
-            .db(move |c| match store::pending(c, &eid, n)? {
-                Some(p) if p == (prev_head, d_b) => store::ack_for(c, &eid, n, &d_b),
-                _ => Ok(None),
-            })
-            .await?
-            .filter(|a| (a.prev_head, a.k) == (prev_head, k));
-        if let Some(ack) = stored
-            && batch_digest(&eid, &digests) == d_b
-        {
-            self.check_stored_cts(&row, n, &digests, cts).await?;
-            let after = Some(After { eid, batch: n });
-            return Ok((Outcome::Reply(WardenToHub::CustodyAck(ack)), after));
+        // The stored pending batch offered again: its bodies must be the stored ones. An exact
+        // retransmission of what this warden acked (preflight F13), same `(n, prev_head, D_b,
+        // K)` with `D_b` binding the digests, gets the stored ack without any other work.
+        let pending_same = batch_digest(&eid, &digests) == d_b
+            && self
+                .core
+                .db(move |c| Ok(store::pending(c, &eid, n)? == Some((prev_head, d_b))))
+                .await?;
+        if pending_same {
+            self.check_same_bodies(eid, n, &body_hashes).await?;
+            let stored = self
+                .core
+                .db(move |c| store::ack_for(c, &eid, n, &d_b))
+                .await?
+                .filter(|a| (a.prev_head, a.k) == (prev_head, k));
+            if let Some(ack) = stored {
+                self.check_stored_cts(&row, n, &digests, cts).await?;
+                let after = Some(After { eid, batch: n });
+                return Ok((Outcome::Reply(WardenToHub::CustodyAck(ack)), after));
+            }
         }
-        // Steps 2 to 4: every body from the hub within OFFER_FETCH_WAIT, then the own
-        // ciphertexts of those held (a failure wins), then what is still missing.
-        let deadline = tokio::time::Instant::now() + OFFER_FETCH_WAIT;
-        let bodies = self.fetch_bodies(&row, &body_hashes, Some(deadline)).await;
-        let missing: Vec<Digest> = (digests.iter().zip(&bodies))
-            .filter(|(_, b)| b.is_none())
-            .map(|(d, _)| *d)
+        // Step 2: every body from the verified set, the rest fetched now; none is fetched past
+        // the deadline, as it could not be verified in time.
+        let past = now > deadline;
+        let items = digests
+            .iter()
+            .copied()
+            .zip(body_hashes.iter().copied())
             .collect();
+        let Bodies { held, rejected } = self.bodies_of(&row, items, !past, false).await?;
+        if let Some((pos, code)) = rejected {
+            self.core.metrics.batch_refused();
+            return Err(refused(
+                ErrorCode::BatchRejected,
+                &format!("package {pos}: its body fails its check here ({code:?})"),
+            ));
+        }
+        // Step 3: the own ciphertexts of the packages held; a failure wins over what is missing.
         let (core, p, index) = (self.core.clone(), row.params.clone(), row.my_index);
-        let (envelopes, cts) = blocking(move || {
-            let (held, held_cts): (Vec<BallotEnvelope>, Vec<Vec<u8>>) = (bodies.iter().zip(&cts))
-                .filter_map(|(b, ct)| Some((b.clone()?, ct.clone())))
-                .unzip();
-            check_offered_cts(&core, &p, index, &held, &held_cts)?;
-            Ok((bodies, cts))
+        let (held, cts) = blocking(move || {
+            check_held_cts(&core, &p, index, &held, &cts)?;
+            Ok((held, cts))
         })
         .await?;
+        // The late rule: a package is acked only if its body was verified by end + CLOSE_SKEW.
+        if (held.iter().flatten()).any(|h| h.verified_at.is_some_and(|t| t > deadline)) {
+            return Err(refused(
+                ErrorCode::InvalidState,
+                "a body was verified here after end + CLOSE_SKEW",
+            ));
+        }
+        // Step 4: what is still missing; the fetches go on and their bodies stay in the set.
+        let missing: Vec<Digest> = (digests.iter().zip(&held))
+            .filter(|(_, h)| h.is_none())
+            .map(|(d, _)| *d)
+            .collect();
         if !missing.is_empty() {
+            if past {
+                return Err(refused(
+                    ErrorCode::InvalidState,
+                    "after end + CLOSE_SKEW only bodies verified here before it are acked",
+                ));
+            }
             tracing::info!(election = %hex32(&eid), batch = n, missing = missing.len(),
                 "custody offer: bodies missing");
             return Ok((
@@ -568,36 +691,36 @@ impl<A: HubApi> Node<A> {
                 None,
             ));
         }
-        let envelopes: Vec<BallotEnvelope> = envelopes.into_iter().flatten().collect();
-        // P6: the offered batch's public bytes are bounded as at submission (a hub fault).
-        check_batch_size(&envelopes)?;
-        // D6.5.5.3: check every envelope as the hub's admission does (census or credential,
-        // voter signature and, in a verified election, the ballot proof), so the hub is not
-        // trusted for any of it; then recompute every pkgDigest and D_b from the bytes.
+        let packages: Vec<Vec<u8>> = held.into_iter().flatten().map(|h| h.package).collect();
+        // Step 5, on the stored bytes: size (P6), in-batch repeats, clock, then every pkgDigest
+        // and D_b recomputed. Eligibility, signature and proof were checked when each body was.
         let core = self.core.clone();
-        let params = self.core.with_csp_key(row.params.clone());
+        let params = row.params.clone();
         let rows = blocking(move || {
-            let census = core.batch_census(&params, &envelopes)?;
-            let known: Vec<bool> = match locked(&core.checked_offers).get(&eid) {
-                Some(c) if c.batch == (n, prev_head) => {
-                    body_hashes.iter().map(|h| c.bodies.contains(h)).collect()
-                }
-                _ => Vec::new(),
-            };
-            check_batch_known(
-                &params,
-                census.as_ref(),
-                Some(&*core.validator),
-                &envelopes,
-                crate::OFFER_FORM,
-                &known,
-            )
-            .and_then(|()| cast_at_not_ahead(&envelopes, now))
-            .map_err(|e| {
-                core.metrics.batch_refused();
-                refused(ErrorCode::BatchRejected, &e.to_string())
-            })?;
-            let packages = envelopes.into_iter().map(|e| e.package).collect();
+            if offer_public_bytes(&params, &packages) > MAX_BATCH_BYTES {
+                return Err(refused(
+                    ErrorCode::BadRequest,
+                    "batch is over MAX_BATCH_BYTES",
+                ));
+            }
+            let envelopes: Vec<BallotEnvelope> = (packages.iter())
+                .map(|p| BallotEnvelope {
+                    version: ENVELOPE_VERSION,
+                    package: p.clone(),
+                    voter_pk: Vec::new(),
+                    voter_sig: Vec::new(),
+                    validity_proof: None,
+                    csp_sig: None,
+                })
+                .collect();
+            let known = vec![true; envelopes.len()];
+            check_batch_known(&params, None, None, &envelopes, crate::OFFER_FORM, &known)
+                .and_then(|()| cast_at_not_ahead(&envelopes, now))
+                .map_err(|e| {
+                    core.metrics.batch_refused();
+                    refused(ErrorCode::BatchRejected, &e.to_string())
+                })?;
+            drop(envelopes);
             let (recomputed, rows) =
                 package_rows(packages, cts, &body_hashes).ok_or_else(|| {
                     refused(
@@ -617,33 +740,14 @@ impl<A: HubApi> Node<A> {
                     "D_b does not recompute from the packages",
                 ));
             }
-            // Only this offer's bodies, once bound to its D_b: a re-offer is a subset of it.
-            locked(&core.checked_offers)
-                .entry(eid)
-                .or_default()
-                .of(n, prev_head)
-                .bodies = body_hashes.into_iter().collect();
             Ok(rows)
         })
         .await?;
         // A replay of a stored package is refused before anything is opened, NACKed or queued
         // for a complaint (SPEC.md "Admission-time complaints").
         let rows2 = rows.clone();
-        let cap = store::validated_cap(row.params.voter_cap());
         self.core
-            .db(move |c| {
-                let tx = c.transaction()?;
-                store::check_offer_replay(&tx, &eid, n, &rows2)?;
-                if !late {
-                    let validated: Vec<store::ValidatedIn> = rows2
-                        .iter()
-                        .map(|r| (r.digest, r.voter_id, r.cast_at))
-                        .collect();
-                    store::record_validated(&tx, &eid, &validated, cap)?;
-                }
-                tx.commit()?;
-                Ok(())
-            })
+            .db(move |c| store::check_offer_replay(c, &eid, n, &rows2))
             .await
             .inspect_err(|e| self.core.count_refusal(e))?;
         // Every package must open here before anything is acked; the ones that do not are
@@ -717,7 +821,9 @@ impl<A: HubApi> Node<A> {
         d_b: Digest,
         log_head: Digest,
     ) -> Result<Outcome, NodeError> {
-        locked(&self.core.checked_offers).remove(&eid);
+        if let Some(c) = locked(&self.core.checked_offers).get_mut(&eid) {
+            c.committed();
+        }
         let row = self
             .core
             .db(move |c| store::election(c, &eid))

@@ -89,6 +89,14 @@ ael.Invariant("wardens_keep_no_ballot_data") {
     scope = [ref.component("warden")]
 }
 
+ael.Invariant("warden_acks_only_checked_bodies") {
+    title = "A warden acks only bodies it checked"
+    category = "security"
+    statement = "A warden acks a package only if it fetched the body the offer names, by address, and checked its eligibility, voter signature and proof itself, by end + CLOSE_SKEW of its own clock."
+    description = "The verified set records each checked body before EnvelopesChecked names it; a body that fails is refused from every source; the order-dependent checks run on the stored bytes at the offer."
+    scope = [ref.component("warden")]
+}
+
 ael.Invariant("gate_forgets_ended_elections") {
     title = "The gate forgets ended elections"
     category = "security"
@@ -181,7 +189,7 @@ ael.Component("warden") {
         ael.Use(ref.component("crypto")) {purpose = "KEM decapsulation and signatures"}
     ]
     satisfies = [ref.requirement("ballot_privacy"), ref.requirement("post_election_retention")]
-    preserves = [ref.invariant("wardens_keep_no_ballot_data")]
+    preserves = [ref.invariant("wardens_keep_no_ballot_data"), ref.invariant("warden_acks_only_checked_bodies")]
 }
 
 ael.Component("csp") {
@@ -528,6 +536,15 @@ impl.Bind(ref.invariant("shards_wait_for_their_group")) {
     verified_by = [
         impl.symbol("a_manifest_is_checked_stored_once_and_opens_its_shard", "crates/wardens-hub/tests/groups.rs", "Ballots NotOpen without a manifest, close refused, results embargoed before the end")
         impl.symbol("a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun", "crates/wardens-e2e/tests/e2e/groups.rs", "Real hubs and wardens: no early close or result, and an early close seen by a watcher is never counted")
+    ]
+}
+
+impl.Bind(ref.invariant("warden_acks_only_checked_bodies")) {
+    verified_by = [
+        impl.symbol("acks_only_bodies_verified_here", "crates/wardens-node/tests/verified_set.rs", "A body failing its proof gets BatchRejected, no row and no ack")
+        impl.symbol("a_rejected_body_fails_from_every_source", "crates/wardens-node/tests/verified_set.rs", "A rejected body is refused without a second read")
+        impl.symbol("a_body_verified_at_end_plus_skew_plus_1_is_refused_in_a_late_offer", "crates/wardens-node/tests/verified_set.rs", "The late rule reads verified_at")
+        impl.symbol("checked_is_sent_only_after_the_record_commits", "crates/wardens-node/tests/verified_set.rs", "EnvelopesChecked follows the record commit")
     ]
 }
 

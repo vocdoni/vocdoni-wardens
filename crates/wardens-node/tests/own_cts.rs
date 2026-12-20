@@ -62,19 +62,18 @@ fn bad_edits(h: &Harness, packages: &[Vec<u8>]) -> Vec<(&'static str, Vec<Vec<u8
 }
 
 /// Nothing of the refused offer is anywhere: no batch, package, own ciphertext, quarantine,
-/// complaint, timely validation or `bad_transport`.
-fn assert_untouched(h: &Harness, what: &str) {
-    for table in [
-        "batches",
-        "packages",
-        "own_cts",
-        "quarantine",
-        "complaints",
-        "validated",
-    ] {
+/// complaint or `bad_transport`. Its bodies stay verified (`validated`): checked before the
+/// ciphertexts, they stay in the set for the next offer (SPEC.md "Custody", rewritten from "no
+/// timely validation").
+fn assert_untouched(h: &Harness, what: &str, offered: i64) {
+    for table in ["batches", "packages", "own_cts", "quarantine", "complaints"] {
         let n = h.count(&format!("SELECT COUNT(*) FROM {table}"));
         assert_eq!(n, 0, "{what}: {table}");
     }
+    assert!(
+        h.count("SELECT COUNT(*) FROM validated") <= offered,
+        "{what}: only the offer's bodies are verified"
+    );
 }
 
 #[tokio::test]
@@ -88,7 +87,7 @@ async fn an_offer_whose_own_ciphertexts_do_not_bind_is_refused_before_anything_e
             let r = h.node.handle_push(offer).await;
             assert_eq!(err_code(r), ErrorCode::BadRequest, "{what}");
             h.node.idle().await;
-            assert_untouched(&h, what);
+            assert_untouched(&h, what, packages.len() as i64);
         }
         // The same offer with this warden's own ciphertexts is acked, and they are stored.
         let r = h.node.handle_push(h.offer(0, h.head, &packages)).await;
