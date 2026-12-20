@@ -264,13 +264,13 @@ jobs:
           timeout 120 "$CARGO_TARGET_DIR/release/wardens-sim" run --nu 5 --theta 3 --q 4 --ballot yesno:8 \
             --voters 100 --revote 0.10 --batch 64 --mode processes \
             --hub-bin "$CARGO_TARGET_DIR/release/wardens-hub" --warden-bin "$CARGO_TARGET_DIR/release/warden" \
-            --work-dir "$RUNNER_TEMP/smoke" --out "$RUNNER_TEMP/smoke.md"
+            --work-dir "$(mktemp -d -p "$RUNNER_TEMP" smoke.XXXX)" --out "$RUNNER_TEMP/smoke.md"
       - name: simulator smoke (in-process, 200 voters)
         run: |
           timeout 120 "$CARGO_TARGET_DIR/release/wardens-sim" run --nu 5 --theta 3 --q 4 --ballot yesno:8 \
             --voters 200 --revote 0.10 --batch 64 --mode in-process \
             --hub-bin "$CARGO_TARGET_DIR/release/wardens-hub" --warden-bin "$CARGO_TARGET_DIR/release/warden" \
-            --work-dir "$RUNNER_TEMP/inproc" --out "$RUNNER_TEMP/inproc.md"
+            --work-dir "$(mktemp -d -p "$RUNNER_TEMP" inproc.XXXX)" --out "$RUNNER_TEMP/inproc.md"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
