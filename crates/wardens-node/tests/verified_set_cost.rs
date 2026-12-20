@@ -119,10 +119,10 @@ fn run(
                 group.push(i);
                 i += 1;
             }
-            if group.len() < bodies {
-                if let Some(d) = close.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(d);
-                }
+            if group.len() < bodies
+                && let Some(d) = close.checked_duration_since(Instant::now())
+            {
+                std::thread::sleep(d);
             }
             let mut c = db.lock().unwrap();
             let start = Instant::now();
