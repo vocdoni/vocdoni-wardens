@@ -81,6 +81,8 @@ export interface MockElection {
   censusSize?: number
   /** The `countedCount` the hub serves when it is not the counted set's size. */
   servedCountedCount?: number
+  /** The hub serves other params than the signed ones, which only a check's digest tells apart. */
+  servesOtherParams?: boolean
 }
 
 /** A description document, version 3 (SPEC.md "Election metadata"). */
@@ -302,6 +304,8 @@ const mainElections = (): MockElection[] => {
     described(e, 'motions', MOTIONS, ['5', '2', '7', '0', '3', '6'], 490),
     // The same ballots, but the hub claims 9 counted: only a check's own count gives "did not approve".
     { ...described(e, 'inflated-count', MOTIONS, ['5', '2', '7', '0', '3', '6'], 500), servedCountedCount: 9 },
+    // The hub serves other params with the description, under which the same lanes read otherwise.
+    { ...described(e, 'forged-params', CHAIR, ['4', '2', '0', '1'], 510), servesOtherParams: true },
     e('broken-totals', {
       batches: [3],
       tally: [BROKEN_TOTAL, '2'],
@@ -493,6 +497,14 @@ const offsetOf = (e: MockElection, [batchNo, position]: Coord) =>
 export const pkgDigestAt = (e: MockElection, [b, p]: Coord) => mockHex(`${e.key}/pkg/${b}/${p}`)
 export const paramsHexOf = (e: MockElection) => [0, 1, 2, 3].map((i) => mockHex(`${e.key}/params/${i}`)).join('')
 /** Params that name the election but are not the ones it was created with: a receipt not of this election. */
+/** The digest `params_digest` gives for the hex of `e`'s params or of its other params. */
+export const paramsDigestOfHex = (hex: string) => {
+  for (const e of MOCK_HUBS.flatMap((h) => h.elections)) {
+    if (hex === paramsHexOf(e)) return mockParamsDigest(e)
+    if (hex === otherParamsHexOf(e)) return mockHex(`${e.key}/other-params-digest`)
+  }
+  return undefined
+}
 export const otherParamsHexOf = (e: MockElection) => [0, 1, 2, 3].map((i) => mockHex(`${e.key}/other-params/${i}`)).join('')
 export const logHeadAt = (e: MockElection, batchNo: number) => mockHex(`${e.key}/head/${batchNo}`)
 

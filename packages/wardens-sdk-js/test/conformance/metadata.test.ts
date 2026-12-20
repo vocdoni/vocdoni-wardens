@@ -147,6 +147,24 @@ describe.skipIf(!REAL)('description and verification-code vectors', () => {
     }).toEqual(m.decoded);
   });
 
+  it('reads a tally only with the params a check authenticated, when asked to', async () => {
+    const m = v.metadata[0];
+    const doc = await openMetadata(
+      hexToBytes(m.docHex),
+      m.paramsHex,
+      hexToBytes(m.policyHex),
+      m.electionId,
+      opts
+    );
+    // The receipt code vector is of these params: its digest is theirs.
+    const paramsDigest = v.receiptCode.paramsDigest;
+    const read = await decodeTally(doc, m.tally.map(BigInt), m.counted, { ...opts, paramsDigest });
+    expect(read.consistent).toBe(true);
+    await expect(
+      decodeTally(doc, m.tally.map(BigInt), m.counted, { ...opts, paramsDigest: 'ab'.repeat(32) })
+    ).rejects.toMatchObject({ name: 'VerificationError', reason: 'params_mismatch' });
+  });
+
   it('encodes and decodes the verification code', async () => {
     const r = v.receiptCode;
     expect(isReceiptCode(` ${r.code}\n`)).toBe(true);

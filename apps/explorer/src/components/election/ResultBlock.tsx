@@ -258,13 +258,15 @@ export interface ResultBlockProps {
   differs?: boolean
   /** A passed check in this browser checked every ballot proof. */
   proofsChecked?: boolean
+  /** The description is of other params than the check authenticated: its reading is withheld. */
+  paramsMismatch?: boolean
 }
 
 /**
  * The one place an election's totals are drawn. A check never adds a second copy: it changes the
  * mark on this block, and its numbers replace the hub's here when they differ.
  */
-export const ResultBlock = ({ election, doc, tally, result, decoding, fields, counted, mark, checking, waitsForReader, differs, proofsChecked }: ResultBlockProps) => {
+export const ResultBlock = ({ election, doc, tally, result, decoding, fields, counted, mark, checking, waitsForReader, differs, proofsChecked, paramsMismatch }: ResultBlockProps) => {
   const finished = election.state === 'finished'
   const metadata = doc?.metadata
   const view = doc && result ? layoutView(doc, result, finished) : undefined
@@ -294,6 +296,14 @@ export const ResultBlock = ({ election, doc, tally, result, decoding, fields, co
 
       <Stack gap={5}>
         {tally !== null && <TrustSummary mark={mark} checking={checking} waitsForReader={waitsForReader} proofsChecked={proofsChecked} />}
+        {paramsMismatch && (
+          <Box data-testid='params-mismatch'>
+            <Notice status='error' title='The description does not match the checked election'>
+              This hub served the description with other election settings than the ones your browser checked, so the
+              checked totals are not read per option here. They are listed by ballot field below.
+            </Notice>
+          </Box>
+        )}
         {differs && (
           <Notice status='error' title='The hub reported other totals'>
             The numbers shown here are the ones your browser computed from the counted ballots. Do not rely on what this
@@ -311,7 +321,7 @@ export const ResultBlock = ({ election, doc, tally, result, decoding, fields, co
           ) : (
             <EmptyState py={6} title='No results yet' hint={WAITING[election.state] ?? 'The election has not finished.'} />
           )
-        ) : view && metadata ? (
+        ) : view && metadata && !paramsMismatch ? (
           <Layout view={view} title={metadata.title} counted={counted ?? 0} />
         ) : decoding ? (
           <Stack gap={3} aria-busy='true' aria-label='Reading the results'>

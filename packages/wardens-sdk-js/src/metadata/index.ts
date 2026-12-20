@@ -1,11 +1,11 @@
-import { InvalidInputError } from '../errors';
+import { InvalidInputError, VerificationError } from '../errors';
 import { toBigUint64Array } from '../integers';
 import { runtimeOption } from '../keys/signRequest';
 import { modeFromJson, type ModeJson } from '../organizer/convert';
 import type { BallotMode } from '../organizer/types';
 import type { WardensRuntime } from '../runtime/types';
 import type { Hex } from '../types';
-import { hexToBytes } from '../utils/hex';
+import { hexToBytes, normalizeId } from '../utils/hex';
 
 /** How voters reach the ballot: a link each, a link by mail, or one link behind a gate. */
 export type AccessMode = 'links' | 'email' | 'open';
@@ -309,17 +309,39 @@ export const validateAnswers = async (
   }
 };
 
+/** Options of the top-level `decodeTally`. */
+export interface LayoutTallyOptions extends Opts {
+  /**
+   * A digest you trust, such as a verified report's `paramsDigest`: the params `doc` was opened
+   * against must have it, else `VerificationError` `params_mismatch`.
+   */
+  paramsDigest?: Hex;
+}
+
 /**
  * The published lane tally read per field of `doc`'s layout for `counted` ballots, with the sum
  * checks and a `yesno` layout's "did not approve"; checked again against the params and policy
- * `openMetadata` bound the document to.
+ * `openMetadata` bound the document to. Those params are the hub's word unless `paramsDigest`
+ * binds them to a check's.
  */
 export const decodeTally = async (
   doc: MetadataDocument,
   tally: readonly (bigint | string)[],
   counted: number | bigint,
-  options?: Opts
+  options?: LayoutTallyOptions
 ): Promise<LayoutResult> => {
+  if (options?.paramsDigest !== undefined) {
+    const want = normalizeId(options.paramsDigest, 'paramsDigest');
+    const got = await runtimeOption(options).call('params_digest', [
+      hexToBytes(doc.paramsHex, 'paramsHex'),
+    ]);
+    if (got !== want) {
+      throw new VerificationError(
+        'params_mismatch',
+        'the description was opened against other params than the ones the check authenticated'
+      );
+    }
+  }
   const raw = JSON.parse(
     await runtimeOption(options).call('tally_decode', [
       doc.bytes,

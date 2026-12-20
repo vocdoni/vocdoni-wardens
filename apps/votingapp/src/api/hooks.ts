@@ -44,11 +44,19 @@ export const useDescription = (electionId: string | undefined) => {
   })
 }
 
-/** The published tally read per option of the document's layout. `counted` is the number of ballots it is made of. */
-export const useDecodedTally = (doc: MetadataDocument | undefined, tally: readonly string[] | null | undefined, counted: number | undefined) =>
+/**
+ * The tally read per option of the document's layout; `counted` is the number of ballots it is made of. With a check's
+ * `paramsDigest` the document must be of the params it authenticated, else `VerificationError` `params_mismatch`.
+ */
+export const useDecodedTally = (
+  doc: MetadataDocument | undefined,
+  tally: readonly string[] | null | undefined,
+  counted: number | undefined,
+  paramsDigest?: string | null
+) =>
   useQuery({
-    queryKey: ['decoded', doc?.paramsHex, tally, counted],
-    queryFn: () => decodeTally(doc as MetadataDocument, tally as string[], counted as number),
+    queryKey: ['decoded', doc?.paramsHex, tally, counted, paramsDigest ?? null],
+    queryFn: () => decodeTally(doc as MetadataDocument, tally as string[], counted as number, { paramsDigest: paramsDigest ?? undefined }),
     enabled: Boolean(doc && tally && counted !== undefined),
     staleTime: Infinity,
     retry: false,

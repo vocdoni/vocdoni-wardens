@@ -146,22 +146,31 @@ export const useMetadata = (electionId: string | undefined): MetadataState => {
   // A hub that cannot be asked leaves the election unnamed, as one without a description.
   return q.isPending && q.fetchStatus !== 'idle' ? { status: 'loading' } : { status: 'none' }
 }
-/** A lane tally read per field of the description's layout, with the sum checks, in WASM. `undefined` until decoded or when it cannot be. */
+/**
+ * A lane tally read per field of the description's layout, with the sum checks, in WASM. `undefined` until decoded or
+ * when it cannot be. With a check's `paramsDigest` the description must be of the params it authenticated (`mismatch`).
+ */
 export const useLayoutResult = (
   electionId: string,
   doc: MetadataDocument | undefined,
   tally: string[] | null | undefined,
-  counted: number | null | undefined
-): { result?: LayoutResult; pending: boolean; failed: boolean } => {
+  counted: number | null | undefined,
+  paramsDigest?: string | null
+): { result?: LayoutResult; pending: boolean; failed: boolean; mismatch: boolean } => {
   const enabled = Boolean(doc) && Array.isArray(tally) && typeof counted === 'number'
   const q = useQuery({
-    queryKey: ['layout-result', electionId, doc?.paramsHex, tally, counted],
-    queryFn: () => decodeTally(doc as MetadataDocument, tally as string[], counted as number, { runtime: verifierRuntime() }),
+    queryKey: ['layout-result', electionId, doc?.paramsHex, tally, counted, paramsDigest ?? null],
+    queryFn: () =>
+      decodeTally(doc as MetadataDocument, tally as string[], counted as number, {
+        runtime: verifierRuntime(),
+        paramsDigest: paramsDigest ?? undefined,
+      }),
     enabled,
     staleTime: Infinity,
     retry: false,
   })
-  return { result: enabled ? q.data : undefined, pending: enabled && q.isPending, failed: enabled && q.isError }
+  const mismatch = enabled && q.error instanceof VerificationError && q.error.reason === 'params_mismatch'
+  return { result: enabled ? q.data : undefined, pending: enabled && q.isPending, failed: enabled && q.isError, mismatch }
 }
 /** Ballots per time bucket; `null` on a hub without the route, and the chart is then left out. */
 export const useActivity = (electionId: string, live: boolean) => {

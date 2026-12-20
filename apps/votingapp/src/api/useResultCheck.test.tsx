@@ -89,7 +89,7 @@ describe('useResultCheck', () => {
     mocks.plan.mockResolvedValue(plan(8, 8_000))
     const check = await done(run())
     expect(proofsAsked()).toEqual([true])
-    expect(check.outcome).toMatchObject({ kind: 'checked', proofs: true, counted: 3 })
+    expect(check.outcome).toMatchObject({ kind: 'checked', proofs: true, counted: 3, paramsDigest: 'cd'.repeat(32) })
     expect(check.proofs).toBeUndefined()
   })
 

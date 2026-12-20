@@ -1,5 +1,5 @@
 import { Box, Skeleton, Stack, Table, Text } from '@chakra-ui/react'
-import type { ElectionDetail } from '@vocdoni/wardens-sdk'
+import { VerificationError, type ElectionDetail } from '@vocdoni/wardens-sdk'
 import { count, Gauge, Notice, QueryError, ResultBars, useHub } from '@vocdoni/wardens-ui'
 import type { Description } from '~api/description'
 import { useDecodedTally, useFieldTally, useResult } from '~api/hooks'
@@ -82,9 +82,11 @@ export const ResultsBlock = ({ election, description }: Props) => {
   const tally = check?.status === 'done' && check.outcome.kind === 'differs' ? check.outcome.tally : published
   // After a check the count is the one it rebuilt. A hub before schema 17 has no counted number; it has no descriptions either.
   const outcome = check?.status === 'done' ? check.outcome : undefined
-  const checked = outcome && (outcome.kind === 'checked' || outcome.kind === 'self' || outcome.kind === 'differs') ? outcome.counted : null
-  const counted = checked ?? q.data?.countedCount ?? election.voterCount
-  const decoded = useDecodedTally(doc, tally, counted)
+  const passed = outcome && (outcome.kind === 'checked' || outcome.kind === 'self' || outcome.kind === 'differs') ? outcome : undefined
+  const counted = passed?.counted ?? q.data?.countedCount ?? election.voterCount
+  // Checked totals are read only with a description of the params the check authenticated.
+  const decoded = useDecodedTally(doc, tally, counted, passed?.paramsDigest ?? undefined)
+  const mismatch = decoded.error instanceof VerificationError && decoded.error.reason === 'params_mismatch'
   const fields = useFieldTally(election.electionId, tally, !doc)
   const eligibility = election.params.eligibility
 
@@ -125,7 +127,17 @@ export const ResultsBlock = ({ election, description }: Props) => {
         </Text>
       )}
 
-      {doc ? (
+      {doc && mismatch ? (
+        <Stack gap={3}>
+          <Box data-testid='params-mismatch'>
+            <Notice status='error' title='The description does not match the checked vote'>
+              The voting service sent this vote’s description with other settings than the ones this page checked, so the
+              checked totals are not read per option here.
+            </Notice>
+          </Box>
+          <RawTable title='Checked totals' rows={fieldRows(tally, 'Checked number')} />
+        </Stack>
+      ) : doc ? (
         decoded.data ? (
           <LayoutResultView title={doc.metadata.title} view={resultView(ballotView(doc), decoded.data, { final, counted })} />
         ) : decoded.isError ? (

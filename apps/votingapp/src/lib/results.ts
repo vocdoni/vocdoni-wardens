@@ -83,7 +83,7 @@ export const resultView = (ballot: BallotView, result: LayoutResult, options: { 
 }
 
 /** A tally without a usable description: one row per ballot field, or per published number. */
-export const fieldRows = (values: readonly string[], name: 'Field' | 'Published number' = 'Field'): { label: string; value: string }[] =>
+export const fieldRows = (values: readonly string[], name: 'Field' | 'Published number' | 'Checked number' = 'Field'): { label: string; value: string }[] =>
   values.map((value, i) => ({ label: `${name} ${i + 1}`, value }))
 
 /** "Election 3fa9c1d2": the name of an election whose description is missing or does not match. */

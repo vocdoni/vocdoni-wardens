@@ -253,6 +253,13 @@ describe('what the result block says around the totals', () => {
     expect(document.body.textContent).not.toMatch(/stock|not proven/i)
   })
 
+  it('withholds a checked reading when the description is of other params than the check', () => {
+    block({ tally: ['4', '3'], mark: 'checked', doc: docs.single, paramsMismatch: true, fields: { status: 'unavailable', reason: 'x' } })
+    expect(screen.getByTestId('params-mismatch').textContent).toContain('other election settings than the ones your browser checked')
+    expect(screen.queryByTestId('layout-result')).toBeNull()
+    expect(screen.getByTestId('raw-fields')).toBeTruthy()
+  })
+
   it('states the ballot proofs in the good tone only after this browser checked them', () => {
     for (const mark of ['checked', null] as const) {
       cleanup()

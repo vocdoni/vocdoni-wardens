@@ -469,6 +469,23 @@ test('a small finished election is checked as its page opens, and the result blo
   await expect(block.getByTestId('ballots-proven')).toContainText('proofs checked here')
 })
 
+test('a description served with other params than the checked ones is never read as checked', async ({ page }) => {
+  const e = mockElection(main, 'forged-params')
+  await page.goto('/')
+  await switchHub(page, hub(main))
+  await page.goto(`/elections/${e.electionId}?check=manual`)
+  const block = page.getByTestId('result-block')
+  // On the hub's word the description reads the lanes; nothing says it was checked.
+  await expect(block.getByTestId('layout-result')).toHaveCount(1)
+  await expect(block).toHaveAttribute('data-mark', 'none')
+  await pasteTrustedList(page, mockTrustedList(main))
+  await expect(await runVerification(page)).toHaveText('The count is correct')
+  await expect(block).toHaveAttribute('data-mark', 'checked')
+  await expect(block.getByTestId('params-mismatch')).toContainText('other election settings than the ones your browser checked')
+  await expect(block.getByTestId('layout-result')).toHaveCount(0)
+  await expect(block.getByTestId('raw-fields')).toBeVisible()
+})
+
 test('after a passed check "did not approve" comes from the count the check rebuilt, not the hub\'s', async ({ page }) => {
   const e = mockElection(main, 'inflated-count')
   await page.goto('/')

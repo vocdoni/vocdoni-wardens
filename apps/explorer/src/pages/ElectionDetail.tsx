@@ -62,7 +62,8 @@ const ElectionDetailPage = () => {
   const checkedCount = mark ? (check.report?.countedCount ?? check.report?.receipt?.countedTotal) : undefined
   const counted = checkedCount ?? result.data?.countedCount
   const doc = metadata.status === 'ok' ? metadata.doc : undefined
-  const read = useLayoutResult(electionId, doc, tally, counted)
+  // A checked tally is read only with a description of the params the check authenticated.
+  const read = useLayoutResult(electionId, doc, tally, counted, mark ? check.report?.paramsDigest : undefined)
 
   if (hubParam.switching) return <Loading />
   if (!isId(electionId)) return <ElectionMissing reason='An election id is 64 hexadecimal characters.' />
@@ -179,6 +180,7 @@ const ElectionDetailPage = () => {
                 counted={counted}
                 mark={mark}
                 proofsChecked={mark !== null && check.report?.ballotProofsChecked === true}
+                paramsMismatch={read.mismatch}
                 checking={check.state.status === 'running'}
                 waitsForReader={check.tooLargeForAuto}
                 differs={matches === false}

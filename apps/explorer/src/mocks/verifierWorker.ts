@@ -17,6 +17,7 @@ import {
   mockPolicyElection,
   MOCK_HUBS,
   otherParamsHexOf,
+  paramsDigestOfHex,
   paramsHexOf,
   type MockElection,
   type MockHub,
@@ -335,6 +336,11 @@ const run = async (id: number, op: string, args: unknown[]): Promise<unknown> =>
   if (op === 'metadata_open') return metadataOpen(args[0] as Uint8Array, args[2] as Uint8Array, args[3] as string)
   if (op === 'tally_decode') return tallyDecode(args[0] as Uint8Array, args[2] as Uint8Array, args[3] as BigUint64Array, args[4] as bigint)
   if (op === 'receipt_code_decode') return JSON.stringify(codeDecode(args[0] as string))
+  if (op === 'params_digest') {
+    const digest = paramsDigestOfHex(Array.from(args[0] as Uint8Array, (b) => b.toString(16).padStart(2, '0')).join(''))
+    if (!digest) throw new Refused('invalidInput', 'params')
+    return digest
+  }
   if (op === 'receipt_code_resolve') return codeResolve(args[0] as string)
   if (op === 'trusted_describe') {
     const text = args[0] as string

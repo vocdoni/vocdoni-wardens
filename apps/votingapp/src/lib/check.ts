@@ -37,6 +37,8 @@ export interface Coverage {
   warnings: string[]
   /** The size of the counted set the check rebuilt: the shares and "did not approve" use it, not the service's. */
   counted: number | null
+  /** The params the check authenticated: the description is read with the totals only if it is of them. */
+  paramsDigest: string | null
 }
 
 /** What a finished check lets the results say. `differs` carries the totals the check itself computed. */
@@ -44,7 +46,7 @@ export type CheckOutcome =
   | ({ kind: 'checked' } & Coverage)
   /** Anchored on the hub's own wardens list: never called checked or verified. */
   | ({ kind: 'self' } & Coverage)
-  | { kind: 'differs'; tally: string[]; counted: number | null }
+  | { kind: 'differs'; tally: string[]; counted: number | null; paramsDigest: string | null }
   | { kind: 'refuted'; reason: string }
   | { kind: 'incomplete'; reason: string }
 
@@ -53,8 +55,9 @@ export const checkOutcome = (report: Report, published: readonly string[]): Chec
   const reason = report.error ?? ''
   if (report.verdict === 'refuted') return { kind: 'refuted', reason }
   if (report.verdict !== 'verified' || report.state !== 'finished' || report.tally === null) return { kind: 'incomplete', reason }
-  if (!sameTally(report.tally, published)) return { kind: 'differs', tally: report.tally, counted: report.countedCount }
-  const coverage: Coverage = { proofs: report.ballotProofsChecked, warnings: report.warnings, counted: report.countedCount }
+  const { countedCount: counted, paramsDigest } = report
+  if (!sameTally(report.tally, published)) return { kind: 'differs', tally: report.tally, counted, paramsDigest }
+  const coverage: Coverage = { proofs: report.ballotProofsChecked, warnings: report.warnings, counted, paramsDigest }
   return { kind: report.trustSource === 'hub' ? 'self' : 'checked', ...coverage }
 }
 

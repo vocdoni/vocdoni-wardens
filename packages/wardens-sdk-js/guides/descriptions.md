@@ -89,6 +89,11 @@ under, and checks the sums: every value at most the counted ballots (times `n âˆ
 and their sum what the layout implies. Every ballot was proven, so a failing check means a fault,
 not a modified client; it is `consistent: false` and its shares are `null`.
 
+The document's params and policy are the hub's word. To show a tally as checked, read the
+report's own tally and count, and pass `{ paramsDigest: report.paramsDigest }`: a document opened
+against other params is refused with `VerificationError` `params_mismatch`, since other params
+can read the same lanes as other numbers.
+
 ## Verification codes
 
 A receipt fits in 130 characters. `verifyElection` and `checkReceipt` accept the code in place
