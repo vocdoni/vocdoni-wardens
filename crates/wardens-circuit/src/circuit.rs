@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
-use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::params::{PROOF_SUITE, StarkElectionParams};
 use wardens_ballot::public::{LayoutError, public_values};
 use wardens_crypto::lattice::Matrix;
 use wardens_protocol::package::{Package, PackageWitness, pkg_digest};
@@ -19,7 +19,7 @@ use crate::ring::PACK;
 use crate::stark::{self, StarkError};
 use crate::statement::{CircuitError, Statement};
 use crate::tables::{Table, fill_ring};
-use crate::wire::{WireError, decode_proof_for, encode_proof};
+use crate::wire::{LEGACY_PROOF_VERSION, WireError, decode_proof_for, encode_proof};
 use crate::witness::{BallotWitness, Traces, WitnessError};
 
 /// Why no proof was produced. Carries no witness data.
@@ -43,6 +43,9 @@ pub enum ProveError {
     SelfCheck,
     #[error("package: {0}")]
     Build(String),
+    /// Proofs of a legacy suite are verified, never made.
+    #[error("the election's proof suite is verification only")]
+    LegacySuite,
     #[error("public values: {0}")]
     Layout(#[from] LayoutError),
     /// Every attempt drew a LogUp `beta` in the base field (each about 2^-64).
@@ -130,7 +133,7 @@ pub struct ElectionCircuit {
 
 impl ElectionCircuit {
     /// Validates the policy, expands the election's matrix and builds the statement and its
-    /// setup.
+    /// setup under the profile of the policy's suite.
     pub fn new(params: StarkElectionParams) -> Result<ElectionCircuit, CircuitError> {
         params.validate()?;
         let matrix = Arc::new(Matrix::for_election(&params.wardens.election_id)?);
@@ -159,7 +162,7 @@ impl ElectionCircuit {
     ) -> Result<Setup, CircuitError> {
         let statement = Statement::new(params, matrix)?;
         let pd = stark::setup_with_budgets(
-            &PublicConfig::new(),
+            &public_config(params),
             &statement.tables,
             &statement.heights,
             &budgets(&statement.tables),
@@ -217,9 +220,13 @@ impl ElectionCircuit {
         self.prove_checked(cfg, pkg, w, weight, &mut Clock::new(&no_clock))
     }
 
-    /// The native checks: package of this election and weight in `[1, max_weight]`.
+    /// The native checks: a current suite, package of this election and weight in
+    /// `[1, max_weight]`.
     fn check(&self, pkg: &Package, weight: u64) -> Result<(), ProveError> {
         let p = &self.params;
+        if p.suite() != PROOF_SUITE {
+            return Err(ProveError::LegacySuite);
+        }
         if pkg.election_id != p.wardens.election_id {
             return Err(ProveError::Package);
         }
@@ -289,7 +296,7 @@ impl ElectionCircuit {
     pub fn verify(&self, pkg: &Package, weight: u64, proof: &[u8]) -> Result<(), VerifyError> {
         let st = &self.cached.statement;
         let pvs = self.instance_pvs(st, pkg, weight)?;
-        let proof = decode_proof_for(proof, st.tables.len())?;
+        let proof = decode_proof_for(proof, st.tables.len(), proof_version(&self.params))?;
         self.verify_pvs(&pvs, &proof)
     }
 
@@ -303,7 +310,7 @@ impl ElectionCircuit {
         let s = &self.cached;
         let st = &s.statement;
         stark::verify(
-            &PublicConfig::new(),
+            &public_config(&self.params),
             &s.pd.common,
             &st.tables,
             &st.heights,
@@ -314,6 +321,20 @@ impl ElectionCircuit {
             return Err(VerifyError::BaseFieldChallenge);
         }
         Ok(())
+    }
+}
+
+/// The ballot proof version of the policy's suite, its first byte (`wire` asserts it).
+fn proof_version(params: &StarkElectionParams) -> u8 {
+    params.suite()[0]
+}
+
+/// The public config of the policy's suite; the decoder refuses any version but the two.
+fn public_config(params: &StarkElectionParams) -> PublicConfig {
+    if proof_version(params) == LEGACY_PROOF_VERSION {
+        PublicConfig::legacy_ballot()
+    } else {
+        PublicConfig::new()
     }
 }
 

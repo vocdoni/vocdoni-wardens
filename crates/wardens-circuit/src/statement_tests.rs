@@ -41,7 +41,7 @@ use crate::tables::prod::{
 };
 use crate::tables::range::{RANGE_TABLE, RANGE_WIDTH, RangeAir};
 use crate::tables::{Table, fill_ring};
-use crate::wire::{MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
+use crate::wire::{LEGACY_PROOF_VERSION, MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
 use crate::witness::WitnessError;
 
 const VOTES: [u64; 8] = [3, 1, 0, 2, 3, 3, 0, 1];
@@ -485,13 +485,14 @@ fn weight_other_than_the_package_header_is_refused() {
     );
 }
 
-/// Proof bytes of the earlier ballot statements are refused by their version byte.
+/// Proof bytes of the earlier ballot statements, and of the legacy profile for an election of
+/// the current suite, are refused by their version byte.
 #[test]
 fn old_proof_versions_are_refused() {
     let c = case(3, 2);
     let cfg = ProverConfig::from_os().unwrap();
     let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
-    for v in [0x16, 0xA5, 0xB4] {
+    for v in [0x16, 0xA5, 0xB4, LEGACY_PROOF_VERSION] {
         let mut old = bytes.clone();
         old[0] = v;
         assert!(matches!(decode_proof(&old), Err(WireError::Version(x)) if x == v));
@@ -823,7 +824,10 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
 fn security_report_meets_thresholds() {
     for (nu, theta) in [(5u8, 3u8), (16, 9)] {
         let c = case(nu, theta);
-        let chunks = report(&c.f.policy, &format!("P16x4 nu={nu} theta={theta} L=2"));
+        let chunks = report(
+            &c.f.policy,
+            &format!("{} nu={nu} theta={theta} L=2", BALLOT_PROFILE.name),
+        );
         let proof = c
             .circuit
             .prove(&ProverConfig::from_os().unwrap(), &c.pkg, &c.w, WEIGHT);
@@ -847,7 +851,10 @@ fn security_report_meets_thresholds() {
         };
         let f = fixture(16, 16, m, max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
-        report(&f.policy, &format!("P16x4 nu=16 theta=16 n={n} L={lanes}"));
+        report(
+            &f.policy,
+            &format!("{} nu=16 theta=16 n={n} L={lanes}", BALLOT_PROFILE.name),
+        );
     }
 }
 
@@ -875,6 +882,7 @@ fn ring_has_all_four_tables() {
     ));
     // Two opening points per table (`ζ`, `ζg`: lookups always open both).
     let budget = 2 * (BALLOT_PROFILE.num_queries + 2 * 2);
+    assert_eq!(budget, 64);
     for (t, &h) in tables.iter().zip(&c.circuit.cached.statement.heights) {
         assert!(h >= MIN_TABLE_HEIGHT && h >= budget, "{h}");
         use p3_air::BaseAir;

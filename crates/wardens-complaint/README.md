@@ -248,7 +248,7 @@ proof must be zero knowledge on its own:
 
 ## Wire format
 
-`COMPLAINT_PROOF_VERSION (0xC5) || postcard(BatchProof)`, never a ballot version (`0xB5`); the ballot
+`COMPLAINT_PROOF_VERSION (0xC5) || postcard(BatchProof)`, never a ballot version (`0xB6`, `0xB5`); the ballot
 rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding (a complaint blob, tag, ciphertext, seed and proof, is capped at 4,195,425 bytes
 in `wardens_protocol::wire`); any
 other version, trailing or missing bytes, and

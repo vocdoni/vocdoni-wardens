@@ -559,9 +559,11 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PACKAGE_VERSION` | 8 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at`, in its full and its public form |
 | `ENVELOPE_VERSION` | 2 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`); `package` is the full form when submitted |
 | `PROFILE_ID` | `0x01` | `wardens_crypto::lattice` | The lattice profile (`profile_bytes`, 40 bytes) |
-| `PROOF_VERSION` | `0xB5` | `wardens_circuit::wire` | The ballot STARK proof (FRI profile P16x4). `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused |
+| `PROOF_VERSION` | `0xB6` | `wardens_circuit::wire` | The ballot STARK proof (FRI profile P64x4). `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused |
+| `LEGACY_PROOF_VERSION` | `0xB5` | `wardens_circuit::wire` | The ballot STARK proof of earlier elections (FRI profile P16x4): verified for an election of the legacy suite only, never proved, refused at submission |
 | `COMPLAINT_PROOF_VERSION` | `0xC5` | `wardens_complaint::proof` | The complaint proof (45 queries, 14-bit batch PoW). `0x63`, `0x64` and `0xC4` are reserved, never reused |
-| `PROOF_SUITE` | `[0xB5, 0xC5]` | `wardens_ballot::params` | Both proof versions, inside `ballot_rules` |
+| `PROOF_SUITE` | `[0xB6, 0xC5]` | `wardens_ballot::params` | Both proof versions, inside `ballot_rules` |
+| `LEGACY_PROOF_SUITES` | `[[0xB5, 0xC5]]` | `wardens_ballot::params` | Suites of earlier elections: their `ballot_rules` still validate, and only an auditing validator (`StarkValidator::auditing`) registers them |
 | `RULES_ENCODING_VERSION` | `0x02` | `wardens_ballot::params` | The `ballot_rules` input |
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
@@ -1892,7 +1894,8 @@ check stays the reference.
 - Ballot validity, unless the verifier passes a `BallotValidator` (see [Verification](#726-verification)).
 - The proof systems. A false complaint censors one ballot, and the tally soundness argument starts
   from valid ballot proofs, so both rest on the injected proof systems: for the ballot STARK at
-  least 100.18 proven (list-decoding) and 104.96 conjectured classical bits for one proof, for the
+  least 100.77 proven (list-decoding) and 104.96 conjectured classical bits for one proof (100.18
+  for an earlier election's P16x4 proof), for the
   complaint proof 100.48 and 107.06, which is not a 128-bit claim (see [Security
   contract](#151-security-contract)). The complaint witness is the warden's
   KEM seed, proved on statements a voter chooses, so the prover MUST be zero-knowledge per proof
@@ -2120,13 +2123,15 @@ Here it is `wardens_ballot::params::ballot_rules(mode, max_weight, voter_cap)`:
 
 ```
 ballot_rules = BLAKE3 derive_key("vocdoni-wardens-stark v1 ballot rules",
-    0x02 || 0xB5 0xC5 || n || min_value, max_value, max_value_sum, min_value_sum,
+    0x02 || 0xB6 0xC5 || n || min_value, max_value, max_value_sum, min_value_sum,
     max_weight (u64 LE) || e || flags || B || k || L || profile (40 bytes))
 ```
 
-`0x02` is the rules encoding version. `0xB5 0xC5` are the version bytes of the ballot and
+`0x02` is the rules encoding version. `0xB6 0xC5` are the version bytes of the ballot and
 complaint proofs (`PROOF_SUITE`; each crate asserts its own at compile time), so the digest also
-names the statements and the FRI profile the election needs. `flags` packs `unique_values`,
+names the statements and the FRI profile the election needs. Earlier elections carry the same
+digest over `0xB5 0xC5` (`LEGACY_PROOF_SUITES`); the policy takes its suite from the digest its
+params carry, and the verifier picks the proof version and FRI profile from that suite. `flags` packs `unique_values`,
 `cost_from_weight` and `weighted` in bits 0 to 2; `B`, `k` and `L` are the [packing](#85-packing).
 `profile` is `wardens_crypto::lattice::profile_bytes`: the profile id, `d`, `n`, `m`, the bound,
 `σ` and the digest of the sampler table, so a verifier only serves elections under the lattice
@@ -2134,7 +2139,10 @@ profile it was built with. The params themselves are not in the digest, which th
 organizer signs it with the rest of the params in `CreateElection`, so an election has one set of
 rules: a policy whose rules hash to anything else fails `validate` (`PolicyError::BallotRules`),
 and `StarkValidator` refuses every ballot of params whose `ballot_rules` is not its registered
-policy's.
+policy's. The hub, the wardens and the daemons use `StarkValidator::new`, which registers a policy of
+the current `PROOF_SUITE` only, so no new election takes P16x4 proofs; the SDK verifier, the WASM
+verifier and the CLI use `StarkValidator::auditing`, which also registers `LEGACY_PROOF_SUITES` and
+so still checks earlier elections.
 
 ### 8.7 Eligibility and election setup order
 
@@ -2479,16 +2487,16 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
 - Proof system. Plonky3 0.8.0 (`=0.8.0`): `p3-batch-stark` (vendored, with the quotient-degree
   cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md`) with `p3-lookup` LogUp, Goldilocks
   with its quadratic extension, AIR constraint degree at most 3 (the packed LogUp fraction
-  constraints reach 4, within the quotient chunks of `log_blowup = 4`). The FRI parameters are
-  fixed in the code (see "FRI profile"), not chosen by a proof or a policy.
+  constraints reach 4, within the quotient chunks of `log_blowup = 4` and of the ballot's 6). The
+  FRI parameters are fixed in the code (see "FRI profile"), not chosen by a proof or a policy.
 - Zero knowledge. Hiding FRI PCS (two random codewords) and a hiding Merkle MMCS over BLAKE3
   with salted leaves. The Fiat-Shamir challenger is BLAKE3 as well. Proving salts and blinding
   come from OS entropy (`getrandom`, `crypto.getRandomValues` in the browser), hedged: each seed is
   `BLAKE3` under the tag `stark-hedge` of 32 fresh OS bytes and a mix, which for the ballot prover
   is `h_secret("ballot-hedge", seeds || Shamir coefficients || package digest)`, so a broken OS RNG
   alone cannot repeat salts across two statements. Proving fails if entropy is missing; a fixed
-  seed exists only in tests. Every table is at least 128 rows, more than the hiding budget at 46
-  queries needs (100).
+  seed exists only in tests. Every table is at least 128 rows, more than the hiding budget at 28
+  queries needs (`2 · (28 + 2 · 2) = 64`; the legacy profile's 46 queries need 100).
 - Blind ring over the lookup terminals. A LogUp proof publishes each table's running sum, and
   that sum could leak the private values sent on a bus. Every table therefore sends a fresh random
   pair to the next table in a ring and receives one from the previous table. Each published sum
@@ -2502,17 +2510,25 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   published list-decoding theorems and is much lower. Both count the proof-of-work grinding bits.
   Plonky3's security module computes both on the real batch (all four tables, LogUp fingerprint
   included, with the degree and quotient chunks measured on the setup's packed lookups), and a unit
-  test fails below 100 conjectured or 100 proven bits, at twenty shapes up to 16 wardens, 24 lanes
-  and 64 fields. The ballot proof has 100.18 to 100.62 proven bits (list-decoding regime, bound by
+  test (`security_bound_holds_on_supported_shapes`) fails below 100 conjectured or 100 proven
+  bits, at 27 shapes up to 16 wardens, 24 lanes and 64 fields, and fails if one query fewer
+  still passes. The ballot proof has 100.77 to 101.21 proven bits (list-decoding regime, bound by
   the low-degree test) and 104.96 to 106.44 conjectured (bound by the LogUp term). These are
   individual-proof classical estimates.
-- FRI profiles. The ballot proof uses P16x4: blow-up 16 (`log_blowup = 4`), 46 queries, a 16-bit
-  proof of work on the queries (the prover grinds about 2^16 hashes), a 16-bit proof of work on
-  the batch combination, none on the commit phase, 4-to-1 folding (`max_log_arity = 2`) and a final
-  polynomial of 16 coefficients (`log_final_poly_len = 4`). The complaint proof uses P16 (binary
-  folding) with 45 queries, the same 16-bit query proof of work and a 14-bit batch proof of work.
-  Neither reaches 128 bits.
-- 100 proven bits. The ballot proof has at least 100.18 proven and 104.96 conjectured bits, the
+- FRI profiles. The ballot proof uses P64x4: blow-up 64 (`log_blowup = 6`), 28 queries, a 20-bit
+  proof of work on the queries (the prover grinds about 2^20 hashes), an 18-bit proof of work on
+  the batch combination, a 6-bit one on each commit-phase round, 4-to-1 folding
+  (`max_log_arity = 2`), a final polynomial of 16 coefficients (`log_final_poly_len = 4`) and
+  Merkle caps of height 5: every commitment is 32 digests and openings stop 5 levels below the root.
+  The shortest committed tree has more than 5 levels, so every cap holds exactly 32 digests and
+  the decoder refuses any other count (`WireError::Cap`), as p3 reads only the digests it indexes.
+  Earlier elections' proofs (`0xB5`) use P16x4: blow-up 16, 46 queries, 16-bit query and batch
+  proofs of work, none on the commit phase, the same folding and final polynomial, one-digest
+  commitments; they keep 100.18 to 100.62 proven bits and are verified, never made. The
+  complaint proof uses P16 (binary folding) with 45 queries, the same 16-bit query proof of
+  work, a 14-bit batch proof of work, no commit-phase proof of work and one-digest commitments.
+  None reaches 128 bits.
+- 100 proven bits. The ballot proof has at least 100.77 proven and 104.96 conjectured bits, the
   complaint proof 100.48 and 107.06. Every exclusion and the ballot validity behind the tally rest
   on these figures.
 - Constant time. The STARK provers (ballot and complaint) are not claimed constant time: the
@@ -2544,7 +2560,7 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   (version byte, exact framing, the canonical encoding only), reads the instance count before it
   builds any instance, and may build at most `DECODE_MEMORY_PER_BYTE` (3) bytes of memory per proof
   byte (`WireError::DecodeMemory`), for ballot and complaint proofs alike; honest proofs need 1.1 to
-  1.5. The validator never panics (it also catches unwinds), and library crates forbid `unsafe` and
+  1.5 (1.44 for a P64x4 ballot proof). The validator never panics (it also catches unwinds), and library crates forbid `unsafe` and
   never `unwrap` untrusted bytes.
 - No Poseidon. Nothing uses Poseidon or Poseidon2. Upstream `p3-goldilocks` 0.8.0 pulls in
   `p3-poseidon1/2` unconditionally, so it is vendored with only those files removed. A test fails
@@ -3304,9 +3320,9 @@ signature, which the hub stores and wardens do not).
 Until the terminal state the hub also holds `1,088·ν` bytes of private ciphertexts per logged or
 held package (5.4 GB at ν = 5 for 10^6 voters) and each warden 1,088 bytes of its own.
 Wardens store the public packages and their own ciphertexts only. The hub stores every envelope (package, voter key and signature,
-and the CSP signature in CSP mode) and every ballot proof: about 0.6 MB
-more per ballot at ν = 5 and 8 fields ([Measured numbers](#143-measured-numbers)), about ten times
-the package. Disk use per ballot measured before every election was verified is under [History](#144-history).
+and the CSP signature in CSP mode) and every ballot proof: about 0.4 MB
+more per ballot at ν = 5 and 8 fields with P64x4 (0.6 MB with the P16x4 proofs of earlier
+elections, [Measured numbers](#143-measured-numbers)), about eight times the package. Disk use per ballot measured before every election was verified is under [History](#144-history).
 
 ### 14.2 Lattice code
 
@@ -3358,7 +3374,9 @@ and after the close; [README.md](README.md#running-the-simulator) gives the comm
 AMD Ryzen 9 9950X3D (16 cores, 32 threads), rustc 1.99.1, release build, Node 22 (V8, simd128) for
 WASM. The proving and verifying rows run on one thread; the ballot rows use the `bench` fixture of
 `scripts/wasm-bench.sh` at `n` 8 (`L` 2), warm medians of three Node processes (BENCHMARK.md). The
-ballot proof uses the P16x4 profile ([STARK security](#11-stark-security)).
+ballot rows were measured with the P16x4 profile of earlier elections ([STARK
+security](#11-stark-security)); a P64x4 proof at 5 / 3 and 8 fields is about 396 KB, two thirds of
+the P16x4 one, and takes about 2.4 times as long to prove natively.
 
 | ν / θ | Native prove | WASM prove | WASM memory | Proof | Native verify |
 |---|---|---|---|---|---|
@@ -3507,8 +3525,9 @@ Every claim below is conditional. Where an assumption fails, the claim does not 
 - **ML-KEM decryption failure.** An honest ciphertext fails to decapsulate with probability about
   2^-164.8, so "an honest ciphertext is never malformed" is not claimed. That probability, per
   ciphertext, is part of the honest-ballot exclusion budget.
-- **Proof systems.** The ballot STARK reports at least 100.18 proven (list-decoding) and 104.96
-  conjectured classical bits for one proof at every supported shape, the complaint proof 100.48 and
+- **Proof systems.** The ballot STARK reports at least 100.77 proven (list-decoding) and 104.96
+  conjectured classical bits for one proof at every supported shape (100.18 proven for the P16x4
+  proofs of earlier elections), the complaint proof 100.48 and
   107.06. These are not 128-bit system claims, and they do not compose without loss over millions
   of ballots.
 - **Election parameters.** The organizer's signature over `canonical(params)` anchors the

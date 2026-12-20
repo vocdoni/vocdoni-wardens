@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::mode::BallotMode;
 use crate::packing::wardens_shape;
-use crate::params::{StarkElectionParams, ballot_rules};
+use crate::params::{PROOF_SUITE, StarkElectionParams, ballot_rules};
 use crate::validator::{PolicyValidator, matches_policy};
 
 /// The circuit tests pass each ballot's weight to the prover and verifier themselves, so the
@@ -317,7 +317,7 @@ impl DigestBoundProof {
     fn policy(&self, params: &ElectionParams) -> Result<StarkElectionParams, ValidityError> {
         let p = (self.read().get(&params.election_id).cloned())
             .ok_or_else(|| ValidityError::Invalid("election not registered".into()))?;
-        matches_policy(&p, params)?;
+        matches_policy(&p, params, &[PROOF_SUITE])?;
         Ok(p)
     }
 }
