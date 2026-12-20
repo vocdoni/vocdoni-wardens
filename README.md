@@ -313,8 +313,13 @@ volume; the voting app image does the same with `VOTINGAPP_TRUSTED_LIST_<NAME>`.
 Against a running hub, `node scripts/testnet-smoke.mjs <hub url> <trusted list>` runs one
 yes/no census election with proven ballots through the TypeScript SDK and checks the verified
 result per statement, and
-`node scripts/testnet-populate.mjs <hub url> <trusted list> <out dir>` fills it with elections of
-different shapes.
+`node scripts/testnet-populate.mjs <hub url> <trusted list> <out dir> [<gate url> [<gate public url>
+[<vote url>]]]` fills it with a demo set of verified elections, each ballot proven through the SDK:
+one finished election per layout (single with blank, multiple, ranked, yesno) with a voter list
+and one per layout with gate credentials, each closed, verified with every ballot proof checked
+and read per layout against the ballots cast, and two elections left open for a week (a voter list
+and the gate). It writes the verification codes, the links of the voters who have not voted yet
+and `summary.json` to the out dir; without a gate the credential elections are skipped.
 
 ## TypeScript SDK
 
