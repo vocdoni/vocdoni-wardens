@@ -264,7 +264,7 @@ export interface Expected {
 
 /**
  * The result block of a finished vote: one block, read by the vote's layout, and checked by the
- * page itself, ballot proofs included. No text about unproven ballots is left anywhere.
+ * page itself, ballot proofs included. The one warning left says they were the counted set's.
  */
 export const expectChecked = async (page: Page, layout: Layout, expected: Expected) => {
   await expect(page.getByTestId('result-block')).toHaveCount(1)
@@ -272,7 +272,7 @@ export const expectChecked = async (page: Page, layout: Layout, expected: Expect
   await expect(check).toHaveAttribute('data-check', 'checked', { timeout: 150_000 })
   await expect(check).toContainText('Checked by your browser')
   await expect(check.getByTestId('proofs-line')).toHaveAttribute('data-proofs', 'checked')
-  await expect(check.getByTestId('check-warnings')).toHaveCount(0)
+  await expect(check.getByTestId('check-warnings')).toHaveText('The check reported: proofs checked for the counted set only.')
   await expect(page.getByTestId('result-block')).toHaveCount(1)
   const result = page.getByTestId('question-result')
   await expect(result).toHaveCount(1)
