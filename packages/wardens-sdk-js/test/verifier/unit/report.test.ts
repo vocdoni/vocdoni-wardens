@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
+  BODIES_NOT_BOUND_BY_FREEZE,
   NO_BALLOT_POLICY,
   RECEIPT_PARAMS_MISMATCH,
   isNoBallotPolicy,
@@ -30,7 +31,8 @@ const declaration = (source: string, name: string) => {
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/.*$/gm, '')
     .replace(/"/g, "'")
-    .replace(/[;\s]/g, '');
+    .replace(/[;\s]/g, '')
+    .replace(/:\|/g, ':'); // a union's leading bar is formatting only
 };
 
 const TS_TYPES = (() => {
@@ -64,6 +66,7 @@ const specReport = {
   countedCount: 7,
   checkKind: 'full',
   ballotProofsChecked: false,
+  bodiesBoundByFreeze: true,
   warnings: ['ballot proofs not checked'],
   receipt: {
     pkgDigest: hex('00'),
@@ -124,6 +127,38 @@ describe('the report contract with the wasm crate', () => {
     expect(parseProgress({ ...p, phase: 'log' })).toBeNull();
     expect(parseProgress({ batchesDone: 1, batchesTotal: null, bytesReceived: 10 })).toBeNull();
     expect(parseProgress({ ...p, batchesTotal: -1 })).toBeNull();
+  });
+
+  it('parses_bodies_bound_by_freeze_and_new_reasons', () => {
+    const unbound = {
+      ...specReport,
+      bodiesBoundByFreeze: false,
+      warnings: ['ballot proofs not checked', BODIES_NOT_BOUND_BY_FREEZE],
+    };
+    const legacy = parseReport(unbound, context);
+    expect(legacy.bodiesBoundByFreeze).toBe(false);
+    expect(legacy.warnings).toContain('bodies not bound by the freeze');
+    expect(
+      parseReport({ ...specReport, bodiesBoundByFreeze: null }, context).bodiesBoundByFreeze
+    ).toBeNull();
+    // The field is required and a boolean or null.
+    const without: Partial<typeof specReport> = { ...specReport };
+    delete without.bodiesBoundByFreeze;
+    expect(parseReport(without, context).error).toContain('bodiesBoundByFreeze');
+    expect(parseReport({ ...specReport, bodiesBoundByFreeze: 'no' }, context).error).toContain(
+      'bodiesBoundByFreeze'
+    );
+
+    for (const errorCode of ['body_missing', 'substituted']) {
+      const r = parseReport(
+        { ...specReport, verdict: 'incomplete', receipt: null, error: 'a body', errorCode },
+        context
+      );
+      expect(r.errorCode).toBe(errorCode);
+      expect(r.verdict).toBe('incomplete');
+    }
+    const p = { phase: 'proofs', batchesDone: 3, batchesTotal: 7, proofsChecked: 3 };
+    expect(parseProgress(p)).toEqual(p);
   });
 
   it('keeps a receipt that does not match the election incomplete, and bounds the error', () => {

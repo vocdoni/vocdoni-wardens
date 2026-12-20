@@ -29,11 +29,12 @@ console.log(report.verdict, report.state, report.tally);
 | `consistency`, `partials`, `excludedCount` | What the check found about the sums and the exclusions |
 | `checkKind` | `full`, `fullWithProofs` or `light` |
 | `ballotProofsChecked` | Whether every ballot proof was checked |
+| `bodiesBoundByFreeze` | Whether the freeze binds the counted bodies; `false` for a protocol 12 election, which also adds `BODIES_NOT_BOUND_BY_FREEZE` (`'bodies not bound by the freeze'`) to `warnings` |
 | `warnings` | What the verdict does not cover, such as `BALLOT_PROOFS_NOT_CHECKED` (`'ballot proofs not checked'`) |
 | `receipt` | The fate of the package you asked about; read it only when the verdict is `verified` |
 | `trustSource`, `trustListSha256` | Which list the check used, and its fingerprint |
 | `bytesReceived`, `error` | The download size, and a message for `refuted` and `incomplete` |
-| `errorCode` | `receipt_params_mismatch` when the receipt's params are not the election's (below), otherwise `null` |
+| `errorCode` | `receipt_params_mismatch` when the receipt's params are not the election's (below); `body_missing` when the hub serves no body for a counted package, `substituted` when it serves a body other than the one counted; otherwise `null` |
 
 A report belongs to the run that produced it. Do not show it next to another hub, election, trusted list or proof option.
 

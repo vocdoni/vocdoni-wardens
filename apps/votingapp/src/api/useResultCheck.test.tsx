@@ -46,6 +46,7 @@ const report = (checkBallotProofs: boolean, over: Partial<Report> = {}): Report 
   countedCount: 3,
   checkKind: checkBallotProofs ? 'fullWithProofs' : 'full',
   ballotProofsChecked: checkBallotProofs,
+  bodiesBoundByFreeze: true,
   warnings: checkBallotProofs ? [] : ['ballot proofs not checked'],
   receipt: null,
   trustSource: 'config',

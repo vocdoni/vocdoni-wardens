@@ -156,6 +156,7 @@ export async function verify_election(
     countedCount: 1,
     checkKind: checkBallotProofs ? 'fullWithProofs' : 'full',
     ballotProofsChecked: checkBallotProofs,
+    bodiesBoundByFreeze: true,
     warnings: checkBallotProofs ? [] : ['ballot proofs not checked'],
     receipt: receiptHex
       ? {

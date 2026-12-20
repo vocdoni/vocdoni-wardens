@@ -83,6 +83,8 @@ export interface MockElection {
   servedCountedCount?: number
   /** The hub serves other params than the signed ones, which only a check's digest tells apart. */
   servesOtherParams?: boolean
+  /** Frozen at protocol 12: the freeze does not bind the counted bodies. */
+  legacyFreeze?: boolean
 }
 
 /** A description document, version 3 (SPEC.md "Election metadata"). */
@@ -429,6 +431,7 @@ const secondElections = (): MockElection[] => {
     // Small, and its policy lost too: a proof check has nothing to check against.
     e('lost-policy', {
       policy: null,
+      legacyFreeze: true,
       batches: [3, 2],
       tally: ['3', '2'],
       consistency: 'consistent',

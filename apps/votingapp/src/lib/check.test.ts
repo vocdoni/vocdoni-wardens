@@ -16,6 +16,7 @@ const report = (over: Partial<Report> = {}): Report => ({
   countedCount: 3,
   checkKind: 'full',
   ballotProofsChecked: true,
+  bodiesBoundByFreeze: true,
   warnings: [],
   receipt: null,
   trustSource: 'config',

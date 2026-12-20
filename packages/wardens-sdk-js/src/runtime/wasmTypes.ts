@@ -39,6 +39,8 @@ export interface Report {
   countedCount: number | null;
   checkKind: CheckKind;
   ballotProofsChecked: boolean;
+  /** The freeze binds the counted bodies; `false` for a protocol 12 freeze, `null` when not read. */
+  bodiesBoundByFreeze: boolean | null;
   /** What the verdict does not cover, e.g. "ballot proofs not checked" (`BALLOT_PROOFS_NOT_CHECKED`). */
   warnings: string[];
   /** The receipt asked about; its fate fields are answers only when `verdict` is `verified`. */
@@ -48,10 +50,11 @@ export interface Report {
   bytesReceived: number;
   error: string | null;
   /** Set for the reasons it names; `error` still has the text. */
-  errorCode: 'receipt_params_mismatch' | 'no_ballot_policy' | null;
+  errorCode: 'receipt_params_mismatch' | 'no_ballot_policy' | 'body_missing' | 'substituted' | null;
 }
 export interface Progress {
-  phase: 'batches' | 'revisit';
+  /** In `proofs`, `batchesDone` and `batchesTotal` count counted bodies. */
+  phase: 'batches' | 'revisit' | 'proofs';
   batchesDone: number;
   batchesTotal: number;
   proofsChecked: number;
