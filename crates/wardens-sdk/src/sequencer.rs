@@ -9,8 +9,8 @@ use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::wire::{
-    AdmissionError, BATCH_FRAMING_BYTES, BatchDigestsResponse, MAX_BATCH_BYTES, PackageStatus,
-    SubmitOutcome, envelope_bytes,
+    AdmissionError, BATCH_FRAMING_BYTES, BatchDigestsResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES,
+    PackageStatus, SubmitOutcome, envelope_bytes, public_envelope_bytes,
 };
 
 use crate::client::HubClient;
@@ -75,19 +75,24 @@ fn jitter() -> u64 {
         .finish()
 }
 
-/// Splits `envelopes`, in order, into batches the hub accepts: each stays within
-/// `MAX_BATCH_BYTES` (an envelope too large on its own goes alone).
+/// Splits `envelopes`, in order, into requests the hub accepts: each stays within
+/// `MAX_BODY_BYTES` with its proofs and `MAX_BATCH_BYTES` without them (an envelope too large on
+/// its own goes alone).
 pub fn split_for_submission(envelopes: Vec<BallotEnvelope>) -> Vec<Vec<BallotEnvelope>> {
     let mut out: Vec<Vec<BallotEnvelope>> = Vec::new();
     let mut cur: Vec<BallotEnvelope> = Vec::new();
-    let mut size = BATCH_FRAMING_BYTES;
+    let (mut size, mut public) = (BATCH_FRAMING_BYTES, BATCH_FRAMING_BYTES);
     for e in envelopes {
-        let item = envelope_bytes(&e);
-        if !cur.is_empty() && size.saturating_add(item) > MAX_BATCH_BYTES {
+        let (item, item_public) = (envelope_bytes(&e), public_envelope_bytes(&e));
+        if !cur.is_empty()
+            && (size.saturating_add(item) > MAX_BODY_BYTES
+                || public.saturating_add(item_public) > MAX_BATCH_BYTES)
+        {
             out.push(std::mem::take(&mut cur));
-            size = BATCH_FRAMING_BYTES;
+            (size, public) = (BATCH_FRAMING_BYTES, BATCH_FRAMING_BYTES);
         }
         size = size.saturating_add(item);
+        public = public.saturating_add(item_public);
         cur.push(e);
     }
     if !cur.is_empty() {
@@ -313,7 +318,7 @@ impl Sequencer {
 
 #[cfg(test)]
 mod tests {
-    use wardens_protocol::wire::batch_bytes;
+    use wardens_protocol::wire::{batch_bytes, batch_public_bytes};
 
     use super::*;
 
@@ -328,24 +333,37 @@ mod tests {
         }
     }
 
+    /// P6: a request is cut at `MAX_BODY_BYTES` of whole envelopes, proofs included, and at
+    /// `MAX_BATCH_BYTES` of envelopes without them.
     #[test]
-    fn verified_batches_are_split_by_bytes_in_order() {
+    fn sequencer_cuts_requests_at_max_body_bytes() {
         let envs: Vec<_> = (0..70).map(|i| envelope(i, 1_500_000)).collect();
         let batches = split_for_submission(envs.clone());
         assert!(batches.len() > 1);
         for b in &batches {
-            assert!(batch_bytes(b) <= MAX_BATCH_BYTES);
+            assert!(batch_bytes(b) <= MAX_BODY_BYTES);
         }
         assert_eq!(batches.concat(), envs);
-        // Each batch is full: the next envelope would not have fit.
+        // Each request is full: the next envelope would not have fit.
         for w in batches.windows(2) {
             let with_next = w[0].iter().chain(&w[1][..1]);
-            assert!(batch_bytes(with_next) > MAX_BATCH_BYTES);
+            assert!(batch_bytes(with_next) > MAX_BODY_BYTES);
         }
-        // A proof too large for any batch goes alone.
+        // Without proofs the public bytes bind, at MAX_BATCH_BYTES.
+        let bare: Vec<_> = (0..6_000).map(|i| envelope(i as u8, 0)).collect();
+        let batches = split_for_submission(bare.clone());
+        assert!(batches.len() > 1);
+        for w in batches.windows(2) {
+            assert!(batch_public_bytes(&w[0]) <= MAX_BATCH_BYTES);
+            let with_next = w[0].iter().chain(&w[1][..1]);
+            assert!(batch_public_bytes(with_next) > MAX_BATCH_BYTES);
+            assert!(batch_bytes(&w[0]) <= MAX_BODY_BYTES);
+        }
+        assert_eq!(batches.concat(), bare);
+        // A proof too large for any request goes alone.
         let huge = vec![
             envelope(1, 10),
-            envelope(2, MAX_BATCH_BYTES),
+            envelope(2, MAX_BODY_BYTES),
             envelope(3, 10),
         ];
         assert_eq!(split_for_submission(huge).len(), 3);

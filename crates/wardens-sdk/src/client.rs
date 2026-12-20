@@ -44,6 +44,12 @@ pub const MAX_LOG_BYTES: usize = 256 << 20;
 pub const GET_TRIES: u32 = 8;
 pub const GET_RETRY_BUDGET: Duration = Duration::from_secs(60);
 
+/// Tries of one body read answered 503, the longest wait between two, and the waits they may
+/// add up to: a hub rations public body reads (SPEC.md "Body route").
+pub const BODY_TRIES: u32 = 64;
+pub const BODY_MAX_WAIT: Duration = Duration::from_secs(30);
+pub const BODY_RETRY_BUDGET: Duration = Duration::from_secs(600);
+
 /// Largest policy encoding accepted, `wardens_ballot::params::MAX_POLICY_LEN`.
 pub const MAX_POLICY_BYTES: usize = 8192;
 
@@ -225,6 +231,19 @@ impl HubClient {
         path: &str,
         max: usize,
     ) -> (Result<Vec<u8>, SdkError>, Option<Duration>) {
+        let (read, hint) = self.get_status(path, max).await;
+        (
+            read.and_then(|(status, body)| Self::judge(status, body)),
+            hint,
+        )
+    }
+
+    /// One GET's status and body, recorded on the tape, and its `Retry-After`.
+    async fn get_status(
+        &self,
+        path: &str,
+        max: usize,
+    ) -> (Result<(u16, Vec<u8>), SdkError>, Option<Duration>) {
         let (read, hint) = match &self.backend {
             Backend::Http { client, timeout } => {
                 let req = client.get(format!("{}{path}", self.base)).timeout(*timeout);
@@ -232,15 +251,46 @@ impl HubClient {
             }
             Backend::Replay(t) => (self.replayed(t, path, max), None),
         };
-        let (status, body) = match read {
-            Ok(r) => r,
-            Err(e) => return (Err(e), hint),
-        };
-        if let Some(tape) = &self.tape {
+        if let (Some(tape), Ok((status, body))) = (&self.tape, &read) {
             let mut t = tape.lock().unwrap_or_else(PoisonError::into_inner);
-            t.responses.insert(path.to_string(), (status, body.clone()));
+            t.responses
+                .insert(path.to_string(), (*status, body.clone()));
         }
-        (Self::judge(status, body), hint)
+        (read, hint)
+    }
+
+    /// A ballot body by its address, read up to `max` bytes (`body::max_body_len` of the
+    /// election); `None` on 404 or 410. A 503 is tried again after its `Retry-After`, capped at
+    /// [`BODY_MAX_WAIT`], and in the end is a failed fetch, never a missing body.
+    pub async fn body(
+        &self,
+        id: &ElectionId,
+        hash: &Digest,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, SdkError> {
+        let path = routes::body(id, hash);
+        let mut waited = Duration::ZERO;
+        let mut tries = 1;
+        loop {
+            let (read, hint) = self.get_status(&path, max).await;
+            let (status, body) = read?;
+            let wait = hint
+                .unwrap_or(Duration::from_secs(RETRY_AFTER_SECS))
+                .min(BODY_MAX_WAIT);
+            match status {
+                404 | 410 => return Ok(None),
+                503 if tries < BODY_TRIES
+                    && waited
+                        .checked_add(wait)
+                        .is_some_and(|w| w <= BODY_RETRY_BUDGET) =>
+                {
+                    rt::sleep(wait).await;
+                    waited += wait;
+                    tries += 1;
+                }
+                _ => return Self::judge(status, body).map(Some),
+            }
+        }
     }
 
     /// A path the transcript lacks reads as a bare 404, as an unknown route does.
@@ -385,11 +435,12 @@ impl HubClient {
         )?)
     }
 
+    /// A logged batch's envelopes without their proofs, and the address of each one's body.
     pub async fn batch(&self, id: &ElectionId, n: u32) -> Result<BatchResponse, SdkError> {
         Ok(decode(&self.get(&routes::batch(id, n)).await?)?)
     }
 
-    /// A batch's packages without their ballot proofs.
+    /// The same as [`Self::batch`], from its own route.
     pub async fn batch_packages(
         &self,
         id: &ElectionId,
@@ -415,8 +466,16 @@ impl HubClient {
         id: &ElectionId,
         digest: &Digest,
     ) -> Result<CountedProof, SdkError> {
-        let r: CountedProofResponse = decode(&self.get(&routes::counted(id, digest)).await?)?;
-        Ok(r.proof)
+        Ok(self.counted(id, digest).await?.proof)
+    }
+
+    /// [`Self::counted_proof`] with the counted body's leaf in the frozen proofs tree.
+    pub async fn counted(
+        &self,
+        id: &ElectionId,
+        digest: &Digest,
+    ) -> Result<CountedProofResponse, SdkError> {
+        Ok(decode(&self.get(&routes::counted(id, digest)).await?)?)
     }
 
     /// The stored Ready of warden `index`.

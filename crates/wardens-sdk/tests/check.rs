@@ -104,8 +104,8 @@ async fn a_check_reports_progress_params_and_receipt_fates() {
     }
 }
 
-/// With a validator every ballot proof is checked, and counted in the progress; a proof that
-/// does not bind its package is refused.
+/// With a validator every counted package's proof is checked from its body after the batches,
+/// and counted in the progress; a proof that does not bind its package is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_with_a_validator_checks_every_ballot_proof() {
     let e = election();
@@ -122,7 +122,7 @@ async fn a_check_with_a_validator_checks_every_ballot_proof() {
     };
     let checked = verify_election_with(&client(&url), &id, &e.trusted, opts).await;
     assert_eq!(checked.unwrap().unwrap().outcome.tally, e.expected_tally);
-    assert_eq!(*seen.lock().unwrap(), vec![3, 5, 5]);
+    assert_eq!(*seen.lock().unwrap(), vec![0, 0, 0, 3]);
     let mut bad = e.data.clone();
     bad.batches[1][0].validity_proof = Some(vec![0; 32]);
     let (url, _) = serve_election(&bad, Some(&e.evidence)).await;

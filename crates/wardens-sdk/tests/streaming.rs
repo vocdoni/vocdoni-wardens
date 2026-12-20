@@ -77,9 +77,11 @@ async fn a_batch_served_differently_the_second_time_is_refused() {
     let honest = static_routes(election_routes(&e.data, Some(&e.evidence)));
     let mut swapped = e.data.batches[0].clone();
     swapped.swap(0, 2);
+    let body_hashes = swapped.iter().map(|e| body_of(e).0).collect();
     let second = encode(&BatchPackagesResponse {
         entry: e.data.log[0].clone(),
         envelopes: swapped,
+        body_hashes,
     })
     .unwrap();
     let path = routes::batch_packages(&id, 0);

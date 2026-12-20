@@ -1,8 +1,9 @@
 //! AC6: the exports' Rust functions over recorded transcripts. The memory election is the SDK's
 //! in-memory fixture served as a transcript, checked with its test complaints and fake ballot
-//! proofs; the recorded one was recorded from a real hub and wardens
-//! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without its ballot proofs, and is
-//! checked with the real verifiers.
+//! proofs; the recorded one was recorded from a real protocol 12 hub and wardens
+//! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without its ballot proofs, is served as
+//! the upgraded hub serves it (`common::upgrade_protocol_12`), and is checked with the real
+//! verifiers.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -24,8 +25,9 @@ use wardens_protocol::wire::{
 use wardens_sdk::client::MAX_POLICY_BYTES;
 use wardens_sdk::{HubClient, Transcript, verify_verified_election};
 use wardens_sdk_wasm::{
-    BALLOT_PROOFS_NOT_CHECKED, CheckKind, Checkers, RECEIPT_NOT_OF_ELECTION, Report, ReportCode,
-    TrustSource, Verdict, check_receipt_bytes, verify_election_bytes, verify_election_bytes_with,
+    BALLOT_PROOFS_NOT_CHECKED, BODIES_NOT_BOUND, CheckKind, Checkers, PROOFS_COUNTED_ONLY,
+    RECEIPT_NOT_OF_ELECTION, Report, ReportCode, TrustSource, Verdict, check_receipt_bytes,
+    verify_election_bytes, verify_election_bytes_with,
 };
 
 /// `common::election_routes` as a transcript: `"GET /path"` keys become paths.
@@ -109,7 +111,11 @@ fn verified() -> &'static Verified {
             serde_json::from_str(include_str!("fixtures/verified.json")).unwrap();
         let s = |k: &str| meta[k].as_str().unwrap().to_string();
         Verified {
-            transcript: Transcript::decode(bytes).unwrap(),
+            transcript: {
+                let mut t = Transcript::decode(bytes).unwrap();
+                common::upgrade_protocol_12(&mut t);
+                t
+            },
             id: s("electionId"),
             params_hex: s("paramsHex"),
             tally: (meta["tally"].as_array().unwrap().iter())
@@ -185,7 +191,8 @@ async fn a_memory_transcript_verifies_with_the_sdk_tally() {
                 (r.check_kind, r.ballot_proofs_checked),
                 (CheckKind::FullWithProofs, true)
             );
-            assert!(r.warnings.is_empty(), "{r:?}");
+            assert_eq!(r.warnings, [PROOFS_COUNTED_ONLY], "{r:?}");
+            assert_eq!(r.bodies_bound_by_freeze, Some(true));
         } else {
             assert_eq!(
                 (r.check_kind, r.ballot_proofs_checked),
@@ -206,17 +213,26 @@ async fn a_memory_transcript_verifies_with_the_sdk_tally() {
     }
 }
 
-/// A ballot proof that does not bind its package refutes the election when proofs are checked;
-/// the report without them stays verified and says the proofs were not checked.
+/// A counted ballot's body whose proof does not bind its package refutes the election when
+/// proofs are checked; the report without them stays verified and says the proofs were not
+/// checked.
 #[tokio::test]
 async fn a_bad_ballot_proof_is_refuted_only_when_checked() {
-    use wardens_protocol::wire::BatchResponse;
+    use wardens_protocol::wire::{BatchPackagesResponse, BatchResponse};
     let (e, mut t, list) = memory();
-    let id = hex32(&e.params.election_id);
+    let eid = e.params.election_id;
+    let id = hex32(&eid);
+    let mut env = e.data.batches[1][0].clone();
+    env.validity_proof = Some(vec![0; 32]);
+    let (h, bytes) = common::body_of(&env);
+    t.responses.insert(routes::body(&eid, &h), (200, bytes));
+    edit(&mut t, routes::batch(&eid, 1), |b: &mut BatchResponse| {
+        b.body_hashes[0] = h
+    });
     edit(
         &mut t,
-        routes::batch(&e.params.election_id, 1),
-        |b: &mut BatchResponse| b.envelopes[0].validity_proof = Some(vec![0; 32]),
+        routes::batch_packages(&eid, 1),
+        |b: &mut BatchPackagesResponse| b.body_hashes[0] = h,
     );
     let r = run_memory(&t, &id, &list, true, None).await;
     assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
@@ -299,7 +315,8 @@ async fn a_verified_transcript_verifies_with_the_sdk_tally() {
         (r.check_kind, r.ballot_proofs_checked),
         (CheckKind::Full, false)
     );
-    assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
+    assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED, BODIES_NOT_BOUND]);
+    assert_eq!(r.bodies_bound_by_freeze, Some(false));
     assert!(r.receipt.unwrap().counted);
     let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.superseded)).await;
     let got = r.receipt.unwrap();
@@ -369,7 +386,7 @@ async fn a_missing_policy_with_proofs_asked_is_incomplete() {
         );
         let r = run(&t, &v.id, &v.trusted, false, None).await;
         assert_eq!(r.verdict, Verdict::Verified);
-        assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED]);
+        assert_eq!(r.warnings, [BALLOT_PROOFS_NOT_CHECKED, BODIES_NOT_BOUND]);
         assert_eq!(r.error_code, None);
     }
 }
@@ -400,11 +417,11 @@ async fn the_policy_must_bind_the_params() {
         assert_eq!(r.verdict, want, "{r:?}");
         assert!(r.error.as_deref().unwrap().contains(why), "{r:?}");
     }
-    // Kill test: the honest policy binds, so the check goes on to the ballot proofs, which this
-    // transcript does not hold.
+    // Kill test: the honest policy binds, so the check goes on to the ballot proofs, whose
+    // bodies this transcript does not hold.
     let r = run(&v.transcript, &v.id, &v.trusted, true, None).await;
     assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
-    assert!(r.error.unwrap().contains("not in transcript"));
+    assert_eq!(r.error_code, Some(ReportCode::BodyMissing), "{r:?}");
 }
 
 #[tokio::test]
@@ -673,9 +690,10 @@ async fn a_receipt_pins_the_params() {
         Some(&v.params_hex),
     )
     .await;
-    // The pin passes; the run goes on to the ballot proofs this transcript does not hold.
+    // The pin passes; the run goes on to the ballot proofs, whose bodies this transcript does
+    // not hold.
     assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
-    assert!(r.error.unwrap().contains("not in transcript"));
+    assert_eq!(r.error_code, Some(ReportCode::BodyMissing), "{r:?}");
     let mut later = params_of(&v.params_hex);
     later.end += 1;
     // Stopped before the policy is read, so before any proof is planned.
@@ -870,6 +888,7 @@ async fn the_report_json_has_the_spec_keys() {
         keys,
         [
             "ballotProofsChecked",
+            "bodiesBoundByFreeze",
             "bytesReceived",
             "checkKind",
             "consistency",
