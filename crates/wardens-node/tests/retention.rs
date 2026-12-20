@@ -97,6 +97,45 @@ async fn a_schema_14_file_migrates_only_when_every_election_is_finished_and_veri
     assert_eq!(h.count("SELECT COUNT(*) FROM election_policies"), 0);
 }
 
+/// Ruling R33: the cached outgoing messages of a schema 16 file hold protocol 11 variant
+/// indices; every election in it is terminal, so the migration to 17 drops them all and keeps
+/// the tables append-only.
+#[tokio::test]
+async fn the_migration_to_17_drops_the_cached_warden_messages() {
+    let mut h = Harness::new("migrate_messages", election(&[0, 1, 2], 2, 2, 1, 3, 83));
+    h.ready().await;
+    h.node.idle().await;
+    downgrade_to_16(&h);
+    let eid = h.e.eid();
+    let db = h.db();
+    db.execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    for sql in [
+        "INSERT INTO exclusion_report (election_id, message) VALUES (?1, x'09')",
+        "INSERT INTO tally_output (election_id, kind, message) VALUES (?1, 'partial', x'04')",
+        "INSERT INTO freeze_ack (election_id, freeze, message) VALUES (?1, x'00', x'0a')",
+    ] {
+        db.execute(sql, [eid.as_slice()]).unwrap();
+    }
+    drop(db);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
+    assert_eq!(pragma(&h.db(), "user_version"), NODE_SCHEMA_VERSION);
+    for table in ["exclusion_report", "tally_output", "freeze_ack"] {
+        let n = h.count(&format!("SELECT COUNT(*) FROM {table}"));
+        assert_eq!(n, 0, "{table}");
+    }
+    let db = h.db();
+    db.execute(
+        "INSERT INTO tally_output (election_id, kind, message) VALUES (?1, 'abstain', x'05')",
+        [eid.as_slice()],
+    )
+    .unwrap();
+    assert!(
+        db.execute("DELETE FROM tally_output", []).is_err(),
+        "append-only"
+    );
+}
+
 /// A hard-killed warden leaves its last writes in the WAL; a refused open checks read-only, so
 /// closing it does not checkpoint them into the file.
 #[tokio::test]

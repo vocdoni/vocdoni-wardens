@@ -294,6 +294,21 @@ CREATE TRIGGER IF NOT EXISTS election_policies_written_once BEFORE UPDATE ON ele
 BEGIN SELECT RAISE(ABORT, 'a ballot policy is written once'); END;
 "#;
 
+/// Run by the 14-16 to 17 migration only: the cached outgoing messages hold protocol 11 variant
+/// indices (a stored Ready would decode as another message). Every election of a migrated file
+/// is terminal, so none is sent again; the append-only triggers come back as they were.
+const DROP_CACHED_MESSAGES_17: &str = r#"
+DELETE FROM exclusion_report;
+DROP TRIGGER freeze_ack_no_delete;
+DELETE FROM freeze_ack;
+CREATE TRIGGER IF NOT EXISTS freeze_ack_no_delete BEFORE DELETE ON freeze_ack
+BEGIN SELECT RAISE(ABORT, 'freeze_ack is append-only'); END;
+DROP TRIGGER tally_output_no_delete;
+DELETE FROM tally_output;
+CREATE TRIGGER IF NOT EXISTS tally_output_no_delete BEFORE DELETE ON tally_output
+BEGIN SELECT RAISE(ABORT, 'tally_output is append-only'); END;
+"#;
+
 /// Schema version kept in `PRAGMA user_version`. Versions 14 to 16 are migrated on open unless
 /// [`upgrade_refusal`] names an election; any other is refused.
 pub const NODE_SCHEMA_VERSION: i64 = 17;
@@ -396,6 +411,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
                 tx.execute_batch(NODE_SCHEMA_16)?;
             }
             tx.execute_batch(NODE_SCHEMA_17)?;
+            tx.execute_batch(DROP_CACHED_MESSAGES_17)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         v => {
