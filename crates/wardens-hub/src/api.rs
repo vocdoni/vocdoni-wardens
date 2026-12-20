@@ -524,8 +524,9 @@ async fn health() -> Response {
 async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: Body) -> ApiResult {
     require_protocol(&headers)?;
     let (bytes, _budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
-    // The params lead the body; the census after them is not decoded yet.
-    let (params, _) = postcard::take_from_bytes::<ElectionParams>(&bytes)
+    // The params lead the body; their bounded length is read first, the census not decoded yet.
+    let lead = params_prefix_len(&bytes).map_err(|e| err(ErrorCode::BadRequest, e))?;
+    let params = postcard::from_bytes::<ElectionParams>(bytes.get(..lead).unwrap_or_default())
         .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
     if !app.organizer_allowed(&params.organizer_pk) {
         return Err(err(
@@ -665,6 +666,56 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         election_id: eid,
         state: ElectionState::KeyCeremony,
     })
+}
+
+/// The length of the postcard `ElectionParams` leading `body`, read field by field: an organizer
+/// key of another length or a committee over `MAX_NU` is refused before any vec is decoded, so
+/// the decode that follows reads a few kilobytes at most.
+fn params_prefix_len(body: &[u8]) -> Result<usize, &'static str> {
+    use wardens_protocol::crypto::USER_PK_LEN;
+    let mut at = 0usize;
+    let skip = |at: &mut usize, n: usize| match at.checked_add(n) {
+        Some(end) if end <= body.len() => {
+            *at = end;
+            Ok(())
+        }
+        _ => Err("params: truncated"),
+    };
+    let varint = |at: &mut usize| -> Result<u64, &'static str> {
+        let mut v = 0u64;
+        for shift in (0..70).step_by(7) {
+            let b = *body.get(*at).ok_or("params: truncated")?;
+            *at += 1;
+            v |= u64::from(b & 0x7f).checked_shl(shift).unwrap_or(0);
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("params: a length does not end")
+    };
+    // Version, id, nonce, nu, theta, quorum_q, num_fields; max_value, start, end; flags.
+    skip(&mut at, 1 + 32 + 32 + 4)?;
+    for _ in 0..3 {
+        varint(&mut at)?;
+    }
+    skip(&mut at, 1)?;
+    if varint(&mut at)? != USER_PK_LEN as u64 {
+        return Err("params: the organizer key is not an ML-DSA-65 key");
+    }
+    skip(&mut at, USER_PK_LEN)?;
+    match varint(&mut at)? {
+        0 => skip(&mut at, 32)?,
+        1 if varint(&mut at)? == USER_PK_LEN as u64 => skip(&mut at, USER_PK_LEN)?,
+        _ => return Err("params: unknown eligibility or CSP key length"),
+    }
+    varint(&mut at)?;
+    skip(&mut at, 32)?;
+    let members = varint(&mut at)?;
+    if members > u64::from(wardens_protocol::params::MAX_NU) {
+        return Err("params: the committee is over MAX_NU");
+    }
+    skip(&mut at, 32 * members as usize)?;
+    Ok(at)
 }
 
 /// `POST /batches` (SPEC.md "Ingest queue"): request checks, the queue caps before the body is
@@ -1732,6 +1783,51 @@ mod tests {
         }
         let held: usize = connected.iter().map(|(_, f)| f.len()).sum();
         assert_eq!(held, 3 * HEAVY_FRAME);
+    }
+
+    /// `params_prefix_len` walks the postcard layout of `ElectionParams` exactly, for both
+    /// eligibilities and the widest varints, whatever follows the params.
+    #[test]
+    fn the_params_prefix_is_the_encoded_params() {
+        use wardens_protocol::credential::CspPublicKey;
+        use wardens_protocol::crypto::USER_PK_LEN;
+        use wardens_protocol::params::{Eligibility, MAX_NU};
+        let csp = CspPublicKey::from_bytes(&[3; USER_PK_LEN]).unwrap();
+        let census = Eligibility::Census {
+            root: [1; 32],
+            size: u32::MAX,
+        };
+        let open = Eligibility::Csp {
+            csp_pk: csp,
+            max_voters: u32::MAX,
+        };
+        for eligibility in [census, open] {
+            let p = ElectionParams {
+                version: 1,
+                election_id: [2; 32],
+                organizer_nonce: [4; 32],
+                nu: MAX_NU,
+                theta: 3,
+                quorum_q: 3,
+                num_fields: 255,
+                max_value: u64::MAX,
+                start: u64::MAX,
+                end: 1,
+                flags: 0xff,
+                organizer_pk: vec![5; USER_PK_LEN],
+                eligibility,
+                ballot_rules: [6; 32],
+                committee: vec![[7; 32]; usize::from(MAX_NU)],
+            };
+            let mut body = postcard::to_allocvec(&p).unwrap();
+            let len = body.len();
+            body.extend_from_slice(&[0xff; 64]);
+            assert_eq!(params_prefix_len(&body), Ok(len));
+            assert_eq!(
+                params_prefix_len(&body[..len - 1]),
+                Err("params: truncated")
+            );
+        }
     }
 
     /// A response read to its end is the encoded bytes, and frees its seat.

@@ -1677,6 +1677,34 @@ async fn without_an_organizer_list_no_election_is_created() {
     }
 }
 
+/// R46: the leading params are read with the organizer key's fixed length and at most `MAX_NU`
+/// committee members, so oversized ones below the body cap are refused before they are decoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_params_fields_are_refused_from_their_lengths() {
+    let c = Cluster::start("api_params_prefix", 3, |_| {}).await;
+    let mut org = Org::new(48, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let honest = org.create();
+    let mut long_key = honest.clone();
+    long_key.params.organizer_pk = vec![7; 32 << 20];
+    let mut big_committee = honest.clone();
+    big_committee.params.committee = vec![[7; 32]; 1 << 20];
+    for (body, field) in [(long_key, "organizer key"), (big_committee, "committee")] {
+        let bytes = encode(&body).unwrap();
+        assert!(bytes.len() > 32 << 20 && bytes.len() < MAX_BODY_BYTES);
+        let (s, b) = c.http.post(routes::ELECTIONS, bytes).await;
+        let e = decode::<ApiError>(&b).unwrap();
+        assert_eq!(
+            (s, e.code),
+            (400, ErrorCode::BadRequest),
+            "{field}: {}",
+            e.detail
+        );
+        assert!(e.detail.contains(field), "{}", e.detail);
+    }
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &honest).await;
+    c.kill().await;
+}
+
 /// The fake validator, counting the policies registered with it.
 struct CountsRegister(wardens_ballot::testing::DigestBoundProof, Arc<AtomicUsize>);
 
