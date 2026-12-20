@@ -4,7 +4,7 @@
 use wardens_ballot::validator::policy_of;
 use wardens_crypto::{KemSeed, os_rng};
 use wardens_protocol::ceremony::WardenElectionKey;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{CensusEntry, ElectionParams};
 use wardens_protocol::wire::{ErrorCode, WardenToHub, decode, encode, hex32};
 
 use crate::error::NodeError;
@@ -44,6 +44,74 @@ fn stored_key(
         ));
     }
     Ok(Some(decode::<WardenElectionKey>(&row.election_key)?))
+}
+
+/// The key of a ceremony whose policy is registered: the stored one, or a new seed made durable,
+/// then the election row. Its caller unregisters the policy when this fails without a row.
+fn store_key(
+    core: &Core,
+    params: &ElectionParams,
+    organizer_sig: &[u8],
+    index: u8,
+    census: &[CensusEntry],
+    policy_bytes: &[u8],
+    now: u64,
+) -> Result<WardenElectionKey, NodeError> {
+    let eid = params.election_id;
+    if let Some(key) = stored_key(core, params)? {
+        return Ok(key);
+    }
+    if core.is_dead() {
+        return Err(NodeError::Stopped);
+    }
+    // The row is inserted only after the seed is durable, and the reply only after the
+    // row: a seed without a row is an orphan destroyed at start-up (preflight F10).
+    let seed = match core.secrets.read_seed(&eid)? {
+        Some(s) => s,
+        None => {
+            let s = KemSeed::generate(&mut os_rng());
+            core.secrets.write_seed(&eid, &s)?;
+            s
+        }
+    };
+    #[cfg(feature = "test-hooks")]
+    if let Some(f) = &core.hooks.on_seed_written {
+        f(eid, *seed.as_bytes());
+    }
+    let key = WardenElectionKey::create(params, index, &seed, &core.sk, &mut os_rng())
+        .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
+    drop(seed);
+    let key_bytes = encode(&key)?;
+    let inserted = core.with_db(|c| {
+        store::insert_election(
+            c,
+            params,
+            organizer_sig,
+            index,
+            &key_bytes,
+            census,
+            policy_bytes,
+            now,
+        )
+    });
+    match inserted {
+        Ok(()) => {}
+        // A dead node stores and deletes nothing; the orphan goes at start-up.
+        Err(NodeError::Stopped) => return Err(NodeError::Stopped),
+        Err(e) => {
+            // No row references this seed and no key was sent: destroy it now (D8)
+            // rather than leave an orphan until the next start-up. Never touch the
+            // seed of an election whose row does exist.
+            if !core.with_db(|c| store::has_election(c, &eid))? {
+                core.secrets.destroy(&eid)?;
+                tracing::warn!(election = %hex32(&eid), error = %e,
+                    "key ceremony: storing the election failed; seed destroyed");
+            }
+            return Err(e);
+        }
+    }
+    tracing::info!(election = %hex32(&eid), index, "key ceremony: election key created");
+    Ok(key)
 }
 
 impl<A: HubApi> Node<A> {
@@ -99,61 +167,22 @@ impl<A: HubApi> Node<A> {
                 .register(&policy)
                 .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
             let eid = params.election_id;
-            if let Some(key) = stored_key(&core, &params)? {
-                return Ok(key);
+            let keyed = store_key(
+                &core,
+                &params,
+                &organizer_sig,
+                index,
+                &census,
+                &policy_bytes,
+                now,
+            );
+            // Whatever failed after the registration, a policy without its row would stay
+            // registered until a restart.
+            if keyed.is_err() && matches!(core.with_db(|c| store::has_election(c, &eid)), Ok(false))
+            {
+                core.validator.unregister(&eid);
             }
-            if core.is_dead() {
-                return Err(NodeError::Stopped);
-            }
-            // The row is inserted only after the seed is durable, and the reply only after the
-            // row: a seed without a row is an orphan destroyed at start-up (preflight F10).
-            let seed = match core.secrets.read_seed(&eid)? {
-                Some(s) => s,
-                None => {
-                    let s = KemSeed::generate(&mut os_rng());
-                    core.secrets.write_seed(&eid, &s)?;
-                    s
-                }
-            };
-            #[cfg(feature = "test-hooks")]
-            if let Some(f) = &core.hooks.on_seed_written {
-                f(eid, *seed.as_bytes());
-            }
-            let key = WardenElectionKey::create(&params, index, &seed, &core.sk, &mut os_rng())
-                .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
-            drop(seed);
-            let key_bytes = encode(&key)?;
-            let inserted = core.with_db(|c| {
-                store::insert_election(
-                    c,
-                    &params,
-                    &organizer_sig,
-                    index,
-                    &key_bytes,
-                    &census,
-                    &policy_bytes,
-                    now,
-                )
-            });
-            match inserted {
-                Ok(()) => {}
-                // A dead node stores and deletes nothing; the orphan goes at start-up.
-                Err(NodeError::Stopped) => return Err(NodeError::Stopped),
-                Err(e) => {
-                    // No row references this seed and no key was sent: destroy it now (D8)
-                    // rather than leave an orphan until the next start-up. Never touch the
-                    // seed of an election whose row does exist.
-                    if !core.with_db(|c| store::has_election(c, &eid))? {
-                        core.validator.unregister(&eid);
-                        core.secrets.destroy(&eid)?;
-                        tracing::warn!(election = %hex32(&eid), error = %e,
-                            "key ceremony: storing the election failed; seed destroyed");
-                    }
-                    return Err(e);
-                }
-            }
-            tracing::info!(election = %hex32(&eid), index, "key ceremony: election key created");
-            Ok(key)
+            keyed
         })
         .await?;
         Ok(Outcome::Reply(WardenToHub::ElectionKey(key)))

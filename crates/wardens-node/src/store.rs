@@ -346,6 +346,19 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, StoreError> 
 /// version, or a refusal, leaves the file as it is. The own ciphertexts of elections already
 /// destroyed are deleted before it is used (idempotent).
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
+    // A refused file stays byte for byte as it was, its WAL too: checked read-only, before any
+    // pragma, since closing a read-write connection checkpoints a hard-killed warden's WAL.
+    if path.exists() {
+        let ro = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: i64 = ro.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if (14..NODE_SCHEMA_VERSION).contains(&version)
+            && let Some(why) = upgrade_refusal(&ro)?
+        {
+            return Err(StoreError::Schema(format!(
+                "schema {version} to {NODE_SCHEMA_VERSION} refused: {why}"
+            )));
+        }
+    }
     let mut conn = Connection::open(path)?;
     // Takes effect only on a new file, before WAL; `vacuum` switches an older one.
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
@@ -370,7 +383,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         14..=16 => {
-            // Before any change: the refused file stays byte for byte as it was.
+            // Checked again under the write lock: the file may have changed since.
             if let Some(why) = upgrade_refusal(&tx)? {
                 return Err(StoreError::Schema(format!(
                     "schema {version} to {NODE_SCHEMA_VERSION} refused: {why}"

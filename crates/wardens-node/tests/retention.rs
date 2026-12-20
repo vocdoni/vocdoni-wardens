@@ -97,6 +97,37 @@ async fn a_schema_14_file_migrates_only_when_every_election_is_finished_and_veri
     assert_eq!(h.count("SELECT COUNT(*) FROM election_policies"), 0);
 }
 
+/// A hard-killed warden leaves its last writes in the WAL; a refused open checks read-only, so
+/// closing it does not checkpoint them into the file.
+#[tokio::test]
+async fn a_refused_file_keeps_its_wal() {
+    let mut h = Harness::new("refuse_wal", election(&[0, 1, 2], 2, 2, 1, 3, 82));
+    h.ready().await;
+    h.node.idle().await;
+    downgrade_to_16(&h);
+    let src = h.dir.join(wardens_node::DB_FILE);
+    // Copied while a writer holds pages the WAL has not given back: what a hard kill leaves.
+    let writer = rusqlite::Connection::open(&src).unwrap();
+    writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    writer
+        .execute_batch("CREATE TABLE late (x INTEGER); INSERT INTO late VALUES (1);")
+        .unwrap();
+    let dir = tmpdir("refuse_wal_copy");
+    let name = |ext: &str| format!("{}{ext}", wardens_node::DB_FILE);
+    for ext in ["", "-wal", "-shm"] {
+        std::fs::copy(h.dir.join(name(ext)), dir.join(name(ext))).unwrap();
+    }
+    drop(writer);
+    let files = || ["", "-wal"].map(|ext| std::fs::read(dir.join(name(ext))).ok());
+    let before = files();
+    assert!(before[1].as_ref().is_some_and(|w| !w.is_empty()));
+    match store::open(&dir.join(name(""))) {
+        Err(StoreError::Schema(m)) => assert!(m.contains("not finished"), "{m}"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert!(files() == before, "the refused open checkpointed the WAL");
+}
+
 #[test]
 fn a_new_file_is_incremental_and_bounds_its_wal() {
     let dir = tmpdir("new_file_pragmas");
