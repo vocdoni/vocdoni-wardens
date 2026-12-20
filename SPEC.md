@@ -407,19 +407,49 @@ The hub does not check the SHOULDs above; the operator sets the timers consisten
 
 Each warden receives and stores only its own ciphertext `ct_i` of each package.
 
-- **The offer.** A `CustodyOffer` carries the batch's envelopes and, as its last field `cts`,
-  the recipient's own `ct_i` of each envelope, in position order. The hub encodes the fields
-  before `cts` once per offer and shares them across the committee; for each member it builds and
-  keeps only that member's encoded `cts` suffix (at most `MAX_BATCH_PACKAGES` × 1,088 bytes, sent
-  with the shared part as one message, chunked like any other), never ν encodings of the
-  envelopes. The re-offer of the rest after a NACK, a re-admission offer and the re-push to a
-  member that reconnects are each built for that member's own index.
-- **The check, first.** Before any other work on an offer (decapsulation, recording the timely
-  validation, the opening cache and every stored-ack shortcut, retransmissions included), the
-  warden checks that `cts` has one entry per envelope, that each is 1,088 bytes, and that
-  `H("kem-ct", ct_i) = cd_i` of its own slot of that package. Any failure is a hub fault: the
-  warden refuses the whole offer (`BadRequest`), with no ack, no NACK, no complaint and no
-  `bad_transport` status, and never blames the voter, who signed `cd_i`.
+- **The offer.** A `CustodyOffer` names each package by its digest and body address
+  (`digests`, `body_hashes`) and carries, as its last field `cts`, the recipient's own `ct_i` of
+  each, in position order; it holds no envelope. The hub encodes the fields before `cts` once per
+  offer and shares them across the committee; for each member it builds and keeps only that
+  member's encoded `cts` suffix (at most `MAX_BATCH_PACKAGES` × 1,088 bytes, sent with the shared
+  part as one message, chunked like any other). The re-offer of the rest after a NACK, a
+  re-admission offer and the re-push to a member that reconnects are each built for that member's
+  own index.
+- **The verified set.** A warden acks only bodies it fetched and checked itself: eligibility,
+  voter signature and proof against the election's signed params and registered policy, and
+  `cast_at` not over `CLOCK_SKEW` ahead of its clock. A body that passes is recorded, in groups
+  of at most `RECORD_GROUP_BODIES` (16) bodies or `RECORD_GROUP_WAIT` (25 ms) per
+  `synchronous=FULL` transaction: the package's public form in `package_bodies` and a `validated`
+  row keyed by `(election_id, pkg_digest)` with its `body_hash`, `verified_at` (the warden's
+  clock at the end of the check) and, for an announced body, the announcement's `first_seq`. Only
+  after that commit does `EnvelopesChecked` name it. A body that hashes right and fails a check
+  fails from every source, since its address fixes the bytes: it is kept in memory by address with
+  its code (at most `ANNOUNCE_WINDOW` per election) and never fetched again for an offer. The set
+  survives a restart; fetches in flight do not. A voter keeps at most `VALIDATED_PER_VOTER` (4)
+  rows, the least recently verified (or acked) evicted, and an election at most
+  `2 × ANNOUNCE_WINDOW` rows outside a pending batch: over it the warden first drops the rows
+  announced below the latest announcement's `first_seq`, then records no pre-verification and
+  reports it `Unavailable`. Bodies fetched for an offer or a catch-up are always recorded.
+- **The check, in order.** (1) `digests`, `body_hashes` and `cts` of equal length, at most
+  `MAX_BATCH_PACKAGES`, else `BadRequest`; an offer of the stored pending or committed batch (its
+  `D_b` and digests) whose `body_hashes` differ from the stored ones is refused `Conflict`, and no
+  stored ack goes back. (2) Each package needs a `validated` row (or a package of the pending
+  batch) with the offered `body_hash`; the others are fetched before any pre-fetch and awaited at
+  most `OFFER_FETCH_WAIT` (20 s); a body rejected here answers `BatchRejected` naming its
+  position. (3) The own ciphertexts of every package held: one per package, 1,088 bytes, and
+  `H("kem-ct", ct_i) = cd_i` of its own slot. A failure is a hub fault: the warden refuses the
+  whole offer (`BadRequest`, which wins over what is missing), with no ack, no NACK, no complaint
+  and no `bad_transport` status, and never blames the voter, who signed `cd_i`; the stored-ack
+  shortcuts check the offered ciphertexts against the stored packages the same way. (4) Bodies
+  still missing answer `BodiesMissing`; the fetches go on, so the next offer needs only the rest.
+  (5) On the stored bytes: the batch's public bytes against `MAX_BATCH_BYTES`, a digest or
+  `(voter_id, nonce)` repeated in the batch or the stored log, `cast_at` against the clock, every
+  `pkgDigest` and `D_b` recomputed, then the open, the voter cap and the head chain in the store
+  transaction, and the ack.
+- **The late rule.** A package is acked only if its body was verified by `end + CLOSE_SKEW`
+  (`verified_at`), whenever the offer was read: an offer read before that instant whose fetch
+  ends after it is refused `InvalidState`, as its re-offer is, and after it the warden fetches
+  nothing for an offer. A body verified later stays in the set for catch-up.
 - **Storage.** The warden stores the public form of each package and its own `ct_i` in a private
   table, in the same transaction as the package row (pending, committed by catch-up,
   quarantined), before any ack. Pending to committed and quarantined to re-admitted keep the row.
@@ -433,7 +463,9 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   no batch: it answers the offer `Busy`, which the hub handles as a missing ack, and a catch-up
   stops with the same error until the next reconcile.
 - **Catch-up and repair.** A warden fetches the public envelopes of missed batches from the
-  public HTTP route and checks them against `D_b`, as for an offer. It fetches its own ciphertexts
+  public HTTP route, with their `body_hashes`, takes each body from the verified set or fetches and
+  checks it as for an offer, checks the packages against `D_b`, and stores each `body_hash`; the
+  batch's `validated` rows leave the set with the commit, as after `BatchCommitted`. It fetches its own ciphertexts
   with `FetchCiphertexts { election_id, batch_no, d_b }` over its authenticated session, never over
   HTTP, one batch per request. The hub derives the requester's index from the session identity and
   the election's committee, never from the request: a registered identity outside the committee
@@ -2231,7 +2263,10 @@ policy (`warden policy`) sees which CSP it trusts. A voter's weight is its crede
 
 An election under the ballot STARK is verified: the hub and every warden run `wardens_circuit::validator::StarkValidator`
 with the weight of the package's voter (census or credential), and admit or ack a package only with a valid proof
-for that weight (see [Aggregate openings](#9-aggregate-openings)). The voter SDK
+for that weight (see [Aggregate openings](#9-aggregate-openings)). A warden checks each proof once, when it fetches
+the body (announced or offered), and keeps only the verdict: the package in its verified set, or the body's address
+and code if it failed ([Custody](#25-custody)); it keeps no proof, and an offer reuses the verdict, since the package
+digest binds every public value the check read. The voter SDK
 (`wardens_circuit::voter::build_ballot`, which takes the ballot's `cast_at`) verifies its own proof
 before it returns the envelope, because one bad envelope makes the hub reject its whole batch.
 

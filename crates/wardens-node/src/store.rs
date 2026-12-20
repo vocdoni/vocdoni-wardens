@@ -169,8 +169,8 @@ CREATE TABLE IF NOT EXISTS quarantine_cts (
     FOREIGN KEY (election_id, pkg_digest)
         REFERENCES quarantine(election_id, pkg_digest) ON DELETE CASCADE
 ) STRICT;
--- Packages that passed this warden's custody checks in an offer before end + CLOSE_SKEW and are
--- not committed yet: after that deadline only offers of these are acked (SPEC.md "Custody").
+-- The verified set: bodies this warden fetched and checked, not committed yet; an offer is acked
+-- only from these, verified by end + CLOSE_SKEW (SPEC.md "Custody"; schema 18 columns).
 CREATE TABLE IF NOT EXISTS validated (
     election_id BLOB NOT NULL,
     pkg_digest  BLOB NOT NULL,
@@ -223,8 +223,6 @@ pub enum StoreError {
     VoterCap { position: u32, cap: u32 },
     #[error("batch {0} does not follow a committed batch")]
     NotNext(u32),
-    #[error("{cap} packages await a late re-admission already; no room to record this offer's")]
-    ValidatedFull { cap: u64 },
     /// The election's seed is destroyed and its own ciphertexts deleted: none is written again.
     #[error("election {0:?} is destroyed: no ciphertext of it is stored")]
     Destroyed(ElectionId),
@@ -1496,39 +1494,112 @@ pub fn truncate_wal(conn: &Connection) -> Result<bool, StoreError> {
     })? == 0)
 }
 
-/// Least room for uncommitted validated packages per election (SPEC.md "Admission-time
-/// complaints"); see [`validated_cap`].
-pub const MIN_VALIDATED: u64 = 1 << 16;
-
-/// Validated packages kept per voter: recording one more evicts the voter's least recently
-/// validated (SPEC.md "Admission-time complaints").
+/// Verified-set rows kept per voter: recording one more evicts the voter's least recently
+/// verified (SPEC.md "Custody", "Bounds").
 pub const VALIDATED_PER_VOTER: u64 = 4;
 
-/// Backstop on the validated packages of an election of voter cap N: max(2^16, K·N), K =
-/// [`VALIDATED_PER_VOTER`]. Only an issuer admitting more than N voters reaches it.
-pub fn validated_cap(voter_cap: u32) -> u64 {
-    MIN_VALIDATED.max(VALIDATED_PER_VOTER * u64::from(voter_cap))
+/// Verified-set rows per election outside a pending batch, `2 × ANNOUNCE_WINDOW`; only offer and
+/// catch-up fetches are recorded past it, at most `MAX_BATCH_PACKAGES` (SPEC.md "Bounds").
+pub const VERIFIED_SET_BOUND: u64 = 2 * wardens_protocol::wire::ANNOUNCE_WINDOW;
+
+/// One body that passed its check, to record in the verified set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedIn {
+    pub pkg_digest: Digest,
+    pub body_hash: Digest,
+    pub voter_id: VoterId,
+    pub cast_at: u64,
+    /// This warden's clock (unix s) at the end of the check.
+    pub verified_at: u64,
+    /// The `first_seq` of the announcement it came with; `None` for an offer or catch-up fetch.
+    pub ann_seq: Option<u64>,
+    /// The package's public form.
+    pub package: Vec<u8>,
 }
 
-/// One package that passed custody: its digest, voter id and header `cast_at`.
-pub type ValidatedIn = (Digest, VoterId, u64);
+/// What [`record_verified`] did with one body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    /// In the set: written now, or held already with this body.
+    Held,
+    /// Its package is logged here: a replay, kept nowhere.
+    Committed,
+    /// A pre-verification over [`VERIFIED_SET_BOUND`]: not recorded (`Unavailable`).
+    OverBound,
+    /// The election is unknown here or destroyed.
+    Gone,
+}
 
-/// Records packages that passed custody in an offer received before `end + CLOSE_SKEW`, in the
-/// caller's transaction, as each voter's most recently validated, keeping at most
-/// [`VALIDATED_PER_VOTER`] per voter. Past `cap` the offer is refused and the caller rolls back.
-pub fn record_validated(
+/// Outcome per body, in order, and the rows evicted to make room.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordedGroup {
+    pub outcomes: Vec<Recorded>,
+    pub evicted: u64,
+}
+
+/// `validated` rows of `?1` whose package is in no pending batch.
+const OUTSIDE_PENDING: &str = "NOT EXISTS (SELECT 1 FROM packages p JOIN batches b
+         ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+     WHERE p.election_id = validated.election_id AND p.pkg_digest = validated.pkg_digest
+         AND b.committed = 0)";
+
+fn held_outside_pending(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
-    packages: &[ValidatedIn],
-    cap: u64,
-) -> Result<(), StoreError> {
-    let mut exists =
-        tx.prepare_cached("SELECT 1 FROM validated WHERE election_id = ?1 AND pkg_digest = ?2")?;
+) -> Result<u64, StoreError> {
+    let n: i64 = tx
+        .prepare_cached(&format!(
+            "SELECT COUNT(*) FROM validated WHERE election_id = ?1 AND {OUTSIDE_PENDING}"
+        ))?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
+    u64::try_from(n).map_err(|_| StoreError::Corrupt("validated"))
+}
+
+/// Records verified bodies of `eid` in the caller's transaction (SPEC.md "Custody", "Bounds"),
+/// [`VALIDATED_PER_VOTER`] rows per voter. A pre-verification over [`VERIFIED_SET_BOUND`] first
+/// drops rows announced below `first_seq`, then is not recorded.
+pub fn record_verified(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    rows: &[VerifiedIn],
+    first_seq: Option<u64>,
+) -> Result<RecordedGroup, StoreError> {
+    let mut out = RecordedGroup::default();
+    let live: Option<i64> = tx
+        .query_row(
+            "SELECT secrets_destroyed FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if live != Some(0) {
+        out.outcomes = vec![Recorded::Gone; rows.len()];
+        return Ok(out);
+    }
+    let mut held_body = tx.prepare_cached(
+        "SELECT body_hash FROM validated WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    let mut committed = tx.prepare_cached(
+        "SELECT 1 FROM packages p JOIN batches b
+             ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         WHERE p.election_id = ?1 AND p.pkg_digest = ?2 AND b.committed = 1",
+    )?;
+    let mut body = tx.prepare_cached(
+        "INSERT INTO package_bodies (election_id, pkg_digest, bytes) VALUES (?1, ?2, ?3)
+         ON CONFLICT (election_id, pkg_digest) DO NOTHING",
+    )?;
+    let mut body_id = tx.prepare_cached(
+        "SELECT id FROM package_bodies WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    // A new body for a digest held already replaces it, as a re-verification.
     let mut upsert = tx.prepare_cached(
-        "INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq)
+        "INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq, body_hash,
+             body_id, verified_at, ann_seq)
          VALUES (?1, ?2, ?3, ?4, (SELECT coalesce(MAX(seq), 0) + 1 FROM validated
-                                  WHERE election_id = ?1 AND voter_id = ?3))
-         ON CONFLICT (election_id, pkg_digest) DO UPDATE SET seq = excluded.seq",
+                                  WHERE election_id = ?1 AND voter_id = ?3), ?5, ?6, ?7, ?8)
+         ON CONFLICT (election_id, pkg_digest) DO UPDATE SET seq = excluded.seq,
+             body_hash = excluded.body_hash, body_id = excluded.body_id,
+             verified_at = excluded.verified_at, ann_seq = excluded.ann_seq",
     )?;
     let mut evict = tx.prepare_cached(
         "DELETE FROM validated WHERE election_id = ?1 AND voter_id = ?2 AND seq <=
@@ -1536,44 +1607,179 @@ pub fn record_validated(
               ORDER BY seq DESC LIMIT 1 OFFSET ?3)",
     )?;
     let k = i64::try_from(VALIDATED_PER_VOTER).map_err(|_| StoreError::Corrupt("validated"))?;
-    let mut grown = false;
-    for (d, v, cast_at) in packages {
-        let p = params![eid.as_slice(), d.as_slice()];
-        let new = !exists.exists(p)?;
+    // An upper bound of the rows outside pending batches, counted exactly only near the bound.
+    let mut held: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM validated WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
+    let bound = i64::try_from(VERIFIED_SET_BOUND).map_err(|_| StoreError::Corrupt("bound"))?;
+    let (mut exact, mut dropped) = (false, false);
+    for v in rows {
+        let p = params![eid.as_slice(), v.pkg_digest.as_slice()];
+        let had: Option<Vec<u8>> = held_body.query_row(p, |r| r.get(0)).optional()?.flatten();
+        if had.as_deref() == Some(v.body_hash.as_slice()) {
+            out.outcomes.push(Recorded::Held);
+            continue;
+        }
+        if committed.exists(p)? {
+            out.outcomes.push(Recorded::Committed);
+            continue;
+        }
+        // Offer and catch-up fetches go at most `MAX_BATCH_PACKAGES` over the bound.
+        let limit = match v.ann_seq {
+            Some(_) => bound,
+            None => bound + i64::from(wardens_protocol::wire::MAX_BATCH_PACKAGES),
+        };
+        if had.is_none() && held >= limit {
+            if !exact {
+                held = i64::try_from(held_outside_pending(tx, eid)?).unwrap_or(i64::MAX);
+                exact = true;
+            }
+            if held >= limit
+                && !dropped
+                && let Some(first) = first_seq
+            {
+                let n = tx.execute(
+                    &format!(
+                        "DELETE FROM validated WHERE election_id = ?1 AND ann_seq < ?2
+                         AND {OUTSIDE_PENDING}"
+                    ),
+                    params![eid.as_slice(), i64::try_from(first).unwrap_or(i64::MAX)],
+                )?;
+                out.evicted += n as u64;
+                held = i64::try_from(held_outside_pending(tx, eid)?).unwrap_or(i64::MAX);
+                dropped = true;
+            }
+            if held >= limit {
+                out.outcomes.push(Recorded::OverBound);
+                continue;
+            }
+        }
+        body.execute(params![eid.as_slice(), v.pkg_digest.as_slice(), v.package])?;
+        let id: i64 = body_id.query_row(p, |r| r.get(0))?;
         upsert.execute(params![
             eid.as_slice(),
-            d.as_slice(),
-            v.as_slice(),
-            i64::try_from(*cast_at).unwrap_or(i64::MAX)
+            v.pkg_digest.as_slice(),
+            v.voter_id.as_slice(),
+            i64::try_from(v.cast_at).unwrap_or(i64::MAX),
+            v.body_hash.as_slice(),
+            id,
+            i64::try_from(v.verified_at).unwrap_or(i64::MAX),
+            v.ann_seq.map(|s| i64::try_from(s).unwrap_or(i64::MAX)),
         ])?;
-        let evicted = evict.execute(params![eid.as_slice(), v.as_slice(), k])?;
-        grown |= new && evicted == 0;
-    }
-    if grown {
-        let held: i64 = tx
-            .prepare_cached("SELECT COUNT(*) FROM validated WHERE election_id = ?1")?
-            .query_row(params![eid.as_slice()], |r| r.get(0))?;
-        if u64::try_from(held).map_err(|_| StoreError::Corrupt("validated"))? > cap {
-            return Err(StoreError::ValidatedFull { cap });
+        let evicted = evict.execute(params![eid.as_slice(), v.voter_id.as_slice(), k])?;
+        out.evicted += evicted as u64;
+        if had.is_none() {
+            held += 1;
         }
+        held -= evicted as i64;
+        out.outcomes.push(Recorded::Held);
+    }
+    Ok(out)
+}
+
+/// Rows of the verified set, all elections (the `verified_set_entries` gauge).
+pub fn verified_entries(conn: &Connection) -> Result<u64, StoreError> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM validated", [], |r| r.get(0))?;
+    u64::try_from(n).map_err(|_| StoreError::Corrupt("validated"))
+}
+
+/// A body an offer or a batch names, held here: its package's public form, and when it was
+/// verified (`None` for a package of a pending batch, acked in time).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldBody {
+    pub package: Vec<u8>,
+    pub verified_at: Option<u64>,
+}
+
+/// For each `(pkg_digest, body_hash)`, the verified-set row with that body, else a package of a
+/// pending batch with it (SPEC.md "Custody", step 2), or of any stored batch if `logged`: catch-up
+/// then refuses a replay as the store's repeat check does.
+pub fn held_bodies(
+    conn: &Connection,
+    eid: &ElectionId,
+    items: &[(Digest, Digest)],
+    logged: bool,
+) -> Result<Vec<Option<HeldBody>>, StoreError> {
+    let mut set = conn.prepare_cached(
+        "SELECT d.bytes, v.verified_at FROM validated v JOIN package_bodies d ON d.id = v.body_id
+         WHERE v.election_id = ?1 AND v.pkg_digest = ?2 AND v.body_hash = ?3",
+    )?;
+    let mut pending = conn.prepare_cached(
+        "SELECT d.bytes FROM packages p
+         JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         JOIN package_bodies d ON d.id = p.body_id
+         WHERE p.election_id = ?1 AND p.pkg_digest = ?2 AND p.body_hash = ?3
+             AND (b.committed = 0 OR ?4)
+         LIMIT 1",
+    )?;
+    let mut out = Vec::with_capacity(items.len());
+    for (d, h) in items {
+        let p = params![eid.as_slice(), d.as_slice(), h.as_slice()];
+        let row = set
+            .query_row(p, |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+            .optional()?;
+        let held = match row {
+            Some((package, at)) => Some(HeldBody {
+                package,
+                verified_at: Some(at.and_then(|t| u64::try_from(t).ok()).unwrap_or(u64::MAX)),
+            }),
+            None => pending
+                .query_row(
+                    params![eid.as_slice(), d.as_slice(), h.as_slice(), logged],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()?
+                .map(|package| HeldBody {
+                    package,
+                    verified_at: None,
+                }),
+        };
+        out.push(held);
+    }
+    Ok(out)
+}
+
+/// Marks the verified-set rows of acked packages the voter's most recent, so a held ballot's
+/// re-admission keeps it (SPEC.md "Admission-time complaints").
+fn refresh_validated(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    packages: &[PackageRow],
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare_cached(
+        "UPDATE validated SET seq = (SELECT MAX(seq) + 1 FROM validated
+                                     WHERE election_id = ?1 AND voter_id = ?3)
+         WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    for p in packages {
+        stmt.execute(params![
+            eid.as_slice(),
+            p.digest.as_slice(),
+            p.voter_id.as_slice()
+        ])?;
     }
     Ok(())
 }
 
-/// True if every digest passed custody here before `end + CLOSE_SKEW` and is not committed.
-pub fn all_validated(
+/// The `body_hash` of each package of stored batch `n` (pending or committed), by position.
+pub fn batch_body_hashes(
     conn: &Connection,
     eid: &ElectionId,
-    digests: &[Digest],
-) -> Result<bool, StoreError> {
-    let mut known =
-        conn.prepare_cached("SELECT 1 FROM validated WHERE election_id = ?1 AND pkg_digest = ?2")?;
-    for d in digests {
-        if !known.exists(params![eid.as_slice(), d.as_slice()])? {
-            return Ok(false);
-        }
+    n: u32,
+) -> Result<Vec<Option<Digest>>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT body_hash FROM packages WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+        r.get::<_, Option<Vec<u8>>>(0)
+    })?;
+    let mut out = Vec::new();
+    for h in rows {
+        out.push(h?.map(|h| to32(h, "body_hash")).transpose()?);
     }
-    Ok(true)
+    Ok(out)
 }
 
 /// A committed package supersedes its voter's packages cast no later (SPEC.md "Ballot order"):
@@ -2008,6 +2214,7 @@ pub fn store_pending(
     )?;
     insert_batch(&tx, eid, n, prev_head, d_b, None, packages, voters)?;
     free_bodies(&tx, &replaced)?;
+    refresh_validated(&tx, eid, packages)?;
     tx.commit()?;
     Ok(())
 }

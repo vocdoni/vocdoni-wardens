@@ -655,58 +655,84 @@ fn the_voter_cap_lookup_is_voter_first() {
     );
 }
 
-/// SPEC.md "Admission-time complaints": the validated set holds max(2^16, 4N) packages; a
-/// resolved package leaves it and frees its room, and an offer that would pass the cap records
-/// none of its packages and is refused.
+/// Records `rows` of `eid` in one transaction, as the warden's record task does.
+fn record(conn: &mut rusqlite::Connection, eid: &[u8; 32], rows: &[VerifiedIn]) -> RecordedGroup {
+    let tx = conn.transaction().unwrap();
+    let out = record_verified(&tx, eid, rows, None).unwrap();
+    tx.commit().unwrap();
+    out
+}
+
+/// A body `tag` of `voter`, verified by an offer's fetch (no announcement).
+fn voter_row(tag: u8, voter: u8, cast_at: u64) -> VerifiedIn {
+    VerifiedIn {
+        pkg_digest: [tag; 32],
+        body_hash: [tag ^ 0xFF; 32],
+        voter_id: [voter; 32],
+        cast_at,
+        verified_at: 1,
+        ann_seq: None,
+        package: vec![tag; 8],
+    }
+}
+
+/// SPEC.md "Bounds" (rewritten from the `validated_cap` / `ValidatedFull` cap, which the bound
+/// replaces): pre-verifications stop at `2 × ANNOUNCE_WINDOW` rows of an election, a resolved
+/// package leaves the set and frees its room, and nothing over the bound is written.
 #[test]
-fn the_validated_set_is_capped_and_resolution_frees_room() {
-    assert_eq!(validated_cap(1), MIN_VALIDATED);
-    assert_eq!(validated_cap(1 << 15), 1 << 17);
+fn the_verified_set_is_bounded_and_resolution_frees_room() {
+    assert_eq!(VERIFIED_SET_BOUND, 32_768);
     let dir = tmpdir("validated_cap");
     let eid = [8u8; 32];
     let mut conn = node_with_election(&dir, eid);
-    let cap = MIN_VALIDATED;
-    let digest = |i: u64| {
+    let row = |i: u64| {
         let mut d = [0u8; 32];
         d[..8].copy_from_slice(&i.to_be_bytes());
-        d
+        // One body per voter: the voter id is the digest.
+        VerifiedIn {
+            pkg_digest: d,
+            body_hash: d,
+            voter_id: d,
+            cast_at: 0,
+            verified_at: 1,
+            ann_seq: Some(0),
+            package: vec![1; 4],
+        }
     };
-    // One package per voter here: the voter id is the digest.
-    let record = |conn: &mut rusqlite::Connection, ds: &[[u8; 32]]| {
-        let tx = conn.transaction().unwrap();
-        let rows: Vec<ValidatedIn> = ds.iter().map(|d| (*d, *d, 0)).collect();
-        record_validated(&tx, &eid, &rows, cap)?;
-        tx.commit().unwrap();
-        Ok::<_, StoreError>(())
-    };
-    let full: Vec<[u8; 32]> = (0..cap).map(digest).collect();
-    record(&mut conn, &full).unwrap();
-    // Already recorded packages take no more room.
-    record(&mut conn, &full[..3]).unwrap();
-    let fresh = [digest(cap), digest(cap + 1)];
-    assert!(matches!(
-        record(&mut conn, &fresh),
-        Err(StoreError::ValidatedFull { cap: c }) if c == cap
-    ));
+    let full: Vec<VerifiedIn> = (0..VERIFIED_SET_BOUND).map(row).collect();
+    let out = record(&mut conn, &eid, &full);
+    assert!(out.outcomes.iter().all(|o| *o == Recorded::Held));
+    // Held already: no more room taken.
+    assert_eq!(
+        record(&mut conn, &eid, &full[..3]).outcomes,
+        vec![Recorded::Held; 3]
+    );
+    let fresh = [row(VERIFIED_SET_BOUND), row(VERIFIED_SET_BOUND + 1)];
+    assert_eq!(
+        record(&mut conn, &eid, &fresh).outcomes,
+        vec![Recorded::OverBound; 2]
+    );
     let held = |conn: &rusqlite::Connection| count(conn, "SELECT COUNT(*) FROM validated");
-    assert_eq!(held(&conn), cap as i64, "nothing of the refused offer");
-    resolve_quarantined(&mut conn, &eid, &full[..1]).unwrap();
-    assert!(
-        matches!(
-            record(&mut conn, &fresh),
-            Err(StoreError::ValidatedFull { .. })
-        ),
+    assert_eq!(
+        held(&conn),
+        VERIFIED_SET_BOUND as i64,
+        "nothing over the bound"
+    );
+    resolve_quarantined(&mut conn, &eid, &[full[0].pkg_digest]).unwrap();
+    assert_eq!(
+        record(&mut conn, &eid, &fresh).outcomes,
+        vec![Recorded::Held, Recorded::OverBound],
         "one freed, two asked"
     );
-    resolve_quarantined(&mut conn, &eid, &full[1..2]).unwrap();
-    record(&mut conn, &fresh).unwrap();
-    assert!(all_validated(&conn, &eid, &fresh).unwrap());
-    assert!(!all_validated(&conn, &eid, &full[..1]).unwrap());
-    assert_eq!(held(&conn), cap as i64);
-}
-
-fn voter_row(tag: u8, voter: u8, cast_at: u64) -> ValidatedIn {
-    ([tag; 32], [voter; 32], cast_at)
+    let found = held_bodies(
+        &conn,
+        &eid,
+        &[(fresh[0].pkg_digest, fresh[0].body_hash)],
+        false,
+    )
+    .unwrap();
+    assert_eq!(found[0].as_ref().map(|h| h.verified_at), Some(Some(1)));
+    assert_eq!(held(&conn), VERIFIED_SET_BOUND as i64);
 }
 
 fn validated_of(conn: &rusqlite::Connection, voter: u8) -> Vec<u8> {
@@ -719,54 +745,72 @@ fn validated_of(conn: &rusqlite::Connection, voter: u8) -> Vec<u8> {
         .collect()
 }
 
-/// SPEC.md "Admission-time complaints": a voter keeps its K = 4 most recently validated packages,
-/// one more evicts the least recent and a re-validation refreshes one without a new row, so one
-/// voter's revotes never fill a backstop that other voters still fit.
+/// SPEC.md "Bounds": a voter keeps its K = 4 most recently verified bodies, one more evicts the
+/// least recent; the same body verified again takes no new row, and the ack of a package makes
+/// it the voter's most recent, so one voter's revotes never take more than K rows.
 #[test]
 fn the_validated_set_keeps_k_per_voter_and_evicts_the_least_recent() {
     assert_eq!(VALIDATED_PER_VOTER, 4);
-    assert_eq!(validated_cap(1 << 15), VALIDATED_PER_VOTER << 15);
     let dir = tmpdir("validated_per_voter");
     let eid = [9u8; 32];
     let mut conn = node_with_election(&dir, eid);
-    let cap = VALIDATED_PER_VOTER + 1;
-    let record = |conn: &mut rusqlite::Connection, rows: &[ValidatedIn]| {
-        let tx = conn.transaction().unwrap();
-        record_validated(&tx, &eid, rows, cap)?;
-        tx.commit().unwrap();
-        Ok::<_, StoreError>(())
-    };
     let v = 1u8;
     record(
         &mut conn,
+        &eid,
         &[1, 2, 3, 4].map(|t| voter_row(t, v, u64::from(t))),
+    );
+    assert_eq!(validated_of(&conn, v), vec![1, 2, 3, 4]);
+    let again = record(&mut conn, &eid, &[voter_row(1, v, 1)]);
+    assert_eq!((again.outcomes, again.evicted), (vec![Recorded::Held], 0));
+    assert_eq!(
+        validated_of(&conn, v),
+        vec![1, 2, 3, 4],
+        "held already, no new row"
+    );
+    // Its ack refreshes 1.
+    let pkg = PackageRow {
+        digest: [1; 32],
+        voter_id: [v; 32],
+        nonce: Some([1; 32]),
+        cast_at: 1,
+        bytes: vec![1; 8],
+        own_ct: vec![1; 1088],
+        body_hash: Some([1 ^ 0xFF; 32]),
+    };
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[0xAA; 32],
+        &[0xD0; 32],
+        &[pkg],
+        u32::MAX,
     )
     .unwrap();
-    assert_eq!(validated_of(&conn, v), vec![1, 2, 3, 4]);
-    record(&mut conn, &[voter_row(1, v, 1)]).unwrap();
     assert_eq!(
         validated_of(&conn, v),
         vec![2, 3, 4, 1],
-        "1 refreshed, no new row"
+        "1 refreshed by its ack"
     );
-    record(&mut conn, &[voter_row(5, v, 5)]).unwrap();
+    assert_eq!(record(&mut conn, &eid, &[voter_row(5, v, 5)]).evicted, 1);
     assert_eq!(validated_of(&conn, v), vec![3, 4, 1, 5], "2 evicted");
-    // An older cast_at validated last is still the most recent.
-    record(&mut conn, &[voter_row(6, v, 0)]).unwrap();
+    // An older cast_at verified last is still the most recent.
+    record(&mut conn, &eid, &[voter_row(6, v, 0)]);
     assert_eq!(validated_of(&conn, v), vec![4, 1, 5, 6]);
-    // Many revotes of one voter, in one offer and in many, take K rows only.
-    let many: Vec<ValidatedIn> = (10..40).map(|t| voter_row(t, v, 9)).collect();
-    record(&mut conn, &many).unwrap();
+    // Many revotes of one voter, in one group and in many, take K rows only.
+    let many: Vec<VerifiedIn> = (10..40).map(|t| voter_row(t, v, 9)).collect();
+    record(&mut conn, &eid, &many);
     for t in 40..60 {
-        record(&mut conn, &[voter_row(t, v, 9)]).unwrap();
+        record(&mut conn, &eid, &[voter_row(t, v, 9)]);
     }
     assert_eq!(validated_of(&conn, v), vec![56, 57, 58, 59]);
-    record(&mut conn, &[voter_row(100, 2, 0)]).unwrap();
-    assert!(matches!(
-        record(&mut conn, &[voter_row(101, 3, 0)]),
-        Err(StoreError::ValidatedFull { .. })
-    ));
-    assert!(validated_of(&conn, 3).is_empty(), "rolled back");
+    record(&mut conn, &eid, &[voter_row(100, 2, 0)]);
+    assert_eq!(
+        validated_of(&conn, 2),
+        vec![100],
+        "another voter keeps its own"
+    );
 }
 
 /// SPEC.md "Ballot order": a commit, by `BatchCommitted` or by catch-up, drops its voters'
@@ -776,7 +820,6 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
     let dir = tmpdir("validated_commit");
     let eid = [10u8; 32];
     let mut conn = node_with_election(&dir, eid);
-    let tx = conn.transaction().unwrap();
     let rows = [
         voter_row(1, 1, 10),
         voter_row(2, 1, 20),
@@ -784,8 +827,7 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
         voter_row(4, 2, 5),
         voter_row(5, 3, 7),
     ];
-    record_validated(&tx, &eid, &rows, u64::MAX).unwrap();
-    tx.commit().unwrap();
+    record(&mut conn, &eid, &rows);
     let row = |tag: u8, voter: u8, cast_at: u64| PackageRow {
         digest: [tag; 32],
         voter_id: [voter; 32],
@@ -836,7 +878,13 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
     .unwrap();
     assert!(validated_of(&conn, 2).is_empty());
     assert_eq!(validated_of(&conn, 3), vec![5]);
-    assert!(all_validated(&conn, &eid, &[[3; 32], [5; 32]]).unwrap());
+    let left = held_bodies(
+        &conn,
+        &eid,
+        &[([3; 32], [3 ^ 0xFF; 32]), ([5; 32], [5 ^ 0xFF; 32])],
+        false,
+    );
+    assert!(left.unwrap().iter().all(Option::is_some));
 }
 
 /// Bytes of the warden database and its journal.
