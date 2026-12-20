@@ -440,6 +440,29 @@ export interface components {
       batches: components['schemas']['Batch'][];
       pagination: components['schemas']['Pagination'];
     };
+    /** @description Body reads and batch readiness (SPEC.md "Body route", "Hub: readiness and batch formation"). */
+    BodiesView: {
+      /**
+       * Format: int64
+       * @description Body reads answered 503 over a member token's seats.
+       */
+      bodyReadsRejectedMember: number;
+      /**
+       * Format: int64
+       * @description Body reads answered 503 over the public seats or rate.
+       */
+      bodyReadsRejectedPublic: number;
+      /**
+       * Format: int64
+       * @description Body bytes served without a member's fetch token.
+       */
+      egressPublicBytes: number;
+      /**
+       * Format: int64
+       * @description Queued rows of every election not yet reported verified by q members, as last counted.
+       */
+      rowsWaitingReady: number;
+    };
     /** @description A census election's eligibility. */
     CensusEligibility: {
       root: components['schemas']['Hex32'];
@@ -796,6 +819,11 @@ export interface components {
       acks: number;
       /** Format: int64 */
       bytes: number;
+      /**
+       * Format: int64
+       * @description Body bytes served to this member under its fetch token (totals since start-up only).
+       */
+      egressBytes: number;
       /** Format: int64 */
       pushes: number;
       /** Format: int64 */
@@ -808,6 +836,7 @@ export interface components {
     MetricsView: {
       /** @description The last [`KEPT`] batches, oldest first. */
       batches: components['schemas']['BatchPhases'][];
+      bodies: components['schemas']['BodiesView'];
       lastMinute?: null | components['schemas']['Minute'];
       members: components['schemas']['MemberTotals'][];
       /** @description Each member's last [`KEPT`] pushes, oldest first, in `members` order. */

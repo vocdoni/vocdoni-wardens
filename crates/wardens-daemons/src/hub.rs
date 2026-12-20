@@ -172,6 +172,20 @@ pub struct HubArgs {
     /// an `Origin` header (default 4).
     #[arg(long)]
     pub heavy_reads: Option<usize>,
+    /// The oldest queued ballot is offered anyway this long after its announcement if q members
+    /// have not reported it verified (default 2000).
+    #[arg(long)]
+    pub ready_wait_ms: Option<u64>,
+    /// Ballot body reads served at once without a member's fetch token (default 8).
+    #[arg(long)]
+    pub body_reads: Option<usize>,
+    /// Bytes per second of those reads, hub-wide, while an election takes ballots or drains its
+    /// queue (default 16 MiB/s).
+    #[arg(long)]
+    pub body_read_rate: Option<u64>,
+    /// The same rate at other times (default: unlimited).
+    #[arg(long)]
+    pub body_read_rate_idle: Option<u64>,
 }
 
 fn secs(v: Option<u64>, target: &mut Duration) {
@@ -347,6 +361,16 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     if let Some(n) = args.heavy_reads {
         cfg.heavy_reads = n;
     }
+    if let Some(ms) = args.ready_wait_ms {
+        cfg.ready_wait = Duration::from_millis(ms);
+    }
+    if let Some(n) = args.body_reads {
+        cfg.body_reads = n;
+    }
+    if let Some(n) = args.body_read_rate {
+        cfg.body_read_rate = n;
+    }
+    cfg.body_read_rate_idle = args.body_read_rate_idle;
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);
     secs(args.ceremony_timeout_secs, &mut t.ceremony_timeout);

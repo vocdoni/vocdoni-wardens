@@ -17,14 +17,15 @@ const MAX_ADMIT_THREADS: usize = wardens_protocol::validator::MAX_PROOF_THREADS;
 /// The smallest envelope count worth a thread.
 const MIN_CHUNK: usize = 8;
 
-/// An admitted batch, in submission order. Each envelope keeps its voter key and signature,
-/// which every warden checks again, and holds the public form of its package; `cts` holds that
+/// An admitted batch, in submission order. Each envelope holds the public form of its package,
+/// without its proof, which stays in the body at its `body_hashes` entry; `cts` holds that
 /// package's ciphertexts `ct_1..ct_ν`, which only the hub keeps (SPEC.md "Custody").
-/// `digests`, `voter_ids`, `nonces` and `cts` follow the envelopes' order.
+/// `digests`, `body_hashes`, `voter_ids`, `nonces` and `cts` follow the envelopes' order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedBatch {
     pub envelopes: Vec<BallotEnvelope>,
     pub digests: Vec<Digest>,
+    pub body_hashes: Vec<Digest>,
     pub voter_ids: Vec<VoterId>,
     pub nonces: Vec<[u8; 32]>,
     pub cts: Vec<Vec<Vec<u8>>>,
@@ -35,6 +36,7 @@ impl AdmittedBatch {
         AdmittedBatch {
             envelopes: Vec::with_capacity(n),
             digests: Vec::with_capacity(n),
+            body_hashes: Vec::with_capacity(n),
             voter_ids: Vec::with_capacity(n),
             nonces: Vec::with_capacity(n),
             cts: Vec::with_capacity(n),
@@ -52,12 +54,12 @@ impl AdmittedBatch {
         let rows = old
             .envelopes
             .into_iter()
-            .zip(old.digests)
+            .zip(old.digests.into_iter().zip(old.body_hashes))
             .zip(old.voter_ids.into_iter().zip(old.nonces))
             .zip(old.cts);
-        for (((env, d), (vid, nonce)), cts) in rows {
+        for (((env, (d, h)), (vid, nonce)), cts) in rows {
             if keep(&d) {
-                self.push(env, d, vid, nonce, cts);
+                self.push(env, d, h, vid, nonce, cts);
             }
         }
     }
@@ -66,12 +68,14 @@ impl AdmittedBatch {
         &mut self,
         env: BallotEnvelope,
         digest: Digest,
+        body_hash: Digest,
         voter_id: VoterId,
         nonce: [u8; 32],
         cts: Vec<Vec<u8>>,
     ) {
         self.envelopes.push(env);
         self.digests.push(digest);
+        self.body_hashes.push(body_hash);
         self.voter_ids.push(voter_id);
         self.nonces.push(nonce);
         self.cts.push(cts);
@@ -126,7 +130,10 @@ impl AdmittedBatch {
                     Vec::new(),
                 ),
             };
-        self.push(env, digest, vid, nonce, cts);
+        let body_hash = wardens_protocol::body::body_bytes(&env)
+            .map(|b| wardens_protocol::body::body_hash(&b))
+            .unwrap_or_default();
+        self.push(env, digest, body_hash, vid, nonce, cts);
     }
 }
 

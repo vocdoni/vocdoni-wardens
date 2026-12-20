@@ -13,6 +13,7 @@
 
 pub mod admission;
 pub mod api;
+pub mod bodies;
 pub mod config;
 pub mod custody;
 pub mod error;
@@ -127,6 +128,8 @@ pub struct AppInner {
     pub config: HubConfig,
     pub registry: Registry,
     pub db: Db,
+    /// Every body read goes through it (SPEC.md "Admission rules").
+    pub bodies: Arc<dyn bodies::BodyStore>,
     /// The writer's WAL as its hook saw it, for the checkpoint task and the metrics route.
     pub wal: Arc<store::WalWatch>,
     pub sessions: Sessions,
@@ -515,6 +518,7 @@ async fn finish_start(
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
     let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
+    let bodies = bodies::open_store(&config, &db)?;
     let validator = config.validator.clone();
     let transfers = Arc::new(tokio::sync::Semaphore::new(config.transfer_budget / 1024));
     let complaint_checks = Arc::new(tokio::sync::Semaphore::new(
@@ -546,6 +550,7 @@ async fn finish_start(
         config,
         registry,
         db,
+        bodies,
         wal,
         sessions: Sessions::default(),
         validator,

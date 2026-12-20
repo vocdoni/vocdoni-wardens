@@ -14,8 +14,8 @@ use wardens_protocol::params::voter_id;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BUSY_RETRY_AFTER_SECS, CensusResponse, CloseResponse,
-    CreateElectionResponse, ErrorCode, HubToWarden, MAX_BODY_BYTES, PackageStatus, SubmitOutcome,
-    WardensResponse, decode, encode, routes,
+    CreateElectionResponse, ErrorCode, HubToWarden, MAX_BODY_BYTES, PROTOCOL_VERSION,
+    PackageStatus, SubmitOutcome, WardensResponse, decode, encode, routes,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -314,7 +314,7 @@ async fn raw_post(
         format!("Content-Length: {len}")
     };
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\n{framing}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: {PROTOCOL_VERSION}\r\n{framing}\r\nConnection: close\r\n\r\n"
     );
     let mut first_chunk = vec![0u8; 1 << 20];
     first_chunk[..first.len()].copy_from_slice(first);
@@ -458,7 +458,7 @@ async fn post_head_only(
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: {PROTOCOL_VERSION}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     stream
@@ -1911,5 +1911,134 @@ async fn two_large_uploads_do_not_hold_each_others_budget() {
     let (ra, rb) = tokio::join!(upload(a), upload(b));
     // The zeros decode as no envelope: each body was read whole, none waited out its budget.
     assert_eq!((ra.as_deref(), rb.as_deref()), (Some("400"), Some("400")));
+    c.kill().await;
+}
+
+/// SPEC.md "Body address": `GET /batches/{n}` and `/packages` answer the same bytes, the public
+/// envelopes without proofs and their body hashes (`/digests` lists the hashes too); each body
+/// is served at its address, the envelope then its proof, and a body no package names is 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_routes_answer_envelopes_without_proofs_and_their_body_hashes() {
+    use wardens_protocol::body::{body_bytes, body_hash, open_body};
+    use wardens_protocol::wire::{BatchDigestsResponse, BatchPackagesResponse, BatchResponse};
+    let c = Cluster::start("api_body_hashes", 3, |_| {}).await;
+    let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let envs: Vec<BallotEnvelope> = (0..3).map(|v| org.ballot(&vks, v, &[1, 0])).collect();
+    assert!(envs.iter().all(|e| e.validity_proof.is_some()));
+    c.http
+        .submit_logged(&org.params, &batch_of(org.eid(), envs.clone()))
+        .await;
+    let eid = org.eid();
+    let (s, whole) = c.http.get(&routes::batch(&eid, 0)).await;
+    assert_eq!(s, 200);
+    let (s, packages) = c.http.get(&routes::batch_packages(&eid, 0)).await;
+    assert_eq!(
+        (s, &packages),
+        (200, &whole),
+        "one encoding for both routes"
+    );
+    let b: BatchResponse = decode(&whole).unwrap();
+    let p: BatchPackagesResponse = decode(&packages).unwrap();
+    assert_eq!(
+        (&p.entry, &p.envelopes, &p.body_hashes),
+        (&b.entry, &b.envelopes, &b.body_hashes)
+    );
+    let d: BatchDigestsResponse = c.http.get_ok(&routes::batch_digests(&eid, 0)).await;
+    assert_eq!(d.body_hashes, b.body_hashes);
+    assert_eq!(b.envelopes.len(), 3);
+    for ((served, hash), digest) in b.envelopes.iter().zip(&b.body_hashes).zip(&d.digests) {
+        assert_eq!(served.validity_proof, None, "no proof in a batch response");
+        let original = envs
+            .iter()
+            .find(|e| org.digest(e) == *digest)
+            .expect("a submitted envelope");
+        let public = BallotEnvelope {
+            validity_proof: None,
+            ..org.public(original)
+        };
+        assert_eq!(*served, public);
+        let with_proof = BallotEnvelope {
+            validity_proof: original.validity_proof.clone(),
+            ..served.clone()
+        };
+        assert_eq!(*hash, body_hash(&body_bytes(&with_proof).unwrap()));
+        let (s, body) = c.http.get(&routes::body(&eid, hash)).await;
+        assert_eq!(s, 200);
+        assert_eq!(
+            open_body(&body, hash, None, usize::MAX).unwrap(),
+            with_proof
+        );
+    }
+    let (s, _) = c.http.get(&routes::body(&eid, &[0x5e; 32])).await;
+    assert_eq!(s, 404);
+    let (s, _) = c
+        .http
+        .get(&routes::body(&[0x5e; 32], &b.body_hashes[0]))
+        .await;
+    assert_eq!(s, 404, "another election's address");
+    let (s, _) = c
+        .http
+        .get(&format!("{}/bodies/zz", routes::election(&eid)))
+        .await;
+    assert_eq!(s, 400);
+    c.kill().await;
+}
+
+/// SPEC.md "proofs_root": a counted package's counted-route answer carries its body's address
+/// and the path of its leaf in the frozen proofs tree, which verifies against the frozen root;
+/// an absent package has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn counted_route_carries_body_hash_and_a_verifying_proofs_path() {
+    use wardens_protocol::proofs::verify_path;
+    use wardens_protocol::wire::{BatchResponse, CountedProofResponse, FreezeResponse};
+    let c = Cluster::start("api_counted_body", 4, |_| {}).await;
+    let mut org = Org::new(41, &ElectionSpec::new(4, 2, 3, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let envs: Vec<BallotEnvelope> = (0..3).map(|v| org.ballot(&vks, v, &[1, 1])).collect();
+    c.http
+        .submit_logged(&org.params, &batch_of(org.eid(), envs.clone()))
+        .await;
+    let eid = org.eid();
+    let _: CloseResponse = c.http.post_ok(&routes::close(&eid), &org.close()).await;
+    let info = c
+        .http
+        .wait_state(&eid, Duration::from_secs(60), |s| s.is_terminal())
+        .await;
+    assert_eq!(info.state, ElectionState::Finished);
+    let f: FreezeResponse = c.http.get_ok(&routes::freeze(&eid)).await;
+    let summary = f.summary.unwrap();
+    let root = summary.proofs_root.expect("a protocol 13 freeze");
+    let b: BatchResponse = c.http.get_ok(&routes::batch(&eid, 0)).await;
+    for e in &envs {
+        let d = org.digest(e);
+        let at = b
+            .envelopes
+            .iter()
+            .position(|x| wardens_protocol::package::pkg_digest(&x.package) == d)
+            .unwrap();
+        let r: CountedProofResponse = c.http.get_ok(&routes::counted(&eid, &d)).await;
+        assert_eq!(
+            r.proof.verify(&eid, 3, &summary.counted_set_digest, &d),
+            Ok(true)
+        );
+        let body = r.body.expect("a counted package's body");
+        assert_eq!(body.body_hash, b.body_hashes[at]);
+        assert!(verify_path(
+            &root,
+            3,
+            &d,
+            &body.body_hash,
+            &body.proofs_path
+        ));
+        assert!(!verify_path(&root, 3, &d, &[0; 32], &body.proofs_path));
+    }
+    let r: CountedProofResponse = c.http.get_ok(&routes::counted(&eid, &[0x7f; 32])).await;
+    assert_eq!(
+        r.proof
+            .verify(&eid, 3, &summary.counted_set_digest, &[0x7f; 32]),
+        Ok(false)
+    );
+    assert_eq!(r.body, None);
     c.kill().await;
 }

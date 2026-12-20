@@ -491,9 +491,7 @@ async fn a_refused_envelope_is_isolated_in_the_bound_with_a_backlog() {
         }
     }
     let holds_bad = |m: &HubToWarden| match m {
-        HubToWarden::CustodyOffer { envelopes, .. } => envelopes
-            .iter()
-            .any(|e| wardens_protocol::package::pkg_digest(&e.package) == bad),
+        HubToWarden::CustodyOffer { digests, .. } => digests.contains(&bad),
         _ => false,
     };
     let refused = c.wardens[0]
@@ -858,9 +856,11 @@ async fn a_ballot_is_certified_from_its_batch_digests() {
         "public, max-age=31536000, immutable"
     );
     let bytes = r.bytes().await.unwrap();
-    assert!(bytes.len() < 64 * 1024, "{} bytes", bytes.len());
+    // 64 bytes a package (its digest and body hash) and the certificate: no package bytes.
+    assert!(bytes.len() < 96 * 1024, "{} bytes", bytes.len());
     let got: BatchDigestsResponse = decode(&bytes).unwrap();
     assert_eq!(got.digests, digests);
+    assert_eq!(got.body_hashes.len(), digests.len());
     assert_eq!(got.entry.cert.acks.len(), 5);
     got.entry
         .cert

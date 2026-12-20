@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::package::{BallotEnvelope, CD_LEN, ENVELOPE_VERSION, HEADER_LEN};
-use wardens_protocol::wire::{decode, encode};
+use wardens_protocol::wire::decode;
 use wardens_protocol::{Digest, ElectionId};
 
 use super::HubStoreError;
+use crate::bodies::{BodyRead, BodyStore};
+use wardens_protocol::body;
 
 /// What schema 20 adds to 19, the queue aside ([`QUEUE_20`]): the bodies, their counters, the
 /// reference columns of the log and the quarantine, and the triggers that free a body with its
@@ -91,6 +93,99 @@ BEGIN
         AND NOT EXISTS (SELECT 1 FROM quarantine WHERE body_id = OLD.body_id);
 END;
 "#;
+
+/// What schema 23 adds to 22 (draft): each body's address and purge flag, the queue's
+/// `env_bytes`, the unlink list, a freeze's proofs tree and root, the per-election purge flag.
+/// No table is rebuilt: `ballot_bodies` is the parent of four foreign keys.
+pub const HUB_SCHEMA_23: &str = r#"
+ALTER TABLE ballot_bodies ADD COLUMN body_hash BLOB
+    CHECK (body_hash IS NULL OR length(body_hash) = 32);
+ALTER TABLE ballot_bodies ADD COLUMN proof_purged INTEGER NOT NULL DEFAULT 0
+    CHECK (proof_purged IN (0, 1));
+-- The queue row's envelope without its proof: what MAX_BATCH_BYTES counts.
+ALTER TABLE ingest_queue ADD COLUMN env_bytes INTEGER NOT NULL DEFAULT 1 CHECK (env_bytes > 0);
+DROP TRIGGER ingest_queue_written_once;
+CREATE TRIGGER IF NOT EXISTS ingest_queue_written_once BEFORE UPDATE OF election_id, seq,
+    pkg_digest, voter_id, nonce, cast_at, received_at, bytes, env_bytes, body_id, head, pkg_len
+    ON ingest_queue
+BEGIN SELECT RAISE(ABORT, 'a queued envelope is written once'); END;
+-- Addresses whose body row is gone, for the writer to unlink after the commit.
+CREATE TABLE IF NOT EXISTS body_unlinks (
+    election_id BLOB NOT NULL,
+    body_hash   BLOB NOT NULL,
+    PRIMARY KEY (election_id, body_hash)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS ballot_bodies_unlinked AFTER DELETE ON ballot_bodies
+WHEN OLD.body_hash IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO body_unlinks (election_id, body_hash)
+    VALUES (OLD.election_id, OLD.body_hash);
+END;
+ALTER TABLE freezes ADD COLUMN proofs_root BLOB
+    CHECK (proofs_root IS NULL OR length(proofs_root) = 32);
+DROP TRIGGER freezes_set_once;
+CREATE TRIGGER IF NOT EXISTS freezes_set_once BEFORE UPDATE ON freezes
+WHEN OLD.certificate IS NOT NULL OR NEW.counted_set_digest != OLD.counted_set_digest
+    OR NEW.sums != OLD.sums OR NEW.proofs_root IS NOT OLD.proofs_root
+BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
+-- The proofs tree of a freeze (`wardens_protocol::proofs`), laid out as `counted_tree`.
+CREATE TABLE IF NOT EXISTS proofs_tree (
+    election_id BLOB NOT NULL REFERENCES freezes(election_id),
+    level       INTEGER NOT NULL,
+    chunk       INTEGER NOT NULL,
+    nodes       BLOB NOT NULL,
+    PRIMARY KEY (election_id, level, chunk)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS proofs_tree_immutable BEFORE UPDATE ON proofs_tree
+BEGIN SELECT RAISE(ABORT, 'proofs_tree is written once'); END;
+CREATE TRIGGER IF NOT EXISTS proofs_tree_no_delete BEFORE DELETE ON proofs_tree
+BEGIN SELECT RAISE(ABORT, 'proofs_tree is written once'); END;
+-- 1: the terminal purge deletes the proofs outside the counted set (elections created at 23).
+ALTER TABLE elections ADD COLUMN proof_purge INTEGER NOT NULL DEFAULT 1
+    CHECK (proof_purge IN (0, 1));
+"#;
+
+/// Schema 23 once every body has its address: one body per address and election, and none
+/// inserted without one.
+pub const HUB_SCHEMA_23_INDEX: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS ballot_bodies_by_hash ON ballot_bodies(election_id, body_hash);
+CREATE TRIGGER IF NOT EXISTS ballot_bodies_hashed BEFORE INSERT ON ballot_bodies
+WHEN NEW.body_hash IS NULL
+BEGIN SELECT RAISE(ABORT, 'a ballot body is stored at its address'); END;
+"#;
+
+/// Schema 22 to 23 inside `open`'s transaction: the new objects, every body's address from its
+/// parts (`ballot_bodies_written_once` lifted for that), then the unique index. Two bodies of one
+/// election with equal bytes abort it, naming both. Existing elections keep their proofs.
+pub(super) fn migrate_22_to_23(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
+    tx.execute_batch(HUB_SCHEMA_23)?;
+    tx.execute_batch("UPDATE elections SET proof_purge = 0")?;
+    tx.execute_batch("DROP TRIGGER ballot_bodies_written_once")?;
+    let ids: Vec<(i64, Vec<u8>)> = tx
+        .prepare("SELECT id, election_id FROM ballot_bodies ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut seen: std::collections::HashMap<(Vec<u8>, Digest), i64> = Default::default();
+    let mut set = tx.prepare("UPDATE ballot_bodies SET body_hash = ?2 WHERE id = ?1")?;
+    for (id, eid) in ids {
+        let hash = body::body_hash(&body_bytes(tx, id, None)?.0);
+        if let Some(first) = seen.insert((eid.clone(), hash), id) {
+            return Err(HubStoreError::Schema(format!(
+                "ballot bodies {first} and {id} of election {} hold the same bytes; nothing \
+                 was changed",
+                wardens_protocol::wire::hex32(&eid.try_into().unwrap_or([0; 32]))
+            )));
+        }
+        set.execute(params![id, hash.as_slice()])?;
+    }
+    drop(set);
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS ballot_bodies_written_once BEFORE UPDATE ON ballot_bodies
+         BEGIN SELECT RAISE(ABORT, 'a ballot body is written once'); END;",
+    )?;
+    tx.execute_batch(HUB_SCHEMA_23_INDEX)?;
+    Ok(())
+}
 
 /// A logged row's storage never changes (the downgrade lifts it while it inlines bodies).
 const LOG_FORM_FIXED: &str = r#"
@@ -299,8 +394,9 @@ fn part_len(conn: &Connection) -> Result<usize, HubStoreError> {
     Ok(usize::try_from(page / 4 - 32).unwrap_or(992).max(992))
 }
 
-/// The first `want` bytes of body `id` (all with `None`), read part by part; `Corrupt` (counted)
-/// when the parts do not add up to the body's `len`.
+/// The first `want` bytes of body `id`'s parts (all with `None`); `Corrupt` (counted) when the
+/// parts do not add up to the body's `len`. Only [`crate::bodies::SqliteBodies`], the checks and
+/// the migrations read parts.
 fn body_bytes(
     conn: &Connection,
     id: i64,
@@ -329,35 +425,147 @@ fn body_bytes(
     Ok((out, env_len))
 }
 
-/// Body `id` as stored: the envelope bytes and the ballot proof (None when it has none).
-pub fn read_body(conn: &Connection, id: i64) -> Result<(Vec<u8>, Option<Vec<u8>>), HubStoreError> {
+/// Body `id` from its parts, decoded (the downgrade to 19).
+fn parts_body(conn: &Connection, id: i64) -> Result<BallotEnvelope, HubStoreError> {
     let (mut all, env_len) = body_bytes(conn, id, None)?;
+    let proof = all.split_off(usize::try_from(env_len).unwrap_or(0));
+    decode_body(id, &all, (!proof.is_empty()).then_some(proof))
+}
+
+/// The bytes at `(eid, hash)` from their parts, the first `prefix` only if given, and whether
+/// the body's proof was purged: what [`crate::bodies::SqliteBodies`] serves.
+pub fn stored_body(
+    conn: &Connection,
+    eid: &ElectionId,
+    hash: &Digest,
+    prefix: Option<u64>,
+) -> Result<Option<(Vec<u8>, bool)>, HubStoreError> {
+    let found: Option<(i64, bool)> = conn
+        .prepare_cached(
+            "SELECT id, proof_purged FROM ballot_bodies WHERE election_id = ?1 AND body_hash = ?2",
+        )?
+        .query_row(params![eid.as_slice(), hash.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((id, purged)) = found else {
+        return Ok(None);
+    };
+    let want = prefix.map(|p| i64::try_from(p).unwrap_or(i64::MAX));
+    Ok(Some((body_bytes(conn, id, want)?.0, purged)))
+}
+
+/// True while the body at `(eid, hash)` belongs to a queued or held package.
+pub fn body_unlogged(
+    conn: &Connection,
+    eid: &ElectionId,
+    hash: &Digest,
+) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM ballot_bodies b WHERE b.election_id = ?1 AND b.body_hash = ?2
+             AND (EXISTS (SELECT 1 FROM ingest_queue q WHERE q.body_id = b.id)
+                 OR EXISTS (SELECT 1 FROM quarantine h WHERE h.body_id = b.id))",
+        )?
+        .exists(params![eid.as_slice(), hash.as_slice()])?)
+}
+
+/// `len` of the body at `(eid, hash)`, if one is stored.
+pub fn body_len(
+    conn: &Connection,
+    eid: &ElectionId,
+    hash: &Digest,
+) -> Result<Option<u64>, HubStoreError> {
+    let len: Option<i64> = conn
+        .prepare_cached("SELECT len FROM ballot_bodies WHERE election_id = ?1 AND body_hash = ?2")?
+        .query_row(params![eid.as_slice(), hash.as_slice()], |r| r.get(0))
+        .optional()?;
+    Ok(len.map(|l| u64::try_from(l).unwrap_or(0)))
+}
+
+/// Body `id`'s election, address, `len` and `env_len`.
+fn body_row(conn: &Connection, id: i64) -> Result<(ElectionId, Digest, u64, u64), HubStoreError> {
+    type Row = (Vec<u8>, Option<Vec<u8>>, i64, i64);
+    let row: Option<Row> = conn
+        .prepare_cached(
+            "SELECT election_id, body_hash, len, env_len FROM ballot_bodies WHERE id = ?1",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    let (eid, hash, len, env_len) = row.ok_or_else(|| corrupt(id, "missing"))?;
+    let eid = ElectionId::try_from(eid.as_slice()).map_err(|_| corrupt(id, "election"))?;
+    let hash = hash
+        .and_then(|h| Digest::try_from(h.as_slice()).ok())
+        .ok_or_else(|| corrupt(id, "body_hash"))?;
+    let u = |v: i64| u64::try_from(v).unwrap_or(0);
+    Ok((eid, hash, u(len), u(env_len)))
+}
+
+/// Body `id` as stored: the envelope bytes and the ballot proof (None when it has none).
+pub fn read_body(
+    conn: &Connection,
+    bodies: &dyn BodyStore,
+    id: i64,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), HubStoreError> {
+    let (eid, hash, len, env_len) = body_row(conn, id)?;
+    let mut all = match bodies.read(&eid, &hash) {
+        Ok(BodyRead::Present(b)) if b.len() as u64 == len => b,
+        Ok(BodyRead::Purged) => return Err(corrupt(id, "proof purged")),
+        Ok(_) => return Err(corrupt(id, "body")),
+        Err(e) => return Err(HubStoreError::Bodies(e.to_string())),
+    };
     let proof = all.split_off(usize::try_from(env_len).unwrap_or(0));
     Ok((all, (!proof.is_empty()).then_some(proof)))
 }
 
 /// The envelope bytes of body `id`, without reading its proof.
-pub(super) fn read_envelope(conn: &Connection, id: i64) -> Result<Vec<u8>, HubStoreError> {
-    let env_len: i64 = conn
-        .prepare_cached("SELECT env_len FROM ballot_bodies WHERE id = ?1")?
-        .query_row([id], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| corrupt(id, "missing"))?;
-    Ok(body_bytes(conn, id, Some(env_len))?.0)
+pub(super) fn read_envelope(
+    conn: &Connection,
+    bodies: &dyn BodyStore,
+    id: i64,
+) -> Result<Vec<u8>, HubStoreError> {
+    let (eid, hash, _, env_len) = body_row(conn, id)?;
+    match bodies.read_envelope(&eid, &hash, env_len) {
+        Ok(Some(b)) if b.len() as u64 == env_len => Ok(b),
+        Ok(_) => Err(corrupt(id, "envelope")),
+        Err(e) => Err(HubStoreError::Bodies(e.to_string())),
+    }
 }
 
 /// Body `id` decoded, its proof set.
-pub(super) fn load_body(conn: &Connection, id: i64) -> Result<BallotEnvelope, HubStoreError> {
-    let (env, proof) = read_body(conn, id)?;
+pub(super) fn load_body(
+    conn: &Connection,
+    bodies: &dyn BodyStore,
+    id: i64,
+) -> Result<BallotEnvelope, HubStoreError> {
+    let (env, proof) = read_body(conn, bodies, id)?;
     decode_body(id, &env, proof)
 }
 
+/// Body `id`'s envelope decoded, without its proof.
+pub(super) fn load_envelope(
+    conn: &Connection,
+    bodies: &dyn BodyStore,
+    id: i64,
+) -> Result<BallotEnvelope, HubStoreError> {
+    decode_body(id, &read_envelope(conn, bodies, id)?, None)
+}
+
 /// The package bytes of body `id`.
-pub(super) fn body_package(conn: &Connection, id: i64) -> Result<Vec<u8>, HubStoreError> {
-    let env = read_envelope(conn, id)?;
+pub(super) fn body_package(
+    conn: &Connection,
+    bodies: &dyn BodyStore,
+    id: i64,
+) -> Result<Vec<u8>, HubStoreError> {
+    let env = read_envelope(conn, bodies, id)?;
     envelope_package(&env)
         .map(<[u8]>::to_vec)
         .ok_or_else(|| corrupt(id, "package"))
+}
+
+/// The address of body `id`.
+pub(super) fn body_hash_of(conn: &Connection, id: i64) -> Result<Digest, HubStoreError> {
+    Ok(body_row(conn, id)?.1)
 }
 
 /// A stored envelope decoded, its proof set from the `proof` column.
@@ -374,33 +582,29 @@ pub(super) fn decode_body(
     Ok(env)
 }
 
-/// Stores `env` as a new body of `eid`, in the caller's transaction; returns its id.
+/// Stores `env` as a new body of `eid` at its address (`wardens_protocol::body`), in the
+/// caller's transaction; returns its id.
 pub fn insert_body(
     tx: &Connection,
     eid: &[u8],
     env: &BallotEnvelope,
 ) -> Result<i64, HubStoreError> {
-    let public = BallotEnvelope {
-        version: env.version,
-        package: env.package.clone(),
-        voter_pk: env.voter_pk.clone(),
-        voter_sig: env.voter_sig.clone(),
-        validity_proof: None,
-        csp_sig: env.csp_sig.clone(),
-    };
-    let mut bytes = encode(&public)?;
-    let env_len = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-    bytes.extend_from_slice(env.validity_proof.as_deref().unwrap_or_default());
+    let bytes = body::body_bytes(env)?;
+    let env_len = bytes.len() - env.validity_proof.as_ref().map_or(0, Vec::len);
+    let env_len = i64::try_from(env_len).unwrap_or(i64::MAX);
     let part = part_len(tx)?;
     if bytes.len().div_ceil(part) > BODY_PARTS as usize {
         return Err(HubStoreError::Corrupt("body over its parts"));
     }
-    tx.prepare_cached("INSERT INTO ballot_bodies (election_id, len, env_len) VALUES (?1, ?2, ?3)")?
-        .execute(params![
-            eid,
-            i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-            env_len
-        ])?;
+    tx.prepare_cached(
+        "INSERT INTO ballot_bodies (election_id, len, env_len, body_hash) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![
+        eid,
+        i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+        env_len,
+        body::body_hash(&bytes).as_slice()
+    ])?;
     let id = tx.last_insert_rowid();
     let mut ins = tx.prepare_cached("INSERT INTO ballot_body_parts (id, bytes) VALUES (?1, ?2)")?;
     for (k, chunk) in (0i64..).zip(bytes.chunks(part)) {
@@ -1021,7 +1225,7 @@ fn inline_chunk(conn: &mut Connection, chunk: u64) -> Result<u64, HubStoreError>
             total = total.saturating_add(len as u64);
             let (eid, n, pos, id): (Vec<u8>, i64, i64, i64) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-            let env = load_body(&tx, id)?;
+            let env = parts_body(&tx, id)?;
             tx.prepare_cached(
                 "UPDATE log_packages SET bytes = ?4, body_id = NULL, head = NULL, pkg_len = NULL
                  WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
@@ -1064,7 +1268,7 @@ fn inline_chunk(conn: &mut Connection, chunk: u64) -> Result<u64, HubStoreError>
             }
             total = total.saturating_add(len as u64);
             let (eid, d, id): (Vec<u8>, Vec<u8>, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-            let env = load_body(&tx, id)?;
+            let env = parts_body(&tx, id)?;
             tx.prepare_cached(
                 "UPDATE quarantine SET package = ?3, voter_pk = ?4, voter_sig = ?5, csp_sig = ?6,
                      proof = CASE state WHEN 'rejected' THEN X'' ELSE ?7 END,
@@ -1125,9 +1329,14 @@ impl std::fmt::Display for UpgradeCheck {
                 self.refusal.as_deref().unwrap_or_default()
             ),
             v if v == to && self.queued + self.held == 0 => write!(f, "schema {v}: nothing to do"),
+            22 if self.queued + self.held == 0 => write!(
+                f,
+                "schema 22 to {to}: adds each ballot body's address and the proofs root"
+            ),
             v if v >= 20 && self.queued + self.held == 0 => write!(
                 f,
-                "schema {v} to {to}: adds election_policies, drops exclusion_reports"
+                "schema {v} to {to}: adds election_policies, drops exclusion_reports, adds \
+                 each ballot body's address and the proofs root"
             ),
             v => write!(
                 f,
@@ -1218,8 +1427,12 @@ pub fn check_bodies(
         let mut rows = stmt.query(params![all, e])?;
         while let Some(r) = rows.next()? {
             let (digest, at, id): (Vec<u8>, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-            let ok = read_envelope(&conn, id)
+            let ok = body_bytes(&conn, id, None)
                 .ok()
+                .and_then(|(mut b, env_len)| {
+                    b.truncate(usize::try_from(env_len).ok()?);
+                    Some(b)
+                })
                 .and_then(|env| decode::<BallotEnvelope>(&env).ok())
                 .is_some_and(|v| wardens_protocol::package::pkg_digest(&v.package) == digest[..]);
             if !ok {

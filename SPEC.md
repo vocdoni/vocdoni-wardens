@@ -1287,7 +1287,7 @@ damaged one is repaired by restoring the database, within the rules of [Secrets 
 backups](#154-secrets-and-backups).
 
 **Submission.** `POST /v1/elections/{id}/batches` carries a `SubmitBatch` of 1 to `max_batch`
-envelopes and the header `wardens-protocol: 11`; without it, or with another value, it is refused
+envelopes and the header `wardens-protocol: 13`; without it, or with another value, it is refused
 400 `ProtocolVersion` before the body is read, so a client that expects another answer stores
 nothing. The hub then checks, cheapest first: the election takes ballots now (`ready`, no
 organizer close, `start <= now < end`), the election's and the hub's queue caps from counts it
@@ -1300,7 +1300,13 @@ share of the body budget within 10 s; a wrong id, a count of 0 (`EmptyBatch`) or
 passes gives its share back before it waits for its whole declared length, so two large bodies
 never hold each other's room), whose bytes
 are read and dropped (while they keep coming at least every 500 ms, within `body_read_timeout`),
-so an HTTP/1 client still uploading reads the answer rather than a reset.
+so an HTTP/1 client still uploading reads the answer rather than a reset. Once decoded, a request
+whose envelopes without their proofs pass `MAX_BATCH_BYTES` (`batch_public_bytes`) is refused 413
+`BatchTooLarge` before admission; the proofs count only against the body caps. Each admitted
+envelope is stored as one body at its address `H("body", bytes)` (one per address and election,
+[Admission rules](#71-admission-rules)), and its queue row keeps both sizes: `bytes`
+(`envelope_bytes`, what the queue caps count) and `env_bytes` (without the proof, what a batch's
+`MAX_BATCH_BYTES` counts).
 
 **Close-time admission.** Within `--close-guard-secs` (300 s) of the scheduled `end`, a request is
 refused 503 `Busy` when the election's queued and offered rows plus its envelopes exceed

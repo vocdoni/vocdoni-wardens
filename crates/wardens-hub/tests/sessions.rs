@@ -157,13 +157,30 @@ async fn session_oversized_first_frame_is_closed_without_data() {
     let Message::Binary(b) = m else {
         panic!("expected SessionAccepted")
     };
-    assert_eq!(
+    assert!(matches!(
         decode::<Frame<HubToWarden>>(&b).unwrap(),
         Frame {
             id: 0,
-            msg: HubToWarden::SessionAccepted { warden_id: wid(0) }
-        }
-    );
+            msg: HubToWarden::SessionAccepted { warden_id, .. }
+        } if warden_id == wid(0)
+    ));
+    hub.kill().await;
+}
+
+/// Each connect gets a fresh random fetch token in its `SessionAccepted`, one per warden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_accepted_carries_a_fresh_token_per_connect() {
+    let dir = tmpdir("session_token");
+    let hub = start_hub(hub_config(&dir, 2)).await;
+    let (mut w0, t0) = connect_with_token(hub.addr, 0).await;
+    let (_w1, t1) = connect_with_token(hub.addr, 1).await;
+    assert_ne!(t0, [0; 32]);
+    assert_ne!(t0, t1, "one token per warden");
+    w0.reconnect(hub.addr).await;
+    let again = w0.fetch_token();
+    assert_ne!(again, [0; 32]);
+    assert_ne!(again, t0, "renewed at each connect");
+    assert_ne!(again, t1);
     hub.kill().await;
 }
 
@@ -184,13 +201,13 @@ async fn session_replayed_response_is_closed() {
     let Message::Binary(b) = m else {
         panic!("expected SessionAccepted")
     };
-    assert_eq!(
+    assert!(matches!(
         decode::<Frame<HubToWarden>>(&b).unwrap(),
         Frame {
             id: 0,
-            msg: HubToWarden::SessionAccepted { warden_id: wid(0) }
-        }
-    );
+            msg: HubToWarden::SessionAccepted { warden_id, .. }
+        } if warden_id == wid(0)
+    ));
     // Replaying connection A's answer on connection B (fresh challenge) fails.
     let (mut b, cb) = raw_connect(hub.addr).await;
     assert_ne!(ca, cb);

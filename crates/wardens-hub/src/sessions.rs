@@ -199,6 +199,8 @@ fn frame_bytes(id: u64, head: &[u8], tail: &[u8]) -> Option<Vec<u8>> {
 
 struct SessionEntry {
     conn_id: u64,
+    /// This connection's fetch token (`SessionAccepted`): the member's seats on the body route.
+    fetch_token: [u8; 32],
     tx: mpsc::Sender<Outbound>,
     /// Wakes the session task to close the socket (outbound queue overflow).
     kick: Arc<Notify>,
@@ -230,6 +232,7 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
     match msg {
         HubToWarden::KeyCeremonyRequest { params, .. } => Some(params.election_id),
         HubToWarden::CustodyOffer { election_id, .. }
+        | HubToWarden::EnvelopesAvailable { election_id, .. }
         | HubToWarden::BatchCommitted { election_id, .. }
         | HubToWarden::Finished { election_id }
         | HubToWarden::ElectionFailed { election_id, .. }
@@ -253,6 +256,14 @@ impl Sessions {
 
     pub fn is_connected(&self, id: &WardenId) -> bool {
         self.lock().contains_key(id)
+    }
+
+    /// The warden whose live session holds `token`, if any.
+    pub fn member_of_token(&self, token: &[u8; 32]) -> Option<WardenId> {
+        self.lock()
+            .iter()
+            .find(|(_, e)| e.fetch_token == *token)
+            .map(|(id, _)| *id)
     }
 
     /// Sends a push with a fresh request id; records the id as outstanding for this session.
@@ -340,7 +351,13 @@ impl Sessions {
     /// `SessionAccepted` is queued first so no push can precede it.
     fn register(&self, id: WardenId) -> Option<(u64, mpsc::Receiver<Outbound>, Arc<Notify>)> {
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
-        let accepted = encode(&HubToWarden::SessionAccepted { warden_id: id }).ok()?;
+        let mut fetch_token = [0u8; 32];
+        wardens_crypto::os_rng().fill_bytes(&mut fetch_token);
+        let accepted = encode(&HubToWarden::SessionAccepted {
+            warden_id: id,
+            fetch_token,
+        })
+        .ok()?;
         tx.try_send(Outbound {
             id: 0,
             msg: Bytes::from(accepted),
@@ -356,6 +373,7 @@ impl Sessions {
             id,
             SessionEntry {
                 conn_id,
+                fetch_token,
                 tx,
                 kick: kick.clone(),
                 next_id: 1,
@@ -791,11 +809,28 @@ fn on_frame(
             });
             return;
         }
-        // Reassembled before this point; a NACK is a response to an offer.
+        WardenToHub::EnvelopesChecked {
+            election_id,
+            verified,
+            failed,
+        } => {
+            let r = checked(app, *from, election_id, verified, failed);
+            let app = app.clone();
+            pending.spawn(async move {
+                let r = match r {
+                    Some(r) => r,
+                    None => terminal_or_missing(&app, &election_id).await,
+                };
+                (id, r)
+            });
+            return;
+        }
+        // Reassembled before this point; a NACK and `BodiesMissing` answer an offer.
         WardenToHub::Ok
         | WardenToHub::Error { .. }
         | WardenToHub::Chunk(_)
-        | WardenToHub::CustodyNack(_) => return,
+        | WardenToHub::CustodyNack(_)
+        | WardenToHub::BodiesMissing { .. } => return,
         WardenToHub::SessionAuth { .. }
         | WardenToHub::ElectionKey(_)
         | WardenToHub::CustodyAck(_) => {
@@ -832,6 +867,33 @@ fn on_frame(
         };
         (id, reply)
     });
+}
+
+/// A member's report of announced bodies, handed to its election's worker; `None` when the
+/// election has no worker. Answered at once: the report is a hint.
+fn checked(
+    app: &AppState,
+    from: WardenId,
+    eid: ElectionId,
+    verified: Vec<Digest>,
+    failed: Vec<(Digest, ErrorCode)>,
+) -> Option<HubToWarden> {
+    if verified.len().saturating_add(failed.len()) > wardens_protocol::wire::MAX_CHECKED_ITEMS {
+        return Some(hub_err(
+            ErrorCode::BadRequest,
+            "over MAX_CHECKED_ITEMS digests",
+        ));
+    }
+    let handle = app.worker(&eid)?;
+    match handle.cmds.try_send(ElectionCmd::Checked {
+        from,
+        verified,
+        failed,
+    }) {
+        Ok(()) => Some(HubToWarden::Ok),
+        Err(TrySendError::Full(_)) => Some(hub_err(ErrorCode::Busy, "election worker queue full")),
+        Err(TrySendError::Closed(_)) => None,
+    }
 }
 
 fn hub_err(code: ErrorCode, detail: impl Into<String>) -> HubToWarden {
@@ -942,6 +1004,7 @@ async fn check_complaint(
     let Some(_claim) = app.complaints_in_flight.claim((eid, index, digest)) else {
         return hub_err(ErrorCode::Busy, "this complaint is being checked");
     };
+    let bodies = app.bodies.clone();
     let (proof, loaded) = match app
         .db
         .query(move |c| {
@@ -961,9 +1024,9 @@ async fn check_complaint(
                     .into_iter()
                     .find(|k| k.index == index)
                     .map(|k| k.ek);
-                let bytes = match crate::store::package_by_digest(c, &eid, &digest)? {
+                let bytes = match crate::store::package_by_digest(c, &*bodies, &eid, &digest)? {
                     Some(b) => Some(b),
-                    None => crate::store::held_package(c, &eid, &digest)?,
+                    None => crate::store::held_package(c, &*bodies, &eid, &digest)?,
                 };
                 Ok(match (ek, bytes) {
                     (None, _) => Loaded::NoKey,
@@ -1217,11 +1280,29 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
         WardenToHub::CustodyNack(nack) => {
             route(&nack.election_id.clone(), ElectionCmd::Nack { from, nack });
         }
-        // Complaints and catch-up fetches are warden-initiated only.
+        WardenToHub::BodiesMissing {
+            election_id,
+            batch_no,
+            d_b,
+            digests,
+        } => {
+            route(
+                &election_id,
+                ElectionCmd::Missing {
+                    from,
+                    frame: id,
+                    batch_no,
+                    d_b,
+                    digests,
+                },
+            );
+        }
+        // Complaints, catch-up fetches and body reports are warden-initiated only.
         WardenToHub::Ok
         | WardenToHub::Chunk(_)
         | WardenToHub::Complaint { .. }
-        | WardenToHub::FetchCiphertexts { .. } => {}
+        | WardenToHub::FetchCiphertexts { .. }
+        | WardenToHub::EnvelopesChecked { .. } => {}
         WardenToHub::Error { code, detail } => {
             match code {
                 ErrorCode::ConflictingTallyInput => tracing::error!(
@@ -1263,32 +1344,24 @@ mod tests {
     #[test]
     fn shared_push_bytes_equal_the_encoded_frame() {
         let msgs = [
-            HubToWarden::SessionAccepted { warden_id: [3; 32] },
+            HubToWarden::SessionAccepted {
+                warden_id: [3; 32],
+                fetch_token: [5; 32],
+            },
             finished(7),
             HubToWarden::CustodyOffer {
                 election_id: [1; 32],
                 batch_no: 9,
                 prev_head: [2; 32],
                 d_b: [4; 32],
-                envelopes: vec![
-                    wardens_protocol::package::BallotEnvelope {
-                        version: wardens_protocol::package::ENVELOPE_VERSION,
-                        package: vec![5; 300],
-                        voter_pk: vec![8; 20],
-                        voter_sig: vec![9; 30],
-                        validity_proof: Some(vec![7; 40]),
-                        csp_sig: None,
-                    },
-                    wardens_protocol::package::BallotEnvelope {
-                        version: wardens_protocol::package::ENVELOPE_VERSION,
-                        package: vec![6; 70_000],
-                        voter_pk: vec![],
-                        voter_sig: vec![],
-                        validity_proof: None,
-                        csp_sig: None,
-                    },
-                ],
-                cts: vec![vec![1; 1088]],
+                digests: vec![[5; 32], [6; 32]],
+                body_hashes: vec![[7; 32], [8; 32]],
+                cts: vec![vec![1; 1088]; 2],
+            },
+            HubToWarden::EnvelopesAvailable {
+                election_id: [1; 32],
+                first_seq: 300,
+                items: vec![([5; 32], [7; 32], 70_000); 3],
             },
         ];
         for msg in msgs {
@@ -1310,25 +1383,17 @@ mod tests {
     /// encoding of the offer with that member's ciphertexts, chunked under its own digest.
     #[test]
     fn offer_bytes_per_member_equal_the_encoded_offer() {
-        let offer = |envelopes: usize, cts: Vec<Vec<u8>>| HubToWarden::CustodyOffer {
+        let offer = |k: usize, cts: Vec<Vec<u8>>| HubToWarden::CustodyOffer {
             election_id: [1; 32],
             batch_no: 300,
             prev_head: [2; 32],
             d_b: [4; 32],
-            envelopes: vec![
-                wardens_protocol::package::BallotEnvelope {
-                    version: wardens_protocol::package::ENVELOPE_VERSION,
-                    package: vec![5; 4 << 20],
-                    voter_pk: vec![8; 20],
-                    voter_sig: vec![9; 30],
-                    validity_proof: None,
-                    csp_sig: None,
-                };
-                envelopes
-            ],
+            digests: vec![[5; 32]; k],
+            body_hashes: vec![[6; 32]; k],
             cts,
         };
-        for k in [1usize, 3] {
+        // 4,096 packages pass CHUNK_BYTES: the chunked digest is checked too.
+        for k in [1usize, 3, 4096] {
             let cts: Vec<Vec<Vec<u8>>> = (1..=4u8).map(|i| vec![vec![i; 1088]; k]).collect();
             let shared = EncodedOffer::new(&offer(k, vec![]), &cts).unwrap();
             assert!(EncodedOffer::new(&offer(k, cts[0].clone()), &cts).is_none());
@@ -1342,6 +1407,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Each connect gets its own token, and a token names its session's warden only while that
+    /// session is live.
+    #[test]
+    fn fetch_tokens_are_fresh_per_connect_and_die_with_their_session() {
+        let sessions = Sessions::default();
+        let token_of = |rx: &mut mpsc::Receiver<Outbound>| match decode::<HubToWarden>(
+            &rx.try_recv().unwrap().msg,
+        )
+        .unwrap()
+        {
+            HubToWarden::SessionAccepted { fetch_token, .. } => fetch_token,
+            other => panic!("{other:?}"),
+        };
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let (conn_a, mut rx_a, _) = sessions.register(a).unwrap();
+        let (_, mut rx_b, _) = sessions.register(b).unwrap();
+        let (ta, tb) = (token_of(&mut rx_a), token_of(&mut rx_b));
+        assert_ne!(ta, tb);
+        assert_eq!(sessions.member_of_token(&ta), Some(a));
+        assert_eq!(sessions.member_of_token(&tb), Some(b));
+        let (_, mut rx_a2, _) = sessions.register(a).unwrap();
+        let ta2 = token_of(&mut rx_a2);
+        assert_ne!(ta2, ta);
+        assert_eq!(
+            sessions.member_of_token(&ta),
+            None,
+            "the replaced session's token"
+        );
+        assert_eq!(sessions.member_of_token(&ta2), Some(a));
+        sessions.unregister(&a, conn_a);
+        assert_eq!(
+            sessions.member_of_token(&ta2),
+            Some(a),
+            "an older conn id leaves it"
+        );
+        assert_eq!(sessions.member_of_token(&[0; 32]), None);
     }
 
     #[tokio::test]

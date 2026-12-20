@@ -19,6 +19,11 @@ use wardens_protocol::package::{BallotEnvelope, ENVELOPE_VERSION, HEADER_LEN, pk
 use wardens_protocol::wire::SubmitOutcome;
 
 const EID: [u8; 32] = [0x5a; 32];
+
+/// A body's address, as the hub stores it at enqueue.
+fn body_hash_of(e: &wardens_protocol::package::BallotEnvelope) -> [u8; 32] {
+    wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(e).unwrap())
+}
 /// SPEC.md "Sizes", ν = 5 and 16 fields: the public package, the voter's ML-DSA key and signature.
 const NU: usize = 5;
 const PACKAGE_LEN: usize = 52_113;
@@ -107,6 +112,7 @@ fn commit(conn: &mut Connection, batch_no: u32, rows: &[QueueIn], sums: &[u8]) {
         batch: Arc::new(AdmittedBatch {
             envelopes: rows.iter().map(|r| r.envelope.clone()).collect(),
             digests: rows.iter().map(|r| r.digest).collect(),
+            body_hashes: rows.iter().map(|r| body_hash_of(&r.envelope)).collect(),
             voter_ids: rows.iter().map(|r| r.voter_id).collect(),
             nonces: rows.iter().map(|r| r.nonce).collect(),
             cts: rows.iter().map(|r| r.cts.clone()).collect(),

@@ -6,15 +6,16 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::wire::{
-    AdmissionError, PackageStatus, SubmitOutcome, encode, envelope_bytes,
+    AdmissionError, PackageStatus, SubmitOutcome, encode, envelope_bytes, public_envelope_bytes,
 };
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use super::{
     HubStoreError, behind, body_cts, d32, head_of, held_cast_at, in_quarantine, insert_body,
-    insert_cts, load_body, logged_cast_at, nonce_in_quarantine, rejected_count, stored_cast_at,
+    insert_cts, load_envelope, logged_cast_at, nonce_in_quarantine, rejected_count, stored_cast_at,
     voter_slots,
 };
+use crate::bodies::BodyStore;
 
 /// What schema 18 adds to 17: the queue, its refusal records and four `elections` columns. A new
 /// file and a migrated one both run it; `downgrade_to_17` undoes it.
@@ -502,6 +503,7 @@ fn insert(
     let (e, d) = (eid.as_slice(), row.digest.as_slice());
     let env = &row.envelope;
     let bytes = i64::try_from(envelope_bytes(env)).unwrap_or(i64::MAX);
+    let env_bytes = i64::try_from(public_envelope_bytes(env)).unwrap_or(i64::MAX);
     let at = i64::try_from(*seq).map_err(|_| HubStoreError::Corrupt("next_seq"))?;
     // Every check passed: the body is written now, once, with the row that owns it.
     let body = insert_body(tx, e, env)?;
@@ -510,8 +512,8 @@ fn insert(
     let n = tx
         .prepare_cached(
             "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
-                 received_at, bytes, state, body_id, head, pkg_len)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11)
+                 received_at, bytes, state, body_id, head, pkg_len, env_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12)
              ON CONFLICT DO NOTHING",
         )?
         .execute(params![
@@ -525,7 +527,8 @@ fn insert(
             bytes,
             body,
             head_of(&env.package, row.cts.len()),
-            i64::try_from(env.package.len()).unwrap_or(i64::MAX)
+            i64::try_from(env.package.len()).unwrap_or(i64::MAX),
+            env_bytes
         ])?;
     if n == 0 {
         tx.prepare_cached("DELETE FROM ballot_bodies WHERE id = ?1")?
@@ -552,7 +555,8 @@ fn insert(
     Ok(queued)
 }
 
-/// A queued envelope as the worker offers it.
+/// A queued envelope as the worker offers it: its envelope without the proof, which stays in
+/// the body at `body_hash` (`len` bytes); `env_bytes` is what `MAX_BATCH_BYTES` counts of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Queued {
     pub seq: u64,
@@ -561,18 +565,22 @@ pub struct Queued {
     pub nonce: [u8; 32],
     pub envelope: BallotEnvelope,
     pub cts: Vec<Vec<u8>>,
+    pub body_hash: Digest,
+    pub len: u32,
+    pub env_bytes: u64,
 }
 
 /// `(seq, received_at)` of the oldest `queued` rows, at most `max` and, after the first, no more
-/// than `max_bytes` in an offer as `batch_bytes` counts it.
+/// than `max_env_bytes` of envelopes without proofs, as `batch_public_bytes` counts them.
 pub fn queue_window(
     conn: &Connection,
     eid: &ElectionId,
     max: usize,
-    max_bytes: usize,
+    max_env_bytes: usize,
 ) -> Result<Vec<(u64, i64)>, HubStoreError> {
+    let max_bytes = max_env_bytes;
     let mut stmt = conn.prepare_cached(
-        "SELECT seq, bytes, received_at FROM ingest_queue
+        "SELECT seq, env_bytes, received_at FROM ingest_queue
          WHERE election_id = ?1 AND state = 'queued' ORDER BY seq LIMIT ?2",
     )?;
     let limit = i64::try_from(max).unwrap_or(i64::MAX);
@@ -597,16 +605,18 @@ pub fn queue_window(
 }
 
 /// The rows of `seqs` still in the queue, in that order, with their ciphertexts, and apart the
-/// seqs of rows whose body or ciphertexts are damaged, which the worker refuses.
+/// seqs of rows whose envelope or ciphertexts are damaged, which the worker refuses.
 pub fn load_queued(
     conn: &Connection,
+    bodies: &dyn BodyStore,
     eid: &ElectionId,
     seqs: &[u64],
     nu: u8,
 ) -> Result<(Vec<Queued>, Vec<u64>), HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT pkg_digest, voter_id, nonce, body_id FROM ingest_queue
-         WHERE election_id = ?1 AND seq = ?2",
+        "SELECT q.pkg_digest, q.voter_id, q.nonce, q.body_id, b.body_hash, b.len, q.env_bytes
+         FROM ingest_queue q JOIN ballot_bodies b ON b.id = q.body_id
+         WHERE q.election_id = ?1 AND q.seq = ?2",
     )?;
     let (mut out, mut damaged) = (Vec::with_capacity(seqs.len()), Vec::new());
     for seq in seqs {
@@ -614,18 +624,29 @@ pub fn load_queued(
         let row = stmt
             .query_row(params![eid.as_slice(), at], |r| {
                 Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, i64>(3)?,
+                    (
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ),
+                    (
+                        r.get::<_, Option<Vec<u8>>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ),
                 ))
             })
             .optional()?;
-        let Some((d, v, n, body_id)) = row else {
+        let Some(((d, v, n, body_id), (hash, len, env_bytes))) = row else {
             continue;
         };
         // SPEC.md "Ingest queue": a damaged body is refused like damaged ciphertexts.
-        let Ok(envelope) = load_body(conn, body_id) else {
+        let (Ok(envelope), Some(body_hash), Ok(len)) = (
+            load_envelope(conn, bodies, body_id),
+            hash.and_then(|h| Digest::try_from(h.as_slice()).ok()),
+            u32::try_from(len),
+        ) else {
             damaged.push(*seq);
             continue;
         };
@@ -645,9 +666,58 @@ pub fn load_queued(
             nonce: d32(n)?,
             envelope,
             cts,
+            body_hash,
+            len,
+            env_bytes: u(env_bytes),
         });
     }
     Ok((out, damaged))
+}
+
+/// One announced row: `(seq, package digest, body_hash, body length)`.
+pub type Announced = (u64, Digest, Digest, u32);
+
+/// The oldest unlogged queue rows from `from_seq` on, in `seq` order, at most `limit`, with
+/// `first_seq`, the `seq` of the oldest row still queued (`queue_head`).
+pub fn announce_rows(
+    conn: &Connection,
+    eid: &ElectionId,
+    from_seq: u64,
+    limit: usize,
+) -> Result<(u64, Vec<Announced>), HubStoreError> {
+    let head: Option<i64> = conn
+        .prepare_cached("SELECT queue_head FROM elections WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))
+        .optional()?;
+    let first_seq = u(head.ok_or(HubStoreError::NotFound)?);
+    let mut stmt = conn.prepare_cached(
+        "SELECT q.seq, q.pkg_digest, b.body_hash, b.len FROM ingest_queue q
+         JOIN ballot_bodies b ON b.id = q.body_id
+         WHERE q.election_id = ?1 AND q.seq >= ?2 ORDER BY q.seq LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            eid.as_slice(),
+            i64::try_from(from_seq).unwrap_or(i64::MAX),
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        },
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, d, h, len) = row?;
+        let h = h.ok_or(HubStoreError::Corrupt("body_hash"))?;
+        let len = u32::try_from(len).map_err(|_| HubStoreError::Corrupt("body len"))?;
+        out.push((u(seq), d32(d)?, d32(h)?, len));
+    }
+    Ok((first_seq, out))
 }
 
 /// Seqs of the `offered` rows in position order: the batch to offer again after a failed offer

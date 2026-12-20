@@ -23,7 +23,8 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::ValidityError;
 use wardens_protocol::wire::{
     AdmissionError, BatchPackagesResponse, CloseResponse, ErrorCode, FreezeResponse, HubToWarden,
-    ManifestResponse, PackageStatus, QueueBlock, SubmitOutcome, WardenToHub, routes,
+    ManifestResponse, PROTOCOL_VERSION, PackageStatus, QueueBlock, SubmitOutcome, WardenToHub,
+    routes,
 };
 
 /// Any validity proof passes; the fake wardens check none.
@@ -428,7 +429,7 @@ async fn the_close_waits_until_no_package_is_held() {
         let (addr, path) = (s.c.addr(), routes::batches(&eid));
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: 12\r\nContent-Length: 1048576\r\n\r\n"
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nwardens-protocol: {PROTOCOL_VERSION}\r\nContent-Length: 1048576\r\n\r\n"
         );
         stream.write_all(head.as_bytes()).await.unwrap();
         let mut status = [0u8; 12];
@@ -799,12 +800,13 @@ async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
         s.c.wardens[w].set_behavior(|b| b.ack_delay = sc(Duration::from_secs(6)));
     }
     s.c.wardens[0].drain_pushes();
-    // Re-offered as logged: key and signature kept, so each warden checks it again.
-    let held = s.org.public(&b[1]);
+    // Re-offered by its digest and body, so each warden checks it again.
+    let held = s.d(&b[1]);
     let offered = s.c.wardens[0]
-        .wait_push(sc(Duration::from_secs(20)), |m| {
-            matches!(m, HubToWarden::CustodyOffer { envelopes, .. } if envelopes.contains(&held))
-        })
+        .wait_push(
+            sc(Duration::from_secs(20)),
+            |m| matches!(m, HubToWarden::CustodyOffer { digests, .. } if digests.contains(&held)),
+        )
         .await;
     assert!(offered.is_some(), "re-admission offer");
     let up = upload(s.org.eid(), 1, s.d(&b[1]), blob(&s.org.ct(&b[1], 1), &[1]));
@@ -881,11 +883,13 @@ async fn an_unloggable_package_backs_off_between_offers() {
     tokio::time::sleep(sc(Duration::from_secs(5))).await;
     s.c.wardens[1].drain_pushes();
     tokio::time::sleep(sc(Duration::from_secs(12))).await;
-    let bad = s.org.public(&bad);
+    let bad = s.d(&bad);
     let offers = s.c.wardens[1]
         .drain_pushes()
         .iter()
-        .filter(|m| matches!(m, HubToWarden::CustodyOffer { envelopes, .. } if envelopes.iter().any(|e| e.package == bad.package)))
+        .filter(
+            |m| matches!(m, HubToWarden::CustodyOffer { digests, .. } if digests.contains(&bad)),
+        )
         .count();
     assert!(offers <= 3, "{offers} offers in 12 s");
     s.c.kill().await;
@@ -936,23 +940,24 @@ async fn each_member_is_offered_only_its_own_ciphertexts() {
     let addr = s.c.addr();
     s.c.wardens[3].reconnect(addr).await;
     s.wait_status(&b[2], "logged", logged).await;
-    // Each offered envelope is the public form of one submitted.
-    let submitted = |offered: &BallotEnvelope| {
-        let e = b.iter().find(|e| s.org.public(e) == *offered);
-        e.expect("an offered envelope was submitted").clone()
+    // Each offered digest is that of one submitted envelope.
+    let by_digest: Vec<(Digest, BallotEnvelope)> = b.iter().map(|e| (s.d(e), e.clone())).collect();
+    let submitted = |offered: &Digest| {
+        let e = by_digest.iter().find(|(d, _)| d == offered).map(|(_, e)| e);
+        e.expect("an offered package was submitted").clone()
     };
     let mut shapes = Vec::new();
     for (k, w) in s.c.wardens.iter_mut().enumerate() {
         let index = u8::try_from(k + 1).unwrap();
         for m in w.drain_pushes() {
-            let HubToWarden::CustodyOffer { envelopes, cts, .. } = m else {
+            let HubToWarden::CustodyOffer { digests, cts, .. } = m else {
                 continue;
             };
-            let want: Vec<Vec<u8>> = (envelopes.iter())
-                .map(|e| s.org.ct(&submitted(e), index).as_bytes().to_vec())
+            let want: Vec<Vec<u8>> = (digests.iter())
+                .map(|d| s.org.ct(&submitted(d), index).as_bytes().to_vec())
                 .collect();
             assert_eq!(cts, want, "warden {index}");
-            shapes.push((index, envelopes.len()));
+            shapes.push((index, digests.len()));
         }
     }
     // Wardens 1 to 3 got the offer of three and the rest of two; warden 4 the re-push.
@@ -1055,11 +1060,9 @@ async fn held_honest_packages_are_readmitted_while_alone_offers_are_queued() {
     let t = Instant::now();
     loop {
         for m in s.c.wardens[3].drain_pushes() {
-            if let HubToWarden::CustodyOffer { envelopes, .. } = m
-                && envelopes.len() == 1
-                && let Some(i) = bad
-                    .iter()
-                    .position(|b| s.org.public(b).package == envelopes[0].package)
+            if let HubToWarden::CustodyOffer { digests, .. } = m
+                && digests.len() == 1
+                && let Some(i) = bad.iter().position(|b| s.d(b) == digests[0])
             {
                 alone.insert(i);
             }

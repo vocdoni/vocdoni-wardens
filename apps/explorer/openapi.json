@@ -1761,6 +1761,42 @@
           }
         }
       },
+      "BodiesView": {
+        "type": "object",
+        "description": "Body reads and batch readiness (SPEC.md \"Body route\", \"Hub: readiness and batch formation\").",
+        "required": [
+          "rowsWaitingReady",
+          "bodyReadsRejectedMember",
+          "bodyReadsRejectedPublic",
+          "egressPublicBytes"
+        ],
+        "properties": {
+          "bodyReadsRejectedMember": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Body reads answered 503 over a member token's seats.",
+            "minimum": 0
+          },
+          "bodyReadsRejectedPublic": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Body reads answered 503 over the public seats or rate.",
+            "minimum": 0
+          },
+          "egressPublicBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Body bytes served without a member's fetch token.",
+            "minimum": 0
+          },
+          "rowsWaitingReady": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Queued rows of every election not yet reported verified by q members, as last counted.",
+            "minimum": 0
+          }
+        }
+      },
       "CensusEligibility": {
         "type": "object",
         "description": "A census election's eligibility.",
@@ -2727,7 +2763,8 @@
           "bytes",
           "queuedMs",
           "writeMs",
-          "acks"
+          "acks",
+          "egressBytes"
         ],
         "properties": {
           "acks": {
@@ -2738,6 +2775,12 @@
           "bytes": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "egressBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Body bytes served to this member under its fetch token (totals since start-up only).",
             "minimum": 0
           },
           "pushes": {
@@ -2774,7 +2817,8 @@
           "batches",
           "members",
           "pushes",
-          "writer"
+          "writer",
+          "bodies"
         ],
         "properties": {
           "batches": {
@@ -2783,6 +2827,9 @@
               "$ref": "#/components/schemas/BatchPhases"
             },
             "description": "The last [`KEPT`] batches, oldest first."
+          },
+          "bodies": {
+            "$ref": "#/components/schemas/BodiesView"
           },
           "lastMinute": {
             "oneOf": [
