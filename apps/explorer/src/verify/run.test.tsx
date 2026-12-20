@@ -29,6 +29,7 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   countedCount: 7,
   checkKind: 'full',
   ballotProofsChecked: false,
+  bodiesBoundByFreeze: true,
   warnings: [],
   receipt: null,
   trustSource: 'user',

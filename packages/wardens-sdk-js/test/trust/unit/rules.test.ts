@@ -116,6 +116,7 @@ const sdkFor = (list: string | undefined) => {
         countedCount: null,
         checkKind: call.kind === 'checkReceipt' ? 'light' : 'full',
         ballotProofsChecked: false,
+        bodiesBoundByFreeze: true,
         warnings: [],
         receipt: null,
         trustSource: call.trustSource,
@@ -167,7 +168,7 @@ describe('the trust table through the facade', () => {
   ])('%s list', async (_name, list, init, verify, selfCheck, light) => {
     const { sdk } = sdkFor(list);
     // api.* runs whatever the list, before init too.
-    await expect(sdk.api.info()).resolves.toMatchObject({ protocolVersion: 12 });
+    await expect(sdk.api.info()).resolves.toMatchObject({ protocolVersion: 13 });
     const initialized = await sdk.init().then(
       () => 'ok',
       (err: unknown) => (err instanceof TrustAnchorError ? err.reason : 'other')

@@ -66,6 +66,7 @@ describe.skipIf(!REAL)('verification on the real WASM over a recorded verified e
       trustListSha256: sdk.trust?.sha256,
       // Proof checking is optional in the browser, and a report without it says so.
       ballotProofsChecked: false,
+      bodiesBoundByFreeze: true,
       warnings: [BALLOT_PROOFS_NOT_CHECKED],
       receipt: {
         pkgDigest: VERIFIED.counted,
@@ -80,7 +81,7 @@ describe.skipIf(!REAL)('verification on the real WASM over a recorded verified e
     });
     expect(sdk.trust?.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(progress.length).toBeGreaterThan(0);
-    expect(progress.every(p => p.phase === 'batches' || p.phase === 'revisit')).toBe(true);
+    expect(progress.every(p => ['batches', 'revisit', 'proofs'].includes(p.phase))).toBe(true);
 
     const superseded = await sdk.verifyElection(ID, { receipt: VERIFIED.superseded });
     expect(superseded).toMatchObject({

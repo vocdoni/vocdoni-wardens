@@ -51,10 +51,11 @@ export const TrustBlock = () => {
   )
 }
 
-// The bar starts again in the second pass, so the phase is named with it.
+// The bar starts again in each pass, so the phase is named with it; `proofs` counts bodies.
 const PHASES: Record<VerificationProgress['phase'], string> = {
   batches: 'Checking the log',
   revisit: 'Going through the log again',
+  proofs: 'Checking the ballots',
 }
 
 /** Progress of a running check, with the way out. */
@@ -67,7 +68,7 @@ export const RunProgress = ({ progress, onCancel }: { progress: VerificationProg
       <Flex justify='space-between' align='center' gap={3} mb={2}>
         <Text fontSize='sm'>
           {progress
-            ? `${PHASES[progress.phase]} · group ${count(done)} of ${count(total)}${
+            ? `${PHASES[progress.phase]} · ${progress.phase === 'proofs' ? 'ballot' : 'group'} ${count(done)} of ${count(total)}${
                 progress.proofsChecked > 0 ? ` · ${count(progress.proofsChecked)} ballot proofs checked` : ''
               }`
             : 'Starting the verifier…'}

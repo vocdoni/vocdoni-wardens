@@ -2,6 +2,7 @@ export * from './limits';
 export { planVerification, VerificationLimitError, type PlanOptions } from './plan';
 export {
   BALLOT_PROOFS_NOT_CHECKED,
+  BODIES_NOT_BOUND_BY_FREEZE,
   NO_BALLOT_POLICY,
   RECEIPT_PARAMS_MISMATCH,
   isNoBallotPolicy,

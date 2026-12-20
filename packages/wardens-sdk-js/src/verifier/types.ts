@@ -9,7 +9,7 @@ export type { CheckKind, Progress, ReceiptReport, Report, Verdict } from '../run
 
 /**
  * Progress of a whole-election check, after each batch. `batchesDone` starts again at 0 when
- * `phase` turns from `batches` to `revisit`.
+ * `phase` turns from `batches` to `revisit`, and again in `proofs`, where it counts bodies.
  */
 export type VerifyProgress = Progress;
 

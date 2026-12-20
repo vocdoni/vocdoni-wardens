@@ -34,6 +34,7 @@ const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) =
   checkKind:
     call.kind === 'checkReceipt' ? 'light' : call.checkBallotProofs ? 'fullWithProofs' : 'full',
   ballotProofsChecked: call.checkBallotProofs,
+  bodiesBoundByFreeze: true,
   warnings:
     call.checkBallotProofs || call.kind === 'checkReceipt' ? [] : ['ballot proofs not checked'],
   receipt: call.pkgDigest

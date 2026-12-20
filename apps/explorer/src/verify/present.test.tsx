@@ -33,6 +33,7 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   countedCount: 7,
   checkKind: 'full',
   ballotProofsChecked: false,
+  bodiesBoundByFreeze: true,
   // The SDK attaches it to every full pass that did not check the proofs.
   warnings: [BALLOT_PROOFS_NOT_CHECKED],
   receipt: null,

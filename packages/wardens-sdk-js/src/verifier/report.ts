@@ -73,12 +73,19 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
   countedCount: nullable(isCount),
   checkKind: oneOf(...CHECK_KINDS),
   ballotProofsChecked: isBool,
+  bodiesBoundByFreeze: nullable(isBool),
   warnings: isWarnings,
   trustSource: oneOf('user', 'config', 'hub'),
   trustListSha256: nullable(isHex32),
   bytesReceived: isCount,
   error: nullable(isString),
-  errorCode: oneOf('receipt_params_mismatch', 'no_ballot_policy', null),
+  errorCode: oneOf(
+    'receipt_params_mismatch',
+    'no_ballot_policy',
+    'body_missing',
+    'substituted',
+    null
+  ),
 };
 
 /**
@@ -95,6 +102,12 @@ export const NO_BALLOT_POLICY = 'no_ballot_policy';
  * but the ballots' validity rests on the hub and the wardens that checked them.
  */
 export const BALLOT_PROOFS_NOT_CHECKED = 'ballot proofs not checked';
+
+/**
+ * The warning of a check on a protocol 12 freeze, which does not bind the counted bodies: the
+ * bodies' validity rests on the hub (`bodiesBoundByFreeze` is `false`).
+ */
+export const BODIES_NOT_BOUND_BY_FREEZE = 'bodies not bound by the freeze';
 
 /** Whether the report is an `incomplete` run on a receipt that does not match the election. */
 export const isReceiptParamsMismatch = (report: Pick<Report, 'verdict' | 'errorCode'>): boolean =>
@@ -161,6 +174,7 @@ export const localReport = (
   countedCount: null,
   checkKind: context.checkKind,
   ballotProofsChecked: false,
+  bodiesBoundByFreeze: null,
   warnings: [],
   receipt: null,
   trustSource: context.trustSource,
@@ -255,7 +269,7 @@ export const parseReport = (raw: unknown, context: ReportContext): Report => {
 /** A progress value from the verifier; `null` when it is not one. */
 export const parseProgress = (raw: unknown): Progress | null => {
   const p = toObject(raw);
-  if (!p || !oneOf('batches', 'revisit')(p.phase)) return null;
+  if (!p || !oneOf('batches', 'revisit', 'proofs')(p.phase)) return null;
   const { batchesDone, batchesTotal, proofsChecked } = p;
   if (![batchesDone, batchesTotal, proofsChecked].every(isCount)) return null;
   return {

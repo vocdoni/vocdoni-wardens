@@ -120,6 +120,13 @@ test('a proof check on an election whose hub serves no policy is incomplete, and
   await expect(page.getByTestId('result-block')).toHaveAttribute('data-mark', 'none')
 })
 
+test('a check of a protocol 12 freeze says the bodies are not bound by it', async ({ page }) => {
+  await open(page, second, 'lost-policy')
+  await expect(await runVerification(page)).toHaveText('The count is correct')
+  await page.getByText('For auditors: details of this check').click()
+  await expect(page.getByTestId('report-warnings')).toContainText('bodies not bound by the freeze')
+})
+
 test('a check without the ballot proofs says so; one with them does not (AC13)', async ({ page }) => {
   await open(page, main, 'board')
   await page.goto(`${page.url()}?check=manual`)
