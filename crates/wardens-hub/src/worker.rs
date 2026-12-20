@@ -15,6 +15,7 @@ use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::package::{CLOCK_SKEW, header_cast_at};
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
+use wardens_protocol::proofs::ProofsTree;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, CommitmentSums, Consistency, ElectionResult, FinalManifest, LoggedPackage,
@@ -101,6 +102,20 @@ pub enum ElectionCmd {
         frame: u64,
         code: ErrorCode,
         detail: String,
+    },
+    /// A member's report of announced bodies it verified, or could not (`EnvelopesChecked`).
+    Checked {
+        from: WardenId,
+        verified: Vec<Digest>,
+        failed: Vec<(Digest, ErrorCode)>,
+    },
+    /// A member's `BodiesMissing` answer to offer push `frame`: a delivery fault.
+    Missing {
+        from: WardenId,
+        frame: u64,
+        batch_no: u32,
+        d_b: Digest,
+        digests: Vec<Digest>,
     },
 }
 
@@ -572,8 +587,10 @@ impl Worker {
                 let r = self.on_key(from, key).await?;
                 let _ = reply.send(r);
             }
-            // No batch in flight: a late or stray ack, NACK or refusal.
-            ElectionCmd::Refusal { .. } => {}
+            // No batch in flight: a late or stray ack, NACK or refusal. Readiness is not kept yet.
+            ElectionCmd::Refusal { .. }
+            | ElectionCmd::Missing { .. }
+            | ElectionCmd::Checked { .. } => {}
             ElectionCmd::Ack { from, ack } => self.late_ack(&from, &ack).await,
             ElectionCmd::Nack { from, nack } => self.late_nack(&from, &nack).await,
             ElectionCmd::Extend { deadline_ms, reply } => {
@@ -753,12 +770,12 @@ impl Worker {
         };
         #[cfg(feature = "test-hooks")]
         if self.app.config.replay_logged && n > 0 {
-            let nu = self.params.nu;
+            let (nu, bodies) = (self.params.nu, self.app.bodies.clone());
             let r = self
                 .app
                 .db
                 .read(move |c| {
-                    let Some((_, envelopes)) = store::batch(c, &eid, 0)? else {
+                    let Some((_, envelopes)) = store::batch(c, &*bodies, &eid, 0)? else {
                         return Ok(None);
                     };
                     let Some(env) = envelopes.into_iter().next() else {
@@ -774,7 +791,14 @@ impl Worker {
                     b.try_into().unwrap_or([0; 32])
                 };
                 let (vid, nonce) = (field(33), field(65));
-                batch.push(env, d, vid, nonce, cts);
+                let hash = wardens_protocol::body::body_bytes(&env)
+                    .map(|b| wardens_protocol::body::body_hash(&b))
+                    .unwrap_or_default();
+                let env = wardens_protocol::package::BallotEnvelope {
+                    validity_proof: None,
+                    ..env
+                };
+                batch.push(env, d, hash, vid, nonce, cts);
             }
         }
         #[cfg(feature = "test-hooks")]
@@ -800,21 +824,22 @@ impl Worker {
                 self.handle.set_stats(|s| s.last_k = k);
             }
             let d_b = batch_digest(&self.eid, &batch.digests);
-            // The offer owns the envelopes and ciphertexts while they are split per member and
-            // encoded off the executor (up to 48 MiB); they move back, and the encoding is kept
-            // for members that reconnect.
+            // Digest-only (SPEC.md "Custody"): each member fetches the bodies `body_hashes`
+            // names. The ciphertexts are split per member and encoded off the executor, then move
+            // back; the encoding is kept for members that reconnect.
             let offer = HubToWarden::CustodyOffer {
                 election_id: self.eid,
                 batch_no: n,
                 prev_head,
                 d_b,
-                envelopes: std::mem::take(&mut batch.envelopes),
+                digests: batch.digests.clone(),
+                body_hashes: batch.body_hashes.clone(),
                 cts: Vec::new(),
             };
             let (nu, batch_cts) = (self.params.nu, std::mem::take(&mut batch.cts));
             #[cfg(feature = "test-hooks")]
             let alter = self.app.config.alter_offered_ct;
-            let Ok((offer, batch_cts, push)) = tokio::task::spawn_blocking(move || {
+            let Ok((batch_cts, push)) = tokio::task::spawn_blocking(move || {
                 #[allow(unused_mut)]
                 let mut cts = own_cts(nu, &batch_cts);
                 #[cfg(feature = "test-hooks")]
@@ -823,7 +848,7 @@ impl Worker {
                         .for_each(|own| crate::hooks::flip_first(own.iter_mut()));
                 }
                 let push = EncodedOffer::new(&offer, &cts);
-                (offer, batch_cts, push)
+                (batch_cts, push)
             })
             .await
             else {
@@ -831,9 +856,6 @@ impl Worker {
                 return Ok((OfferEnd::Failed { refused: false }, Vec::new()));
             };
             batch.cts = batch_cts;
-            if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
-                batch.envelopes = envelopes;
-            }
             let encoded_at = Instant::now();
             self.offer_frames.clear();
             self.refused_offer.clear();
@@ -973,6 +995,7 @@ impl Worker {
                     voter_id: *batch.voter_ids.get(pos)?,
                     nonce: *batch.nonces.get(pos)?,
                     envelope: batch.envelopes.get(pos)?.clone(),
+                    body_hash: *batch.body_hashes.get(pos)?,
                     cts: batch.cts.get(pos)?.clone(),
                 };
                 Some((held, parked.get(d).copied().unwrap_or(0)))
@@ -1126,6 +1149,7 @@ impl Worker {
         }
         let c = &self.app.config;
         let (eid, max, nu) = (self.eid, c.max_batch as usize, self.params.nu);
+        let bodies = self.app.bodies.clone();
         let rest = self.split_rest.clone();
         let held_bound = Some((
             c.max_quarantine.saturating_add(c.max_parked) as u64,
@@ -1214,7 +1238,7 @@ impl Worker {
                 match self
                     .app
                     .db
-                    .query(move |c| store::load_queued(c, &eid, &s2, nu))
+                    .query(move |c| store::load_queued(c, &*bodies, &eid, &s2, nu))
                     .await
                 {
                     Ok(r) => r,
@@ -1259,7 +1283,14 @@ impl Worker {
         let mut batch = AdmittedBatch::with_capacity(marked.len());
         for seq in &marked {
             if let Some(r) = by_seq.remove(seq) {
-                batch.push(r.envelope, r.digest, r.voter_id, r.nonce, r.cts);
+                batch.push(
+                    r.envelope,
+                    r.digest,
+                    r.body_hash,
+                    r.voter_id,
+                    r.nonce,
+                    r.cts,
+                );
             }
         }
         self.start_prefetch();
@@ -1288,13 +1319,14 @@ impl Worker {
             self.app.config.max_batch as usize,
             self.params.nu,
         );
+        let bodies = self.app.bodies.clone();
         self.prefetch = Some(tokio::spawn(async move {
             db.query(move |c| {
                 let seqs: Vec<u64> = store::queue_window(c, &eid, max, MAX_BATCH_BYTES)?
                     .into_iter()
                     .map(|w| w.0)
                     .collect();
-                store::load_queued(c, &eid, &seqs, nu)
+                store::load_queued(c, &*bodies, &eid, &seqs, nu)
             })
             .await
         }));
@@ -1502,10 +1534,11 @@ impl Worker {
     async fn readmit_alone(&mut self) -> Result<bool, Stop> {
         let (eid, nu) = (self.eid, self.params.nu);
         while let Some(d) = self.solo_queue.pop_front() {
+            let bodies = self.app.bodies.clone();
             let one = match self
                 .app
                 .db
-                .read(move |c| store::load_held(c, &eid, &[d], usize::MAX, nu))
+                .read(move |c| store::load_held(c, &*bodies, &eid, &[d], usize::MAX, nu))
                 .await
             {
                 Ok(h) => h,
@@ -1528,12 +1561,13 @@ impl Worker {
         );
         while !self.readmit_queue.is_empty() {
             let window: Vec<Digest> = self.readmit_queue.iter().take(max).copied().collect();
-            let w2 = window.clone();
+            let (w2, bodies) = (window.clone(), self.app.bodies.clone());
             let held = match self
                 .app
                 .db
                 .read(move |c| {
-                    store::load_held(c, &eid, &w2, wardens_protocol::wire::MAX_BATCH_BYTES, nu)
+                    let max = wardens_protocol::wire::MAX_BATCH_BYTES;
+                    store::load_held(c, &*bodies, &eid, &w2, max, nu)
                 })
                 .await
             {
@@ -1572,7 +1606,14 @@ impl Worker {
         }
         let mut batch = AdmittedBatch::with_capacity(held.len());
         for h in held {
-            batch.push(h.envelope, h.digest, h.voter_id, h.nonce, h.cts);
+            batch.push(
+                h.envelope,
+                h.digest,
+                h.body_hash,
+                h.voter_id,
+                h.nonce,
+                h.cts,
+            );
         }
         let (end, isolated) = self.submit_inner(batch, true).await?;
         let logged = end == OfferEnd::Logged;
@@ -1832,6 +1873,21 @@ impl Worker {
                     }
                     Some(ElectionCmd::Refusal { from, frame, code, detail }) => {
                         if self.on_refusal(&from, frame, code, detail)
+                            && quorum_at.is_none()
+                            && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i))
+                        {
+                            return Ok(self.no_quorum());
+                        }
+                    }
+                    // Until readiness lands, a member missing bodies refuses this offer.
+                    Some(ElectionCmd::Missing { from, frame, batch_no, d_b, digests }) => {
+                        let ours = self
+                            .inflight
+                            .as_ref()
+                            .is_some_and(|i| (i.batch_no, i.d_b) == (batch_no, d_b));
+                        let detail = format!("{} bodies missing", digests.len());
+                        if ours
+                            && self.on_refusal(&from, frame, ErrorCode::BodiesMissing, detail)
                             && quorum_at.is_none()
                             && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i))
                         {
@@ -2414,8 +2470,7 @@ impl Worker {
                     return Ok(Err(werr(ErrorCode::InvalidState, "Ready already frozen")));
                 }
                 // One complaint per rejected package; none for one that left quarantine.
-                let logged = store::package_by_digest(&tx, &eid, &digest)?.is_some();
-                if !logged && store::held_package(&tx, &eid, &digest)?.is_none() {
+                if !store::logged_or_held(&tx, &eid, &digest)? {
                     return Ok(Err(werr(
                         ErrorCode::InvalidState,
                         "package is neither logged nor held: complaint no longer needed",
@@ -2841,11 +2896,11 @@ impl Worker {
             ),
         };
         let digest = counted_set_digest(&eid, &counted);
-        let params = self.params.clone();
+        let (params, bodies) = (self.params.clone(), self.app.bodies.clone());
         let sums = self
             .app
             .db
-            .query(move |c| store::counted_sums(c, &params, &counted))
+            .query(move |c| store::counted_sums(c, &*bodies, &params, &counted))
             .await?;
         #[cfg(feature = "test-hooks")]
         self.app
@@ -2887,10 +2942,21 @@ impl Worker {
                 c
             }
         };
-        let tree =
-            tokio::task::spawn_blocking(move || CountedTree::new(counted.iter().map(|p| p.digest)))
-                .await
-                .map_err(|e| HubError::Join(e.to_string()))?;
+        let pairs = self
+            .app
+            .db
+            .query(move |c| store::counted_bodies(c, &eid))
+            .await?;
+        // Both trees take the counted set in digest order (SPEC.md "Light receipt check").
+        let (tree, proofs) = tokio::task::spawn_blocking(move || {
+            let tree = CountedTree::new(counted.iter().map(|p| p.digest));
+            (tree, ProofsTree::new(pairs))
+        })
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))?;
+        if proofs.count() != tree.count() {
+            return Err(HubStoreError::Corrupt("proofs tree of another counted set").into());
+        }
         let (digest, sums) = self.commitment_sums().await?;
         if digest != tree.digest(&eid) {
             return Err(HubStoreError::Corrupt("counted set changed during the freeze").into());
@@ -2911,7 +2977,7 @@ impl Worker {
         }
         self.app
             .db
-            .write(move |c| store::insert_freeze(c, &eid, &tree, &sums))
+            .write(move |c| store::insert_freeze(c, &eid, &tree, &sums, Some(&proofs)))
             .await?;
         self.freeze_stored = true;
         Ok(())
@@ -3025,13 +3091,14 @@ impl Worker {
         #[cfg(feature = "test-hooks")]
         let req = match self.app.config.freeze_attack {
             Some(attack) => {
+                let bodies = self.app.bodies.clone();
                 let log = match self
                     .app
                     .db
                     .read(move |c| {
                         let log = store::logged_packages(c, &eid)?;
                         let mut bytes = Vec::with_capacity(log.len());
-                        store::counted_package_bytes(c, &eid, &log, |b| {
+                        store::counted_package_bytes(c, &*bodies, &eid, &log, |b| {
                             bytes.push(b.to_vec());
                             Ok(())
                         })?;

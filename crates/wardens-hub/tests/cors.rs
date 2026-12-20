@@ -205,7 +205,7 @@ async fn oversized_post(addr: std::net::SocketAddr, path: &str) -> (u16, String)
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let len = MAX_BODY_BYTES + 1;
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {ORIGIN}\r\nwardens-protocol: 12\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {ORIGIN}\r\nwardens-protocol: {PROTOCOL_VERSION}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut out = Vec::new();
@@ -265,7 +265,7 @@ async fn write_routes_carry_cors_headers_for_the_write_origin_only() {
     // is Busy.
     let mut head = tokio::net::TcpStream::connect(a).await.unwrap();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {a}\r\nwardens-protocol: 12\r\nContent-Length: {MAX_BODY_BYTES}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {a}\r\nwardens-protocol: {PROTOCOL_VERSION}\r\nContent-Length: {MAX_BODY_BYTES}\r\nConnection: close\r\n\r\n"
     );
     head.write_all(req.as_bytes()).await.unwrap();
     head.write_all(&[org.eid().as_slice(), &[1]].concat())
@@ -407,6 +407,7 @@ async fn metadata_preflight_uses_the_write_cors() {
 
 /// The `access-control-allow-origin` each route and origin gets, as one list: reads, POSTs,
 /// their preflights and the session route, from the read origin `r` and the write origin `w`.
+#[cfg(feature = "test-hooks")]
 async fn cors_map(addr: std::net::SocketAddr, r: &str, w: &str) -> Vec<(String, Option<String>)> {
     let eid = [7u8; 32];
     let preflight = [("access-control-request-method", "POST")];

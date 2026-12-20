@@ -1,7 +1,9 @@
 //! A scripted warden: a tokio-tungstenite client speaking the wire protocol with a real
-//! `WardenSigningKey`. It answers the ceremony, stores offered packages, acks (or not), sends
-//! an empty Ready at the close, acks the freeze and publishes under its certificate a real
-//! aggregate (or a tampered one, an abstain, or nothing).
+//! `WardenSigningKey`. It answers the ceremony, fetches the bodies an offer names from the
+//! hub's body route with its fetch token, acks (or not, or `BodiesMissing`), reports announced
+//! bodies (`EnvelopesChecked`, failures scripted per digest), sends an empty Ready at the close,
+//! acks the freeze and publishes under its certificate a real aggregate (or a tampered one, an
+//! abstain, or nothing).
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +27,7 @@ use wardens_protocol::session::answer_challenge;
 use wardens_protocol::tally::{
     Abstain, ExclusionSet, LoggedPackage, PartialResult, counted_set, partial_body,
 };
-use wardens_protocol::wire::{Frame, HubToWarden, WardenToHub, decode, encode};
+use wardens_protocol::wire::{ErrorCode, Frame, HubToWarden, WardenToHub, decode, encode};
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
 pub const INITIATED: u64 = 1 << 63;
@@ -83,6 +85,15 @@ pub struct Behavior {
     /// Answers every offer with an `Error` of this code, as a warden that fails.
     pub offer_error: Option<wardens_protocol::wire::ErrorCode>,
     pub ack_tamper: AckTamper,
+    /// Fetches each offered body it does not hold before it answers; one it cannot fetch, or
+    /// that fails its address or digest, is answered `BodiesMissing`.
+    pub fetch_bodies: bool,
+    /// Answers an offer holding any of these packages `BodiesMissing`, naming those present.
+    pub bodies_missing: Vec<Digest>,
+    /// Answers each announcement with `EnvelopesChecked`, after fetching its bodies.
+    pub check_announced: bool,
+    /// Announced packages reported failed with this code instead of fetched.
+    pub check_failed: Vec<(Digest, ErrorCode)>,
 }
 
 impl Default for Behavior {
@@ -103,12 +114,16 @@ impl Default for Behavior {
             refuse_for: Vec::new(),
             offer_error: None,
             ack_tamper: AckTamper::None,
+            fetch_bodies: true,
+            bodies_missing: Vec::new(),
+            check_announced: true,
+            check_failed: Vec::new(),
         }
     }
 }
 
-/// Packages (public form), each with this warden's own ciphertext.
-type Held = Vec<(Vec<u8>, Vec<u8>)>;
+/// Package digests, each with this warden's own ciphertext.
+type Held = Vec<(Digest, Vec<u8>)>;
 
 struct Elec {
     params: ElectionParams,
@@ -128,7 +143,17 @@ struct Shared {
     id: WardenId,
     behavior: Mutex<Behavior>,
     elections: Mutex<HashMap<ElectionId, Elec>>,
+    /// Public-form packages of the bodies fetched, by package digest.
+    packages: Mutex<HashMap<Digest, Vec<u8>>>,
+    /// The hub and this connection's fetch token.
+    hub: Mutex<Option<(SocketAddr, [u8; 32])>>,
+    /// Every `EnvelopesAvailable` received: election, `first_seq` and items.
+    announced: Mutex<Vec<Announcement>>,
+    http: reqwest::Client,
 }
+
+/// One `EnvelopesAvailable`: election, `first_seq` and items.
+pub type Announcement = (ElectionId, u64, Vec<(Digest, Digest, u32)>);
 
 struct Conn {
     out: mpsc::UnboundedSender<Frame<WardenToHub>>,
@@ -176,6 +201,10 @@ impl FakeWarden {
                 id,
                 behavior: Mutex::new(Behavior::default()),
                 elections: Mutex::new(HashMap::new()),
+                packages: Mutex::default(),
+                hub: Mutex::default(),
+                announced: Mutex::default(),
+                http: reqwest::Client::new(),
             }),
             push_tx,
             push_rx,
@@ -225,8 +254,15 @@ impl FakeWarden {
         match next_frame(&mut stream).await {
             Some(Frame {
                 id: 0,
-                msg: HubToWarden::SessionAccepted { warden_id },
-            }) => assert_eq!(warden_id, self.id),
+                msg:
+                    HubToWarden::SessionAccepted {
+                        warden_id,
+                        fetch_token,
+                    },
+            }) => {
+                assert_eq!(warden_id, self.id);
+                *self.shared.hub.lock().unwrap() = Some((addr, fetch_token));
+            }
             other => panic!("expected SessionAccepted, got {other:?}"),
         }
 
@@ -291,15 +327,39 @@ impl FakeWarden {
         let shared = self.shared.clone();
         let out = out_tx.clone();
         let handler = tokio::spawn(async move {
+            // Ids of its own `EnvelopesChecked`, apart from those of `send_initiated`.
+            let mut checked_id = INITIATED | 1 << 40;
             while let Some((id, msg)) = job_rx.recv().await {
-                if let HubToWarden::CustodyOffer { .. } = &msg {
+                let mut missing = Vec::new();
+                if let HubToWarden::CustodyOffer {
+                    election_id,
+                    digests,
+                    body_hashes,
+                    ..
+                } = &msg
+                {
                     let delay = shared.behavior.lock().unwrap().ack_delay;
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
+                    if shared.behavior.lock().unwrap().fetch_bodies {
+                        let items = digests.iter().copied().zip(body_hashes.iter().copied());
+                        missing = fetch(&shared, election_id, items).await;
+                    }
+                }
+                if let HubToWarden::EnvelopesAvailable {
+                    election_id, items, ..
+                } = &msg
+                    && let Some(report) = check(&shared, election_id, items).await
+                {
+                    checked_id += 1;
+                    let _ = out.send(Frame {
+                        id: checked_id,
+                        msg: report,
+                    });
                 }
                 let s = shared.clone();
-                let reply = tokio::task::spawn_blocking(move || handle(&s, msg))
+                let reply = tokio::task::spawn_blocking(move || handle(&s, msg, missing))
                     .await
                     .unwrap();
                 if let Some(reply) = reply {
@@ -395,6 +455,36 @@ impl FakeWarden {
         &self.shared.sk
     }
 
+    /// The fetch token of the current connection's `SessionAccepted`.
+    pub fn fetch_token(&self) -> [u8; 32] {
+        self.shared
+            .hub
+            .lock()
+            .unwrap()
+            .map(|h| h.1)
+            .unwrap_or_default()
+    }
+
+    /// Every announcement received so far.
+    pub fn announced(&self) -> Vec<Announcement> {
+        self.shared.announced.lock().unwrap().clone()
+    }
+
+    /// Sends an `EnvelopesChecked` of its own and waits for the hub's answer.
+    pub async fn send_checked(
+        &self,
+        election_id: ElectionId,
+        verified: Vec<Digest>,
+        failed: Vec<(Digest, ErrorCode)>,
+    ) -> Option<HubToWarden> {
+        self.send_initiated(WardenToHub::EnvelopesChecked {
+            election_id,
+            verified,
+            failed,
+        })
+        .await
+    }
+
     /// A freshly signed tally message of kind `t` over `set`, as this warden would publish it.
     pub fn tally_msg(&self, set: &ExclusionSet, t: Tally) -> Option<WardenToHub> {
         let els = self.shared.elections.lock().unwrap();
@@ -416,23 +506,113 @@ where
     }
 }
 
+/// The hub's body at `hash` with this connection's fetch token, if it opens and holds package
+/// `digest`; its package is kept.
+async fn fetch_one(s: &Shared, eid: &ElectionId, digest: &Digest, hash: &Digest) -> bool {
+    if s.packages.lock().unwrap().contains_key(digest) {
+        return true;
+    }
+    let Some((addr, token)) = *s.hub.lock().unwrap() else {
+        return false;
+    };
+    let url = format!(
+        "http://{addr}{}",
+        wardens_protocol::wire::routes::body(eid, hash)
+    );
+    let r = s
+        .http
+        .get(url)
+        .header(
+            wardens_protocol::wire::FETCH_TOKEN_HEADER,
+            wardens_protocol::wire::hex32(&token),
+        )
+        .send()
+        .await;
+    let Some(r) = r.ok().filter(|r| r.status() == 200) else {
+        return false;
+    };
+    let Ok(bytes) = r.bytes().await else {
+        return false;
+    };
+    match wardens_protocol::body::open_body(&bytes, hash, None, usize::MAX) {
+        Ok(env) if pkg_digest(&env.package) == *digest => {
+            s.packages.lock().unwrap().insert(*digest, env.package);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Fetches the bodies of `items` (`(package digest, body_hash)`); returns the digests it could
+/// not get.
+async fn fetch(
+    s: &Shared,
+    eid: &ElectionId,
+    items: impl Iterator<Item = (Digest, Digest)>,
+) -> Vec<Digest> {
+    let mut missing = Vec::new();
+    for (d, h) in items {
+        if !fetch_one(s, eid, &d, &h).await {
+            missing.push(d);
+        }
+    }
+    missing
+}
+
+/// The report of an announcement: each item fetched and verified, or failed with its scripted
+/// code (`Unavailable` when its body cannot be fetched).
+async fn check(
+    s: &Shared,
+    eid: &ElectionId,
+    items: &[(Digest, Digest, u32)],
+) -> Option<WardenToHub> {
+    let b = s.behavior.lock().unwrap().clone();
+    if !b.check_announced {
+        return None;
+    }
+    let (mut verified, mut failed) = (Vec::new(), Vec::new());
+    for (d, h, _) in items {
+        if let Some((_, code)) = b.check_failed.iter().find(|(f, _)| f == d) {
+            failed.push((*d, *code));
+        } else if fetch_one(s, eid, d, h).await {
+            verified.push(*d);
+        } else {
+            failed.push((*d, ErrorCode::Unavailable));
+        }
+    }
+    Some(WardenToHub::EnvelopesChecked {
+        election_id: *eid,
+        verified,
+        failed,
+    })
+}
+
 /// Storage side effects of a push, applied in arrival order by the reader (so a slow signature
 /// never delays them): offered packages become pending, `BatchCommitted` commits them.
 fn observe(s: &Shared, msg: &HubToWarden) {
+    if let HubToWarden::EnvelopesAvailable {
+        election_id,
+        first_seq,
+        items,
+    } = msg
+    {
+        s.announced
+            .lock()
+            .unwrap()
+            .push((*election_id, *first_seq, items.clone()));
+    }
     let mut els = s.elections.lock().unwrap();
     match msg {
         HubToWarden::CustodyOffer {
             election_id,
             batch_no,
             d_b,
-            envelopes,
+            digests,
             cts,
             ..
         } => {
             if let Some(e) = els.get_mut(election_id) {
-                let packages = (envelopes.iter().map(|e| e.package.clone()))
-                    .zip(cts.iter().cloned())
-                    .collect();
+                let packages = digests.iter().copied().zip(cts.iter().cloned()).collect();
                 e.pending.insert(*batch_no, (*d_b, packages));
             }
         }
@@ -453,8 +633,9 @@ fn observe(s: &Shared, msg: &HubToWarden) {
     }
 }
 
-/// The scripted reaction to one push (runs on the blocking pool: it signs).
-fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
+/// The scripted reaction to one push (runs on the blocking pool: it signs). `missing`: the
+/// offered packages whose body it could not fetch.
+fn handle(s: &Shared, msg: HubToWarden, missing: Vec<Digest>) -> Option<WardenToHub> {
     let b = s.behavior.lock().unwrap().clone();
     let mut rng = os_rng();
     match msg {
@@ -490,30 +671,49 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             batch_no,
             prev_head,
             d_b,
-            envelopes,
-            ..
+            digests,
+            body_hashes,
+            cts,
         } => {
-            let packages: Vec<Vec<u8>> = envelopes.into_iter().map(|e| e.package).collect();
             let (index, k) = {
                 let els = s.elections.lock().unwrap();
-                (els.get(&election_id)?.index, packages.len() as u32)
+                (els.get(&election_id)?.index, digests.len() as u32)
             };
-            let digest = |p: &[u8]| pkg_digest(p);
+            // Digest-only: the counts and `D_b` over the digests are checked first.
+            if body_hashes.len() != digests.len()
+                || cts.len() != digests.len()
+                || wardens_protocol::batch::batch_digest(&election_id, &digests) != d_b
+            {
+                return Some(WardenToHub::Error {
+                    code: ErrorCode::BadRequest,
+                    detail: "offer counts or D_b do not match its digests".into(),
+                });
+            }
             if let Some(code) = b.offer_error {
                 return Some(WardenToHub::Error {
                     code,
                     detail: "the warden failed".into(),
                 });
             }
-            if packages.iter().any(|p| b.refuse_for.contains(&digest(p))) {
+            let mut absent: Vec<Digest> = missing;
+            absent.extend(digests.iter().filter(|d| b.bodies_missing.contains(d)));
+            if !absent.is_empty() {
+                return Some(WardenToHub::BodiesMissing {
+                    election_id,
+                    batch_no,
+                    d_b,
+                    digests: absent,
+                });
+            }
+            if digests.iter().any(|d| b.refuse_for.contains(d)) {
                 return Some(WardenToHub::Error {
                     code: wardens_protocol::wire::ErrorCode::BatchRejected,
                     detail: "a package of the offer fails its checks".into(),
                 });
             }
-            let mut bad: Vec<Digest> = packages
+            let mut bad: Vec<Digest> = digests
                 .iter()
-                .map(|p| digest(p))
+                .copied()
                 .filter(|d| b.nack.contains(d))
                 .collect();
             if b.nack_one_at_a_time {
@@ -539,7 +739,7 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 .unwrap();
                 return Some(WardenToHub::CustodyNack(nack));
             }
-            if !b.ack || packages.iter().any(|p| b.silent_for.contains(&digest(p))) {
+            if !b.ack || digests.iter().any(|d| b.silent_for.contains(d)) {
                 return None;
             }
             let (mut d_b, mut index) = (d_b, index);
@@ -614,7 +814,7 @@ fn tally(s: &Shared, e: &Elec, set: &ExclusionSet, t: Tally) -> Option<WardenToH
     if t == Tally::Silent {
         return None;
     }
-    let (counted, sum) = aggregate(e, &set.as_set(), t == Tally::OtherSet)?;
+    let (counted, sum) = aggregate(s, e, &set.as_set(), t == Tally::OtherSet)?;
     let mut p = PartialResult::create(
         set.election_id,
         e.index,
@@ -649,15 +849,17 @@ fn tally(s: &Shared, e: &Elec, set: &ExclusionSet, t: Tally) -> Option<WardenToH
 /// The counted-set digest and the opening sum over `C = select_counted(log, X)` of the committed
 /// batches, or over `C` without its first package (`drop_first`).
 fn aggregate(
+    s: &Shared,
     e: &Elec,
     excluded: &std::collections::BTreeSet<Digest>,
     drop_first: bool,
 ) -> Option<(Digest, OpeningSum)> {
     let mut log = Vec::new();
     let mut by_digest = HashMap::new();
+    let fetched = s.packages.lock().unwrap();
     for (bn, pkgs) in &e.committed {
-        for (pos, (bytes, ct)) in pkgs.iter().enumerate() {
-            let pkg = parse_package(&e.params, bytes).ok()?;
+        for (pos, (d, ct)) in pkgs.iter().enumerate() {
+            let pkg = parse_package(&e.params, fetched.get(d)?).ok()?;
             let d = pkg.digest();
             log.push(LoggedPackage {
                 batch_no: *bn,

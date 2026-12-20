@@ -1,4 +1,4 @@
-//! Schemas 17 to 22 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
+//! Schemas 17 to 23 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
 //! one election per state, written by the schema 16 store) is refused untouched while it holds
 //! an unfinished or unverified election, and once every election is finished and verified
 //! migrates in one transaction with every committee backfilled; 17 migrates to 18 and an empty
@@ -61,8 +61,8 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
     let path = v16_upgradable("migrate_v16").join("hub.db");
     assert_eq!(version(&path), 16);
     let conn = hub_store::open(&path).unwrap();
-    // And on to 22 (`a_schema_18_file_gains_the_purge_column_and_goes_back`, `bodies`, `groups`).
-    assert_eq!(version(&path), 22);
+    // And on to 23 (`a_schema_18_file_gains_the_purge_column_and_goes_back`, `bodies`, `groups`).
+    assert_eq!(version(&path), 23);
     let rows: Vec<(Vec<u8>, String)> = conn
         .prepare("SELECT params, state FROM elections ORDER BY created_at")
         .unwrap()
@@ -100,9 +100,9 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
         .unwrap();
     assert_eq!(events, 0, "no step is invented for changes made before 17");
     drop(conn);
-    // Reopening a 22 file changes nothing.
+    // Reopening a 23 file changes nothing.
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 22);
+    assert_eq!(version(&path), 23);
 }
 
 /// The columns of `elections`, by name.
@@ -191,7 +191,7 @@ fn an_empty_queue_goes_back_to_17_and_migrates_again() {
         )
         .unwrap();
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 22);
+    assert_eq!(version(&path), 23);
     assert!(has_table(&Connection::open(&path).unwrap(), "ingest_queue"));
 }
 
@@ -259,12 +259,12 @@ fn an_unfinished_or_unverified_election_refuses_the_upgrade_untouched() {
     refused("1", 8);
     finish_and_verify(&path);
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 22);
+    assert_eq!(version(&path), 23);
     let c = Connection::open(&path).unwrap();
     assert!(has_table(&c, "election_policies"));
     assert!(!has_table(&c, "exclusion_reports"));
     drop(c);
-    let e = hub_store::downgrade_to_20(&path).expect_err("22 does not go back");
+    let e = hub_store::downgrade_to_20(&path).expect_err("23 does not go back to 20");
     assert!(matches!(e, HubStoreError::Schema(_)), "{e}");
 }
 
@@ -273,8 +273,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 #[test]
-fn versions_15_and_23_are_refused_untouched() {
-    for v in [15i64, 23] {
+fn versions_15_and_24_are_refused_untouched() {
+    for v in [15i64, 24] {
         let path = v16_copy(&format!("migrate_v{v}")).join("hub.db");
         Connection::open(&path)
             .unwrap()
@@ -459,7 +459,7 @@ fn a_schema_18_file_gains_the_purge_column_and_goes_back() {
         Err(HubStoreError::Schema(_))
     ));
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 22);
+    assert_eq!(version(&path), 23);
     let c = Connection::open(&path).unwrap();
     assert!(election_columns(&c).contains(&"purged_at".to_string()));
     let n: i64 = c
@@ -469,7 +469,7 @@ fn a_schema_18_file_gains_the_purge_column_and_goes_back() {
 }
 
 /// `--check-upgrade` reads what the next start would do and changes nothing: a refusal, a 16
-/// file to migrate, a 22 file with nothing to do, a version this build refuses.
+/// file to migrate, a 23 file with nothing to do, a version this build refuses.
 #[test]
 fn the_upgrade_check_reports_and_changes_nothing() {
     let path = v16_copy("check_upgrade").join("hub.db");
@@ -488,12 +488,12 @@ fn the_upgrade_check_reports_and_changes_nothing() {
     let c = hub_store::check_upgrade(&path).unwrap();
     assert_eq!(
         (c.version, c.queued, c.held, c.refused()),
-        (22, 0, 0, false)
+        (23, 0, 0, false)
     );
-    assert_eq!(c.to_string(), "schema 22: nothing to do");
+    assert_eq!(c.to_string(), "schema 23: nothing to do");
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 23)
+        .pragma_update(None, "user_version", 24)
         .unwrap();
     assert!(hub_store::check_upgrade(&path).unwrap().refused());
 }
@@ -535,7 +535,7 @@ async fn a_migrating_hub_answers_its_health_and_refuses_the_rest() {
         assert_ne!(v["status"], "ok", "{v}");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert_eq!(steps, ["schema 19 to 22"]);
+    assert_eq!(steps, ["schema 19 to 23"]);
     let r = reqwest::get(format!("http://{addr}{}", routes::election(&eid)))
         .await
         .unwrap();
@@ -555,7 +555,7 @@ async fn a_migrating_hub_answers_its_health_and_refuses_the_rest() {
     );
     let (code, _) = http.get(&routes::election(&[9; 32])).await;
     assert_eq!(code, 404, "served once ready");
-    assert_eq!(version(&path), 22);
+    assert_eq!(version(&path), 23);
     hub.kill().await;
 }
 
@@ -593,4 +593,177 @@ async fn a_failed_start_returns_its_error_despite_a_stalled_client() {
     }
     hub_store::lock_data_dir(&dir).expect("the data directory is still locked");
     drop(stalled);
+}
+
+/// A schema 22 file holding one election of `state` (verified) and, in it, a body of each of
+/// `bodies` in parts, as the previous release stored them. Returns the path and the ids.
+fn v22_with_bodies(name: &str, state: &str, bodies: &[Vec<u8>]) -> (PathBuf, Vec<i64>) {
+    let path = tmpdir(name).join("hub.db");
+    drop(hub_store::open(&path).unwrap());
+    back_to_22(&path);
+    let params = ElectionParams {
+        version: wardens_protocol::params::PARAMS_VERSION,
+        election_id: V22_ELECTION,
+        organizer_nonce: [0; 32],
+        nu: 1,
+        theta: 1,
+        quorum_q: 1,
+        num_fields: 1,
+        max_value: 1,
+        start: 0,
+        end: 1,
+        flags: wardens_protocol::params::FLAG_VERIFIED,
+        organizer_pk: vec![],
+        eligibility: wardens_protocol::params::Eligibility::Census {
+            root: [0; 32],
+            size: 0,
+        },
+        ballot_rules: [0; 32],
+        committee: vec![[1; 32]],
+    };
+    let c = Connection::open(&path).unwrap();
+    c.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
+         VALUES (?1, ?2, x'00', ?3, 0)",
+        params![V22_ELECTION.as_slice(), params.canonical(), state],
+    )
+    .unwrap();
+    let mut ids = Vec::new();
+    for b in bodies {
+        c.execute(
+            "INSERT INTO ballot_bodies (election_id, len, env_len) VALUES (?1, ?2, ?2)",
+            params![V22_ELECTION.as_slice(), b.len() as i64],
+        )
+        .unwrap();
+        let id = c.last_insert_rowid();
+        // Two parts, as a body over one part is stored.
+        let (head, tail) = b.split_at(b.len() / 2);
+        for (k, part) in [head, tail].into_iter().enumerate() {
+            c.execute(
+                "INSERT INTO ballot_body_parts (id, bytes) VALUES (?1, ?2)",
+                params![id * 4096 + k as i64, part],
+            )
+            .unwrap();
+        }
+        ids.push(id);
+    }
+    assert_eq!(version(&path), 22);
+    (path, ids)
+}
+
+const V22_ELECTION: [u8; 32] = [0x22; 32];
+
+/// The bytes of a body: an envelope's encoding, then its proof.
+fn body_of(seed: u8) -> Vec<u8> {
+    wardens_protocol::body::body_bytes(&wardens_protocol::package::BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
+        package: vec![seed; 300],
+        voter_pk: vec![seed; 4],
+        voter_sig: vec![seed; 8],
+        validity_proof: Some(vec![seed ^ 0x55; 64]),
+        csp_sig: None,
+    })
+    .unwrap()
+}
+
+/// Schema 22 to 23 changes the form of the queue, the offers and the freeze: it waits until
+/// every election is terminal, and leaves a refused file as it was.
+#[test]
+fn migration_22_to_23_is_refused_with_a_live_election_and_leaves_the_file() {
+    for state in ["ready", "closing", "tallying"] {
+        let (path, _) = v22_with_bodies(&format!("v22_live_{state}"), state, &[body_of(1)]);
+        let before = std::fs::read(&path).unwrap();
+        let e = hub_store::open(&path).expect_err("refused");
+        let HubStoreError::Schema(why) = &e else {
+            panic!("{e}");
+        };
+        assert!(
+            why.contains("schema 22 to 23") && why.contains(&hex(&V22_ELECTION)),
+            "{why}"
+        );
+        assert_eq!(version(&path), 22);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the file is unchanged"
+        );
+        let check = hub_store::check_upgrade(&path).unwrap();
+        assert!(check.refused() && check.refusal.is_some(), "{check}");
+    }
+}
+
+/// Each body of an ended election gets its address from its parts, its bytes unchanged; the
+/// election keeps its proofs (no purge), and one created afterwards will purge.
+#[test]
+fn migration_computes_body_hash_and_keeps_bytes() {
+    let bodies = [body_of(1), body_of(2), body_of(3)];
+    let (path, ids) = v22_with_bodies("v22_hashes", "finished", &bodies);
+    let conn = hub_store::open(&path).unwrap();
+    assert_eq!(version(&path), 23);
+    let store = wardens_hub::bodies::SqliteBodies::open(&path).unwrap();
+    for (id, bytes) in ids.iter().zip(&bodies) {
+        let hash: Vec<u8> = conn
+            .query_row(
+                "SELECT body_hash FROM ballot_bodies WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let want = wardens_protocol::body::body_hash(bytes);
+        assert_eq!(hash, want.to_vec());
+        assert_eq!(
+            wardens_hub::bodies::BodyStore::read(&store, &V22_ELECTION, &want).unwrap(),
+            wardens_hub::bodies::BodyRead::Present(bytes.clone())
+        );
+    }
+    let purge: i64 = conn
+        .query_row(
+            "SELECT proof_purge FROM elections WHERE election_id = ?1",
+            [V22_ELECTION.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(purge, 0, "an earlier election keeps its proofs");
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
+         VALUES (?1, x'00', x'00', 'ready', 0)",
+        [[0x23u8; 32].as_slice()],
+    )
+    .unwrap();
+    let purge: i64 = conn
+        .query_row(
+            "SELECT proof_purge FROM elections WHERE election_id = ?1",
+            [[0x23u8; 32].as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(purge, 1, "an election created at 23 purges");
+    assert_eq!(
+        hub_store::body_violations(&conn).unwrap().len(),
+        3,
+        "no row holds them"
+    );
+}
+
+/// Two bodies of one election with the same bytes cannot both have their address: the
+/// migration refuses, naming both, and leaves the file at 22.
+#[test]
+fn migration_refuses_two_equal_bodies_naming_them() {
+    let (path, ids) = v22_with_bodies(
+        "v22_equal",
+        "finished",
+        &[body_of(1), body_of(2), body_of(1)],
+    );
+    let e = hub_store::open(&path).expect_err("refused");
+    let HubStoreError::Schema(why) = &e else {
+        panic!("{e}");
+    };
+    assert!(
+        why.contains(&format!("ballot bodies {} and {}", ids[0], ids[2])),
+        "{why}"
+    );
+    assert!(why.contains(&hex(&V22_ELECTION)), "{why}");
+    assert_eq!(version(&path), 22);
+    let c = Connection::open(&path).unwrap();
+    assert!(!has_table(&c, "body_unlinks"), "nothing of 23 was created");
 }

@@ -8,17 +8,20 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::{Ready, complaint_digest};
-use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_with};
+use wardens_protocol::counted::{CountedProof, CountedTree, LeafPath, level_widths, prove_with};
 use wardens_protocol::error::PackageError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::{BallotEnvelope, Package, header_cast_at, parse_package};
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, FLAG_VERIFIED, SignedClose};
+use wardens_protocol::proofs::{self, ProofsTree};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, CommitmentSums, ElectionResult, ExclusionSet, FinalManifest, LoggedPackage,
     PartialResult, counted_set, sums_digest,
 };
-use wardens_protocol::wire::{AdmissionError, BATCH_FRAMING_BYTES, decode, encode, envelope_bytes};
+use wardens_protocol::wire::{
+    AdmissionError, BATCH_FRAMING_BYTES, decode, encode, public_envelope_bytes,
+};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
 use crate::custody::InFlight;
@@ -463,6 +466,9 @@ pub enum HubStoreError {
     /// Another process holds the data directory's lock.
     #[error("{0}")]
     InUse(String),
+    /// The body store failed to read (`crate::bodies::BodyStore`).
+    #[error("body store: {0}")]
+    Bodies(String),
 }
 
 /// Takes the data directory's lock (`<dir>/lock`, an exclusive `flock` held while the file is
@@ -579,11 +585,11 @@ CREATE TRIGGER IF NOT EXISTS election_policies_kept BEFORE DELETE ON election_po
 BEGIN SELECT RAISE(ABORT, 'a ballot policy is audit core and never deleted'); END;
 "#;
 
-/// Schema version kept in `PRAGMA user_version`. Versions 16 to 21 are migrated on open unless
+/// Schema version kept in `PRAGMA user_version`. Versions 16 to 22 are migrated on open unless
 /// [`upgrade_refusal`] names an election; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 22;
+pub const HUB_SCHEMA_VERSION: i64 = 23;
 
-/// Why a schema 16 to 21 file cannot move to 22: an election not yet terminal, or one without
+/// Why a schema 16 to 22 file cannot move to 23: an election not yet terminal, or one without
 /// `FLAG_VERIFIED` (terminal included), which this build can neither serve nor read. The first
 /// such election and the count; `None` when there is none.
 pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreError> {
@@ -635,7 +641,7 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreErro
 }
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`: a new file gets every schema
-/// text, a version 16 to 21 file is migrated in the transaction that reads its version and a
+/// text, a version 16 to 22 file is migrated in the transaction that reads its version and a
 /// version 16 to 19 file then moves its envelopes into bodies ([`move_into_bodies`]); any other
 /// version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
@@ -703,7 +709,7 @@ fn open_with(
                 "schema {version} to {HUB_SCHEMA_VERSION} refused: {why}"
             )));
         }
-        // Only 16 to 19 move envelopes into bodies: 20 to 22 change only tables of no rows.
+        // Only 16 to 19 move envelopes into bodies: 20 to 23 change no row of a live election.
         if version < 20 {
             upgrade_room(&tx, path)?;
         }
@@ -724,45 +730,29 @@ fn open_with(
             migrate_19_to_20(&tx)?;
             tx.execute_batch(HUB_SCHEMA_21)?;
             tx.execute_batch(HUB_SCHEMA_22)?;
+            migrate_22_to_23(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
-        16 => {
-            migrate_16_to_17(&tx)?;
-            migrate_17_to_18(&tx)?;
-            migrate_18_to_19(&tx)?;
-            migrate_19_to_20(&tx)?;
-            migrate_20_to_21(&tx)?;
-            tx.execute_batch(HUB_SCHEMA_22)?;
-            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
-        }
-        17 => {
-            migrate_17_to_18(&tx)?;
-            migrate_18_to_19(&tx)?;
-            migrate_19_to_20(&tx)?;
-            migrate_20_to_21(&tx)?;
-            tx.execute_batch(HUB_SCHEMA_22)?;
-            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
-        }
-        18 => {
-            migrate_18_to_19(&tx)?;
-            migrate_19_to_20(&tx)?;
-            migrate_20_to_21(&tx)?;
-            tx.execute_batch(HUB_SCHEMA_22)?;
-            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
-        }
-        19 => {
-            migrate_19_to_20(&tx)?;
-            migrate_20_to_21(&tx)?;
-            tx.execute_batch(HUB_SCHEMA_22)?;
-            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
-        }
-        20 => {
-            migrate_20_to_21(&tx)?;
-            tx.execute_batch(HUB_SCHEMA_22)?;
-            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
-        }
-        21 => {
-            tx.execute_batch(HUB_SCHEMA_22)?;
+        16..=22 => {
+            if version == 16 {
+                migrate_16_to_17(&tx)?;
+            }
+            if version <= 17 {
+                migrate_17_to_18(&tx)?;
+            }
+            if version <= 18 {
+                migrate_18_to_19(&tx)?;
+            }
+            if version <= 19 {
+                migrate_19_to_20(&tx)?;
+            }
+            if version <= 20 {
+                migrate_20_to_21(&tx)?;
+            }
+            if version <= 21 {
+                tx.execute_batch(HUB_SCHEMA_22)?;
+            }
+            migrate_22_to_23(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -1511,14 +1501,15 @@ pub fn rejected_count(
         .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
 }
 
-/// A held package's voter, nonce, envelope (ballot proof included) and ciphertexts, for
-/// re-admission.
+/// A held package's voter, nonce, envelope (without its ballot proof), body address and
+/// ciphertexts, for re-admission.
 #[derive(Clone)]
 pub struct Held {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub envelope: BallotEnvelope,
+    pub body_hash: Digest,
     pub cts: Vec<Vec<u8>>,
 }
 
@@ -1543,10 +1534,11 @@ pub fn any_held(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreErr
         .exists(params![eid.as_slice()])?)
 }
 
-/// The held packages among `digests`, in that order, up to an offer of `max_bytes` as
-/// `batch_bytes` counts it (at least one package).
+/// The held packages among `digests`, in that order, up to `max_bytes` as `batch_public_bytes`
+/// counts it (at least one package).
 pub fn load_held(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     digests: &[Digest],
     max_bytes: usize,
@@ -1579,13 +1571,21 @@ pub fn load_held(
             continue;
         };
         // A damaged body is not offered, as damaged ciphertexts below are not.
-        let envelope = match body_id.map(|id| load_body(conn, id)) {
-            Some(Ok(e)) => BallotEnvelope {
-                validity_proof: Some(e.validity_proof.clone().unwrap_or_default()),
-                ..e
+        let (envelope, body_hash) = match body_id {
+            Some(id) => match load_envelope(conn, bodies, id) {
+                Ok(e) => (e, body_hash_of(conn, id)?),
+                Err(_) => continue,
             },
-            Some(Err(_)) => continue,
-            None => inline,
+            None => {
+                let hash = wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(
+                    &inline,
+                )?);
+                let envelope = BallotEnvelope {
+                    validity_proof: None,
+                    ..inline
+                };
+                (envelope, hash)
+            }
         };
         // A package with damaged ciphertexts is not offered; the rest of the window is.
         let cts = match body_id
@@ -1597,7 +1597,7 @@ pub fn load_held(
             }
             r => r?,
         };
-        let size = envelope_bytes(&envelope);
+        let size = public_envelope_bytes(&envelope);
         if !out.is_empty() && bytes.saturating_add(size) > max_bytes {
             break;
         }
@@ -1607,6 +1607,7 @@ pub fn load_held(
             voter_id: d32(v)?,
             nonce: d32(n)?,
             envelope,
+            body_hash,
             cts,
         });
     }
@@ -1799,6 +1800,7 @@ pub fn reject_held(
 /// A held package's bytes: complaints against packages that left quarantine are not needed.
 pub fn held_package(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     digest: &Digest,
 ) -> Result<Option<Vec<u8>>, HubStoreError> {
@@ -1809,7 +1811,22 @@ pub fn held_package(
         )?
         .query_row(params![eid.as_slice(), digest.as_slice()], inline_or_body)
         .optional()?;
-    row.map(|r| package_of(conn, r)).transpose()
+    row.map(|r| package_of(conn, bodies, r)).transpose()
+}
+
+/// True if `digest` is logged or held: a complaint against it still counts.
+pub fn logged_or_held(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2
+             UNION ALL SELECT 1 FROM quarantine
+             WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
+        )?
+        .exists(params![eid.as_slice(), digest.as_slice()])?)
 }
 
 fn inline_or_body(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Vec<u8>, Option<i64>)> {
@@ -1819,10 +1836,11 @@ fn inline_or_body(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Vec<u8>, Option<i6
 /// A row's package bytes: inline, or the `package` field of its body.
 fn package_of(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     (inline, body): (Vec<u8>, Option<i64>),
 ) -> Result<Vec<u8>, HubStoreError> {
     match body {
-        Some(id) => body_package(conn, id),
+        Some(id) => body_package(conn, bodies, id),
         None => Ok(inline),
     }
 }
@@ -1899,6 +1917,7 @@ pub fn set_tally_deadline(
 /// A logged package's bytes by digest.
 pub fn package_by_digest(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     digest: &Digest,
 ) -> Result<Option<Vec<u8>>, HubStoreError> {
@@ -1908,7 +1927,7 @@ pub fn package_by_digest(
         )?
         .query_row(params![eid.as_slice(), digest.as_slice()], inline_or_body)
         .optional()?;
-    row.map(|r| package_of(conn, r)).transpose()
+    row.map(|r| package_of(conn, bodies, r)).transpose()
 }
 
 /// Verified `Closing -> Tallying`: in one transaction, freeze `X` = the union of the lists of
@@ -2745,6 +2764,7 @@ const SUMS_CHUNK: usize = 256;
 /// sums count the whole log and `counted` is part of it.
 pub fn counted_sums(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     params: &ElectionParams,
     counted: &[LoggedPackage],
 ) -> Result<CommitmentSums, HubStoreError> {
@@ -2764,7 +2784,7 @@ pub fn counted_sums(
         wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS);
     for chunk in dropped.chunks(SUMS_CHUNK) {
         let mut bytes = Vec::with_capacity(chunk.len());
-        counted_package_bytes(conn, eid, chunk, |b| {
+        counted_package_bytes(conn, bodies, eid, chunk, |b| {
             bytes.push(b.to_vec());
             Ok(())
         })?;
@@ -2841,6 +2861,7 @@ pub type StoredBatch = (LogEntryInfo, Vec<BallotEnvelope>);
 /// One log entry with its envelopes in position order, ballot proofs included.
 pub fn batch(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     n: u32,
 ) -> Result<Option<StoredBatch>, HubStoreError> {
@@ -2855,7 +2876,7 @@ pub fn batch(
                 inline = true;
                 e
             }
-            LoggedRow::Body { id } => load_body(conn, id)?,
+            LoggedRow::Body { id } => load_body(conn, bodies, id)?,
         });
     }
     if inline {
@@ -2909,6 +2930,78 @@ pub fn batch_digests(
     let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
     let digests = rows.map(|r| d32(r?)).collect::<Result<_, _>>()?;
     Ok(Some((entry, digests)))
+}
+
+/// The body address of each package of logged batch `n`, in position order; empty if it is not
+/// logged. A package logged inline (before schema 20) is hashed from its row.
+pub fn batch_body_hashes(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Vec<Digest>, HubStoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.body_id, b.body_hash FROM log_packages p
+         LEFT JOIN ballot_bodies b ON b.id = p.body_id
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
+    )?;
+    let rows: Vec<(Option<i64>, Option<Vec<u8>>)> = stmt
+        .query_map(params![eid.as_slice(), n], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if rows.iter().all(|(id, _)| id.is_some()) {
+        let hashes = rows.into_iter().map(|(_, h)| match h {
+            Some(h) => d32(h),
+            None => Err(HubStoreError::Corrupt("body_hash")),
+        });
+        return hashes.collect();
+    }
+    let Some((_, envelopes)) = inline_batch(conn, eid, n)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for ((id, h), env) in rows.into_iter().zip(envelopes) {
+        out.push(match (id, h, env) {
+            (Some(_), Some(h), _) => d32(h)?,
+            (None, _, Some(env)) => {
+                wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(&env)?)
+            }
+            _ => return Err(HubStoreError::Corrupt("body_hash")),
+        });
+    }
+    Ok(out)
+}
+
+/// A log entry and, per position, its inline package with its proof (`None`: in a body).
+type InlineBatch = (LogEntryInfo, Vec<Option<BallotEnvelope>>);
+
+/// Logged batch `n` with each inline package as stored with its proof.
+fn inline_batch(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<InlineBatch>, HubStoreError> {
+    let Some((entry, rows)) = batch_rows(conn, eid, n)? else {
+        return Ok(None);
+    };
+    let mut envelopes: Vec<Option<BallotEnvelope>> = rows
+        .into_iter()
+        .map(|r| match r {
+            LoggedRow::Inline(e) => Some(e),
+            LoggedRow::Body { .. } => None,
+        })
+        .collect();
+    let mut stmt = conn.prepare(
+        "SELECT position, proof FROM log_proofs WHERE election_id = ?1 AND batch_no = ?2",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    for r in rows {
+        let (pos, proof) = r?;
+        if let Some(Some(e)) = envelopes.get_mut(pos as usize) {
+            e.validity_proof = Some(proof);
+        }
+    }
+    Ok(Some((entry, envelopes)))
 }
 
 /// What a catch-up fetch of one member's own ciphertexts finds (SPEC.md "Custody").
@@ -3038,6 +3131,7 @@ fn batch_rows(
 /// One log entry with its envelopes in position order, without ballot proofs.
 pub fn batch_packages(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     n: u32,
 ) -> Result<Option<StoredBatch>, HubStoreError> {
@@ -3048,23 +3142,29 @@ pub fn batch_packages(
     for row in rows {
         envelopes.push(match row {
             LoggedRow::Inline(e) => e,
-            LoggedRow::Body { id } => decode_body(id, &read_envelope(conn, id)?, None)?,
+            LoggedRow::Body { id } => decode_body(id, &read_envelope(conn, bodies, id)?, None)?,
         });
     }
     Ok(Some((entry, envelopes)))
 }
 
-/// `GET /batches/{n}/packages` as encoded: `postcard(entry) || varint(k) || envelope_1 ..
-/// envelope_k`, the bytes of [`batch_packages`] encoded as a `BatchPackagesResponse`. A body's
+/// `GET /batches/{n}` and `/packages` as encoded: `postcard(entry) || varint(k) || envelope_1
+/// .. envelope_k || varint(k) || body_hash_1 .. body_hash_k`, a `BatchPackagesResponse` (and a
+/// `BatchResponse`, of the same fields) of [`batch_packages`] and [`batch_body_hashes`]. A body's
 /// envelope is copied as stored, never decoded.
 pub fn batch_packages_wire(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     n: u32,
 ) -> Result<Option<Vec<u8>>, HubStoreError> {
     let Some((entry, rows)) = batch_rows(conn, eid, n)? else {
         return Ok(None);
     };
+    let hashes = batch_body_hashes(conn, eid, n)?;
+    if hashes.len() != rows.len() {
+        return Err(HubStoreError::Corrupt("batch body hashes"));
+    }
     let mut out = encode(&entry)?;
     let mut k = [0u8; 10];
     out.extend_from_slice(
@@ -3074,9 +3174,10 @@ pub fn batch_packages_wire(
     for row in rows {
         match row {
             LoggedRow::Inline(e) => out.extend_from_slice(&encode(&e)?),
-            LoggedRow::Body { id } => out.extend_from_slice(&read_envelope(conn, id)?),
+            LoggedRow::Body { id } => out.extend_from_slice(&read_envelope(conn, bodies, id)?),
         }
     }
+    out.extend_from_slice(&encode(&hashes)?);
     Ok(Some(out))
 }
 
@@ -3320,6 +3421,7 @@ pub fn counted(
 /// Hands the bytes of each logged package of `counted` to `f`, in order, one row at a time.
 pub fn counted_package_bytes(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     counted: &[LoggedPackage],
     mut f: impl FnMut(&[u8]) -> Result<(), HubStoreError>,
@@ -3333,7 +3435,7 @@ pub fn counted_package_bytes(
             params![eid.as_slice(), p.batch_no, p.position],
             inline_or_body,
         )?;
-        f(&package_of(conn, row)?)?;
+        f(&package_of(conn, bodies, row)?)?;
     }
     Ok(())
 }
@@ -3349,52 +3451,207 @@ pub fn has_freeze(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreE
 }
 
 /// Stores the freeze of the frozen exclusion set once: the counted-set digest, the counted
-/// set's commitment sums and its Merkle tree. Idempotent: the log and `X` are immutable by
-/// then, so a recomputation after a crash gives the same values, and a second call keeps the
-/// first.
+/// set's commitment sums, its Merkle tree and, at protocol 13, its proofs tree and root.
+/// Idempotent: the log and `X` are immutable by then, so a recomputation after a crash gives the
+/// same values, and a second call keeps the first.
 pub fn insert_freeze(
     conn: &mut Connection,
     eid: &ElectionId,
     tree: &CountedTree,
     sums: &CommitmentSums,
+    proofs: Option<&ProofsTree>,
 ) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if has_freeze(&tx, eid)? {
         return Ok(());
     }
+    let root = proofs.map(|p| p.root());
     tx.execute(
-        "INSERT INTO freezes (election_id, counted_set_digest, sums) VALUES (?1, ?2, ?3)",
-        params![eid.as_slice(), tree.digest(eid).as_slice(), sums.encode()],
+        "INSERT INTO freezes (election_id, counted_set_digest, sums, proofs_root)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            eid.as_slice(),
+            tree.digest(eid).as_slice(),
+            sums.encode(),
+            root.as_ref().map(|r| r.as_slice())
+        ],
     )?;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO counted_tree (election_id, level, chunk, nodes) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for (level, nodes) in tree.levels().iter().enumerate() {
-            for (chunk, part) in nodes.chunks(COUNTED_CHUNK).enumerate() {
-                stmt.execute(params![
-                    eid.as_slice(),
-                    i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
-                    i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?,
-                    part.concat()
-                ])?;
-            }
-        }
+    store_tree(&tx, "counted_tree", eid, tree.levels())?;
+    if let Some(p) = proofs {
+        store_proofs_tree(&tx, eid, p)?;
     }
     tx.commit()?;
     Ok(())
 }
 
+/// The levels of a freeze's tree in `table`, each in chunks of [`COUNTED_CHUNK`] nodes.
+fn store_tree(
+    tx: &Connection,
+    table: &'static str,
+    eid: &ElectionId,
+    levels: &[Vec<Digest>],
+) -> Result<(), HubStoreError> {
+    let mut stmt = tx.prepare(&format!(
+        "INSERT INTO {table} (election_id, level, chunk, nodes) VALUES (?1, ?2, ?3, ?4)"
+    ))?;
+    for (level, nodes) in levels.iter().enumerate() {
+        for (chunk, part) in nodes.chunks(COUNTED_CHUNK).enumerate() {
+            stmt.execute(params![
+                eid.as_slice(),
+                i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
+                i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?,
+                part.concat()
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+/// Stores the proofs tree of a freeze, in the caller's transaction (part of [`insert_freeze`]).
+pub fn store_proofs_tree(
+    tx: &Connection,
+    eid: &ElectionId,
+    tree: &ProofsTree,
+) -> Result<(), HubStoreError> {
+    store_tree(tx, "proofs_tree", eid, tree.levels())
+}
+
+/// `(package digest, body_hash)` of every package of the counted set (the proofs tree's input).
+pub fn counted_bodies(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(Digest, Digest)>, HubStoreError> {
+    let params = load_election(conn, eid)?
+        .ok_or(HubStoreError::NotFound)?
+        .params;
+    let counted = counted(conn, &params)?;
+    let mut by_batch: BTreeMap<u32, Vec<Digest>> = BTreeMap::new();
+    let mut out = Vec::with_capacity(counted.len());
+    for p in &counted {
+        if let std::collections::btree_map::Entry::Vacant(v) = by_batch.entry(p.batch_no) {
+            v.insert(batch_body_hashes(conn, eid, p.batch_no)?);
+        }
+        let hash = by_batch
+            .get(&p.batch_no)
+            .and_then(|h| h.get(p.position as usize))
+            .ok_or(HubStoreError::Corrupt("counted package"))?;
+        out.push((p.digest, *hash));
+    }
+    Ok(out)
+}
+
+/// The path of leaf `position` in the stored proofs tree of `eid`'s freeze.
+pub fn proofs_path(
+    conn: &Connection,
+    eid: &ElectionId,
+    position: u64,
+) -> Result<LeafPath, HubStoreError> {
+    let count = tree_count(conn, "proofs_tree", eid)?;
+    if position >= count {
+        return Err(HubStoreError::Corrupt("proofs tree position"));
+    }
+    let read = tree_reader(conn, "proofs_tree", eid, count)?;
+    proofs::path_with(count, position, read)
+}
+
+/// Leaves of a stored freeze tree.
+fn tree_count(conn: &Connection, table: &str, eid: &ElectionId) -> Result<u64, HubStoreError> {
+    let count: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(length(nodes)), 0) / 32 FROM {table}
+             WHERE election_id = ?1 AND level = 0"
+        ),
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?;
+    u64::try_from(count).map_err(|_| HubStoreError::Corrupt("freeze tree"))
+}
+
+/// Node `i` of `level` of a stored freeze tree of `count` leaves, reading a chunk per level and
+/// keeping the last one read.
+fn tree_reader<'c>(
+    conn: &'c Connection,
+    table: &str,
+    eid: &ElectionId,
+    count: u64,
+) -> Result<impl FnMut(usize, u64) -> Result<Digest, HubStoreError> + 'c, HubStoreError> {
+    let widths = level_widths(count);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT nodes FROM {table} WHERE election_id = ?1 AND level = ?2 AND chunk = ?3"
+    ))?;
+    let eid = *eid;
+    let mut last: BTreeMap<usize, (u64, Vec<u8>)> = BTreeMap::new();
+    let chunk_len = COUNTED_CHUNK as u64;
+    Ok(
+        move |level: usize, i: u64| -> Result<Digest, HubStoreError> {
+            if widths.get(level).is_none_or(|w| i >= *w) {
+                return Err(HubStoreError::Corrupt("freeze tree"));
+            }
+            let chunk = i / chunk_len;
+            if last.get(&level).is_none_or(|(c, _)| *c != chunk) {
+                let nodes: Vec<u8> = stmt.query_row(
+                    params![
+                        eid.as_slice(),
+                        i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
+                        i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?
+                    ],
+                    |r| r.get(0),
+                )?;
+                last.insert(level, (chunk, nodes));
+            }
+            let at =
+                usize::try_from(i % chunk_len).map_err(|_| HubStoreError::Corrupt("tree"))? * 32;
+            last.get(&level)
+                .and_then(|(_, nodes)| nodes.get(at..at + 32))
+                .and_then(|b| Digest::try_from(b).ok())
+                .ok_or(HubStoreError::Corrupt("freeze tree"))
+        },
+    )
+}
+
+/// The body of counted package `digest` at leaf `position` and its proofs path, for a freeze
+/// with a proofs root; `None` for a protocol 12 freeze.
+pub fn counted_body(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    position: u64,
+) -> Result<Option<wardens_protocol::wire::CountedBody>, HubStoreError> {
+    if stored_freeze(conn, eid)?
+        .and_then(|f| f.proofs_root)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let at: Option<(u32, u32)> = conn
+        .prepare_cached(
+            "SELECT batch_no, position FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let (n, pos) = at.ok_or(HubStoreError::Corrupt("counted package not logged"))?;
+    let body_hash = *batch_body_hashes(conn, eid, n)?
+        .get(pos as usize)
+        .ok_or(HubStoreError::Corrupt("body_hash"))?;
+    Ok(Some(wardens_protocol::wire::CountedBody {
+        body_hash,
+        proofs_path: proofs_path(conn, eid, position)?,
+    }))
+}
+
 /// The stored freeze (manifest, `X`, counted-set digest, sums digest), once it is stored.
 pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freeze>, HubStoreError> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+    type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+    let row: Option<Row> = conn
         .query_row(
-            "SELECT counted_set_digest, sums FROM freezes WHERE election_id = ?1",
+            "SELECT counted_set_digest, sums, proofs_root FROM freezes WHERE election_id = ?1",
             params![eid.as_slice()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let (Some((digest, sums)), Some(m), Some(set)) = (
+    let (Some((digest, sums, proofs_root)), Some(m), Some(set)) = (
         row,
         stored_manifest(conn, eid)?,
         stored_exclusion_set(conn, eid)?,
@@ -3408,6 +3665,7 @@ pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freez
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: d32(digest)?,
         sums_digest: sums_digest(eid, &sums),
+        proofs_root: opt_d32(proofs_root)?,
     }))
 }
 
@@ -3432,42 +3690,8 @@ pub fn counted_proof(
     if !has_freeze(conn, eid)? {
         return Ok(None);
     }
-    let count: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(length(nodes)), 0) / 32 FROM counted_tree \
-         WHERE election_id = ?1 AND level = 0",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?;
-    let count = u64::try_from(count).map_err(|_| HubStoreError::Corrupt("counted tree"))?;
-    let widths = level_widths(count);
-    let mut stmt = conn.prepare_cached(
-        "SELECT nodes FROM counted_tree WHERE election_id = ?1 AND level = ?2 AND chunk = ?3",
-    )?;
-    // The last chunk read per level: the binary search and the path reread the same rows.
-    let mut last: BTreeMap<usize, (u64, Vec<u8>)> = BTreeMap::new();
-    let chunk_len = COUNTED_CHUNK as u64;
-    let read = |level: usize, i: u64| -> Result<Digest, HubStoreError> {
-        if widths.get(level).is_none_or(|w| i >= *w) {
-            return Err(HubStoreError::Corrupt("counted tree"));
-        }
-        let chunk = i / chunk_len;
-        if last.get(&level).is_none_or(|(c, _)| *c != chunk) {
-            let nodes: Vec<u8> = stmt.query_row(
-                params![
-                    eid.as_slice(),
-                    i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
-                    i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?
-                ],
-                |r| r.get(0),
-            )?;
-            last.insert(level, (chunk, nodes));
-        }
-        let at = usize::try_from(i % chunk_len).map_err(|_| HubStoreError::Corrupt("tree"))? * 32;
-        last.get(&level)
-            .and_then(|(_, nodes)| nodes.get(at..at + 32))
-            .and_then(|b| Digest::try_from(b).ok())
-            .ok_or(HubStoreError::Corrupt("counted tree"))
-    };
+    let count = tree_count(conn, "counted_tree", eid)?;
+    let read = tree_reader(conn, "counted_tree", eid, count)?;
     Ok(Some(prove_with(count, receipt, read)?))
 }
 
@@ -3491,15 +3715,20 @@ pub fn freeze_summary(
         ready_indices: frozen_ready_indices(conn, eid)?,
         counted_set_digest: freeze.counted_set_digest,
         sums_digest: freeze.sums_digest,
+        proofs_root: freeze.proofs_root,
     }))
 }
 
-/// The freeze request every warden gets: the stored freeze with the frozen Ready messages.
+/// The freeze request every warden gets: the stored freeze with the frozen Ready messages;
+/// `None` before the freeze, or for one stored under protocol 12, which is never requested.
 pub fn freeze_request(
     conn: &Connection,
     eid: &ElectionId,
 ) -> Result<Option<FreezeRequest>, HubStoreError> {
     let Some(freeze) = stored_freeze(conn, eid)? else {
+        return Ok(None);
+    };
+    let Some(proofs_root) = freeze.proofs_root else {
         return Ok(None);
     };
     let (Some(manifest), Some(set)) = (
@@ -3514,6 +3743,7 @@ pub fn freeze_request(
         readys: readys(conn, eid, true)?,
         counted_set_digest: freeze.counted_set_digest,
         sums_digest: freeze.sums_digest,
+        proofs_root,
     }))
 }
 

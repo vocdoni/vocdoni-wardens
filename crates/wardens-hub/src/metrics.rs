@@ -55,6 +55,8 @@ pub struct MemberTotals {
     pub queued_ms: u64,
     pub write_ms: u64,
     pub acks: u64,
+    /// Body bytes served to this member under its fetch token (totals since start-up only).
+    pub egress_bytes: u64,
 }
 
 /// The batches logged in one minute and each member's pushes in it.
@@ -122,6 +124,29 @@ pub struct WriterView {
     pub wal_forced_checkpoints: u64,
 }
 
+/// The body route's pools (SPEC.md "Body route").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadPool {
+    /// Seats of a committee member's fetch token.
+    Member,
+    /// Every other read.
+    Public,
+}
+
+/// Body reads and batch readiness (SPEC.md "Body route", "Hub: readiness and batch formation").
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BodiesView {
+    /// Queued rows of every election not yet reported verified by q members, as last counted.
+    pub rows_waiting_ready: u64,
+    /// Body reads answered 503 over a member token's seats.
+    pub body_reads_rejected_member: u64,
+    /// Body reads answered 503 over the public seats or rate.
+    pub body_reads_rejected_public: u64,
+    /// Body bytes served without a member's fetch token.
+    pub egress_public_bytes: u64,
+}
+
 /// `GET /explorer/v1/metrics`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -133,6 +158,7 @@ pub struct MetricsView {
     pub pushes: Vec<Vec<Push>>,
     pub last_minute: Option<Minute>,
     pub writer: WriterView,
+    pub bodies: BodiesView,
 }
 
 #[derive(Default)]
@@ -144,6 +170,7 @@ struct Inner {
     last_minute: Option<Minute>,
     enqueue_holds: VecDeque<u64>,
     commit_holds: VecDeque<u64>,
+    bodies: BodiesView,
 }
 
 fn keep(v: &mut VecDeque<u64>, d: Duration) {
@@ -228,6 +255,33 @@ impl Metrics {
         add(&mut m.members.entry(*warden).or_default().0, None, 1);
     }
 
+    /// The readiness gauge: queued rows waiting for q members' verification.
+    pub fn set_rows_waiting_ready(&self, rows: u64) {
+        self.lock().bodies.rows_waiting_ready = rows;
+    }
+
+    /// A body read answered 503 over `pool`'s limit.
+    pub fn body_read_rejected(&self, pool: ReadPool) {
+        let b = &mut self.lock().bodies;
+        match pool {
+            ReadPool::Member => b.body_reads_rejected_member += 1,
+            ReadPool::Public => b.body_reads_rejected_public += 1,
+        }
+    }
+
+    /// `bytes` of bodies served to `member` under its fetch token.
+    pub fn egress(&self, member: &WardenId, bytes: u64) {
+        let mut m = self.lock();
+        let t = &mut m.members.entry(*member).or_default().0;
+        t.egress_bytes = t.egress_bytes.saturating_add(bytes);
+    }
+
+    /// `bytes` of bodies served without a member's token.
+    pub fn egress_public(&self, bytes: u64) {
+        let b = &mut self.lock().bodies;
+        b.egress_public_bytes = b.egress_public_bytes.saturating_add(bytes);
+    }
+
     pub fn view(&self) -> MetricsView {
         let m = self.lock();
         let with_id = |id: &WardenId, t: &MemberTotals| MemberTotals {
@@ -252,6 +306,7 @@ impl Metrics {
                     .load(std::sync::atomic::Ordering::Relaxed),
                 ..WriterView::default()
             },
+            bodies: m.bodies.clone(),
         }
     }
 
@@ -344,6 +399,32 @@ mod tests {
         m.roll_minute();
         assert_eq!(m.view().last_minute.unwrap(), Minute::default());
         assert_eq!(m.view().members[0].pushes, 1, "totals since start-up stay");
+    }
+
+    /// The body counters start at zero and count what their helpers report.
+    #[test]
+    fn body_counters_follow_their_helpers() {
+        let m = Metrics::default();
+        assert_eq!(m.view().bodies, BodiesView::default());
+        let w = [1; 32];
+        m.set_rows_waiting_ready(5);
+        m.body_read_rejected(ReadPool::Member);
+        m.body_read_rejected(ReadPool::Public);
+        m.body_read_rejected(ReadPool::Public);
+        m.egress(&w, 10);
+        m.egress(&w, 5);
+        m.egress_public(7);
+        let v = m.view();
+        assert_eq!(
+            v.bodies,
+            BodiesView {
+                rows_waiting_ready: 5,
+                body_reads_rejected_member: 1,
+                body_reads_rejected_public: 2,
+                egress_public_bytes: 7,
+            }
+        );
+        assert_eq!(v.members[0].egress_bytes, 15);
     }
 
     /// The writer holds: the last [`HOLDS`] of each kind, with their median, p99 and maximum.

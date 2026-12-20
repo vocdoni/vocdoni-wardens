@@ -1161,3 +1161,63 @@ async fn a_verified_batch_still_waits_nack_grace() {
     assert_eq!(log.entries[0].cert.acks.len(), 4);
     c.kill().await;
 }
+
+/// SPEC.md "proofs_root": the freeze request binds the root over `(package digest, body_hash)`
+/// of the counted set (a superseded ballot is logged, not counted), the acks sign it under
+/// `freeze-ack-proofs`, and `GET /freeze` serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freeze_request_carries_the_proofs_root_of_the_counted_set() {
+    use wardens_protocol::proofs::ProofsTree;
+    use wardens_protocol::wire::FreezeResponse;
+    let (mut c, mut org, vks) = verified("life_proofs_root", 230, [Tally::Partial; 4]).await;
+    let start = vks.params.start;
+    let mut first = vec![
+        org.ballot_at(&vks, 0, &[1, 2], start),
+        org.ballot_at(&vks, 1, &[3, 0], start),
+    ];
+    let mut revote = vec![org.ballot_at(&vks, 0, &[2, 2], start + 1)];
+    for e in first.iter_mut().chain(&mut revote) {
+        e.validity_proof = Some(vec![1, 2, 3]);
+    }
+    c.http
+        .submit_logged(&org.params, &batch_of(org.eid(), first))
+        .await;
+    c.http
+        .submit_logged(&org.params, &batch_of(org.eid(), revote))
+        .await;
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    // The counted set from the log: the first ballot of voter 0 is superseded.
+    let mut logged = Vec::new();
+    for n in 0..2 {
+        let b: BatchResponse = c.http.get_ok(&routes::batch(&org.eid(), n)).await;
+        for (e, h) in b.envelopes.iter().zip(&b.body_hashes) {
+            logged.push((wardens_protocol::package::pkg_digest(&e.package), *h));
+        }
+    }
+    let counted: Vec<_> = logged[1..].to_vec();
+    let root = ProofsTree::new(counted.iter().copied()).root();
+    assert_ne!(root, ProofsTree::new(logged.iter().copied()).root());
+    for w in &mut c.wardens {
+        let Some(HubToWarden::FreezeRequest { request }) = w
+            .wait_push(Duration::from_secs(5), |m| {
+                matches!(m, HubToWarden::FreezeRequest { .. })
+            })
+            .await
+        else {
+            panic!("no freeze request");
+        };
+        assert_eq!(request.proofs_root, root);
+        request.check_proofs_root(&counted).unwrap();
+    }
+    let f: FreezeResponse = c.http.get_ok(&routes::freeze(&org.eid())).await;
+    assert_eq!(f.summary.unwrap().proofs_root, Some(root));
+    let cert = f.certificate.expect("certificate");
+    assert_eq!(cert.freeze.proofs_root, Some(root));
+    cert.verify(&org.params, &trusted(4)).unwrap();
+    c.kill().await;
+}

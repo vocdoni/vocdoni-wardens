@@ -1,8 +1,11 @@
 //! Shared hub test helpers: hub start-up under `CARGO_TARGET_TMPDIR`, deterministic warden
 //! identities, an HTTP client and an organizer/voter fixture.
 #![allow(dead_code)]
+pub mod body_files;
+pub mod body_route;
 pub mod explorer;
 pub mod fake_warden;
+pub mod readiness;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -258,9 +261,48 @@ pub fn finish_and_verify(path: &std::path::Path) {
     .unwrap();
 }
 
-/// Turns a schema 22 file back into 21, as a hub of the previous release left it (no command
+/// Turns a schema 23 file back into 22, as a hub of the previous release left it (the draft of
+/// schema 23 has no downgrade yet), so a test can reach the older downgrade steps.
+pub fn back_to_22(path: &std::path::Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER ballot_bodies_unlinked;
+             DROP TRIGGER ballot_bodies_hashed;
+             DROP INDEX ballot_bodies_by_hash;
+             DROP TABLE body_unlinks;
+             ALTER TABLE ballot_bodies DROP COLUMN body_hash;
+             ALTER TABLE ballot_bodies DROP COLUMN proof_purged;
+             DROP TRIGGER ingest_queue_written_once;
+             ALTER TABLE ingest_queue DROP COLUMN env_bytes;
+             DROP TRIGGER freezes_set_once;
+             ALTER TABLE freezes DROP COLUMN proofs_root;
+             DROP TABLE proofs_tree;
+             ALTER TABLE elections DROP COLUMN proof_purge;
+             PRAGMA user_version = 22;",
+        )
+        .unwrap();
+    // As schemas 20 and 22 wrote them, byte for byte (`sqlite_schema` keeps the text).
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            r#"
+CREATE TRIGGER IF NOT EXISTS ingest_queue_written_once BEFORE UPDATE OF election_id, seq,
+    pkg_digest, voter_id, nonce, cast_at, received_at, bytes, body_id, head, pkg_len ON ingest_queue
+BEGIN SELECT RAISE(ABORT, 'a queued envelope is written once'); END;
+CREATE TRIGGER IF NOT EXISTS freezes_set_once BEFORE UPDATE ON freezes
+WHEN OLD.certificate IS NOT NULL OR NEW.counted_set_digest != OLD.counted_set_digest
+    OR NEW.sums != OLD.sums
+BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
+"#,
+        )
+        .unwrap();
+}
+
+/// Turns a schema 23 file back into 21, as a hub of the previous release left it (no command
 /// does: schema 22 does not go back), so a test can reach the older downgrade steps.
 pub fn back_to_21(path: &std::path::Path) {
+    back_to_22(path);
     rusqlite::Connection::open(path)
         .unwrap()
         .execute_batch(
@@ -280,6 +322,13 @@ pub fn back_to_21(path: &std::path::Path) {
 
 pub async fn start_hub(config: HubConfig) -> HubHandle {
     wardens_hub::run(config).await.unwrap()
+}
+
+/// Connects warden `i` and returns it with its session's fetch token (body route seats).
+pub async fn connect_with_token(addr: std::net::SocketAddr, i: usize) -> (FakeWarden, [u8; 32]) {
+    let w = FakeWarden::connect(addr, i).await;
+    let token = w.fetch_token();
+    (w, token)
 }
 
 pub fn now_s() -> u64 {

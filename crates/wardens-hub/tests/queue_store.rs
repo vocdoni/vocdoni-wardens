@@ -23,6 +23,16 @@ fn tmpdir(name: &str) -> PathBuf {
 }
 
 const EID: [u8; 32] = [9; 32];
+
+/// A body's address, as the hub stores it at enqueue.
+fn body_hash_of(e: &wardens_protocol::package::BallotEnvelope) -> [u8; 32] {
+    wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(e).unwrap())
+}
+
+/// The body store of `conn`'s file, as the hub opens it.
+fn bs(conn: &rusqlite::Connection) -> wardens_hub::bodies::SqliteBodies {
+    wardens_hub::bodies::SqliteBodies::open(std::path::Path::new(conn.path().unwrap())).unwrap()
+}
 const NOW: i64 = 1_000_000;
 
 fn store(name: &str) -> Connection {
@@ -104,6 +114,7 @@ fn inflight(batch_no: u32, rows: &[QueueIn]) -> InFlight {
         batch: Arc::new(AdmittedBatch {
             envelopes: rows.iter().map(|r| r.envelope.clone()).collect(),
             digests: rows.iter().map(|r| r.digest).collect(),
+            body_hashes: rows.iter().map(|r| body_hash_of(&r.envelope)).collect(),
             voter_ids: rows.iter().map(|r| r.voter_id).collect(),
             nonces: rows.iter().map(|r| r.nonce).collect(),
             cts: rows.iter().map(|r| r.cts.clone()).collect(),
@@ -420,7 +431,7 @@ fn offers_refusals_and_the_sweep_move_rows_as_stated() {
         }
     );
     assert_eq!(count(&conn, "SELECT count(*) FROM cts"), 4);
-    let (loaded, damaged) = hub_store::load_queued(&conn, &EID, &[1, 2, 0], 2).unwrap();
+    let (loaded, damaged) = hub_store::load_queued(&conn, &bs(&conn), &EID, &[1, 2, 0], 2).unwrap();
     assert!(damaged.is_empty());
     assert_eq!(loaded.iter().map(|q| q.seq).collect::<Vec<_>>(), [1, 0]);
     assert_eq!(loaded[0].cts, row(2, 2, 2, 10).cts);
@@ -570,11 +581,12 @@ fn cts_of(conn: &Connection, d: u8) -> i64 {
     .unwrap()
 }
 
-/// A one-byte package in a body, behind the store's back.
+/// A one-byte package in a body of its own, behind the store's back.
 fn raw_body(conn: &Connection) -> i64 {
+    static N: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let env = BallotEnvelope {
         version: ENVELOPE_VERSION,
-        package: vec![0],
+        package: vec![N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)],
         voter_pk: vec![],
         voter_sig: vec![],
         validity_proof: None,
@@ -652,7 +664,7 @@ fn a_row_with_damaged_ciphertexts_is_reported_by_the_load() {
         [[1u8; 32].as_slice()],
     )
     .unwrap();
-    let (loaded, damaged) = hub_store::load_queued(&conn, &EID, &[0, 1], 2).unwrap();
+    let (loaded, damaged) = hub_store::load_queued(&conn, &bs(&conn), &EID, &[0, 1], 2).unwrap();
     assert_eq!(loaded.iter().map(|q| q.seq).collect::<Vec<_>>(), [1]);
     assert_eq!(damaged, [0]);
 }
@@ -723,6 +735,8 @@ fn row_n(i: u32) -> QueueIn {
     let mut id = [0xAA; 32];
     id[..4].copy_from_slice(&i.to_le_bytes());
     (r.digest, r.voter_id, r.nonce, r.cts) = (id, id, id, Vec::new());
+    // Its own bytes: one body per address.
+    r.envelope.voter_pk = id[..4].to_vec();
     r
 }
 

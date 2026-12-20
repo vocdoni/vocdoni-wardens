@@ -63,6 +63,16 @@ pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default of [`HubConfig::body_budget`]: four of the largest request bodies.
 pub const DEFAULT_BODY_BUDGET: usize = 4 * wardens_protocol::wire::MAX_BODY_BYTES;
 
+/// Default of [`HubConfig::ready_wait`].
+pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(2);
+
+/// Default of [`HubConfig::body_reads`].
+pub const DEFAULT_BODY_READS: usize = 8;
+
+/// Default of [`HubConfig::body_read_rate`]: 16 MiB/s, which leaves the members about 100 MB/s
+/// of a 1 GbE link.
+pub const DEFAULT_BODY_READ_RATE: u64 = 16 << 20;
+
 /// One registry entry: a warden identity key and a display name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredWarden {
@@ -252,8 +262,22 @@ pub struct HubConfig {
     pub group_amend_lead: Duration,
     /// Group manifests may name `http` hubs on loopback hosts: development and tests only.
     pub group_loopback_http: bool,
+    /// The oldest queued row is offered anyway once it waited this long after its announcement
+    /// without being reported verified by q members (default 2 s).
+    pub ready_wait: Duration,
+    /// Body reads served at once to requests without a member's fetch token (default 8).
+    pub body_reads: usize,
+    /// Bytes per second of those reads, hub-wide, while an election takes ballots or drains its
+    /// queue (default 16 MiB/s).
+    pub body_read_rate: u64,
+    /// The same rate at other times; `None` (default): unlimited.
+    pub body_read_rate_idle: Option<u64>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
+    /// Test hook: the body store every reader uses instead of the hub's own. Kept out of
+    /// `HubHooks`, which callers build as a struct literal.
+    #[cfg(feature = "test-hooks")]
+    pub bodies_override: Option<Arc<dyn crate::bodies::BodyStore>>,
     /// Test hook: startup pause after the store is open and before persisted elections are
     /// resumed, so a test acts while the hub is still starting. Kept out of `HubHooks`, which
     /// callers build as a struct literal.
@@ -347,9 +371,14 @@ impl fmt::Debug for HubConfig {
             )
             .field("max_live_elections", &self.max_live_elections)
             .field("validator", &"<validator>")
-            .field("complaint_verifier", &"<complaint verifier>");
+            .field("complaint_verifier", &"<complaint verifier>")
+            .field("ready_wait", &self.ready_wait)
+            .field("body_reads", &self.body_reads)
+            .field("body_read_rate", &self.body_read_rate)
+            .field("body_read_rate_idle", &self.body_read_rate_idle);
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
+            .field("bodies_override", &self.bodies_override.is_some())
             .field("recovery_delay", &self.recovery_delay)
             .field("migration_delay", &self.migration_delay)
             .field("hold_purge", &self.hold_purge)
@@ -414,8 +443,14 @@ impl HubConfig {
             complaint_verifier,
             group_amend_lead: Duration::from_secs(wardens_protocol::group::AMEND_LEAD),
             group_loopback_http: false,
+            ready_wait: DEFAULT_READY_WAIT,
+            body_reads: DEFAULT_BODY_READS,
+            body_read_rate: DEFAULT_BODY_READ_RATE,
+            body_read_rate_idle: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),
+            #[cfg(feature = "test-hooks")]
+            bodies_override: None,
             #[cfg(feature = "test-hooks")]
             recovery_delay: None,
             #[cfg(feature = "test-hooks")]
@@ -521,6 +556,15 @@ mod tests {
             (16, 1_000)
         );
         assert_eq!((c.heavy_reads, c.cors_origins.len()), (4, 0));
+        assert_eq!(
+            (
+                c.ready_wait,
+                c.body_reads,
+                c.body_read_rate,
+                c.body_read_rate_idle
+            ),
+            (Duration::from_secs(2), 8, 16 << 20, None)
+        );
     }
 
     #[test]

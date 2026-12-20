@@ -20,6 +20,11 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{CommitmentSums, ExclusionSet, counted_set};
 use wardens_protocol::wire::AdmissionError;
 
+/// The body store of `conn`'s file, as the hub opens it.
+fn bs(conn: &rusqlite::Connection) -> wardens_hub::bodies::SqliteBodies {
+    wardens_hub::bodies::SqliteBodies::open(std::path::Path::new(conn.path().unwrap())).unwrap()
+}
+
 fn tmpdir(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("wardens-hub-store")
@@ -137,6 +142,7 @@ fn inflight(
         batch: Arc::new(AdmittedBatch {
             envelopes: rows.iter().map(|(d, v, _)| envelope(d, v, None)).collect(),
             digests: rows.iter().map(|(d, _, _)| *d).collect(),
+            body_hashes: rows.iter().map(|(d, _, _)| *d).collect(),
             voter_ids: rows.iter().map(|(_, v, _)| *v).collect(),
             nonces: rows.iter().map(|(_, _, n)| *n).collect(),
             cts: rows.iter().map(|_| Vec::new()).collect(),
@@ -519,8 +525,8 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 #[test]
 fn schema_8_to_15_are_refused() {
     // Versions of earlier hub schemas: none opens, and the file is left as it was. 16 logs the
-    // public form of each package and keeps its ciphertexts apart (`cts`); 17 to 22 migrate it.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 22);
+    // public form of each package and keeps its ciphertexts apart (`cts`); 17 to 23 migrate it.
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 23);
     let dir = tmpdir("schema_8_to_15");
     for v in [8i64, 9, 10, 11, 12, 13, 14, 15] {
         let p = dir.join(format!("v{v}.db"));
@@ -588,7 +594,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     );
     assert!(hub_store::in_quarantine(&conn, &eid, &[1; 32]).unwrap());
     assert_eq!(
-        hub_store::held_package(&conn, &eid, &[1; 32]).unwrap(),
+        hub_store::held_package(&conn, &bs(&conn), &eid, &[1; 32]).unwrap(),
         None
     );
     // Warden 3 holds 2 (packages 2 and 3): its next NACK holds nothing.
@@ -602,15 +608,28 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         hub_store::held_since(&conn, &eid, i64::MAX).unwrap(),
         vec![[2; 32], [3; 32], [4; 32]]
     );
-    let loaded = hub_store::load_held(&conn, &eid, &[[9; 32], [2; 32], [3; 32]], 9, 2).unwrap();
+    let loaded =
+        hub_store::load_held(&conn, &bs(&conn), &eid, &[[9; 32], [2; 32], [3; 32]], 9, 2).unwrap();
     assert_eq!(
         loaded.len(),
         1,
         "cut by bytes, at least one, unknown skipped"
     );
     assert_eq!(loaded[0].digest, [2; 32]);
-    // Kept with its key and signature, so the wardens can check it again at re-admission.
-    assert_eq!(loaded[0].envelope, env(2, 1));
+    // Kept with its key and signature, its proof in the body at its address, so the wardens
+    // can check it again at re-admission.
+    let first = env(2, 1);
+    assert_eq!(
+        loaded[0].body_hash,
+        wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(&first).unwrap())
+    );
+    assert_eq!(
+        loaded[0].envelope,
+        BallotEnvelope {
+            validity_proof: None,
+            ..first
+        }
+    );
     // A complaint rejects a held package for good.
     hub_store::put_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
     assert!(hub_store::reject_held(&conn, &eid, &[4; 32], 2).unwrap());
@@ -1206,12 +1225,12 @@ fn counted_sums_from_the_running_sums_equal_the_sums_from_scratch() {
     let counted = counted_set(&params, &logged, &excluded).unwrap();
     assert_eq!(counted.len(), 3, "voters 1, 2 and 3");
     let mut scratch = CommitmentSums::new(&params);
-    hub_store::counted_package_bytes(&conn, &eid, &counted, |b| {
+    hub_store::counted_package_bytes(&conn, &bs(&conn), &eid, &counted, |b| {
         scratch.add(&parse_package(&params, b).unwrap()).unwrap();
         Ok(())
     })
     .unwrap();
-    let sums = hub_store::counted_sums(&conn, &params, &counted).unwrap();
+    let sums = hub_store::counted_sums(&conn, &bs(&conn), &params, &counted).unwrap();
     assert_eq!(sums.count(), 3);
     assert_eq!(sums.encode(), scratch.encode());
     assert_eq!(
@@ -1224,7 +1243,7 @@ fn counted_sums_from_the_running_sums_equal_the_sums_from_scratch() {
     conn.execute("UPDATE running_sums SET sums = ?1", [&stale])
         .unwrap();
     assert!(matches!(
-        hub_store::counted_sums(&conn, &params, &counted),
+        hub_store::counted_sums(&conn, &bs(&conn), &params, &counted),
         Err(HubStoreError::Corrupt(_))
     ));
 }
@@ -1447,10 +1466,10 @@ fn counted_proofs_come_from_the_stored_tree() {
         .collect();
     let tree = CountedTree::new(leaves.iter().copied());
     let sums = CommitmentSums::from_parts(Vec::new(), n as u64);
-    hub_store::insert_freeze(&mut conn, &eid, &tree, &sums).unwrap();
+    hub_store::insert_freeze(&mut conn, &eid, &tree, &sums, None).unwrap();
     // A second store keeps the first.
     let other = CountedTree::new(leaves[1..].iter().copied());
-    hub_store::insert_freeze(&mut conn, &eid, &other, &sums).unwrap();
+    hub_store::insert_freeze(&mut conn, &eid, &other, &sums, None).unwrap();
     assert!(hub_store::has_freeze(&conn, &eid).unwrap());
     assert_eq!(
         hub_store::stored_sums(&conn, &eid).unwrap(),
@@ -1760,7 +1779,8 @@ fn package_cts_refuse_a_gap_and_a_held_package_with_one_is_not_loaded() {
         hub_store::package_cts(&conn, &eid, &[1; 32], 2).unwrap(),
         want
     );
-    let both = hub_store::load_held(&conn, &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
+    let both =
+        hub_store::load_held(&conn, &bs(&conn), &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
     assert_eq!(both.len(), 2);
     assert_eq!(both[0].cts, want);
     // Wrong expected count, a missing first row and a missing last row all fail.
@@ -1780,7 +1800,8 @@ fn package_cts_refuse_a_gap_and_a_held_package_with_one_is_not_loaded() {
     )
     .unwrap();
     assert!(hub_store::package_cts(&conn, &eid, &[2; 32], 2).is_err());
-    let none = hub_store::load_held(&conn, &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
+    let none =
+        hub_store::load_held(&conn, &bs(&conn), &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
     assert!(none.is_empty(), "damaged packages are not offered");
 }
 
@@ -1831,4 +1852,73 @@ async fn a_writer_job_hold_counts_its_forced_checkpoint() {
     let ((), held) = db.write_held(|_| Ok(())).await.unwrap();
     assert_eq!(watch.forced.load(Relaxed), 1, "no forced checkpoint ran");
     assert!(held >= Duration::from_millis(300), "{held:?}");
+}
+
+/// Schema 23 (SPEC.md "Hub body store"): each body is stored at its address, `H("body", bytes)`,
+/// once per election; none is inserted without one, and its address is never rewritten. A body
+/// row that goes lists its address for the writer to unlink.
+#[test]
+fn schema_23_bodies_have_a_unique_body_hash() {
+    let dir = tmpdir("schema_23_body_hash");
+    let conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let (eid, other) = ([5u8; 32], [6u8; 32]);
+    ready_election(&conn, eid, [1; 32]);
+    ready_election(&conn, other, [1; 32]);
+    let env = envelope(&[1; 32], &[2; 32], Some(vec![9; 40]));
+    let id = hub_store::insert_body(&conn, &eid, &env).unwrap();
+    let bytes = wardens_protocol::body::body_bytes(&env).unwrap();
+    let hash = wardens_protocol::body::body_hash(&bytes);
+    let stored: (Vec<u8>, i64, i64, i64) = conn
+        .query_row(
+            "SELECT body_hash, len, env_len, proof_purged FROM ballot_bodies WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        (
+            hash.to_vec(),
+            bytes.len() as i64,
+            bytes.len() as i64 - 40,
+            0
+        )
+    );
+    assert_eq!(
+        hub_store::body_len(&conn, &eid, &hash).unwrap(),
+        Some(bytes.len() as u64)
+    );
+    assert_eq!(hub_store::body_len(&conn, &other, &hash).unwrap(), None);
+    // One body per address and election; another election may hold the same bytes.
+    let again = hub_store::insert_body(&conn, &eid, &env).expect_err("same address");
+    assert!(again.to_string().contains("UNIQUE"), "{again}");
+    hub_store::insert_body(&conn, &other, &env).unwrap();
+    // No body without its address, and none rewritten.
+    let unaddressed = conn.execute(
+        "INSERT INTO ballot_bodies (election_id, len, env_len) VALUES (?1, 5, 5)",
+        [eid.as_slice()],
+    );
+    assert!(unaddressed.is_err(), "a body without its address");
+    let rewrite = conn.execute(
+        "UPDATE ballot_bodies SET body_hash = ?2 WHERE id = ?1",
+        params![id, [0u8; 32].as_slice()],
+    );
+    assert!(rewrite.is_err(), "an address rewritten");
+    // The store reads it back by address; a deleted body lists its address once.
+    let read = wardens_hub::bodies::BodyStore::read(&bs(&conn), &eid, &hash).unwrap();
+    assert_eq!(read, wardens_hub::bodies::BodyRead::Present(bytes));
+    conn.execute("DELETE FROM ballot_bodies WHERE id = ?1", [id])
+        .unwrap();
+    let listed: Vec<(Vec<u8>, Vec<u8>)> = conn
+        .prepare("SELECT election_id, body_hash FROM body_unlinks")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(listed, [(eid.to_vec(), hash.to_vec())]);
+    assert_eq!(
+        wardens_hub::bodies::BodyStore::read(&bs(&conn), &eid, &hash).unwrap(),
+        wardens_hub::bodies::BodyRead::Missing
+    );
 }

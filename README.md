@@ -176,6 +176,16 @@ without them the hub sends no CORS header at all:
 
 [Explorer API](SPEC.md#135-explorer-api) has the CORS rules.
 
+Ballot bodies (a ballot's envelope and proof, by address) and the batches formed from verified
+rows have their own flags:
+
+| Flag | Effect |
+|---|---|
+| `--ready-wait-ms N` | The oldest queued ballot is offered anyway this long after its announcement when fewer than q members reported it verified (default 2000) |
+| `--body-reads N` | Body reads served at once to requests without a member's fetch token (default 8) |
+| `--body-read-rate BYTES` | Bytes per second of those reads, for the whole hub, while an election takes ballots or drains its queue (default 16 MiB/s) |
+| `--body-read-rate-idle BYTES` | The same rate at other times (default: unlimited) |
+
 ### Retention, disk space and metrics
 
 Once an election ends the hub keeps only what an audit needs, and wardens and the gate keep

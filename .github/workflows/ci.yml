@@ -92,6 +92,7 @@ jobs:
               --test data_dir --test explorer --test metadata --test migration --test sessions
               --test store --test verified_ready --test voter_cap --test queue_store --test retention
               --test store_once_cost --test bodies --test groups --test policy
+              --test body_files --test body_route --test readiness
           - name: other crates
             id: crates
             packages: >-
