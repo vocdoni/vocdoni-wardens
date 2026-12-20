@@ -159,6 +159,8 @@ pub struct AppInner {
     pub purge_wake: tokio::sync::Notify,
     /// Elections with a batch offered or being committed; the vacuum waits while any is.
     pub(crate) offers_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// Held by `POST /elections` around the policy registration, the insert and its undo.
+    pub(crate) creating: tokio::sync::Mutex<()>,
     /// The explorer API's own read-only connections and admission.
     pub explorer: explorer::reader::Readers,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -437,12 +439,16 @@ async fn register_policies(app: &AppState, eids: &[ElectionId]) -> Result<(), Hu
                 Ok((params, store::stored_policy(c, &eid)?))
             })
             .await?;
-        let checked = match (params, bytes) {
+        // Registering builds the election circuit, so it runs off the executor.
+        let validator = app.validator.clone();
+        let checked = tokio::task::spawn_blocking(move || match (params, bytes) {
             (Some(params), Some(bytes)) => wardens_ballot::validator::policy_of(&params, &bytes)
                 .map_err(|e| e.to_string())
-                .and_then(|p| app.validator.register(&p).map_err(|e| e.to_string())),
+                .and_then(|p| validator.register(&p).map_err(|e| e.to_string())),
             _ => Err("no stored policy".into()),
-        };
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(e) = checked {
             tracing::error!(election = %wardens_protocol::wire::hex32(&eid), error = %e,
                 "ballot policy does not register: every ballot of this election is refused");
@@ -527,6 +533,7 @@ async fn finish_start(
         metrics: Default::default(),
         purge_wake: tokio::sync::Notify::new(),
         offers_in_flight: Default::default(),
+        creating: Default::default(),
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),
