@@ -27,14 +27,15 @@ import type { Lease, WorkChannel } from '../runtime/work';
 import { trustFor, type TrustedCall } from '../trust/rules';
 import type { Hex, UnixSeconds } from '../types';
 import { bytesToHex, hexToBytes, normalizeId } from '../utils/hex';
-import { modeOfLayout, type MetadataLayout } from '../metadata';
 import type { Report, VerifyOptions } from '../verifier/types';
 import {
   configToJson,
   expectedJson,
+  modeFromJson,
   paramsFromJson,
   parsePreparedShape,
   preparedOf,
+  type ModeJson,
   type ParamsJson,
   type PreparedJson,
 } from './convert';
@@ -226,8 +227,8 @@ export class Organizer implements OrganizerService {
 
   /**
    * `prepareElection`, `onPrepared` (awaited: a throw aborts), then `submitElection`. With
-   * `metadata`, the ballot mode is its layout's (`modeOfLayout`) unless `ballot.mode` is given,
-   * which must then be equal.
+   * `metadata`, the ballot mode is its layout's (as `modeOfLayout`, from the WASM) unless
+   * `ballot.mode` is given, which must then be equal.
    */
   async createElection(
     config: ElectionConfig,
@@ -236,12 +237,12 @@ export class Organizer implements OrganizerService {
     const { onPrepared, ...rest } = options;
     const { signal } = options;
     hookOption(onPrepared, 'onPrepared');
-    let doc: { bytes: string; nonce: string; layout: MetadataLayout } | undefined;
+    let doc: { bytes: string; nonce: string; mode: ModeJson } | undefined;
     if (config.metadata !== undefined) {
       doc = JSON.parse(
         await this.call('metadata_build', [JSON.stringify(config.metadata)], signal)
-      ) as { bytes: string; nonce: string; layout: MetadataLayout };
-      const mode = modeOfLayout(doc.layout);
+      ) as { bytes: string; nonce: string; mode: ModeJson };
+      const mode = modeFromJson(doc.mode);
       const given = config.ballot?.mode;
       if (given !== undefined && !sameMode(given, mode)) {
         throw new InvalidInputError('ballot', "ballot.mode is not the metadata layout's mode");

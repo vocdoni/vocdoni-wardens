@@ -1,6 +1,7 @@
 import { InvalidInputError } from '../errors';
 import { toBigUint64Array } from '../integers';
 import { runtimeOption } from '../keys/signRequest';
+import { modeFromJson, type ModeJson } from '../organizer/convert';
 import type { BallotMode } from '../organizer/types';
 import type { WardensRuntime } from '../runtime/types';
 import type { Hex } from '../types';
@@ -126,30 +127,11 @@ export type Answer = readonly number[];
 
 type Opts = { runtime?: WardensRuntime };
 type LayoutJson = MetadataLayout;
-interface ModeJson {
-  numFields: number;
-  minValue: string;
-  maxValue: string;
-  uniqueValues: boolean;
-  costExponent: number;
-  maxValueSum: string;
-  minValueSum: string;
-  costFromWeight: boolean;
-  weighted: boolean;
-}
 
 const MIN_OPTIONS = 2;
 const MAX_OPTIONS = 12;
 const MIN_STATEMENTS = 2;
 const MAX_STATEMENTS = 64;
-
-const modeOf = (m: ModeJson): BallotMode => ({
-  ...m,
-  minValue: BigInt(m.minValue),
-  maxValue: BigInt(m.maxValue),
-  maxValueSum: BigInt(m.maxValueSum),
-  minValueSum: BigInt(m.minValueSum),
-});
 
 const bytesOf = (doc: Uint8Array | MetadataDocument): Uint8Array =>
   doc instanceof Uint8Array ? doc : doc.bytes;
@@ -262,7 +244,7 @@ export const buildMetadata = async (
     bytes: hexToBytes(out.bytes),
     nonce: out.nonce,
     layout: out.layout,
-    mode: modeOf(out.mode),
+    mode: modeFromJson(out.mode),
   };
 };
 

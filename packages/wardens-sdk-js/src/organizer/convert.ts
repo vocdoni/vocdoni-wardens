@@ -34,6 +34,22 @@ export interface ParamsJson {
   committee: string[];
 }
 
+/** `BallotModeJson` of the WASM: u64 values as decimal strings. */
+export type ModeJson = Omit<BallotMode, 'minValue' | 'maxValue' | 'maxValueSum' | 'minValueSum'> & {
+  minValue: string;
+  maxValue: string;
+  maxValueSum: string;
+  minValueSum: string;
+};
+
+export const modeFromJson = (m: ModeJson): BallotMode => ({
+  ...m,
+  minValue: BigInt(m.minValue),
+  maxValue: BigInt(m.maxValue),
+  maxValueSum: BigInt(m.maxValueSum),
+  minValueSum: BigInt(m.minValueSum),
+});
+
 /** `PolicyJson` of the WASM: the policy's digests. */
 export interface PolicyJson {
   sha256: string;
