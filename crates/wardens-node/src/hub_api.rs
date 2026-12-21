@@ -103,13 +103,15 @@ pub trait HubApi: Send + Sync {
         n: u32,
         d_b: &Digest,
     ) -> impl Future<Output = Result<FetchedCts, NodeError>> + Send;
-    /// `GET /bodies/{hash}` with this member's fetch token, reading at most `max` bytes; the
-    /// caller checks length and address before it decodes anything.
+    /// `GET /bodies/{hash}` with this member's fetch token, reading at most `max` bytes, and
+    /// with `exact` refusing another `Content-Length` before the read; the caller checks length
+    /// and address before it decodes anything.
     fn body(
         &self,
         id: &ElectionId,
         hash: &Digest,
         max: usize,
+        exact: Option<usize>,
         token: &[u8; 32],
     ) -> impl Future<Output = Result<BodyAnswer, NodeError>> + Send;
     /// Sends a warden-initiated frame on the live session (`EnvelopesChecked`); dropped
@@ -405,10 +407,11 @@ impl HubApi for HttpHubApi {
         id: &ElectionId,
         hash: &Digest,
         max: usize,
+        exact: Option<usize>,
         token: &[u8; 32],
     ) -> Result<BodyAnswer, NodeError> {
         let url = format!("{}{}", self.base, routes::body(id, hash));
-        get_body(&self.bodies, &url, token, max, None)
+        get_body(&self.bodies, &url, token, max, exact)
             .await
             .map_err(|e| match e {
                 BodyError::Wrong(m) => NodeError::Http(format!("{HUB_WRONG_LENGTH}{m}")),

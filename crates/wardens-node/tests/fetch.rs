@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::fetch::*;
 use common::*;
+use wardens_node::NodeError;
 use wardens_node::hub_api::{HttpHubApi, HubApi};
 use wardens_node::metrics::{FetchFailure, FetchSource};
 use wardens_protocol::Digest;
@@ -47,7 +48,7 @@ fn made_up(h: &Harness, first: u32, n: u32, len: u32) -> HubToWarden {
     let item = |i: u32| {
         let mut d = [0xA5; 32];
         d[..4].copy_from_slice(&i.to_be_bytes());
-        (d, d, len)
+        (d, d, len, 1 + u64::from(i))
     };
     HubToWarden::EnvelopesAvailable {
         election_id: h.e.eid(),
@@ -225,6 +226,30 @@ async fn a_differing_content_length_is_refused() {
     );
 }
 
+/// SPEC.md "Limits": the hub's `Content-Length` other than the announced length is refused
+/// before the body is read, as a mirror's is.
+#[tokio::test]
+async fn the_hubs_differing_content_length_is_refused() {
+    let mut h = ready("fetch_hub_length", 309).await;
+    let hub = h.hub.clone();
+    let longer = Mirror::start(move |path| {
+        let b = body_in(&hub, path).unwrap();
+        Serve::Length(b.len() as u64 + 1, b)
+    })
+    .await;
+    let (_, envs) = ballots(&mut h, 0..1);
+    let hash = h.hub.put_body(&envs[0]);
+    let len = h.hub.with(|s| s.bodies[&hash].len());
+    let api = HttpHubApi::new(longer.url.as_str(), WAIT).unwrap();
+    let r = api
+        .body(&h.e.eid(), &hash, 1 << 22, Some(len), &[7; 32])
+        .await;
+    let Err(NodeError::Http(m)) = r else {
+        panic!("{r:?}")
+    };
+    assert!(m.starts_with("wrong body length"), "{m}");
+}
+
 /// SPEC.md "Limits": no redirect is followed, from a mirror or the hub, so the fetch token
 /// goes to the configured sources only.
 #[tokio::test]
@@ -245,7 +270,9 @@ async fn redirects_are_not_followed() {
     assert_eq!(hub_reads(&h.hub, &hashes[0]), 1, "served by the hub");
 
     let api = HttpHubApi::new(redirect.url.as_str(), WAIT).unwrap();
-    let r = api.body(&h.e.eid(), &hashes[0], 1 << 22, &[7; 32]).await;
+    let r = api
+        .body(&h.e.eid(), &hashes[0], 1 << 22, None, &[7; 32])
+        .await;
     assert!(r.is_err(), "{r:?}");
     assert_eq!(target.requests(), 0, "the redirect target is never asked");
 }
@@ -399,7 +426,9 @@ async fn the_token_is_sent_in_the_wardens_fetch_header() {
     assert_eq!(hub_reads(&h.hub, &hashes[0]), 0, "the mirror served it");
 
     let api = HttpHubApi::new(mirror.url.as_str(), WAIT).unwrap();
-    let r = api.body(&h.e.eid(), &hashes[0], 1 << 22, &[7; 32]).await;
+    let r = api
+        .body(&h.e.eid(), &hashes[0], 1 << 22, None, &[7; 32])
+        .await;
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(
         mirror.with(|l| l.requests[1].1.clone()),

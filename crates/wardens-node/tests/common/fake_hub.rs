@@ -87,7 +87,7 @@ impl FakeHub {
         self.with(|s| s.put_body(env))
     }
 
-    /// An `EnvelopesAvailable` of `envs`, whose bodies it now holds.
+    /// An `EnvelopesAvailable` of `envs` at `seq`s from `first_seq`, whose bodies it now holds.
     pub fn announce(
         &self,
         election_id: ElectionId,
@@ -95,11 +95,16 @@ impl FakeHub {
         envs: &[BallotEnvelope],
     ) -> HubToWarden {
         let items = self.with(|s| {
-            (envs.iter())
-                .map(|e| {
+            (envs.iter().zip(first_seq..))
+                .map(|(e, seq)| {
                     let h = s.put_body(e);
                     let len = s.bodies[&h].len() as u32;
-                    (wardens_protocol::package::pkg_digest(&e.package), h, len)
+                    (
+                        wardens_protocol::package::pkg_digest(&e.package),
+                        h,
+                        len,
+                        seq,
+                    )
                 })
                 .collect()
         });
@@ -334,10 +339,11 @@ impl HubApi for FakeHub {
         id: &ElectionId,
         hash: &Digest,
         max: usize,
+        exact: Option<usize>,
         token: &[u8; 32],
     ) -> Result<BodyAnswer, NodeError> {
         // Served from the files alone: no election lookup.
-        let _ = id;
+        let _ = (id, exact);
         self.with(|s| {
             if s.unreachable {
                 return Err(NodeError::Unreachable("connection refused (fake)".into()));

@@ -566,12 +566,12 @@ pub enum HubToWarden {
         cts: Vec<(Digest, Vec<u8>)>,
     },
     /// A hint: queued packages a member may fetch and check before their offer, as `(package
-    /// digest, body_hash, body length)` in queue order. `first_seq` is the `seq` of the oldest
-    /// unlogged queued row.
+    /// digest, body_hash, body length, seq)` in queue order. `first_seq` is the `seq` of the
+    /// oldest unlogged queued row.
     EnvelopesAvailable {
         election_id: ElectionId,
         first_seq: u64,
-        items: Vec<(Digest, Digest, u32)>,
+        items: Vec<(Digest, Digest, u32, u64)>,
     },
 }
 

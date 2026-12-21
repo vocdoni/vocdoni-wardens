@@ -91,6 +91,27 @@ async fn acks_only_bodies_verified_here() {
     assert!(acked(&r), "{r:?}");
 }
 
+/// After a restart the stored elections not ended take bodies at once: a body failing its proof
+/// is refused `BatchRejected` in the first offer, not left to `BodiesMissing`.
+#[tokio::test]
+async fn after_a_restart_a_failing_body_is_refused_at_once() {
+    let mut h = Harness::new("vs_restart_reject", election(&[0, 1, 2], 2, 2, 1, 3, 193));
+    h.ready().await;
+    h.node = open_node(&h.dir, &h.hub, &h.e);
+    let bad = h.ballot(1, &[1]);
+    let mut forged = h.e.envelope(&bad);
+    forged.validity_proof = Some(vec![9; 32]);
+    let offer = h.offer_envelopes(0, h.head, vec![forged]);
+    let asked = std::time::Instant::now();
+    let (code, detail) = refusal(h.node.handle_push(offer).await);
+    assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        asked.elapsed()
+    );
+}
+
 /// AC2: what is missing is answered `BodiesMissing`, every body verified stays in the set, and
 /// the next offer of the batch fetches only the rest.
 #[tokio::test]
@@ -528,4 +549,66 @@ async fn a_re_offer_with_other_body_hashes_is_conflict_and_no_ack_is_resent() {
     h.commit(batch).await;
     let (code, detail) = refusal(h.node.handle_push(other).await);
     assert_eq!(code, ErrorCode::Conflict, "committed: {detail}");
+}
+
+/// A new session (the hub may have restarted and lost its marks): announced bodies held in the
+/// set are reported again at once, in one `EnvelopesChecked`, and not read again.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_new_session_reports_the_verified_window_without_fetching() {
+    let mut h = Harness::new("vs_reconnect", election(&[0, 1, 2], 2, 2, 1, 4, 191));
+    h.ready().await;
+    let packages = [h.ballot(0, &[1]), h.ballot(1, &[1]), h.ballot(2, &[1])];
+    let envs = h.e.envelopes(&packages);
+    pre_verify(&h, 1, &envs).await;
+    assert_eq!(body_calls(&h.hub).len(), 3);
+    h.hub.with(|s| {
+        s.body_calls.clear();
+        s.sent.clear();
+    });
+    h.node.new_session([7; 32]);
+    let push = h.hub.announce(h.e.eid(), 1, &envs);
+    assert_eq!(h.node.handle_push(push).await, None);
+    let (v, f) = wait_reported(&h.hub, 3).await;
+    let want: Vec<Digest> = packages.iter().map(|p| h.digest(p)).collect();
+    assert_eq!((v, f), (want, vec![]));
+    assert_eq!(h.hub.checked().len(), 1, "one EnvelopesChecked");
+    assert!(body_calls(&h.hub).is_empty(), "no body read again");
+}
+
+/// AC13: over the bound, a row of an earlier announcement still in the hub's queue (its `seq`
+/// at or past the latest `first_seq`) is kept, and the new body is reported `Unavailable`.
+#[tokio::test]
+async fn over_the_bound_a_live_row_of_an_earlier_announcement_stays() {
+    let mut h = Harness::new("vs_bound_live", election(&[0, 1, 2], 2, 2, 1, 3, 192));
+    h.ready().await;
+    {
+        let mut db = h.db();
+        let tx = db.transaction().unwrap();
+        for i in 0..VERIFIED_SET_BOUND - 1 {
+            let d = tagged(i, 0xED);
+            tx.execute(
+                "INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq, ann_seq)
+                 VALUES (?1, ?2, ?2, 0, 1, 100)",
+                rusqlite::params![h.e.eid().as_slice(), d.as_slice()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let announce = |h: &Harness, first_seq: u64, pkg: &[u8], seq: u64| {
+        let mut push = h.hub.announce(h.e.eid(), first_seq, &[h.e.envelope(pkg)]);
+        if let HubToWarden::EnvelopesAvailable { items, .. } = &mut push {
+            items[0].3 = seq;
+        }
+        push
+    };
+    let x = h.ballot(0, &[1]);
+    assert_eq!(h.node.handle_push(announce(&h, 50, &x, 60)).await, None);
+    assert_eq!(wait_reported(&h.hub, 1).await.0, vec![h.digest(&x)]);
+    let y = h.ballot(1, &[1]);
+    assert_eq!(h.node.handle_push(announce(&h, 55, &y, 70)).await, None);
+    let (_, f) = wait_reported(&h.hub, 2).await;
+    assert_eq!(f, vec![(h.digest(&y), ErrorCode::Unavailable)]);
+    assert_eq!(rows_of(&h, &x), 1, "a row still queued at the hub is kept");
 }

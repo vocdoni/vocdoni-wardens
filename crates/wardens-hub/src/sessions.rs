@@ -1406,7 +1406,7 @@ mod tests {
             HubToWarden::EnvelopesAvailable {
                 election_id: [1; 32],
                 first_seq: 300,
-                items: vec![([5; 32], [7; 32], 70_000); 3],
+                items: vec![([5; 32], [7; 32], 70_000, 300); 3],
             },
         ];
         for msg in msgs {
@@ -1537,7 +1537,7 @@ mod tests {
         let hint = EncodedPush::new(&HubToWarden::EnvelopesAvailable {
             election_id: [1; 32],
             first_seq: 0,
-            items: vec![([2; 32], [3; 32], 100)],
+            items: vec![([2; 32], [3; 32], 100, 0)],
         })
         .unwrap();
         // `SessionAccepted` holds one slot; hints fill the queue down to the reserve.

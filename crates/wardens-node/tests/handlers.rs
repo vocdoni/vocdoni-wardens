@@ -1677,19 +1677,14 @@ async fn an_offer_is_judged_by_when_its_bodies_were_verified() {
     let r = h.node.handle_push(h.offer(0, h.head, &both)).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
     past_deadline(&h);
-    let skew = wardens_node::tally::CLOSE_SKEW;
-    let end = now() - skew - 5;
     let r = h
         .node
-        .handle_push_received(
-            h.offer(0, h.head, std::slice::from_ref(&unseen)),
-            end + skew - 1,
-        )
+        .handle_push(h.offer(0, h.head, std::slice::from_ref(&unseen)))
         .await;
     assert_eq!(
         err_code(r),
         ErrorCode::InvalidState,
-        "read in time, never verified in time"
+        "never verified in time"
     );
     // The hub commits `other` without this warden; `held` is re-admitted after a restart.
     h.commit_by_catch_up(vec![other]).await;

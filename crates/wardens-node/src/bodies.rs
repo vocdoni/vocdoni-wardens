@@ -12,7 +12,7 @@ use crate::custody::voter_id_of;
 use crate::store::ElectionRow;
 
 /// One package to fetch: its digest, body address and length (announced, or `u32::MAX` when an
-/// offer named it without one), and the hub `seq` it was announced with.
+/// offer named it without one), and its hub `seq` when announced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Item {
     pub(crate) pkg_digest: Digest,
@@ -22,7 +22,6 @@ pub(crate) struct Item {
 }
 
 /// A body that passed [`check_body`]: the package's public form and what the verified set keeps.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct Verified {
     pub(crate) item: Item,
@@ -119,21 +118,31 @@ pub(crate) fn check_body(
 
 /// Reads announced and offered bodies and hands each result to the sink.
 pub(crate) trait BodyFetcher: Send + Sync {
-    /// Items of one `EnvelopesAvailable`, in queue order; `first_seq` is the hub's oldest
-    /// unlogged row.
-    fn announce(&self, eid: ElectionId, first_seq: u64, items: Vec<Item>);
-    /// Items an offer names, fetched before any announced one (the interim custody reads its
-    /// bodies itself).
-    #[allow(dead_code)]
+    /// Items of one `EnvelopesAvailable` not in the verified set, in queue order.
+    fn announce(&self, eid: ElectionId, items: Vec<Item>);
+    /// Items an offer names, fetched before any announced one; they replace the election's
+    /// earlier offered items.
     fn urgent(&self, eid: ElectionId, items: Vec<Item>);
     /// Drops what is queued for an election that needs no more bodies.
     fn forget(&self, eid: &ElectionId);
+    /// Elections with fetcher state (test hook).
+    #[cfg(feature = "test-hooks")]
+    fn elections(&self) -> usize;
 }
 
 /// Records checked bodies and reports them to the hub in `EnvelopesChecked`.
 pub(crate) trait BodySink: Send + Sync {
     fn verified(&self, eid: ElectionId, v: Vec<Verified>);
     fn failed(&self, eid: ElectionId, f: Vec<(Item, Failed)>);
+    /// Announced items already in the verified set: reported verified, not recorded again.
+    fn held(&self, eid: ElectionId, items: Vec<Item>);
     /// The `first_seq` of the hub's latest announcement, given before its items.
     fn window(&self, eid: ElectionId, first_seq: u64);
+    /// A new session: the hub may have lost its marks, so every item is reported again.
+    fn session(&self);
+    /// Drops the state of an election that needs no more bodies.
+    fn forget(&self, eid: &ElectionId);
+    /// Elections with sink state (test hook).
+    #[cfg(feature = "test-hooks")]
+    fn elections(&self) -> usize;
 }

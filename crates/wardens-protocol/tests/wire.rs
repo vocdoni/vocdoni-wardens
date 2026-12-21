@@ -34,7 +34,7 @@ fn ws_frames_round_trip() {
         HubToWarden::EnvelopesAvailable {
             election_id: [1; 32],
             first_seq: 300,
-            items: vec![([6; 32], [7; 32], 660_000)],
+            items: vec![([6; 32], [7; 32], 660_000, 301)],
         },
         HubToWarden::TallyStart {
             manifest: FinalManifest {

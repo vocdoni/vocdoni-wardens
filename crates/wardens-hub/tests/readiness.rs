@@ -62,6 +62,7 @@ async fn announcements_follow_the_commit_in_queue_order_inside_the_window() {
         for a in &anns {
             for i in &a.2 {
                 let seq = seqs[want.iter().position(|d| *d == i.0).unwrap()];
+                assert_eq!(i.3, seq, "each item carries its own seq");
                 assert!(
                     a.1 <= seq && seq < a.1 + ANNOUNCE_WINDOW,
                     "{seq} outside the window"

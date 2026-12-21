@@ -421,7 +421,12 @@ impl<A: HubApi> Node<A> {
                 seq: None,
             })
             .collect();
-        self.fetcher().urgent(eid, urgent);
+        let fetcher = self.fetcher().clone();
+        blocking(move || {
+            fetcher.urgent(eid, urgent);
+            Ok(())
+        })
+        .await?;
         loop {
             let woken = changes.notified();
             tokio::pin!(woken);
@@ -529,7 +534,6 @@ impl<A: HubApi> Node<A> {
         prev_head: Digest,
         d_b: Digest,
         offer: Offered,
-        _received: u64,
     ) -> Handled {
         let row = self
             .core

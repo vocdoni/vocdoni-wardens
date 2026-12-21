@@ -2,16 +2,16 @@
 //! order, then the hub; offered items before announced ones, at most [`PER_ELECTION`] fetches per
 //! election and [`PER_WARDEN`] in all. Bodies are checked on the blocking pool and the results go
 //! to the sink.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use wardens_protocol::ElectionId;
 use wardens_protocol::body::{body_hash, max_body_len};
-use wardens_protocol::wire::{ANNOUNCE_WINDOW, routes};
+use wardens_protocol::wire::{ANNOUNCE_WINDOW, MAX_BATCH_PACKAGES, routes};
+use wardens_protocol::{Digest, ElectionId};
 
 use crate::bodies::{ANY_LEN, BodyFetcher, BodySink, Failed, Item, Verified, check_body};
 use crate::config::Url;
@@ -42,9 +42,24 @@ const TICK: Duration = Duration::from_secs(1);
 struct Lane {
     urgent: VecDeque<Item>,
     prefetch: VecDeque<Item>,
+    /// Digests of `prefetch` still to fetch; an entry of `prefetch` not in it was taken by an
+    /// offer and is skipped (`stale` of them).
+    queued: HashSet<Digest>,
+    stale: usize,
     running: usize,
     /// Announced items not fetched yet, queued or running: at most `ANNOUNCE_WINDOW`.
     held: u64,
+}
+
+impl Lane {
+    /// Drops the skipped entries once they are half of `prefetch`.
+    fn compact(&mut self) {
+        if self.stale > 0 && self.stale * 2 >= self.prefetch.len() {
+            let queued = &self.queued;
+            self.prefetch.retain(|i| queued.contains(&i.pkg_digest));
+            self.stale = 0;
+        }
+    }
 }
 
 /// What waits and what runs; elections take turns.
@@ -63,26 +78,37 @@ impl Sched {
         self.lanes.entry(eid).or_default()
     }
 
-    /// Queues an announced item; false over the window.
+    /// Queues an announced item, once per digest; false over the window.
     fn prefetch(&mut self, eid: ElectionId, item: Item) -> bool {
         let lane = self.lane(eid);
+        if lane.queued.contains(&item.pkg_digest) {
+            return true;
+        }
         if lane.held >= ANNOUNCE_WINDOW {
             return false;
         }
         lane.held += 1;
+        lane.queued.insert(item.pkg_digest);
         lane.prefetch.push_back(item);
         true
     }
 
-    /// Queues an offered item, taking it out of the announced ones.
-    fn urgent(&mut self, eid: ElectionId, item: Item) {
+    /// Sets an offer's items, at most `MAX_BATCH_PACKAGES`, as the election's offered ones,
+    /// taking them out of the announced ones.
+    fn urgent(&mut self, eid: ElectionId, items: Vec<Item>) {
         let lane = self.lane(eid);
-        let before = lane.prefetch.len();
-        lane.prefetch.retain(|i| i.pkg_digest != item.pkg_digest);
-        lane.held -= (before - lane.prefetch.len()) as u64;
-        if !lane.urgent.contains(&item) {
-            lane.urgent.push_back(item);
+        let mut seen = HashSet::new();
+        lane.urgent = (items.into_iter())
+            .filter(|i| seen.insert(i.pkg_digest))
+            .take(MAX_BATCH_PACKAGES as usize)
+            .collect();
+        for item in &lane.urgent {
+            if lane.queued.remove(&item.pkg_digest) {
+                lane.held -= 1;
+                lane.stale += 1;
+            }
         }
+        lane.compact();
     }
 
     /// The next item to fetch within the bounds: every urgent one before any announced one,
@@ -102,12 +128,12 @@ impl Sched {
                 if lane.running >= PER_ELECTION {
                     continue;
                 }
-                let queue = if urgent {
-                    &mut lane.urgent
+                let item = if urgent {
+                    lane.urgent.pop_front()
                 } else {
-                    &mut lane.prefetch
+                    lane.next_announced()
                 };
-                if let Some(item) = queue.pop_front() {
+                if let Some(item) = item {
                     lane.running += 1;
                     self.total += 1;
                     return Some((eid, item, urgent));
@@ -133,16 +159,20 @@ impl Sched {
     fn drain_prefetch(&mut self) -> Vec<(ElectionId, Item)> {
         let mut out = Vec::new();
         for (eid, lane) in &mut self.lanes {
-            lane.held -= lane.prefetch.len() as u64;
-            out.extend(lane.prefetch.drain(..).map(|i| (*eid, i)));
+            while let Some(item) = lane.next_announced() {
+                lane.held -= 1;
+                out.push((*eid, item));
+            }
         }
         out
     }
 
     fn forget(&mut self, eid: &ElectionId) {
         if let Some(lane) = self.lanes.get_mut(eid) {
-            lane.held -= lane.prefetch.len() as u64;
+            lane.held -= lane.queued.len() as u64;
             lane.prefetch.clear();
+            lane.queued.clear();
+            lane.stale = 0;
             lane.urgent.clear();
         }
         self.tidy(*eid);
@@ -150,12 +180,25 @@ impl Sched {
 
     fn tidy(&mut self, eid: ElectionId) {
         let idle = (self.lanes.get(&eid)).is_some_and(|l| {
-            l.running == 0 && l.held == 0 && l.urgent.is_empty() && l.prefetch.is_empty()
+            l.running == 0 && l.held == 0 && l.urgent.is_empty() && l.queued.is_empty()
         });
         if idle {
             self.lanes.remove(&eid);
             self.order.retain(|e| *e != eid);
         }
+    }
+}
+
+impl Lane {
+    /// The oldest announced item not taken by an offer.
+    fn next_announced(&mut self) -> Option<Item> {
+        while let Some(item) = self.prefetch.pop_front() {
+            if self.queued.remove(&item.pkg_digest) {
+                return Some(item);
+            }
+            self.stale = self.stale.saturating_sub(1);
+        }
+        None
     }
 }
 
@@ -213,7 +256,7 @@ struct Fetcher<A> {
 }
 
 impl<A: HubApi + 'static> BodyFetcher for Fetcher<A> {
-    fn announce(&self, eid: ElectionId, _first_seq: u64, items: Vec<Item>) {
+    fn announce(&self, eid: ElectionId, items: Vec<Item>) {
         let disk = self.disk_ok();
         let max = locked(&self.rows)
             .get(&eid)
@@ -235,17 +278,20 @@ impl<A: HubApi + 'static> BodyFetcher for Fetcher<A> {
     }
 
     fn urgent(&self, eid: ElectionId, items: Vec<Item>) {
-        let mut s = locked(&self.sched);
-        for item in items {
-            s.urgent(eid, item);
-        }
-        drop(s);
+        locked(&self.sched).urgent(eid, items);
         self.wake.notify_one();
     }
 
     fn forget(&self, eid: &ElectionId) {
         locked(&self.sched).forget(eid);
         locked(&self.rows).remove(eid);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn elections(&self) -> usize {
+        let lanes: HashSet<ElectionId> = locked(&self.sched).lanes.keys().copied().collect();
+        let rows = locked(&self.rows);
+        lanes.len() + rows.keys().filter(|e| !lanes.contains(*e)).count()
     }
 }
 
@@ -368,7 +414,11 @@ async fn fetch_one<A: HubApi>(
     }
     let (mut tries, mut waited) = (0, false);
     while tries < 2 {
-        let fault = match src.hub.body(&eid, &item.body_hash, cap, &token).await {
+        let fault = match src
+            .hub
+            .body(&eid, &item.body_hash, cap, exact, &token)
+            .await
+        {
             Ok(BodyAnswer::Bytes(b)) => match check(&core, &row, item, b).await {
                 Checked::Done(r) => {
                     metric(&core, Hub, None);
@@ -580,8 +630,8 @@ mod tests {
         let (a, b) = ([1; 32], [2; 32]);
         assert!(s.prefetch(a, item(1)));
         assert!(s.prefetch(b, item(2)));
-        s.urgent(b, item(3));
-        s.urgent(a, item(4));
+        s.urgent(b, vec![item(3)]);
+        s.urgent(a, vec![item(4)]);
         let order: Vec<u8> = std::iter::from_fn(|| s.next(true))
             .map(|(_, i, _)| i.pkg_digest[0])
             .collect();
@@ -597,7 +647,7 @@ mod tests {
         // An offered item leaves the announced queue and its window slot.
         let mut s = Sched::default();
         assert!(s.prefetch(a, item(1)));
-        s.urgent(a, item(1));
+        s.urgent(a, vec![item(1)]);
         assert_eq!(s.lanes[&a].held, 0);
         assert_eq!(s.next(true).map(|(_, i, u)| (i, u)), Some((item(1), true)));
         assert_eq!(s.next(true), None);
@@ -623,9 +673,7 @@ mod tests {
         assert_eq!(s.next(true), None);
 
         let mut s = Sched::default();
-        for n in 0..20u8 {
-            s.urgent([9; 32], item(n));
-        }
+        s.urgent([9; 32], (0..20u8).map(item).collect());
         assert_eq!(std::iter::from_fn(|| s.next(true)).count(), PER_ELECTION);
     }
 
@@ -634,7 +682,7 @@ mod tests {
     fn no_prefetch_under_the_floor_but_urgent_goes_on() {
         let mut s = Sched::default();
         assert!(s.prefetch([1; 32], item(1)));
-        s.urgent([1; 32], item(2));
+        s.urgent([1; 32], vec![item(2)]);
         assert_eq!(s.next(false).map(|(_, i, _)| i), Some(item(2)));
         assert_eq!(s.next(false), None);
         assert_eq!(s.drain_prefetch(), vec![([1; 32], item(1))]);
@@ -646,8 +694,8 @@ mod tests {
     fn the_window_counts_queued_and_running_announced_items() {
         let mut s = Sched::default();
         let e = [1; 32];
-        for _ in 0..ANNOUNCE_WINDOW {
-            assert!(s.prefetch(e, item(1)));
+        for i in 0..ANNOUNCE_WINDOW as u32 {
+            assert!(s.prefetch(e, item_at(i)));
         }
         assert!(!s.prefetch(e, item(2)));
         let (_, _, urgent) = s.next(true).unwrap();
@@ -657,6 +705,67 @@ mod tests {
         );
         s.done(e, urgent);
         assert!(s.prefetch(e, item(2)));
+    }
+
+    fn item_at(n: u32) -> Item {
+        let mut d = [0x77; 32];
+        d[..4].copy_from_slice(&n.to_be_bytes());
+        Item {
+            pkg_digest: d,
+            body_hash: d,
+            len: 100,
+            seq: Some(u64::from(n)),
+        }
+    }
+
+    /// SPEC.md "Limits": an offer's items replace the election's earlier offered ones, at most
+    /// `MAX_BATCH_PACKAGES` of them.
+    #[test]
+    fn an_offer_replaces_the_offered_items_up_to_a_batch() {
+        let mut s = Sched::default();
+        let e = [3; 32];
+        let n = MAX_BATCH_PACKAGES;
+        s.urgent(e, (0..n + 10).map(item_at).collect());
+        assert_eq!(s.lanes[&e].urgent.len(), MAX_BATCH_PACKAGES as usize);
+        s.urgent(e, vec![item_at(n + 20), item_at(n + 20)]);
+        assert_eq!(
+            s.lanes[&e].urgent,
+            [item_at(n + 20)],
+            "the next offer replaces it"
+        );
+    }
+
+    /// SPEC.md "Limits": an announced digest is queued once; one an offer takes leaves the
+    /// announced queue and its window slot, and is not fetched again from it.
+    #[test]
+    fn offered_items_leave_the_announced_queue_by_digest() {
+        let mut s = Sched::default();
+        let e = [4; 32];
+        let w = ANNOUNCE_WINDOW as u32;
+        for i in 0..w {
+            assert!(s.prefetch(e, item_at(i)));
+        }
+        assert!(s.prefetch(e, item_at(0)), "a digest queued already");
+        assert!(!s.prefetch(e, item_at(w)), "the window is full");
+        let k = MAX_BATCH_PACKAGES;
+        s.urgent(e, (0..k).map(item_at).collect());
+        assert_eq!(s.lanes[&e].held, u64::from(w - k));
+        assert!(s.prefetch(e, item_at(w)));
+        let mut got = Vec::new();
+        while let Some((_, i, urgent)) = s.next(true) {
+            got.push((i, urgent));
+            s.done(e, urgent);
+        }
+        let announced: Vec<Item> = (got.iter()).filter(|g| !g.1).map(|g| g.0).collect();
+        assert_eq!(announced, (k..=w).map(item_at).collect::<Vec<_>>());
+        assert_eq!(got.len(), w as usize + 1);
+        assert!(s.lanes.is_empty(), "an idle lane is dropped");
+        // Taken entries go once they are half of the queue.
+        for i in 0..4 {
+            assert!(s.prefetch(e, item_at(i)));
+        }
+        s.urgent(e, (0..3).map(item_at).collect());
+        assert_eq!(s.lanes[&e].prefetch, [item_at(3)]);
     }
 
     /// SPEC.md "Limits": a mirror that served a wrong body is skipped 60 s, doubling to 10 min;

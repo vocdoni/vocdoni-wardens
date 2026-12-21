@@ -152,6 +152,7 @@ impl<A: HubApi> Node<A> {
             None => self.api.census(&params.election_id).await?,
         };
         let core = self.core.clone();
+        let eid = params.election_id;
         let key = blocking(move || {
             let now = now_secs();
             let (policy, policy_bytes) = policy;
@@ -185,6 +186,7 @@ impl<A: HubApi> Node<A> {
             keyed
         })
         .await?;
+        self.core.gate.hold(eid);
         Ok(Outcome::Reply(WardenToHub::ElectionKey(key)))
     }
 }

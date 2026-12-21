@@ -2500,7 +2500,7 @@ impl Worker {
                 continue;
             }
             let more = more && rows.len() == MAX_ANNOUNCE_ITEMS;
-            let items = rows.iter().map(|r| (r.1, r.2, r.3)).collect();
+            let items = rows.iter().map(|r| (r.1, r.2, r.3, r.0)).collect();
             let Some(push) = EncodedPush::new(&HubToWarden::EnvelopesAvailable {
                 election_id: eid,
                 first_seq,

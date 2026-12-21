@@ -72,13 +72,19 @@ pub(crate) struct SetState {
     unavailable: Recent,
 }
 
-fn with_set<T>(core: &Core, eid: ElectionId, f: impl FnOnce(&mut SetState) -> T) -> T {
-    f(&mut locked(&core.checked_offers).entry(eid).or_default().set)
+/// `f` on the election's set state, created only for an election the gate holds live, so an
+/// ended one (`Core::forget_election`) gets none back.
+fn with_set<T>(core: &Core, eid: ElectionId, f: impl FnOnce(&mut SetState) -> T) -> Option<T> {
+    let mut offers = locked(&core.checked_offers);
+    if !offers.contains_key(&eid) && !core.gate.is_live(&eid) {
+        return None;
+    }
+    Some(f(&mut offers.entry(eid).or_default().set))
 }
 
 /// The signal woken after each record commit and each failure of `eid`.
 pub(crate) fn changes(core: &Core, eid: ElectionId) -> Arc<tokio::sync::Notify> {
-    with_set(core, eid, |s| s.changed.clone())
+    with_set(core, eid, |s| s.changed.clone()).unwrap_or_default()
 }
 
 /// The last failure of `body_hash` in `eid`, a rejection first.
@@ -88,10 +94,11 @@ pub(crate) fn failure(core: &Core, eid: ElectionId, h: &Digest) -> Option<Failur
             .or_else(|| s.unavailable.map.get(h))
             .copied()
     })
+    .flatten()
 }
 
 fn note_failures(core: &Core, eid: ElectionId, f: &[(Digest, Failed)]) {
-    let changed = with_set(core, eid, |s| {
+    let Some(changed) = with_set(core, eid, |s| {
         for (h, why) in f {
             match why {
                 Failed::Unavailable => s.unavailable.insert(*h, why.code(), None),
@@ -100,7 +107,9 @@ fn note_failures(core: &Core, eid: ElectionId, f: &[(Digest, Failed)]) {
             }
         }
         s.changed.clone()
-    });
+    }) else {
+        return;
+    };
     changed.notify_waiters();
 }
 
@@ -109,7 +118,7 @@ fn note_failures(core: &Core, eid: ElectionId, f: &[(Digest, Failed)]) {
 struct Report {
     verified: VecDeque<Digest>,
     failed: VecDeque<(Digest, ErrorCode)>,
-    /// `(digest, announcement first_seq)` reported already, oldest dropped past the window.
+    /// `(digest, seq)` reported already on this session, oldest dropped past the window.
     sent: HashSet<(Digest, u64)>,
     sent_order: VecDeque<(Digest, u64)>,
     last: Option<Instant>,
@@ -126,11 +135,19 @@ struct RecordSink {
 }
 
 impl RecordSink {
-    /// Queues the announced ones of `items` (`None`: verified), each once per announcement.
+    /// Whether `eid` may get new per-election state: held live (`announce::Gate`).
+    fn live(&self, eid: &ElectionId) -> bool {
+        self.core.upgrade().is_some_and(|c| c.gate.is_live(eid))
+    }
+
+    /// Queues the announced ones of `items` (`None`: verified), each once per row and session.
     fn report(&self, eid: ElectionId, items: impl IntoIterator<Item = (Item, Option<ErrorCode>)>) {
         let mut any = false;
         {
             let mut reports = locked(&self.reports);
+            if !reports.contains_key(&eid) && !self.live(&eid) {
+                return;
+            }
             let r = reports.entry(eid).or_default();
             for (item, code) in items {
                 let Some(seq) = item.seq else { continue };
@@ -270,8 +287,32 @@ impl BodySink for RecordSink {
         self.report(eid, f.into_iter().map(|(i, w)| (i, Some(w.code()))));
     }
 
+    fn held(&self, eid: ElectionId, items: Vec<Item>) {
+        self.report(eid, items.into_iter().map(|i| (i, None)));
+    }
+
     fn window(&self, eid: ElectionId, first_seq: u64) {
         locked(&self.windows).insert(eid, first_seq);
+    }
+
+    fn session(&self) {
+        for r in locked(&self.reports).values_mut() {
+            r.sent.clear();
+            r.sent_order.clear();
+        }
+    }
+
+    fn forget(&self, eid: &ElectionId) {
+        locked(&self.queue).retain(|(e, _)| e != eid);
+        locked(&self.windows).remove(eid);
+        locked(&self.reports).remove(eid);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn elections(&self) -> usize {
+        let mut all: HashSet<ElectionId> = locked(&self.windows).keys().copied().collect();
+        all.extend(locked(&self.reports).keys().copied());
+        all.len()
     }
 }
 

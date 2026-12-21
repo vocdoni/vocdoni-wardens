@@ -210,8 +210,6 @@ enum Job {
         reply: Reply,
         /// `None` for an injected push, which is not counted.
         bytes: Option<InboundBytes>,
-        /// Unix seconds when the session read it: a custody offer's deadline is judged at it.
-        received: u64,
     },
     Reconcile,
     /// Upload the proved complaints the hub has not accepted yet.
@@ -498,7 +496,6 @@ impl<A: HubApi + 'static> Shared<A> {
                             out: out.clone(),
                         },
                         bytes: Some(bytes),
-                        received: crate::now_secs(),
                     },
                 );
             }
@@ -539,12 +536,7 @@ async fn worker<A: HubApi + 'static>(
             _ = sh.halted() => return,
         };
         match job {
-            Job::Push {
-                msg,
-                reply,
-                bytes,
-                received,
-            } => {
+            Job::Push { msg, reply, bytes } => {
                 // After the close, a reconciliation sends the Ready or progress and uploads
                 // the complaints the hub lacks.
                 let follow = matches!(
@@ -552,7 +544,7 @@ async fn worker<A: HubApi + 'static>(
                     HubToWarden::TallyStart { .. } | HubToWarden::FreezeRequest { .. }
                 );
                 sh.node
-                    .handle_push_then(*msg, received, |r| match reply {
+                    .handle_push_then(*msg, |r| match reply {
                         Reply::Socket { id, out } => {
                             if let Some(msg) = r {
                                 out.send(Frame { id, msg });
@@ -793,7 +785,7 @@ async fn connect_and_auth<A: HubApi + 'static>(
                     fetch_token,
                 },
         } if warden_id == sh.node.warden_id() => {
-            sh.node.core.set_fetch_token(fetch_token);
+            sh.node.core.session_accepted(fetch_token);
             Ok((sink, stream))
         }
         Frame {
@@ -1114,13 +1106,25 @@ impl WardenHandle {
         let _ = rx.wait_for(|v| *v).await;
     }
 
-    /// Elections that currently hold a worker task and a queue.
     /// The fetch token of the current (or last) session.
     #[cfg(feature = "test-hooks")]
     pub fn fetch_token(&self) -> [u8; 32] {
         self.shared.node.core.fetch_token()
     }
 
+    /// Elections with body state ([`Node::body_state_elections`]).
+    #[cfg(feature = "test-hooks")]
+    pub fn body_state_elections(&self) -> [usize; 4] {
+        self.shared.node.body_state_elections()
+    }
+
+    /// Store reads of announced elections not known live ([`Node::announce_lookups`]).
+    #[cfg(feature = "test-hooks")]
+    pub fn announce_lookups(&self) -> u64 {
+        self.shared.node.announce_lookups()
+    }
+
+    /// Elections that currently hold a worker task and a queue.
     #[cfg(feature = "test-hooks")]
     pub fn election_queues(&self) -> usize {
         lock(&self.shared.queues).len()
@@ -1156,7 +1160,6 @@ impl WardenHandle {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
                 bytes: None,
-                received: crate::now_secs(),
             },
         ))
     }
@@ -1174,7 +1177,6 @@ impl WardenHandle {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
                 bytes: None,
-                received: crate::now_secs(),
             },
         );
         rx.await.unwrap_or(None)

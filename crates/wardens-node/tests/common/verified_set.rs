@@ -197,10 +197,11 @@ impl HubApi for CheckingHub {
         id: &ElectionId,
         hash: &Digest,
         max: usize,
+        exact: Option<usize>,
         token: &[u8; 32],
     ) -> Result<BodyAnswer, NodeError> {
         tokio::time::sleep(self.body_delay).await;
-        self.inner.body(id, hash, max, token).await
+        self.inner.body(id, hash, max, exact, token).await
     }
     fn notify(&self, msg: WardenToHub) {
         if let WardenToHub::EnvelopesChecked { verified, .. } = &msg {

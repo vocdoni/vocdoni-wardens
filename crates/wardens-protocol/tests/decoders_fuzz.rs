@@ -201,7 +201,7 @@ fn protocol_14_messages_decode_strictly() {
     let hub = HubToWarden::EnvelopesAvailable {
         election_id: [1; 32],
         first_seq: 200,
-        items: vec![([2; 32], [3; 32], 660_000)],
+        items: vec![([2; 32], [3; 32], 660_000, 201)],
     };
     let warden = [
         WardenToHub::EnvelopesChecked {

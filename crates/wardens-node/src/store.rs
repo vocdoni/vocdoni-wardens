@@ -1511,7 +1511,7 @@ pub struct VerifiedIn {
     pub cast_at: u64,
     /// This warden's clock (unix s) at the end of the check.
     pub verified_at: u64,
-    /// The `first_seq` of the announcement it came with; `None` for an offer or catch-up fetch.
+    /// The row's announced `seq`; `None` for an offer or catch-up fetch.
     pub ann_seq: Option<u64>,
     /// The package's public form.
     pub package: Vec<u8>,
@@ -1557,7 +1557,8 @@ fn held_outside_pending(
 
 /// Records verified bodies of `eid` in the caller's transaction (SPEC.md "Custody", "Bounds"),
 /// [`VALIDATED_PER_VOTER`] rows per voter. A pre-verification over [`VERIFIED_SET_BOUND`] first
-/// drops rows announced below `first_seq`, then is not recorded.
+/// drops rows whose announced `seq` is below `first_seq` (gone from the hub's queue), then is not
+/// recorded.
 pub fn record_verified(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
@@ -1739,6 +1740,20 @@ pub fn held_bodies(
         out.push(held);
     }
     Ok(out)
+}
+
+/// For each `(pkg_digest, body_hash)`, whether the verified set holds it with that body.
+pub fn verified_bodies(
+    conn: &Connection,
+    eid: &ElectionId,
+    items: &[(Digest, Digest)],
+) -> Result<Vec<bool>, StoreError> {
+    let mut q = conn.prepare_cached(
+        "SELECT 1 FROM validated WHERE election_id = ?1 AND pkg_digest = ?2 AND body_hash = ?3",
+    )?;
+    (items.iter())
+        .map(|(d, h)| Ok(q.exists(params![eid.as_slice(), d.as_slice(), h.as_slice()])?))
+        .collect()
 }
 
 /// Marks the verified-set rows of acked packages the voter's most recent, so a held ballot's

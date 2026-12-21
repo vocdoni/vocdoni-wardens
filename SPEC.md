@@ -421,15 +421,16 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   of at most `RECORD_GROUP_BODIES` (16) bodies or `RECORD_GROUP_WAIT` (25 ms) per
   `synchronous=FULL` transaction: the package's public form in `package_bodies` and a `validated`
   row keyed by `(election_id, pkg_digest)` with its `body_hash`, `verified_at` (the warden's
-  clock at the end of the check) and, for an announced body, the announcement's `first_seq`. Only
+  clock at the end of the check) and, for an announced body, the row's announced `seq`. Only
   after that commit does `EnvelopesChecked` name it. A body that hashes right and fails a check
   fails from every source, since its address fixes the bytes: it is kept in memory by address with
   its code (at most `ANNOUNCE_WINDOW` per election) and never fetched again for an offer. The set
   survives a restart; fetches in flight do not. A voter keeps at most `VALIDATED_PER_VOTER` (4)
   rows, the least recently verified (or acked) evicted, and an election at most
   `2 × ANNOUNCE_WINDOW` rows outside a pending batch: over it the warden first drops the rows
-  announced below the latest announcement's `first_seq`, then records no pre-verification and
-  reports it `Unavailable`. Bodies fetched for an offer or a catch-up are always recorded.
+  whose announced `seq` is below the latest announcement's `first_seq` (rows that left the hub's
+  queue), then records no pre-verification and reports it `Unavailable`. Bodies fetched for an
+  offer or a catch-up are always recorded.
 - **The check, in order.** (1) `digests`, `body_hashes` and `cts` of equal length, at most
   `MAX_BATCH_PACKAGES`, else `BadRequest`; an offer of the stored pending or committed batch (its
   `D_b` and digests) whose `body_hashes` differ from the stored ones is refused `Conflict`, and no
@@ -1416,7 +1417,8 @@ is answered 202 too. A crash before the answer leaves the client to send again a
 **Batches.** Each election's worker forms batches from its queue, one in custody at a time, and
 only while at least `quorum_q` committee members are connected. After each enqueue commit the
 worker announces the new rows to every connected member (`EnvelopesAvailable`: package digest,
-`body_hash` and length in `seq` order, with `first_seq` the oldest unlogged row), at most
+`body_hash`, length and `seq` of each row in `seq` order, with `first_seq` the oldest unlogged
+row), at most
 `MAX_ANNOUNCE_ITEMS` (1,024) rows a push and `MAX_PUSHES_PER_SEC` (4) pushes a second per member,
 never a row at or past `first_seq + ANNOUNCE_WINDOW`, also while a batch is in custody; a member
 that connects gets the unlogged rows inside the window again. An announcement is a hint: it is
@@ -4200,7 +4202,15 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   `max_body_len`. An election holds at most `ANNOUNCE_WINDOW` announced items queued or in flight,
   and under 2 GiB free nothing is pre-fetched; announced items over the window, longer than the
   params' `max_body_len`, or under the disk floor are reported `Unavailable` without a read and
-  fetched on the offer.
+  fetched on the offer. An announced digest is queued once; an offer's items, at most
+  `MAX_BATCH_PACKAGES`, replace the election's earlier offered items.
+- Announcements at a warden. A warden takes `EnvelopesAvailable` only for an election it holds
+  that has not ended, and keeps no state for any other; from the session it takes at most
+  `MAX_PUSHES_PER_SEC` a second per election (bursts of twice that) and reads its store at that
+  rate for elections it does not know, dropping the rest, so a flooding hub only loses its own
+  hints. Items whose body the verified set holds with the announced `body_hash` are reported
+  verified at once, not read again, and a new session reports every announced item again (the
+  hub's marks may be gone). An election that ends drops its announcement, fetch and report state.
 - Wardens and the hub verify the ballot proofs of a batch on up to `MAX_PROOF_THREADS` (32)
   threads, fewer on a machine with fewer cores (about 2 ms per proof); the reported failure is the
   lowest failing position.

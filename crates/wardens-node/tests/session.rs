@@ -715,7 +715,7 @@ async fn answer_http(mut tcp: TcpStream, route: fn(&str) -> (u16, Vec<u8>)) {
 }
 
 /// Seeds of the elections whose ceremony these tests run; their censuses depend only on it.
-const CEREMONY_SEEDS: [u64; 6] = [40, 41, 42, 44, 45, 46];
+const CEREMONY_SEEDS: [u64; 7] = [40, 41, 42, 44, 45, 46, 47];
 
 /// `GET /census` and `GET /policy` of the elections of [`CEREMONY_SEEDS`]; anything else is
 /// 404.
@@ -816,11 +816,51 @@ async fn a_hub_that_does_not_answer_is_unreachable() {
 }
 
 /// Spec "Warden: fetch, verify, record": `EnvelopesAvailable` is handled outside the election's
-/// queue. A ceremony stalls that queue on the hub's policy read; the announcement is still
-/// handed to the fetcher, whose report (no row yet: `Unavailable`) comes back at once.
+/// queue. A catch-up stalls that queue on a hub read; the announcement of the held election is
+/// still handed to the fetcher, whose report (the hub has no body: `Unavailable`) comes back.
 #[tokio::test]
 async fn envelopes_available_bypasses_the_election_queue() {
     let e = election(&[0, 1, 2], 2, 2, 1, 2, 47);
+    let (hub, url) = stalling_hub().await;
+    let handle = run(config("announce_bypass", url)).await.unwrap();
+    let (mut ws, _) = hub.accept().await;
+    send(&mut ws, 1, e.ceremony_request()).await;
+    assert!(matches!(
+        recv(&mut ws).await.msg,
+        WardenToHub::ElectionKey(_)
+    ));
+    let committed = HubToWarden::BatchCommitted {
+        election_id: e.eid(),
+        batch_no: 0,
+        d_b: [0; 32],
+        log_head: [0; 32],
+    };
+    send(&mut ws, 2, committed).await;
+    let item = ([0xD1; 32], [0xB1; 32], 1000, 1);
+    let announce = HubToWarden::EnvelopesAvailable {
+        election_id: e.eid(),
+        first_seq: 1,
+        items: vec![item],
+    };
+    send(&mut ws, 3, announce).await;
+    let r = timeout(Duration::from_secs(5), recv(&mut ws))
+        .await
+        .expect("a report while the catch-up is stalled");
+    assert!(r.id & (1 << 63) != 0, "warden-initiated");
+    assert_eq!(
+        r.msg,
+        WardenToHub::EnvelopesChecked {
+            election_id: e.eid(),
+            verified: vec![],
+            failed: vec![(item.0, ErrorCode::Unavailable)],
+        }
+    );
+    handle.kill().await;
+}
+
+/// A hub answering the ceremony's census and policy reads and the body route ([`census_route`])
+/// and holding every other request until the warden goes away.
+async fn stalling_hub() -> (FakeWsHub, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -831,12 +871,12 @@ async fn envelopes_available_bypasses_the_election_queue() {
                 let mut head = [0u8; 2048];
                 let n = tcp.peek(&mut head).await.unwrap_or(0);
                 let text = String::from_utf8_lossy(&head[..n]).to_lowercase();
+                let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
                 if text.contains("upgrade: websocket") {
                     let _ = tx.send(tcp);
-                } else if text.contains("/bodies/") {
+                } else if census_route(&path).0 == 200 || path.contains("/bodies/") {
                     answer_http(tcp, census_route).await;
                 } else {
-                    // The ceremony's reads hang until the warden goes away.
                     let mut buf = [0u8; 1024];
                     while tcp.read(&mut buf).await.is_ok_and(|n| n > 0) {}
                 }
@@ -847,27 +887,80 @@ async fn envelopes_available_bypasses_the_election_queue() {
         sessions: tokio::sync::Mutex::new(rx),
         registry: trusted_all(),
     };
-    let handle = run(config("announce_bypass", url)).await.unwrap();
+    (hub, url)
+}
+
+/// SPEC.md "Limits": a hub flooding announcements leaves the warden bounded. 10^5 of elections
+/// it does not hold cost at most the look-ups' rate in store reads and leave no state; 100 in a
+/// second of a held one are taken at `MAX_PUSHES_PER_SEC`, after a burst of twice that.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_announcement_flood_leaves_the_warden_bounded() {
+    let (hub, handle) = start("announce_flood").await;
     let (mut ws, _) = hub.accept().await;
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 47);
     send(&mut ws, 1, e.ceremony_request()).await;
-    let item = ([0xD1; 32], [0xB1; 32], 1000);
-    let announce = HubToWarden::EnvelopesAvailable {
-        election_id: e.eid(),
-        first_seq: 1,
-        items: vec![item],
-    };
-    send(&mut ws, 2, announce).await;
-    let r = timeout(Duration::from_secs(5), recv(&mut ws))
-        .await
-        .expect("a report while the ceremony is stalled");
-    assert!(r.id & (1 << 63) != 0, "warden-initiated");
-    assert_eq!(
-        r.msg,
-        WardenToHub::EnvelopesChecked {
+    assert!(matches!(
+        recv(&mut ws).await.msg,
+        WardenToHub::ElectionKey(_)
+    ));
+    let t0 = std::time::Instant::now();
+    for i in 0..100_000u64 {
+        let mut eid = [0xE7; 32];
+        eid[..8].copy_from_slice(&i.to_be_bytes());
+        let msg = HubToWarden::EnvelopesAvailable {
+            election_id: eid,
+            first_seq: 1,
+            items: vec![(eid, eid, 1000, 1)],
+        };
+        let bytes = encode(&Frame { id: 10 + i, msg }).unwrap();
+        ws.feed(Message::Binary(bytes.into())).await.unwrap();
+    }
+    ws.flush().await.unwrap();
+    let start = std::time::Instant::now();
+    for i in 0..100u32 {
+        let mut d = [0xC3; 32];
+        d[..4].copy_from_slice(&i.to_be_bytes());
+        let msg = HubToWarden::EnvelopesAvailable {
             election_id: e.eid(),
-            verified: vec![],
-            failed: vec![(item.0, ErrorCode::Unavailable)],
+            first_seq: 1,
+            items: vec![(d, d, 1000, 1 + u64::from(i))],
+        };
+        send(&mut ws, 200_000 + u64::from(i), msg).await;
+        tokio::time::sleep(Duration::from_millis(9)).await;
+    }
+    let span = start.elapsed().as_secs_f64();
+    let mut taken = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        let Message::Binary(b) = m else { continue };
+        let f: Frame<WardenToHub> = decode(&b).unwrap();
+        if let WardenToHub::EnvelopesChecked {
+            election_id,
+            verified,
+            failed,
+        } = f.msg
+        {
+            assert_eq!(election_id, e.eid(), "only the held election is reported");
+            taken += verified.len() + failed.len();
         }
+    }
+    let most = 8 + (4.0 * span).ceil() as usize + 1;
+    assert!(
+        (1..=most).contains(&taken),
+        "{taken} of 100 taken in {span} s"
+    );
+    let lookups = handle.announce_lookups();
+    let budget = 8 + 4 * (t0.elapsed().as_secs() + 1);
+    assert!(
+        lookups <= budget,
+        "{lookups} store reads of unknown elections"
+    );
+    let [gate, offers, fetcher, sink] = handle.body_state_elections();
+    assert_eq!(gate, 1, "only the held election");
+    assert!(
+        offers <= 1 && fetcher <= 1 && sink <= 1,
+        "{offers} {fetcher} {sink}"
     );
     handle.kill().await;
 }

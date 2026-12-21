@@ -153,7 +153,7 @@ struct Shared {
 }
 
 /// One `EnvelopesAvailable`: election, `first_seq` and items.
-pub type Announcement = (ElectionId, u64, Vec<(Digest, Digest, u32)>);
+pub type Announcement = (ElectionId, u64, Vec<(Digest, Digest, u32, u64)>);
 
 struct Conn {
     out: mpsc::UnboundedSender<Frame<WardenToHub>>,
@@ -564,14 +564,14 @@ async fn fetch(
 async fn check(
     s: &Shared,
     eid: &ElectionId,
-    items: &[(Digest, Digest, u32)],
+    items: &[(Digest, Digest, u32, u64)],
 ) -> Option<WardenToHub> {
     let b = s.behavior.lock().unwrap().clone();
     if !b.check_announced {
         return None;
     }
     let (mut verified, mut failed) = (Vec::new(), Vec::new());
-    for (d, h, _) in items {
+    for (d, h, _, _) in items {
         if let Some((_, code)) = b.check_failed.iter().find(|(f, _)| f == d) {
             failed.push((*d, *code));
         } else if fetch_one(s, eid, d, h).await {
