@@ -181,8 +181,8 @@ pub struct HubArgs {
     /// Ballot body reads served at once without a member's fetch token (default 8).
     #[arg(long)]
     pub body_reads: Option<usize>,
-    /// Bytes per second of those reads, hub-wide, while an election takes ballots or drains its
-    /// queue (default 16 MiB/s).
+    /// Bytes per second of those reads, hub-wide, while an election takes ballots or drains and
+    /// ballots are queued or a member read in the last 5 s (default 16 MiB/s).
     #[arg(long)]
     pub body_read_rate: Option<u64>,
     /// The same rate at other times (default: unlimited).

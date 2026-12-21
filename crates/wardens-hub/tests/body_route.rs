@@ -277,7 +277,10 @@ async fn public_seats_and_rate_answer_503_with_retry_after() {
     })
     .await;
     let (a, eid) = (c.addr(), org.eid());
-    // The rate: the first read passes and leaves the bucket in debt.
+    // A member's read is custody demand: the rate applies. The first public read passes and
+    // leaves the bucket in debt.
+    let token = c.wardens[0].fetch_token();
+    assert_eq!(get_body(a, &eid, &big, Some(token)).await.status, 200);
     assert_eq!(get_body(a, &eid, &big, None).await.status, 200);
     let refused = get_body(a, &eid, &big, None).await;
     assert_eq!(refused.status, 503);
@@ -305,6 +308,31 @@ async fn public_seats_and_rate_answer_503_with_retry_after() {
     store.release();
     held.await.unwrap();
     assert_eq!(get_body(a, &eid, &big, None).await.status, 200);
+    c.kill().await;
+}
+
+/// With an election open but no ballot queued and no member reading, public reads are not
+/// limited by `body_read_rate`; a member's read turns the rate on for the next few seconds.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_voting_rate_applies_only_under_custody_demand() {
+    let store = Arc::new(Double::default());
+    let (big, bytes) = blob(10_000, 4);
+    store.put(big, BodyRead::Present(bytes));
+    let (c, org) = with_store("body_route_demand", &store, true, |cfg| {
+        cfg.body_read_rate = 1
+    })
+    .await;
+    let (a, eid) = (c.addr(), org.eid());
+    for _ in 0..12 {
+        assert_eq!(get_body(a, &eid, &big, None).await.status, 200);
+    }
+    let token = c.wardens[0].fetch_token();
+    assert_eq!(get_body(a, &eid, &big, Some(token)).await.status, 200);
+    assert_eq!(get_body(a, &eid, &big, None).await.status, 200);
+    let refused = get_body(a, &eid, &big, None).await;
+    assert_eq!(refused.status, 503);
+    assert!(refused.retry_after.is_some());
     c.kill().await;
 }
 
@@ -479,4 +507,29 @@ async fn the_body_route_answers_with_the_reader_pool_exhausted() {
         "the log answers once a reader is back"
     );
     c.kill().await;
+}
+
+/// A ballot queued and not yet in custody is custody demand: public reads are limited by
+/// `body_read_rate` while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_ballots_turn_the_voting_rate_on() {
+    let mut s = common::readiness::Setup::new("body_route_queued", 2, |cfg| {
+        cfg.body_read_rate = 1;
+    })
+    .await;
+    for w in &s.c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let envs = s.ballots(0..1);
+    let hash = s.body_hash(&envs[0]);
+    s.submit(&envs).await;
+    let (a, eid) = (s.c.addr(), s.eid());
+    let limited = wait_for(sc(Duration::from_secs(20)), || async {
+        let got = get_body(a, &eid, &hash, None).await;
+        (got.status == 503).then_some(got)
+    })
+    .await
+    .expect("reads are limited while the ballot waits");
+    assert!(limited.retry_after.is_some());
+    s.c.kill().await;
 }

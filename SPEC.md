@@ -3194,7 +3194,8 @@ residual bound under [Proven complaints](#10-proven-complaints).
 - Body reads (`GET /bodies/{body_hash}`, [Body route](#body-route)) take no database reader and no
   heavy-read seat. A committee member's fetch token holds at most 16 seats per election, ν × 16 per
   election in all; every other read, and a member's beyond 16, shares `--body-reads` seats (default
-  8) and, while an election on the hub is between its `start` and the end of its close drain, a
+  8) and, while an election on the hub is between its `start` and the end of its close drain and
+  custody wants the link (ballots queued or in custody, or a member read a body in the last 5 s), a
   hub-wide `--body-read-rate` (default 16 MiB/s); the rest of the time `--body-read-rate-idle`
   (default unlimited). Over a limit the answer is 503 with `Retry-After`, counted in
   `body_reads_rejected_total{pool}`, and served bytes in `egress_bytes{member}` and

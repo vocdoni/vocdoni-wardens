@@ -199,7 +199,7 @@ rows have their own flags:
 |---|---|
 | `--ready-wait-ms N` | The oldest queued ballot is offered anyway this long after its announcement when fewer than q members reported it verified (default 2000) |
 | `--body-reads N` | Body reads served at once to requests without a member's fetch token, and to a member's beyond its 16 seats per election (default 8) |
-| `--body-read-rate BYTES` | Bytes per second of those reads, for the whole hub, while an election takes ballots or drains its queue (default 16 MiB/s) |
+| `--body-read-rate BYTES` | Bytes per second of those reads, for the whole hub, while an election takes ballots or drains and custody needs the link: ballots queued or a member read in the last 5 s (default 16 MiB/s) |
 | `--body-read-rate-idle BYTES` | The same rate at other times (default: unlimited) |
 
 ### Retention, disk space and metrics

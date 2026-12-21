@@ -3,7 +3,7 @@
 //! with a live fetch token keep seats of their own; every other read shares the public seats and
 //! rate.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -27,6 +27,9 @@ const UNLOGGED_CACHE: &str = "public, max-age=3600";
 const LOGGED_CACHE: &str = "public, max-age=31536000, immutable";
 /// Longest `Retry-After` of a rate refusal.
 const MAX_RETRY_AFTER: u64 = 30;
+/// How long a member's body read keeps the voting-time rate on, so it does not flap between
+/// batches.
+const MEMBER_HOLD_MS: i64 = 5_000;
 
 /// What a worker tells the route about its election: the committee and when it takes ballots.
 #[derive(Default)]
@@ -34,6 +37,8 @@ pub struct BodyGate {
     committee: OnceLock<(Vec<WardenId>, i64)>,
     /// End of the close drain (unix ms) while the election is `Ready`, else 0.
     voting_until_ms: AtomicI64,
+    /// Ballots are queued, offered or in custody (as of the worker's last queue read).
+    queue_busy: AtomicBool,
 }
 
 impl BodyGate {
@@ -42,6 +47,14 @@ impl BodyGate {
         self.committee
             .get_or_init(|| (committee.to_vec(), start_ms));
         self.voting_until_ms.store(until_ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_queue_busy(&self, busy: bool) {
+        self.queue_busy.store(busy, Ordering::Relaxed);
+    }
+
+    pub(crate) fn queue_busy(&self) -> bool {
+        self.queue_busy.load(Ordering::Relaxed)
     }
 
     fn has_member(&self, w: &WardenId) -> bool {
@@ -63,6 +76,8 @@ pub struct BodySeats {
     public: Arc<Semaphore>,
     members: Arc<Mutex<HashMap<(ElectionId, WardenId), usize>>>,
     rate: Mutex<Bucket>,
+    /// When a committee member last read a body (unix ms), 0 for never.
+    member_read_ms: AtomicI64,
 }
 
 struct Bucket {
@@ -79,7 +94,16 @@ impl BodySeats {
                 balance: 1.0,
                 at: Instant::now(),
             }),
+            member_read_ms: AtomicI64::new(0),
         }
+    }
+
+    fn note_member_read(&self, now: i64) {
+        self.member_read_ms.store(now, Ordering::Relaxed);
+    }
+
+    pub(crate) fn member_read_since(&self, now: i64) -> bool {
+        now.saturating_sub(self.member_read_ms.load(Ordering::Relaxed)) < MEMBER_HOLD_MS
     }
 
     fn member_seat(&self, key: (ElectionId, WardenId)) -> Option<Seat> {
@@ -186,6 +210,9 @@ async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Ser
         .and_then(|v| parse_hex32(v).ok())
         .and_then(|t| app.sessions.member_of_token(&t))
         .filter(|m| handle.as_ref().is_some_and(|h| h.body.has_member(m)));
+    if member.is_some() {
+        app.body_seats.note_member_read(now_ms());
+    }
     // A member over its seats takes a public one.
     let member_seat = member.and_then(|m| app.body_seats.member_seat((eid, m)));
     let (seat, limited, served_to) = match member_seat {
@@ -239,11 +266,12 @@ async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Ser
     }
 }
 
-/// A public seat and whether the shared rate applies (while ballots are taken or drained, else
-/// only `--body-read-rate-idle`). `Retry-After` is 1 s over the seats and the time the rate
+/// A public seat and whether the shared rate applies (while an election takes ballots or drains
+/// and custody wants the link: ballots queued or a member read in the last 5 s; else only
+/// `--body-read-rate-idle`). `Retry-After` is 1 s over the seats and the time the rate
 /// needs to pay off its debt over the rate.
 fn public_seat(app: &AppState, pool: ReadPool) -> Result<(Seat, bool), Response> {
-    let rate = if app.any_voting(now_ms()) {
+    let rate = if app.custody_demand(now_ms()) {
         Some(app.config.body_read_rate)
     } else {
         app.config.body_read_rate_idle

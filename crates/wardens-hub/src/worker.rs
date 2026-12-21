@@ -1179,6 +1179,9 @@ impl Worker {
         self.handle
             .body
             .publish(&self.params.committee, self.params.start, until);
+        if self.state != ElectionState::Ready {
+            self.handle.body.set_queue_busy(false);
+        }
     }
 
     /// When the election stopped taking ballots (unix ms): the organizer close or `end`,
@@ -1253,7 +1256,9 @@ impl Worker {
             Ok(p) => p,
             Err(e) => return self.db_failed("read the queue", &e),
         };
-        if matches!(&pick, Pick::Fresh(w, _) if w.is_empty()) {
+        let empty = matches!(&pick, Pick::Fresh(w, _) if w.is_empty());
+        self.handle.body.set_queue_busy(!empty);
+        if empty {
             self.handle.set_stats(|s| s.blocked = None);
             self.set_waiting(0);
             return Ok(());
