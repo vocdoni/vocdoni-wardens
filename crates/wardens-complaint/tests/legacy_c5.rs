@@ -78,3 +78,28 @@ fn a_relabelled_0xc5_proof_is_refused() {
         "{res:?}"
     );
 }
+
+/// The reverse: a current proof relabelled `0xC5` for a legacy-suite election is refused before
+/// any check (its 32-digest caps against the profile's one), as it is by a new election.
+#[test]
+fn a_relabelled_0xc6_proof_is_refused_by_a_legacy_election() {
+    use wardens_complaint::prove_complaint;
+    use wardens_crypto::{KemDecapsKey, KemSeed};
+    let r = recorded();
+    let seed = KemSeed::from_bytes(&[0x42; 64]);
+    assert_eq!(KemDecapsKey::from_seed(&seed).encaps_key().to_bytes(), r.ek);
+    let (claim, proof) = prove_complaint(&seed, r.ek, r.ct, r.index, &r.ctx).unwrap();
+    assert_eq!(
+        (claim.clone(), proof[0]),
+        (r.claim.clone(), COMPLAINT_PROOF_VERSION)
+    );
+    under(PROOF_SUITE, &r, &claim, &proof).unwrap();
+    let mut relabelled = proof;
+    relabelled[0] = LEGACY_COMPLAINT_PROOF_VERSION;
+    let cap = ComplaintError::Wire("a commitment is not the profile's cap").to_string();
+    for suite in LEGACY_PROOF_SUITES {
+        let res = under(suite, &r, &claim, &relabelled);
+        assert!(matches!(res, Err(ref e) if e.to_string() == cap), "{res:?}");
+    }
+    assert!(under(PROOF_SUITE, &r, &claim, &relabelled).is_err());
+}

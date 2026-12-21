@@ -786,8 +786,8 @@ fn supported_statements() -> Vec<(String, Statement, Vec<p3_lookup::Lookups<Val>
 }
 
 /// At every supported shape the complaint profile keeps conjectured >= 100 bits and proven >= 100
-/// under DKT26 and both BCHKS25 readings (weakest round), DKT26 equal to Plonky3's figure; one
-/// query fewer, or the ballot's 19-bit batch PoW, fails. The legacy profile clears DKT26 only.
+/// under DKT26 and both BCHKS25 readings (weakest round), DKT26 equal to Plonky3's figure; a query
+/// fewer, or a bit less PoW at any site, fails. The legacy profile clears DKT26 only.
 #[test]
 fn complaint_keeps_100_bits() {
     use wardens_circuit::config::fri_parameters_of;
@@ -805,7 +805,18 @@ fn complaint_keeps_100_bits() {
         batch_pow_bits: wardens_circuit::config::BALLOT_BATCH_POW_BITS,
         ..COMPLAINT
     };
-    let (mut fewer_fails, mut ballot_pow_fails) = (false, false);
+    let fri = |query_pow_bits, commit_pow_bits| ComplaintProfile {
+        fri: FriProfile {
+            query_pow_bits,
+            commit_pow_bits,
+            ..COMPLAINT.fri
+        },
+        ..COMPLAINT
+    };
+    let (q, c) = (COMPLAINT.fri.query_pow_bits, COMPLAINT.fri.commit_pow_bits);
+    // Each knob a bit lower fails somewhere: queries, query, commit and batch PoW.
+    let short = [fewer, fri(q - 1, c), fri(q, c - 1), ballot_pow];
+    let mut fails = [false; 4];
     let mut worst = [(f64::MAX, f64::MAX); 3];
     for (label, st, lookups) in supported_statements() {
         let b = bits_with(&st, &lookups, &COMPLAINT);
@@ -816,6 +827,8 @@ fn complaint_keeps_100_bits() {
         let lb = COMPLAINT.fri.log_blowup;
         let i = measured_instance_at(&st.tables, &st.heights, &lookups, lb);
         let (_, p3, ..) = bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
+        // Pinned: every batched column more lowers the batch term.
+        assert_eq!(i.shape.num_batched_functions, 11_977, "{label}");
         assert!(
             (b.proven[0].weakest - p3).abs() < 1e-9,
             "{label}: DKT26 {p3}"
@@ -828,15 +841,26 @@ fn complaint_keeps_100_bits() {
             "{label}: {legacy}"
         );
         assert!(!legacy.meets_thresholds(), "{label}: {legacy}");
-        fewer_fails |= !bits_with(&st, &lookups, &fewer).meets_thresholds();
-        ballot_pow_fails |= !bits_with(&st, &lookups, &ballot_pow).meets_thresholds();
+        for (f, p) in fails.iter_mut().zip(&short) {
+            *f |= !bits_with(&st, &lookups, p).meets_thresholds();
+        }
     }
     eprintln!(
         "worst proven {:?}: {:.2} / {:.2} / {:.2} (summed {:.2} / {:.2} / {:.2})",
         MCAS, worst[0].0, worst[1].0, worst[2].0, worst[0].1, worst[1].1, worst[2].1
     );
-    assert!(fewer_fails, "{} queries also pass", fewer.fri.num_queries);
-    assert!(ballot_pow_fails, "the ballot's batch PoW also passes");
+    assert_eq!(
+        fails, [true; 4],
+        "queries, query, commit and batch PoW a step lower"
+    );
+    // SPEC §11's figures, weakest round and union bound, under DKT26 and both BCHKS25 readings.
+    let pinned = [(105.05, 103.05), (101.99, 100.69), (100.20, 97.94)];
+    for (mca, (w, p)) in MCAS.iter().zip(worst.iter().zip(pinned)) {
+        assert!(
+            (w.0 - p.0).abs() < 0.01 && (w.1 - p.1).abs() < 0.01,
+            "{mca:?}: {w:?}"
+        );
+    }
 }
 
 /// Zero knowledge at the profile's queries: every table is at least `2 · (queries + 2 · 2)` rows

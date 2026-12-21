@@ -78,11 +78,15 @@ const _: () = assert!(COMPLAINT_PROOF_VERSION == wardens_ballot::params::PROOF_S
 const _: () =
     assert!(LEGACY_COMPLAINT_PROOF_VERSION == wardens_ballot::params::LEGACY_PROOF_SUITES[1][1]);
 // p3-challenger asserts `bits < usize::BITS`, which is 32 in the browser (wasm32).
-const _: () = assert!(
-    COMPLAINT.batch_pow_bits < 32
-        && COMPLAINT.fri.query_pow_bits < 32
-        && COMPLAINT.fri.commit_pow_bits < 32
-);
+const _: () = {
+    let both = [COMPLAINT, LEGACY_COMPLAINT];
+    let mut k = 0;
+    while k < both.len() {
+        let p = both[k];
+        assert!(p.batch_pow_bits < 32 && p.fri.query_pow_bits < 32 && p.fri.commit_pow_bits < 32);
+        k += 1;
+    }
+};
 /// What `verify_complaint` takes: the current profile only.
 pub const CURRENT: &[ComplaintProfile] = &[COMPLAINT];
 /// A complaint proof is about 2.0 MB, 2.44 MB at `0xC5` (README §Measurements); the blob cap is
