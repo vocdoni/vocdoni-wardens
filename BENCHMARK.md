@@ -7,8 +7,10 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 
 | What | Result |
 |---|---|
-| Verified election on a LAN cluster | 100,000 voters, ~109.7k ballots, every ballot with its STARK, ν = 5: submitted in ~12 min, logged in 42 min (~43 ballots/s end to end, ~67/s while logging), `Finished` 44.5 s after the close, tally exact; full audit with every proof 104 s (76 GB); hard-kill round (20k voters) finished `Consistent` with 0 errors |
-| What limits verified ingest | the hub's bandwidth: each warden receives every proof (~2.8 GB/min per warden), which saturates 1 GbE |
+| Verified election on a LAN cluster (protocol 14) | about 120k ballots with real proofs, ν = 5: 141 ballots/s end to end while voting (3.3 times protocol 12), 207 ballots/s draining a full queue; tally exact, `Consistent`, full audit with every proof 195 s (67 GB) |
+| Verified size sweep, one machine | 11 elections, ν = 3 to 16, all four layouts from 2 to 64 entries, 1k to 22k ballots, 8 elections at once, a warden and the hub killed mid-vote: every tally exact and every audit passed |
+| Verified election on a LAN cluster (protocol 12, historical) | 100,000 voters, ~109.7k ballots, ν = 5: logged in 42 min (~43 ballots/s end to end, ~67/s while logging) because every warden received every proof |
+| What limits verified ingest | the custody round: wardens take digests and fetch each body once, so a batch of about 1,000 ballots commits in 4.3 s (p50); with one request in flight a client waits about 2.6 s per request of about 125 ballots, so throughput grows with concurrent submitters |
 | Largest end-to-end election (unverified, historical) | 1,000,000 voters, 1,100,073 ballots (10 % revotes), ν = 5, unverified: 35.5 min of submission (517 ballots/s on average), result 300 s after the close, full audit of the 131 GB log in 126 s, tally correct |
 | What limited it (unverified, historical) | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
 | Distributed test network (unverified, historical) | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); the hub caps ingest at about 200 ballots/s whatever the CPU, and with the ingest queue a client waits 2 s instead of 16 s but the rate drops to about 100/s |
@@ -500,12 +502,36 @@ ballots took 5.5 s on 32 threads (93 proved ballots per second).
 
 ## Verified elections on a LAN cluster
 
-Elections are always verified now: every ballot carries a ballot STARK. Setup: one hub and three
+Elections are always verified: every ballot carries a ballot STARK. Setup: one hub and three
 wardens on a 32-core machine, two wardens on an 8-core machine, 1 GbE LAN; ν = 5, θ = 3, q = 4;
-layout `yesno:8` (8 fields, values 0 or 1); each proof is about 592 KB and each envelope about
-660 KB. Two runs, one each.
+layout `yesno:8`; clients on three hosts.
 
-### 100,000 voters
+### Protocol 14: digest-only custody
+
+The hub offers custody with digests only; each warden fetches the bodies by content address (the
+two wardens on the 8-core machine through a caching mirror there), checks every proof and acks. Proofs
+are profile P64x4 (about 434 KB). Stage 1 branch before its last review fixes (commit `69017d0`);
+one run each.
+
+| Step | Live run (voting and logging at once) | Drain run (queue filled first, then logged) |
+|---|---|---|
+| Ballots | 120,420 accepted, 0 failed | 118,630 |
+| Rate | 141.4 ballots/s end to end (first submit to empty queue); accepted at about 166/s, bound by the clients | 207.2 ballots/s drained (572.5 s); about 290/s accepted while no custody ran |
+| Queue empty after the last accepted request | 128.4 s | – |
+| Batches | 191 (about 630 ballots each) | 119 (about 1,000 each); custody round p50 4.3 s, p95 6.8 s, p99 8.3 s |
+| Hub body egress | – | 51.0 GB to each of the 3 local wardens, 30.1 and 28.9 GB to the 2 behind the mirror: about 1.78 MB per ballot, against 3.3 MB under protocol 12 |
+| Result | `Finished`, `Consistent`, 5 partials, tally exact (109,441 counted) | `Finished` 48.2 s after the close, `Consistent`, tally exact (109,459 counted) |
+| Full audit with every proof | 195 s, 67 GB | passed |
+| Errors | 0 | 0 |
+
+The local wardens fetched from the hub, not from a mirror, so this layout does not show the
+one-copy egress a mirror per site gives.
+
+### Protocol 12 (historical): every proof pushed to every warden
+
+Each proof was about 592 KB and each envelope about 660 KB.
+
+#### 100,000 voters
 
 | Step | Result |
 |---|---|
@@ -532,7 +558,7 @@ Proving the ballots (the load driver, native, 32 cores) before and after the pro
 A batch holds about 72 ballots because 72 envelopes of about 660 KB fill the 48 MiB cap
 (`MAX_BATCH_BYTES`), against 512 to 768 ballots per batch without proofs.
 
-### Hard-kill round
+#### Hard-kill round
 
 20,000 voters (about 22k ballots with revotes and 291 bad packages), same cluster and shape, real
 ballot STARKs built beforehand, fixed prover. Faults were SIGKILLs, each restarted with the same
@@ -551,12 +577,43 @@ command: the hub at +20 s and +93 s of submission, warden 4 for 30 s, wardens 4 
 
 ### What limits verified ingest
 
-Logging runs at about 67 ballots/s, well under the 150/s the hub accepts, and the cause is
-bandwidth: the hub pushes every envelope, proof included, to every warden, so each warden receives
-about 2.8 GB/min and the 1 GbE link to the remote wardens saturates, while the CPU is not the
-limit (a proof costs 0.16 CPU-s to make and 2.4 ms to verify). The next step, planned, is
-digest-only custody: wardens hold digests of the ballots and the bodies are fetched before the
-round, so the proofs leave the logging path. No figure is promised for it.
+Under protocol 12 the hub pushed every envelope, proof included, to every warden, so each warden
+received about 2.8 GB/min and the 1 GbE link saturated at about 67 ballots/s while logging. Protocol
+14 takes the proofs off the custody push: wardens hold digests and fetch each body once, which
+tripled the end-to-end rate. What bounds it now is the custody round (fetch, check every proof,
+ack), about 4 s per batch, and how many requests are in flight: one client with one request at a
+time waits about 2.6 s per request (see the sweep below).
+
+## Verified size sweep (one machine, protocol 14)
+
+`wardens-sim stress`, a hub and the wardens as separate processes from the release binaries of main
+(`e5bf21f`, simulator fix `64dcac8`), on the machine above. Every ballot is built and proved with a real
+ballot STARK before submission; each election is closed, checked against its expected tally and
+audited with `verify_election`. Revote 10 % unless the ballots equal the voters. Batches are split
+under the hub's byte limits (about 125 proven ballots per request). Other work shared the machine
+during some runs, so the rates are indicative; the results are not.
+
+```sh
+B/wardens-sim stress --hub-bin B/wardens-hub --warden-bin B/warden --work-dir <dir> --out <report.md> \
+  --wardens <N> --elections <K> --nu <nu> --theta <theta> --q <q> --ballot <layout:n> \
+  --voters <n> --revote 0.1 [--submitters <s>] [--fault <spec>]
+```
+
+| Run | ν / θ / q | Layout | Ballots | Submitters | Ingest (ballots/s) | Close to `Finished` | Result |
+|---|---|---|---|---|---|---|---|
+| smallest | 3 / 2 / 3 | `single:2` | 1,100 | 1 | 62 | 0.8 s | exact, audit ok |
+| 10k voters | 5 / 3 / 4 | `yesno:8` | 11,000 | 2 | 83 | 3.5 s | exact, audit ok |
+| ν = 7 | 7 / 4 / 6 | `multiple:12` | 3,300 | 1 | 46 | 1.8 s | exact, audit ok |
+| ν = 16 | 16 / 9 / 12 | `ranked:8` | 2,200 | 1 | 15 | 4.8 s | exact, audit ok |
+| ν = 16 | 16 / 9 / 12 | `ranked:8` | 2,200 | 4 | 47 | 4.6 s | exact, audit ok |
+| widest ballot | 5 / 3 / 4 | `yesno:64` | 1,000 | 1 | 22 | 0.8 s | exact, audit ok |
+| most options | 5 / 3 / 4 | `single:12` | 1,000 | 1 | 53 | 0.8 s | exact, audit ok |
+| 8 elections at once (8 wardens) | 5 / 3 / 4 | `single:5` | 8 × 2,750 | 1 each | 146 together | 7.4 to 8.6 s | 8 of 8 exact, audits ok |
+| warden 2 killed 15 s mid-vote | 5 / 3 / 4 | `ranked:5` | 5,500 | 1 | 46 | 2.1 s | exact, audit ok; back 0.3 s after restart |
+| hub killed 5 s mid-vote | 5 / 3 / 4 | `multiple:8` | 5,500 | 1 | 45 | 2.2 s | exact, audit ok; 6 client retries, back 1.8 s after restart |
+
+At 11,000 ballots the hub peaked at 877 MiB and each warden at about 250 MiB; each warden wrote
+about 1.9 GiB (the bodies and proofs it keeps until the election ends).
 
 ## End to end, verified (real proofs, one machine)
 
