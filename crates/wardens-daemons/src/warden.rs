@@ -147,6 +147,13 @@ impl Warden {
 pub async fn start(args: &RunArgs) -> anyhow::Result<Warden> {
     let validator = Arc::new(StarkValidator::new());
     let cfg = warden_config(args, validator.clone())?;
+    let memory = wardens_node::config::available_memory();
+    tracing::info!(
+        proving_slots = cfg.proving_slots,
+        available_bytes = memory.map(|m| m.0),
+        memory_source = memory.map(|m| m.1),
+        "proving slots"
+    );
     let warden = wardens_node::run(cfg).await.context("starting warden")?;
     tracing::info!(
         warden_id = %hex::encode(warden.warden_id),
