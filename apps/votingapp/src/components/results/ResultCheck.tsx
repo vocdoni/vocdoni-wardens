@@ -1,5 +1,6 @@
 import { Box, Button, Skeleton, Text } from '@chakra-ui/react'
-import { Notice } from '@vocdoni/wardens-ui'
+import { BALLOT_PROOFS_NOT_CHECKED } from '@vocdoni/wardens-sdk'
+import { Notice, warningText } from '@vocdoni/wardens-ui'
 import type { ReactNode } from 'react'
 import { LuExternalLink } from 'react-icons/lu'
 import type { ResultCheck as Check } from '~api/useResultCheck'
@@ -22,6 +23,24 @@ const Again = ({ onClick }: { onClick: () => void }) => (
 
 type Offer = Extract<Check, { status: 'done' }>['proofs']
 
+/** The verifier's warnings in plain words, with its own terms one click away for whoever audits. */
+const Warnings = ({ warnings, proofs }: Pick<Coverage, 'proofs' | 'warnings'>) => {
+  // "Not checked" is already the bold line above; its term stays in the exact detail.
+  const plain = warnings.filter((w) => proofs || !w.startsWith(BALLOT_PROOFS_NOT_CHECKED)).map((w) => warningText(w, 'voting service').plain)
+  return (
+    <Box fontSize='xs' mt={1} data-testid='check-warnings'>
+      {plain.map((sentence) => (
+        <Text key={sentence} data-testid='check-warning'>
+          {sentence}
+        </Text>
+      ))}
+      <Detail summary='The check’s own words' testId='check-warning-terms'>
+        {warnings.join('; ')}
+      </Detail>
+    </Box>
+  )
+}
+
 /** What the check said of the ballot proofs: checked, or plainly not, with the verifier's own warnings. */
 const Proofs = ({ proofs, warnings, offer }: Pick<Coverage, 'proofs' | 'warnings'> & { offer?: Offer }) => (
   <Box mt={1.5} data-testid='proofs-line' data-proofs={proofs ? 'checked' : 'not-checked'}>
@@ -34,11 +53,7 @@ const Proofs = ({ proofs, warnings, offer }: Pick<Coverage, 'proofs' | 'warnings
         {PROOFS_NOT_CHECKED}
       </Box>
     )}
-    {warnings.length > 0 && (
-      <Box fontSize='xs' mt={1} data-testid='check-warnings'>
-        The check reported: {warnings.join('; ')}.
-      </Box>
-    )}
+    {warnings.length > 0 && <Warnings warnings={warnings} proofs={proofs} />}
     {offer && (
       <Box mt={2}>
         <Button size='xs' variant='outline' onClick={offer.run} data-testid='run-proofs'>

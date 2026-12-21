@@ -125,6 +125,8 @@ test('a check of a protocol 12 freeze says the bodies are not bound by it', asyn
   await expect(await runVerification(page)).toHaveText('The count is correct')
   await page.getByText('For auditors: details of this check').click()
   await expect(page.getByTestId('report-warnings')).toContainText('bodies not bound by the freeze')
+  await expect(page.getByTestId('report-warnings')).toContainText('This election was counted before protocol 14')
+  await expect(page.getByTestId('report-bodies-bound')).toHaveAttribute('data-bound', 'false')
 })
 
 test('a check without the ballot proofs says so; one with them does not (AC13)', async ({ page }) => {
@@ -134,11 +136,15 @@ test('a check without the ballot proofs says so; one with them does not (AC13)',
   await expect(await runVerification(page)).toHaveText('The count is correct')
   await expect(page.getByTestId('verdict-caveat')).toContainText('Ballot proofs not checked in this browser')
   await page.getByText('For auditors: details of this check').click()
-  await expect(page.getByTestId('report-warnings')).toHaveText('ballot proofs not checked')
+  await expect(page.getByTestId('report-warnings').getByTestId('verifier-term')).toHaveText('ballot proofs not checked')
   await toggleProofs(page)
   await expect(await runVerification(page)).toHaveText('The count is correct')
   await expect(page.getByTestId('verification-report')).toContainText('Whole election, every ballot proof')
-  await expect(page.getByTestId('verification-report')).toContainText('Every ballot’s validity proof was re-checked in this browser.')
+  await expect(page.getByTestId('verification-report')).toContainText('Every counted ballot’s validity proof was re-checked in this browser.')
+  // In plain words on the page, and the verifier's own term beside its meaning for auditors.
+  await expect(page.getByLabel('What this check covers')).toContainText('Ballots that do not count, because the same voter replaced them with a later ballot or because they were excluded, were not checked again')
+  await expect(page.getByTestId('report-warning').getByTestId('verifier-term')).toHaveText('proofs checked for the counted set only')
+  await expect(page.getByTestId('report-warning').getByTestId('verifier-plain')).toContainText('The proofs of the ballots that count were checked.')
   await expect(page.getByTestId('verdict-caveat')).toHaveCount(0)
 })
 

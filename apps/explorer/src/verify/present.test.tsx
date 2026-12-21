@@ -1,6 +1,6 @@
 import { ChakraProvider } from '@chakra-ui/react'
 import { cleanup, render, screen, within } from '@testing-library/react'
-import { BALLOT_PROOFS_NOT_CHECKED, PROOF_MS_PER_BALLOT } from '@vocdoni/wardens-sdk'
+import { BALLOT_PROOFS_NOT_CHECKED, BODIES_NOT_BOUND_BY_FREEZE, PROOF_MS_PER_BALLOT, PROOFS_COUNTED_ONLY } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '@vocdoni/wardens-ui'
@@ -146,7 +146,8 @@ describe('report presentation', () => {
     show(report())
     expect(screen.getByTestId('verdict-caveat').textContent).toBe(PROOFS_NOT_CHECKED_NOTE)
     expect(screen.getByTestId('verification-report').textContent?.toLowerCase()).toContain('ballot proofs not checked')
-    expect(screen.getByTestId('report-warnings').textContent).toBe(BALLOT_PROOFS_NOT_CHECKED)
+    expect(screen.getAllByTestId('verifier-term').map((n) => n.textContent)).toContain(BALLOT_PROOFS_NOT_CHECKED)
+    expect(within(screen.getByTestId('report-warnings')).getByTestId('verifier-plain').textContent).toMatch(/did not check each ballot’s proof that it follows the voting rules/)
     cleanup()
     show(report({ checkKind: 'fullWithProofs', ballotProofsChecked: true, warnings: [] }))
     expect(screen.queryByTestId('verdict-caveat')).toBeNull()
@@ -295,9 +296,40 @@ describe('report presentation', () => {
     expect(screen.queryByTestId('receipt-fate')).toBeNull()
   })
 
-  it('names the partial sums consistency in words', () => {
+  it('names the partial sums consistency in words, and says what it means', () => {
     show(report({ consistency: 'noCrossCheck' }))
     expect(screen.getByText('no cross-check')).toBeTruthy()
     expect(screen.queryByText('noCrossCheck')).toBeNull()
+    expect(screen.getByTestId('report-consistency').textContent).toMatch(/no cross-check.*Exactly the minimum number of wardens published a piece of the count/)
+    cleanup()
+    // A proven failure carries the same field as a placeholder: it is never read as a missing cross-check.
+    show(report({ state: 'failed_inconsistent', tally: null, consistency: 'noCrossCheck' }))
+    expect(screen.getByTestId('report-consistency').textContent).toMatch(/^inconsistent.*do not agree/)
+  })
+
+  it('a proof check says which ballots it left out: in plain words on the page, with the term for auditors', () => {
+    const proven = report({ checkKind: 'fullWithProofs', ballotProofsChecked: true, warnings: [PROOFS_COUNTED_ONLY] })
+    show(proven)
+    const covers = screen.getByLabelText('What this check covers').textContent ?? ''
+    expect(covers).toContain('Every counted ballot’s validity proof was re-checked in this browser.')
+    expect(covers).toMatch(/Ballots that do not count, because the same voter replaced them with a later ballot or because they were excluded, were not checked again/)
+    expect(covers).not.toContain(PROOFS_COUNTED_ONLY)
+    const warning = screen.getByTestId('report-warning')
+    expect(within(warning).getByTestId('verifier-term').textContent).toBe('proofs checked for the counted set only')
+    expect(within(warning).getByTestId('verifier-plain').textContent).toMatch(/^The proofs of the ballots that count were checked\./)
+  })
+
+  it('says whether the freeze binds the counted ballots, and explains a legacy freeze', () => {
+    show(report())
+    expect(screen.getByTestId('report-bodies-bound').dataset.bound).toBe('true')
+    expect(screen.getByTestId('report-bodies-bound').textContent).toMatch(/^yes.*proofs root/)
+    cleanup()
+    show(report({ bodiesBoundByFreeze: false, warnings: [BALLOT_PROOFS_NOT_CHECKED, BODIES_NOT_BOUND_BY_FREEZE] }))
+    expect(screen.getByTestId('report-bodies-bound').textContent).toMatch(/^no.*before protocol 14/)
+    expect(screen.getAllByTestId('verifier-term').map((n) => n.textContent)).toContain('bodies not bound by the freeze')
+    expect(screen.getByLabelText('What this check covers').textContent).toMatch(/This election was counted before protocol 14/)
+    cleanup()
+    show(report({ verdict: 'cancelled', bodiesBoundByFreeze: null, warnings: [] }))
+    expect(screen.queryByTestId('report-bodies-bound')).toBeNull()
   })
 })

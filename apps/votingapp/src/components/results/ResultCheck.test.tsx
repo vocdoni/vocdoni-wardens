@@ -27,8 +27,27 @@ describe('ResultCheck', () => {
     expect(screen.getByTestId('proofs-line').getAttribute('data-proofs')).toBe('not-checked')
     expect(container.textContent).toContain(PROOFS_NOT_CHECKED)
     expect(PROOFS_NOT_CHECKED).toMatch(/^Ballot proofs were not checked by this page\./)
-    expect(screen.getByTestId('check-warnings').textContent).toBe('The check reported: ballot proofs not checked.')
+    // The bold line already says it in plain words; the verifier's term stays one click away.
+    expect(screen.queryByTestId('check-warning')).toBeNull()
+    expect(screen.getByTestId('check-warning-terms').textContent).toBe('ballot proofs not checked')
     expect(container.textContent).not.toMatch(/this page checked each one/)
+  })
+
+  it('says in plain words which proofs a proof check left out, and keeps the verifier’s term', () => {
+    const warnings = ['proofs checked for the counted set only']
+    show({ status: 'done', outcome: { kind: 'checked', proofs: true, warnings, counted: 2, paramsDigest: null }, retry })
+    expect(screen.getByTestId('check-warning').textContent).toBe(
+      'The proofs of the ballots that count were checked. Ballots that do not count, because the same voter replaced them with a later ballot or because they were excluded, were not checked again, and the voting service may no longer keep their proofs. They add nothing to the totals.'
+    )
+    expect(screen.getByTestId('check-warning-terms').textContent).toBe('proofs checked for the counted set only')
+    expect(screen.getByTestId('check-warnings').textContent).not.toMatch(/The check reported/)
+  })
+
+  it('quotes a warning it does not know', () => {
+    const warnings = ['ballot proofs not checked', 'a new thing']
+    show({ status: 'done', outcome: { kind: 'checked', proofs: false, warnings, counted: 2, paramsDigest: null }, retry })
+    expect(screen.getAllByTestId('check-warning').map((n) => n.textContent)).toEqual(['The check also reported: “a new thing”.'])
+    expect(screen.getByTestId('check-warning-terms').textContent).toBe('ballot proofs not checked; a new thing')
   })
 
   it('never calls a check against the hub itself checked or verified', () => {

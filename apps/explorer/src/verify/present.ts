@@ -1,4 +1,5 @@
 import { BALLOT_PROOFS_NOT_CHECKED, isNoBallotPolicy, isReceiptParamsMismatch, PROOF_BYTES_PER_BALLOT, PROOF_MS_PER_BALLOT } from '@vocdoni/wardens-sdk'
+import { warningText } from '@vocdoni/wardens-ui'
 import type { VerificationReport } from '~types/api'
 
 export type Tone = 'green' | 'orange' | 'red' | 'gray' | 'blue'
@@ -93,7 +94,11 @@ const passNotes = (report: VerificationReport): Pick<VerdictView, 'notes' | 'aud
     notes.push(caveat)
     auditorNotes.push('Ballot proofs not checked by this run: the hub and every warden checked them on admission.')
   } else {
-    notes.push('Every ballot’s validity proof was re-checked in this browser.')
+    notes.push('Every counted ballot’s validity proof was re-checked in this browser.')
+  }
+  // The verifier's other limits, in plain words; the proofs caveat above already has its own.
+  for (const warning of report.warnings) {
+    if (!warning.startsWith(BALLOT_PROOFS_NOT_CHECKED)) notes.push(warningText(warning).plain)
   }
   notes.push(SCOPE_PLAIN)
   auditorNotes.push(SCOPE_NOTE)

@@ -1,5 +1,5 @@
 import { Box, Flex, Stack, Text } from '@chakra-ui/react'
-import { bytes, HashDisplay } from '@vocdoni/wardens-ui'
+import { bytes, consistencyText, HashDisplay, warningText } from '@vocdoni/wardens-ui'
 import { LuCircleAlert, LuCircleCheck, LuTriangleAlert } from 'react-icons/lu'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { TechnicalDetails } from '~components/shared/TechnicalDetails'
@@ -16,9 +16,21 @@ const CHECKS: Record<VerificationReport['checkKind'], string> = {
   light: 'Light receipt check',
 }
 
-const CONSISTENCY: Record<NonNullable<VerificationReport['consistency']>, string> = {
-  consistent: 'consistent',
-  noCrossCheck: 'no cross-check',
+/** A verifier term with what it means under it: the term for an auditor, the sentence for everyone. */
+const Explained = ({ term, plain }: { term: string; plain: string }) => (
+  <>
+    <Text as='span' data-testid='verifier-term'>
+      {term}
+    </Text>
+    <Text fontSize='sm' fontWeight='normal' color='fg.muted' data-testid='verifier-plain'>
+      {plain}
+    </Text>
+  </>
+)
+
+const BOUND = {
+  true: { term: 'yes', plain: 'The freeze the wardens signed carries a fingerprint (the proofs root) of the counted ballots’ contents.' },
+  false: { term: 'no', plain: 'This freeze is from before protocol 14: it carries no fingerprint of the counted ballots’ contents.' },
 }
 
 interface FateProps {
@@ -125,6 +137,7 @@ export const ReportView = ({ report, matchesPublished }: Props) => {
   const view = presentReport(report)
   // A receipt's fields are answers only in a verified report; otherwise they are defaults.
   const fate = report.verdict === 'verified' ? report.receipt : null
+  const consistency = consistencyText(report)
   return (
     <Stack gap={4} data-testid='verification-report' data-verdict={report.verdict} aria-live='polite'>
       {/* First, and apart from the verdict: the verdict below is about the election, not this ballot. */}
@@ -222,17 +235,34 @@ export const ReportView = ({ report, matchesPublished }: Props) => {
             )}
           </DetailRow>
           {report.state && <DetailRow label='State the check proved'>{report.state.replace(/_/g, ' ')}</DetailRow>}
-          {report.consistency && <DetailRow label='Partial sums'>{CONSISTENCY[report.consistency]}</DetailRow>}
           {report.excludedCount !== null && <DetailRow label='Excluded ballots'>{report.excludedCount}</DetailRow>}
           <DetailRow label='Data received'>{bytes(report.bytesReceived)}</DetailRow>
-          {report.warnings.length > 0 && (
-            <DetailRow label='Warnings'>
-              <Box as='ul' pl={4} m={0} listStyleType='disc' data-testid='report-warnings'>
-                {report.warnings.map((w) => (
-                  <li key={w}>{w}</li>
-                ))}
+          {consistency && (
+            <DetailRow label='Partial sums'>
+              <Box data-testid='report-consistency'>
+                <Explained {...consistency} />
               </Box>
             </DetailRow>
+          )}
+          {report.bodiesBoundByFreeze !== null && (
+            <DetailRow label='Ballot contents bound by the freeze'>
+              <Box data-testid='report-bodies-bound' data-bound={String(report.bodiesBoundByFreeze)}>
+                <Explained {...BOUND[`${report.bodiesBoundByFreeze}`]} />
+              </Box>
+            </DetailRow>
+          )}
+          {report.warnings.length > 0 && (
+            <Box gridColumn='1 / -1' minW={0}>
+              <DetailRow label='Warnings, in the verifier’s words'>
+                <Stack as='ul' listStyleType='none' m={0} p={0} gap={2} data-testid='report-warnings'>
+                  {report.warnings.map((w) => (
+                    <li key={w} data-testid='report-warning'>
+                      <Explained {...warningText(w)} />
+                    </li>
+                  ))}
+                </Stack>
+              </DetailRow>
+            </Box>
           )}
           {report.manifestHead && (
             <DetailRow label='Manifest head'>

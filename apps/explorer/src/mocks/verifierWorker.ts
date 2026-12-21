@@ -2,7 +2,7 @@
  * A scripted stand-in for the SDK's runtime worker (`VITE_VERIFY_MOCK=1`, see ~mocks/install): it
  * speaks the runtime's message protocol and answers from the fixtures. It verifies nothing.
  */
-import { BALLOT_PROOFS_NOT_CHECKED, BODIES_NOT_BOUND_BY_FREEZE, TrustAnchorError, parseTrustedWardens } from '@vocdoni/wardens-sdk'
+import { BALLOT_PROOFS_NOT_CHECKED, BODIES_NOT_BOUND_BY_FREEZE, PROOFS_COUNTED_ONLY, TrustAnchorError, parseTrustedWardens } from '@vocdoni/wardens-sdk'
 import { sha256Hex } from '~mocks/sha256'
 import {
   ballotAt,
@@ -184,14 +184,14 @@ const respond = (call: MockVerifierCall) => {
         excludedCount: e.excluded.length,
         countedCount: countedCount(e),
         ballotProofsChecked: proofs,
-        warnings: [...(proofs ? [] : [BALLOT_PROOFS_NOT_CHECKED]), ...unbound],
+        warnings: [proofs ? PROOFS_COUNTED_ONLY : BALLOT_PROOFS_NOT_CHECKED, ...unbound],
         bytesReceived: bytes,
       },
       steps
     )
   }
   if (e.state !== 'finished') return answer('notClosed', { bytesReceived: 2_048 }, Math.min(steps, 1))
-  const warnings = [...(proofs ? [] : [BALLOT_PROOFS_NOT_CHECKED]), ...unbound]
+  const warnings = [proofs ? PROOFS_COUNTED_ONLY : BALLOT_PROOFS_NOT_CHECKED, ...unbound]
 
   return answer(
     'verified',
