@@ -193,6 +193,9 @@ pub struct HubConfig {
     /// 64 MiB body at about 4.5 Mbit/s); a slower or stalled upload is refused and its share of
     /// `body_budget` freed. Close and extension bodies get at most 10 s, from their own budget.
     pub body_read_timeout: Duration,
+    /// Refused request bodies read on in the background at once, hub-wide (default 8), so a
+    /// proxy gets the refusal and not a reset; with none free the body is dropped unread.
+    pub refusal_drains: usize,
     /// A census, log or batch response holds its heavy-read seat until it is written; one not
     /// written within this plus its size at `heavy_write_rate` is cut off and its seat freed
     /// (default 10 s).
@@ -347,6 +350,7 @@ impl fmt::Debug for HubConfig {
             .field("timeouts", &self.timeouts)
             .field("body_budget", &self.body_budget)
             .field("body_read_timeout", &self.body_read_timeout)
+            .field("refusal_drains", &self.refusal_drains)
             .field("heavy_write_timeout", &self.heavy_write_timeout)
             .field("heavy_write_rate", &self.heavy_write_rate)
             .field("heavy_reads", &self.heavy_reads)
@@ -419,6 +423,7 @@ impl HubConfig {
             timeouts: HubTimeouts::default(),
             body_budget: DEFAULT_BODY_BUDGET,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            refusal_drains: 8,
             heavy_write_timeout: Duration::from_secs(10),
             heavy_write_rate: 1 << 20,
             heavy_reads: DEFAULT_HEAVY_READS,

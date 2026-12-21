@@ -540,7 +540,10 @@ async fn health() -> Response {
 /// organizer signature; only then the policy against the signed params, the census, the live
 /// caps and its registration. Election and policy are stored in one transaction.
 async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: Body) -> ApiResult {
-    require_protocol(&headers)?;
+    if let Err(e) = require_protocol(&headers) {
+        linger_refused(&app, &headers, Some(body), &e);
+        return Err(e);
+    }
     let (bytes, _budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
     // The params lead the body; their bounded length is read first, the census not decoded yet.
     let lead = params_prefix_len(&bytes).map_err(|e| err(ErrorCode::BadRequest, e))?;
@@ -745,18 +748,33 @@ async fn submit_batch(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult {
-    let eid = parse_id(&id)?;
+    let mut slot = Some(body);
+    let r = submit_batch_checked(&app, &id, &headers, &mut slot).await;
+    if let Err(e) = &r {
+        linger_refused(&app, &headers, slot, e);
+    }
+    r
+}
+
+/// [`submit_batch`] with its body in `body` until the body read takes it.
+async fn submit_batch_checked(
+    app: &AppState,
+    id: &str,
+    headers: &HeaderMap,
+    body: &mut Option<Body>,
+) -> ApiResult {
+    let eid = parse_id(id)?;
     if app.dead.is_dead() {
         return Err(unavailable());
     }
-    require_protocol(&headers)?;
-    declared_len(&headers, MAX_BODY_BYTES)?;
+    require_protocol(headers)?;
+    declared_len(headers, MAX_BODY_BYTES)?;
     // Only an election that takes ballots now gets its body read.
     if app.worker(&eid).is_none() {
-        return Err(not_open_or_missing(&app, eid).await);
+        return Err(not_open_or_missing(app, eid).await);
     }
     let Some(ctx) = app.ctx(&eid).await? else {
-        return Err(not_open_or_missing(&app, eid).await);
+        return Err(not_open_or_missing(app, eid).await);
     };
     let now = now_secs();
     if now < ctx.params.start || now >= ctx.params.end {
@@ -780,14 +798,15 @@ async fn submit_batch(
         return Err(err(ErrorCode::NotOpen, "group not published"));
     }
     let end = ctx.params.end;
-    let close_cap = close_cap(&app, &eid, end);
+    let close_cap = close_cap(app, &eid, end);
     app.gauge
-        .check(&app, &eid, 1, close_cap)
+        .check(app, &eid, 1, close_cap)
         .map_err(|e| before_end(e, end))?;
-    let (bytes, budget, count) = read_batch_body(&app, &headers, body, &eid).await?;
+    let (bytes, budget, count) =
+        read_batch_body(app, headers, body.take().unwrap_or_default(), &eid).await?;
     // A request the queue has no room for costs no signature check.
     app.gauge
-        .check(&app, &eid, count, close_cap)
+        .check(app, &eid, count, close_cap)
         .map_err(|e| before_end(e, end))?;
     let req: SubmitBatch = decode_body(bytes).await?;
     // Every batch is served back with keys, signatures and a certificate, its proofs apart in
@@ -925,7 +944,7 @@ async fn submit_batch(
                 return Err(before_end(full.0, end));
             }
             Err(e) if e.code == ErrorCode::Internal => {
-                return Err(unless_stopping(&app, ApiErr::from(e)));
+                return Err(unless_stopping(app, ApiErr::from(e)));
             }
             Err(e) => return Err(ApiErr::from(e)),
         }
@@ -974,6 +993,41 @@ fn before_end(e: ApiError, end: u64) -> ApiErr {
 /// Bytes of a batch body read before the rest of its budget is taken; the election id and the
 /// envelope count are in the first 42 (SPEC.md "Limits").
 const BATCH_PREFIX_BYTES: usize = 64 * 1024;
+
+/// Longest a refused body is read on after its refusal.
+const LINGER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Reads and discards an unread `body` after its refusal `e`, in the background: a connection
+/// closed with unread upload data is reset, and a proxy reports that as 502, not the refusal.
+/// Needs a free `refusal_drains` permit; an oversized declared length is not drained.
+fn linger_refused(app: &AppState, headers: &HeaderMap, body: Option<Body>, e: &ApiErr) {
+    use futures_util::StreamExt;
+    let Some(body) = body else { return };
+    if e.0.code == ErrorCode::BodyTooLarge {
+        return;
+    }
+    let Ok(declared) = declared_len(headers, MAX_BODY_BYTES) else {
+        return;
+    };
+    let cap = declared.unwrap_or(MAX_BODY_BYTES);
+    let Ok(permit) = app.refusal_drains.clone().try_acquire_owned() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut stream = body.into_data_stream();
+        let mut seen = 0usize;
+        let drain = async {
+            while let Some(Ok(b)) = stream.next().await {
+                seen = seen.saturating_add(b.len());
+                if seen >= cap {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(LINGER_TIMEOUT, drain).await;
+    });
+}
 
 /// A refused body is drained while frames keep coming at least this often.
 const DRAIN_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1142,7 +1196,13 @@ async fn close_election(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult {
-    let eid = parse_id(&id)?;
+    let eid = match parse_id(&id) {
+        Ok(eid) => eid,
+        Err(e) => {
+            linger_refused(&app, &headers, Some(body), &e);
+            return Err(e);
+        }
+    };
     let (bytes, _budget) = read_small_body(&app, &headers, body).await?;
     let req: CloseElection = decode_body(bytes).await?;
     if req.election_id != eid {
