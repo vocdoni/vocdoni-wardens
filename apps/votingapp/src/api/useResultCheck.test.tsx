@@ -87,7 +87,7 @@ describe('useResultCheck', () => {
   })
 
   it('checks the ballot proofs by itself when their download fits the budget', async () => {
-    mocks.plan.mockResolvedValue(plan(8, 8_000))
+    mocks.plan.mockResolvedValue(plan(11, 11_000))
     const check = await done(run())
     expect(proofsAsked()).toEqual([true])
     expect(check.outcome).toMatchObject({ kind: 'checked', proofs: true, counted: 3, paramsDigest: 'cd'.repeat(32) })
@@ -95,7 +95,7 @@ describe('useResultCheck', () => {
   })
 
   it('counts by itself above the budget, and checks the proofs on a click, saying their size', async () => {
-    mocks.plan.mockResolvedValue(plan(9, 9_000))
+    mocks.plan.mockResolvedValue(plan(12, 12_000))
     const hook = run()
     const first = await done(hook)
     expect(proofsAsked()).toEqual([false])

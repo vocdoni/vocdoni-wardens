@@ -38,8 +38,8 @@ describe('protocol rows of the technical view', () => {
   it('gives the mean sealed ballot and the proof estimate, each said to be about', () => {
     const sized = rows({ plan: { estimatedBytes: 9 * 21_504, ballotCount: 9 } })
     expect(row(sized, 'ballot-size')).toMatchObject({ value: 'about 21.0 kB each', note: 'The mean of the first batch, without the proof.' })
-    expect(PROOF_BYTES_PER_BALLOT).toBe(600_000)
-    expect(row(sized, 'proof-size')?.value).toBe('about 585.9 kB each')
+    expect(PROOF_BYTES_PER_BALLOT).toBe(450_000)
+    expect(row(sized, 'proof-size')?.value).toBe('about 439.5 kB each')
     expect(row(sized, 'proof-size')?.note).toMatch(/downloaded only by a check that verifies them/)
   })
 
