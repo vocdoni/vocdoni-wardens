@@ -480,11 +480,14 @@ impl Results {
         }
     }
 
+    /// Hands the results to the sink in queue order, so the hub's oldest rows are reported first.
     fn flush(&mut self, sink: &dyn BodySink) {
-        for (eid, v) in self.verified.drain() {
+        for (eid, mut v) in self.verified.drain() {
+            v.sort_by_key(|x| x.item.seq);
             sink.verified(eid, v);
         }
-        for (eid, h) in self.held.drain() {
+        for (eid, mut h) in self.held.drain() {
+            h.sort_by_key(|x| x.seq);
             sink.held(eid, h);
         }
         for (eid, f) in self.failed.drain() {
