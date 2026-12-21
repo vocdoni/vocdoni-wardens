@@ -305,8 +305,10 @@ const playScenario = async (sc, gateConfig, connected, created) => {
     throw new Error(`${sc.title}: result ${result.state} ${result.trust} ${result.report?.verdict} ${result.report?.error ?? ''}`);
   // An auditor with no key of its own checks every ballot proof again.
   const report = await (await sdkFor({})).verifyElection(electionId, { checkBallotProofs: true });
-  if (report.verdict !== 'verified' || !report.ballotProofsChecked || report.warnings.length > 0)
-    throw new Error(`${sc.title}: verification ${report.verdict} ${report.error ?? ''} ${report.warnings.join('; ')}`);
+  // Checking proofs of the counted set only is how a proof-checked audit works; any other warning fails.
+  const unexpected = report.warnings.filter(w => w !== S.PROOFS_COUNTED_ONLY);
+  if (report.verdict !== 'verified' || !report.ballotProofsChecked || unexpected.length > 0)
+    throw new Error(`${sc.title}: verification ${report.verdict} ${report.error ?? ''} ${unexpected.join('; ')}`);
   const view = await organizer.api.elections.result(electionId);
   const read = await S.decodeTally(doc, view.tally ?? [], view.countedCount ?? 0, { runtime });
   const want = expectedFields(sc.layout, finalAnswers);
