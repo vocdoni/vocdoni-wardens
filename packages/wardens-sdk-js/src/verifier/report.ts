@@ -104,6 +104,12 @@ export const NO_BALLOT_POLICY = 'no_ballot_policy';
 export const BALLOT_PROOFS_NOT_CHECKED = 'ballot proofs not checked';
 
 /**
+ * The warning of a full check with its ballot proofs: the proofs outside the counted set
+ * (superseded, excluded) are not checked, and the hub may have deleted them.
+ */
+export const PROOFS_COUNTED_ONLY = 'proofs checked for the counted set only';
+
+/**
  * The warning of a check on a freeze from before protocol 14, which does not bind the counted
  * bodies: the bodies' validity rests on the hub (`bodiesBoundByFreeze` is `false`).
  */

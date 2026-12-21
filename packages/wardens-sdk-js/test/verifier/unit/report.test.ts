@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   BODIES_NOT_BOUND_BY_FREEZE,
   NO_BALLOT_POLICY,
+  PROOFS_COUNTED_ONLY,
   RECEIPT_PARAMS_MISMATCH,
   isNoBallotPolicy,
   isReceiptParamsMismatch,
@@ -127,6 +128,16 @@ describe('the report contract with the wasm crate', () => {
     expect(parseProgress({ ...p, phase: 'log' })).toBeNull();
     expect(parseProgress({ batchesDone: 1, batchesTotal: null, bytesReceived: 10 })).toBeNull();
     expect(parseProgress({ ...p, batchesTotal: -1 })).toBeNull();
+  });
+
+  it("keeps the crate's warning texts", () => {
+    const rs = read(path.join(crate, 'src/report.rs'));
+    for (const [name, text] of [
+      ['PROOFS_COUNTED_ONLY', PROOFS_COUNTED_ONLY],
+      ['BODIES_NOT_BOUND', BODIES_NOT_BOUND_BY_FREEZE],
+    ]) {
+      expect(rs).toContain(`pub const ${name}: &str = "${text}";`);
+    }
   });
 
   it('parses_bodies_bound_by_freeze_and_new_reasons', () => {
