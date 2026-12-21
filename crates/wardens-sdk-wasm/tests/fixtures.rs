@@ -368,9 +368,9 @@ async fn either_ballot_suite_registers_for_an_audit() {
     }
 }
 
-/// The full check binds each election's policy in the auditor's complaint verifier, so the
-/// recorded `0xC5` complaint (`wardens-complaint/tests/fixtures/c5-seed.*`) is taken in either
-/// legacy-suite election and refused in the new one (the CLI runs the same check).
+/// The full check binds each election's policy in the auditor's complaint verifier: the recorded
+/// `0xC5` complaint (`wardens-complaint/tests/fixtures/c5-seed.*`) gets no verdict before, then
+/// counts in either legacy-suite election and is refused in the new one (the CLI runs the same).
 #[tokio::test]
 async fn a_0xc5_complaint_counts_only_in_a_legacy_suite_election() {
     use wardens_complaint::wardens::AuditingComplaintVerifier;
@@ -397,8 +397,8 @@ async fn a_0xc5_complaint_counts_only_in_a_legacy_suite_election() {
         let params = params_of(&v.params_hex);
         let unbound = complaints.verify(&params, index, ek, &ct, &ctx, &claim, proof);
         assert!(
-            matches!(unbound, Err(ComplaintError::Invalid(_))),
-            "{suite:02x?}"
+            matches!(unbound, Err(ComplaintError::NeedsPolicy)),
+            "{suite:02x?}: no verdict before the policy is bound"
         );
         let validator = wardens_circuit::validator::StarkValidator::auditing();
         let checkers = Checkers {

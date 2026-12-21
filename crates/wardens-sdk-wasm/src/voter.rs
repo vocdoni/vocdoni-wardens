@@ -15,8 +15,10 @@ use wardens_circuit::circuit::{ElectionCircuit, ProveError};
 use wardens_circuit::voter::build_unsigned;
 use wardens_complaint::wardens::AuditingComplaintVerifier;
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::complaint::ComplaintVerifier as _;
 use wardens_protocol::credential::Credential;
 use wardens_protocol::crypto::{UserPublicKey, os_rng};
+use wardens_protocol::error::TallyError;
 use wardens_protocol::package::{
     BallotEnvelope, CLOCK_SKEW, ENVELOPE_VERSION, FullPackage, full_pkg_digest, parse_full_package,
     public_form,
@@ -801,19 +803,31 @@ struct RejectionJson {
 }
 
 /// Checks the complaint `proof` of warden `index` that rejected `envelope` for good
-/// (`PackageStatus::Rejected`), against its key in `keys`.
+/// (`PackageStatus::Rejected`), against its key in `keys`, under the suite of the election's
+/// `policy` bytes when given. An earlier (`0xC5`) complaint without one is `incomplete`.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn verify_rejection(
     keys: &KeySet,
     envelope: &[u8],
     index: u8,
     proof: &[u8],
+    policy: Option<Vec<u8>>,
 ) -> Result<String, Error> {
     let env: BallotEnvelope = decode(envelope).map_err(envelope_err)?;
     let digest = full_pkg_digest(&keys.keys.params, &env.package).map_err(envelope_err)?;
     let v = AuditingComplaintVerifier::new();
-    wardens_sdk::verify_rejection(&keys.keys, &env.package, index, proof, &v)
-        .map_err(|e| verification("rejection", e.to_string()))?;
+    if let Some(policy) = &policy {
+        (v.bind_policy(&keys.keys.params, policy))
+            .map_err(|e| Error::invalid("policy", e.to_string()))?;
+    }
+    wardens_sdk::verify_rejection(&keys.keys, &env.package, index, proof, &v).map_err(
+        |e| match e {
+            VerifyError::Tally(TallyError::ComplaintNeedsPolicy { .. }) => {
+                verification("incomplete", e.to_string())
+            }
+            e => verification("rejection", e.to_string()),
+        },
+    )?;
     json(&RejectionJson {
         pkg_digest: hex::encode(digest),
         rejected_by: index,

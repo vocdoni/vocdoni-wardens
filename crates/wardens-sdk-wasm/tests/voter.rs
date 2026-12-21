@@ -1097,26 +1097,51 @@ fn a_rejection_is_its_wardens_complaint() {
     )
     .unwrap();
     let bytes = encode(&env).unwrap();
-    let got = parse(&verify_rejection(&ks, &bytes, 3, &proof).unwrap());
+    let got = parse(&verify_rejection(&ks, &bytes, 3, &proof, None).unwrap());
     assert_eq!(
         got,
         json!({ "pkgDigest": hex(full.digest()), "rejectedBy": 3 })
     );
     assert_err(
-        verify_rejection(&ks, &bytes, 2, &proof),
+        verify_rejection(&ks, &bytes, 2, &proof, None),
         Kind::Verification,
         "rejection",
     );
     let honest = f.fake(&ks, 0, &[1, 2, 0], 22);
     assert_err(
-        verify_rejection(&ks, &honest, 3, &proof),
+        verify_rejection(&ks, &honest, 3, &proof, None),
         Kind::Verification,
         "rejection",
     );
     assert_err(
-        verify_rejection(&ks, b"\x00", 3, &proof),
+        verify_rejection(&ks, b"\x00", 3, &proof, None),
         Kind::InvalidInput,
         "envelope",
+    );
+    // Relabelled `0xC5`: no verdict without the policy; with the election's (current suite)
+    // policy, refused; a policy of other params is bad input.
+    let mut c5 = proof.clone();
+    // The blob is `tag || ct || seed? || proof`.
+    let seeded = proof[0] == wardens_protocol::complaint::BLOB_SEED;
+    let at = 1 + wardens_crypto::CT_LEN + if seeded { 32 } else { 0 };
+    assert_eq!(c5[at], 0xC6);
+    c5[at] = 0xC5;
+    assert_err(
+        verify_rejection(&ks, &bytes, 3, &c5, None),
+        Kind::Verification,
+        "incomplete",
+    );
+    assert_err(
+        verify_rejection(&ks, &bytes, 3, &c5, Some(f.policy.clone())),
+        Kind::Verification,
+        "rejection",
+    );
+    let got = parse(&verify_rejection(&ks, &bytes, 3, &proof, Some(f.policy.clone())).unwrap());
+    assert_eq!(got["rejectedBy"], 3);
+    assert_err(
+        verify_rejection(&ks, &bytes, 3, &proof, Some(vec![0xFF; 8])),
+        Kind::InvalidInput,
+        "policy",
     );
 }
 

@@ -55,6 +55,10 @@ pub enum ComplaintError {
     /// the complaint or its warden.
     #[error("complaint check failed: {0}")]
     Internal(String),
+    /// The proof is of an earlier complaint version, which only the election's ballot policy can
+    /// admit, and none is bound: no verdict on the complaint.
+    #[error("the election's ballot policy is needed to check this complaint")]
+    NeedsPolicy,
 }
 
 /// What a complaint proves about warden `i`'s slot. `Seed(s)`: FIPS 203 decapsulation of `ct_i`
@@ -379,7 +383,13 @@ pub fn check_entry(
     if complaint_digest(blob) != entry.proof_digest {
         return Err(bad(&"proof is not the signed one"));
     }
-    verify_complaint(verifier, params, matrix, index, ek, pkg, blob).map_err(|e| bad(&e))
+    verify_complaint(verifier, params, matrix, index, ek, pkg, blob).map_err(|e| match e {
+        ComplaintError::NeedsPolicy => TallyError::ComplaintNeedsPolicy {
+            index,
+            digest: entry.digest,
+        },
+        e => bad(&e),
+    })
 }
 
 /// One listed package of a [`Ready`] and the digest of its complaint proof.

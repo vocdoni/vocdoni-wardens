@@ -203,6 +203,12 @@ pub enum TallyError {
         digest: [u8; 32],
         reason: String,
     },
+    /// An earlier version's complaint with no ballot policy to admit it: no verdict.
+    #[error(
+        "complaint of index {index} against {digest:02x?}: the election's ballot policy is \
+         needed to check it"
+    )]
+    ComplaintNeedsPolicy { index: u8, digest: [u8; 32] },
     #[error("aggregate of index {index}: {reason}")]
     BadAggregate { index: u8, reason: String },
     #[error("the log holds {voters} distinct voter ids, over the voter cap {cap}")]
