@@ -25,14 +25,42 @@ use crate::mle::{eq_closed_form, evaluate_k_at_k, prefix_mle_at};
 use crate::pcs::merkle::eval_round;
 use crate::pcs::{Pcs, Point};
 use crate::prover::{Prover, VerifyError, k_unit};
-use crate::sumcheck;
+use crate::sumcheck::{self, SumcheckTrace};
 use crate::transcript::Transcript;
 use crate::wire::Binding;
 use crate::zerocheck::gamma_powers;
 
+/// What a verification exposed, for the aggregate proof (`crates/ballots-aggr-proof`):
+/// every sumcheck in transcript order (`ZC-F`, `ZC-P` if `unique`, `ZC-S`, `ZC-G`, `ZC-T`,
+/// `SC-SUM`, and `collapse` with a multilinear backend), with its rounds and challenges.
+#[derive(Clone, Debug, Default)]
+pub struct VerifyRecord {
+    pub sumchecks: Vec<SumcheckTrace>,
+}
+
 impl<P: Pcs> Prover<P> {
     /// Verifies `bytes` against `pkg` and `weight`.
     pub fn verify(&self, pkg: &Package, weight: u64, bytes: &[u8]) -> Result<(), VerifyError> {
+        self.verify_inner(pkg, weight, bytes, false).map(|_| ())
+    }
+
+    /// `verify`, returning what the aggregate proof re-checks. Same acceptance, same cost.
+    pub fn verify_recorded(
+        &self,
+        pkg: &Package,
+        weight: u64,
+        bytes: &[u8],
+    ) -> Result<VerifyRecord, VerifyError> {
+        self.verify_inner(pkg, weight, bytes, true)
+    }
+
+    fn verify_inner(
+        &self,
+        pkg: &Package,
+        weight: u64,
+        bytes: &[u8],
+        record: bool,
+    ) -> Result<VerifyRecord, VerifyError> {
         let pv = public_values(&self.params, pkg, weight)
             .map_err(|e| VerifyError::Policy(e.to_string()))?;
         let proof = crate::prover::decode::<P>(self.profile, bytes)?;
@@ -45,9 +73,10 @@ impl<P: Pcs> Prover<P> {
         let commit_h = proof.commit_h.clone();
 
         let mut tp = Transcript::new(self.profile);
-        for v in &pv {
-            tp.observe_u64(*v);
+        if record {
+            tp.start_recording();
         }
+        tp.observe_statement(&pv);
         tp.observe_commitment(&commit_w);
 
         // Mask sums per ZC (five, or four when `!unique_values`), then ρ.
@@ -276,6 +305,7 @@ impl<P: Pcs> Prover<P> {
                 tp.label(b"collapse");
                 let mut claim = big_c;
                 let mut r_point: Vec<K> = Vec::with_capacity(log_n);
+                let mut rounds: Vec<Vec<K>> = Vec::with_capacity(log_n);
                 for chunk in rounds_flat.as_chunks::<3>().0 {
                     let mut h = [K::ZERO; 3];
                     for (dst, wk) in h.iter_mut().zip(chunk.iter()) {
@@ -290,7 +320,16 @@ impl<P: Pcs> Prover<P> {
                     let r: K = tp.sample_k();
                     claim = eval_round(&h, r);
                     r_point.push(r);
+                    rounds.push(h.to_vec());
                 }
+                tp.record(SumcheckTrace {
+                    label: b"collapse",
+                    degree: 2,
+                    claim: big_c,
+                    rounds,
+                    challenges: r_point.clone(),
+                    final_value: claim,
+                });
                 let mut a_w = gamma_m
                     * m_tilde_at_closed_form(
                         &self.params,
@@ -324,7 +363,9 @@ impl<P: Pcs> Prover<P> {
                     &proof.pcs_opening,
                     tp.inner(),
                 )?;
-                return Ok(());
+                return Ok(VerifyRecord {
+                    sumchecks: tp.take_record(),
+                });
             }
             Binding::Univariate {
                 commit_qg,
@@ -445,7 +486,9 @@ impl<P: Pcs> Prover<P> {
             &proof.pcs_opening,
             tp.inner(),
         )?;
-        Ok(())
+        Ok(VerifyRecord {
+            sumchecks: tp.take_record(),
+        })
     }
 }
 

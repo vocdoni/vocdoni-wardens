@@ -38,4 +38,4 @@ pub mod witness;
 pub mod zerocheck;
 
 /// Crate identifier, absorbed into the Fiat-Shamir transcript.
-pub const DOMAIN: &str = "vocdoni-wardens sumcheck v0";
+pub const DOMAIN: &str = "vocdoni-wardens sumcheck v1";

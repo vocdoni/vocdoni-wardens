@@ -30,6 +30,7 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
 | `crates/ballot-sumcheck-proof` | Sumcheck-based proof of the ballot STATEMENT behind a `pcs::Pcs` trait with four hash-based backends (p3's FRI, Basefold, Ligero, WHIR), two profiles each: five Libra-masked zero-checks and the linear claims bound through U-LIN (FRI) or a collapse sumcheck (the others). Its own `STATEMENT.md` is the relation; `BENCHMARK.md` compares every backend with `wardens-circuit`. Not in `default-members` |
+| `crates/ballots-aggr-proof` | One batch STARK over the verification of many `ballot-sumcheck-proof` proofs, in shards of `k` ballots: `T_fold` replays every sumcheck round, `T_io` stands in for the terminal identities. Its `STATEMENT.md` says which checks are in-circuit; a shard proof does not stand on its own yet. Not in `default-members` |
 | `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
 | `crates/wardens-verified` | Binaries `wardens-hub-verified` and `warden-verified`, policy files |
 | `crates/wardens-sim` | Simulator and load tester. Binary `wardens-sim` |
@@ -65,8 +66,8 @@ Gotchas:
 - `default-members` in `Cargo.toml` lists the eight fast crates (`csp`, `wardens-crypto`,
   `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-e2e`, `wardens-sim`).
   A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`, `-complaint`,
-  `-verified`, `-e2e-verified`, `-wasm` and `ballot-sumcheck-proof`. Use `--workspace` or
-  `-p` for them.
+  `-verified`, `-e2e-verified`, `-wasm`, `ballot-sumcheck-proof` and `ballots-aggr-proof`.
+  Use `--workspace` or `-p` for them.
 - Proving tests need `--release`: debug builds prove slowly, and Plonky3's debug constraint checks
   panic instead of returning an error.
 - The e2e and SLH-DSA-heavy tests measure real time. Debug builds, or a loaded machine, can make
@@ -81,7 +82,7 @@ Gotchas:
   cargo test --release -p wardens-e2e --locked -- --test-threads=1
   cargo test --release --locked -p wardens-ballot -p wardens-circuit -p wardens-complaint \
     -p wardens-verified -p wardens-e2e-verified -p wardens-wasm -p ballot-sumcheck-proof \
-    -- --test-threads=2
+    -p ballots-aggr-proof -- --test-threads=2
   ```
 
 - `scripts/wasm-kat.sh` builds the wasm library, wraps it with `wasm-bindgen` and runs

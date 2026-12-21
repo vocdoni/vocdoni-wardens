@@ -22,6 +22,19 @@ pub struct Proof {
     pub final_value: K,
 }
 
+/// What a verified sumcheck exposed, for an outer proof that re-checks the same folds
+/// (`crates/ballots-aggr-proof`): the claim, every round's `d+1` evaluations, the round
+/// challenges the transcript drew and the final value.
+#[derive(Clone, Debug)]
+pub struct SumcheckTrace {
+    pub label: &'static [u8],
+    pub degree: usize,
+    pub claim: K,
+    pub rounds: Vec<Vec<K>>,
+    pub challenges: Vec<K>,
+    pub final_value: K,
+}
+
 /// Why a sumcheck is refused. Not exposed as a wire type; the outer decoder returns a
 /// `VerifyError` that embeds the reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -146,6 +159,14 @@ pub fn verify(
     if expected != proof.final_value {
         return Err(SumcheckError::FinalValue);
     }
+    transcript.record(SumcheckTrace {
+        label,
+        degree: d,
+        claim,
+        rounds: proof.rounds.iter().map(|r| r.evals.clone()).collect(),
+        challenges: challenges.clone(),
+        final_value: proof.final_value,
+    });
     Ok(challenges)
 }
 

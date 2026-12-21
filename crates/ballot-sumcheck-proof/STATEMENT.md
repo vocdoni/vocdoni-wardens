@@ -245,8 +245,12 @@ column at `deg ≤ N` or better, which is what `U-LIN-DEG` needs.
 `src/transcript.rs::Transcript` wraps p3's `SerializingChallenger64` with labelled
 `absorb` and `challenge` helpers. The prover and verifier walk the same order:
 
-1. domain string `"vocdoni-wardens sumcheck v0"`, the profile's version byte and the
-   public values (`public_values(policy, pkg, weight)`);
+1. domain string `"vocdoni-wardens sumcheck v1"`, the profile's version byte and the
+   statement part of the public values (`public_values(policy, pkg, weight)`): the 16 words
+   of `paramsDigest` and `pkgDigest`, with a length word, then the weight. `t0` and `t1` are
+   not absorbed: `pkgDigest` covers the package that carries them, and the verifier reads
+   them from that package, so the challenges bind them through the digest. The outer proof of
+   `crates/ballots-aggr-proof` replays the transcript without hashing them;
 2. `commit_w`, the Libra mask sums `G_S`, the linear-map point `ρ`;
 3. for each ZC in order `F, P (if unique), S`: `τ`, `γ`, `λ`, its round polynomials
    (one `d+1`-tuple per round, each absorbed before drawing the round challenge) and

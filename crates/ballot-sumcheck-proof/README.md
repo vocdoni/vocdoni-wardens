@@ -19,6 +19,8 @@ let prover = SumcheckProver::new(policy)?;              // p3 FRI, profile B16
 // or: SumcheckProver::with_profile(policy, B4)?
 let bytes = prover.prove(&pkg, &witness, weight)?;      // one proof
 prover.verify(&pkg, weight, &bytes)?;                   // verify the same proof
+let record = prover.verify_recorded(&pkg, weight, &bytes)?; // same check, plus every
+// sumcheck's rounds and challenges, for `crates/ballots-aggr-proof`
 
 // Any backend: `Prover<P>` with a profile that names it (`config::ALL_PROFILES`).
 let whir = Prover::<WhirPcs>::with_profile(policy, WHIR_B16)?;

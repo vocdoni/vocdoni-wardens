@@ -77,7 +77,7 @@ jobs:
       # Proving tests are CPU and memory heavy on 4-vCPU runners: two test threads at a time.
       - run: >-
           cargo test --release --locked
-          -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-verified -p wardens-e2e-verified -p wardens-wasm -p ballot-sumcheck-proof
+          -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-verified -p wardens-e2e-verified -p wardens-wasm -p ballot-sumcheck-proof -p ballots-aggr-proof
           -- --test-threads=2
 
   release:

@@ -1,0 +1,37 @@
+[package]
+name = "ballots-aggr-proof"
+description = "One STARK over many ballot-sumcheck-proof verifications: shards of k ballots, re-checked in-circuit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "ballots_aggr_proof"
+
+[dependencies]
+ballot-sumcheck-proof = { path = "../ballot-sumcheck-proof" }
+wardens-ballot = { workspace = true }
+wardens-protocol = { workspace = true }
+p3-air = { workspace = true }
+p3-batch-stark = { workspace = true }
+p3-blake3 = { workspace = true }
+p3-challenger = { workspace = true }
+p3-commit = { workspace = true }
+p3-dft = { workspace = true }
+p3-field = { workspace = true }
+p3-fri = { workspace = true }
+p3-goldilocks = { workspace = true }
+p3-lookup = { workspace = true }
+p3-matrix = { workspace = true }
+p3-merkle-tree = { workspace = true }
+p3-symmetric = { workspace = true }
+p3-uni-stark = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+wardens-ballot = { workspace = true, features = ["testing"] }
+rand = { workspace = true }

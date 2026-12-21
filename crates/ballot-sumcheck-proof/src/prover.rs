@@ -327,9 +327,7 @@ impl<P: Pcs> Prover<P> {
         let mut tp = Transcript::new(self.profile);
         let pv = public_values(&self.params, pkg, weight)
             .map_err(|e| ProveError::Policy(e.to_string()))?;
-        for v in &pv {
-            tp.observe_u64(*v);
-        }
+        tp.observe_statement(&pv);
         tp.observe_commitment(&commit_w);
 
         // Absorb all six mask sums (STATEMENT.md "Transcript"): F, (P), S, G, T, SUM.
