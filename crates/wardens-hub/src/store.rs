@@ -4009,6 +4009,8 @@ impl Drop for Lent<'_> {
 struct Readers {
     idle: Mutex<Vec<Connection>>,
     permits: Arc<tokio::sync::Semaphore>,
+    // Read only by the `test-hooks` hold_readers.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     total: u32,
 }
 
