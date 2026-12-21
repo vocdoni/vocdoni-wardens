@@ -884,14 +884,14 @@ async fn fetch_bodies(
     max: usize,
     hashes: &[Digest],
 ) -> Result<Vec<Option<Vec<u8>>>, SdkError> {
-    let mut out = Vec::with_capacity(hashes.len());
-    for chunk in hashes.chunks(BODY_WINDOW) {
-        let read = futures_util::future::join_all(chunk.iter().map(|h| client.body(id, h, max)));
-        for r in read.await {
-            out.push(r?);
-        }
-    }
-    Ok(out)
+    use futures_util::{StreamExt, TryStreamExt};
+    // The futures are built up front, not in a `map` closure: that closure makes the future
+    // fail `Send` ("not general enough"). They do nothing until polled.
+    let reads: Vec<_> = hashes.iter().map(|h| client.body(id, h, max)).collect();
+    futures_util::stream::iter(reads)
+        .buffered(BODY_WINDOW)
+        .try_collect()
+        .await
 }
 
 /// The body listed for package `digest`, opened against its address.
@@ -983,31 +983,29 @@ impl Bodies<'_, '_> {
         root: &Digest,
         missing: &BTreeSet<Digest>,
     ) -> Result<VerifyError, SdkError> {
+        use futures_util::StreamExt;
         let count = u64::try_from(bodies.len()).unwrap_or(u64::MAX);
         let todo: Vec<_> = (bodies.iter().zip(listed))
             .filter(|(b, _)| !missing.contains(&b.digest))
             .collect();
-        for chunk in todo.chunks(BODY_WINDOW) {
-            let read = futures_util::future::join_all(
-                chunk
-                    .iter()
-                    .map(|(b, _)| self.client.counted(self.id, &b.digest)),
-            )
-            .await;
-            for ((b, h), r) in chunk.iter().zip(read) {
-                // A route that serves no usable path names nothing; the mismatch still stands.
-                let served = match r {
-                    Ok(r) => r.body,
-                    Err(SdkError::Api(e)) if e.code == ErrorCode::NotFound => None,
-                    Err(SdkError::Decode(_) | SdkError::Http { status: 404, .. }) => None,
-                    Err(e) => return Err(e),
-                };
-                if let Some(leaf) = served
-                    && leaf.body_hash != **h
-                    && verify_path(root, count, &b.digest, &leaf.body_hash, &leaf.proofs_path)
-                {
-                    return Ok(VerifyError::Substituted { digest: b.digest });
-                }
+        let reads: Vec<_> = (todo.iter())
+            .map(|(b, _)| self.client.counted(self.id, &b.digest))
+            .collect();
+        let mut reads = std::pin::pin!(futures_util::stream::iter(reads).buffered(BODY_WINDOW));
+        for (b, h) in &todo {
+            let Some(r) = reads.next().await else { break };
+            // A route that serves no usable path names nothing; the mismatch still stands.
+            let served = match r {
+                Ok(r) => r.body,
+                Err(SdkError::Api(e)) if e.code == ErrorCode::NotFound => None,
+                Err(SdkError::Decode(_) | SdkError::Http { status: 404, .. }) => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(leaf) = served
+                && leaf.body_hash != **h
+                && verify_path(root, count, &b.digest, &leaf.body_hash, &leaf.proofs_path)
+            {
+                return Ok(VerifyError::Substituted { digest: b.digest });
             }
         }
         Ok(TallyError::ProofsRootMismatch.into())

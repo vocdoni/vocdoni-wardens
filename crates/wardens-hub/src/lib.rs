@@ -217,6 +217,14 @@ impl AppState {
         locked(&self.workers).values().any(|h| h.body.voting(now))
     }
 
+    /// True if an election is voting and custody needs the link: ballots queued or in custody,
+    /// or a member read a body lately. Public body reads are throttled only then.
+    pub(crate) fn custody_demand(&self, now: i64) -> bool {
+        self.any_voting(now)
+            && (self.body_seats.member_read_since(now)
+                || locked(&self.workers).values().any(|h| h.body.queue_busy()))
+    }
+
     fn worker_handles(&self) -> Vec<WorkerHandle> {
         locked(&self.workers).values().cloned().collect()
     }
