@@ -189,6 +189,8 @@ const detailOf = (hub: MockHub, e: MockElection): ElectionDetail => {
     excludedCount: exclusionsKnown(e) ? e.excluded.length : null,
     complaintCount: e.complaints.length,
     ...(hub.schema === 17 ? { timeline: timelineOf(e) } : {}),
+    // As a hub of this protocol reports it; the older hub has neither this nor a proofs root.
+    ...(hub.schema === 17 ? { proofSuite: e.policy === null ? null : e.legacyFreeze ? { suite: 'b6c5', legacy: true } : { suite: 'b6c6', legacy: false } } : {}),
   }
 }
 
@@ -250,6 +252,7 @@ const resultOf = (hub: MockHub, e: MockElection): ResultDetail => ({
     readyIndices: e.freeze.ready,
     ackIndices: e.freeze.acks,
     certified: e.freeze.acks.length === e.nu,
+    ...(hub.schema === 17 ? { proofsRoot: e.legacyFreeze ? null : mockHex(`${e.key}/proofs-root`) } : {}),
   },
 })
 

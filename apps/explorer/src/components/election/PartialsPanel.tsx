@@ -3,7 +3,7 @@ import { count, decimal, HashDisplay, HubReported, PageSection, Term } from '@vo
 import { memberName } from '~components/election/committee'
 import { ProtocolRows } from '~components/election/ParamsPanel'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { bodiesBoundRow } from '~election/protocol'
+import { proofsRootRow } from '~election/protocol'
 import type { ElectionDetail, ResultDetail } from '~types/api'
 
 const CONSISTENCY: Record<string, string> = {
@@ -92,7 +92,7 @@ export const PartialsPanel = ({ election, result, bodiesBound }: Props) => (
       <DetailRow label='Commitment sums digest'>
         <HashDisplay value={result.freeze?.sumsDigest ?? null} copyLabel='Commitment sums digest' />
       </DetailRow>
-      {result.freeze && <ProtocolRows rows={[bodiesBoundRow(bodiesBound)]} />}
+      {result.freeze && <ProtocolRows rows={[proofsRootRow(result.freeze.proofsRoot, bodiesBound)]} />}
     </DetailGrid>
     <Text fontSize='xs' color='fg.muted' mt={3}>
       The wardens freeze the counted set before tallying: each signs the set and its commitment sums, and each partial

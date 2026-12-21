@@ -83,7 +83,7 @@ export interface MockElection {
   servedCountedCount?: number
   /** The hub serves other params than the signed ones, which only a check's digest tells apart. */
   servesOtherParams?: boolean
-  /** Frozen before protocol 14: the freeze does not bind the counted bodies. */
+  /** Frozen before protocol 14, under an earlier proof suite: the freeze does not bind the counted bodies. */
   legacyFreeze?: boolean
 }
 
@@ -334,6 +334,7 @@ const mainElections = (): MockElection[] => {
       consistency: 'no_cross_check',
       partials: agree([BIG, '12', '0'], [1, 3]),
       abstains: [2],
+      legacyFreeze: true,
       start: at(700),
       end: at(640),
     }),

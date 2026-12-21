@@ -1,4 +1,4 @@
-import { Box, Skeleton, Text } from '@chakra-ui/react'
+import { Box, Flex, Skeleton, Text } from '@chakra-ui/react'
 import { WardensSDK } from '@vocdoni/wardens-sdk'
 import { usePolicy, useVerificationPlan, type MetadataState } from '~api/hooks'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
@@ -17,9 +17,16 @@ export const ProtocolRows = ({ rows }: { rows: ProtocolRow[] }) => (
     {rows.map((row) => (
       <DetailRow key={row.id} label={row.label}>
         <Box data-testid={`protocol-${row.id}`}>
-          <Text as='span' data-testid='protocol-value'>
-            {row.value}
-          </Text>
+          {row.hash ? (
+            <Flex align='center' gap={2} wrap='wrap' data-testid='protocol-value'>
+              <HashDisplay value={row.hash} copyLabel={row.label} />
+              <HubReported />
+            </Flex>
+          ) : (
+            <Text as='span' data-testid='protocol-value'>
+              {row.value}
+            </Text>
+          )}
           <Text fontSize='xs' fontWeight='normal' color='fg.muted'>
             {row.note}
           </Text>
@@ -156,10 +163,11 @@ export const ParamsPanel = ({ election, metadata }: { election: ElectionDetail; 
           Protocol and proofs
         </Text>
         <Text fontSize='xs' color='fg.muted' mb={4}>
-          Which version of the protocol this hub speaks, and how large a sealed ballot and its proof are.
+          Which version of the protocol this hub speaks, which version of the ballot proofs this election uses, and how
+          large a sealed ballot and its proof are.
         </Text>
         <DetailGrid columns={{ base: 1, sm: 2 }}>
-          <ProtocolRows rows={protocolRows({ hubProtocol: info.data?.protocolVersion, sdk: WardensSDK.protocol, plan: plan.data })} />
+          <ProtocolRows rows={protocolRows({ hubProtocol: info.data?.protocolVersion, sdk: WardensSDK.protocol, suite: election.proofSuite, plan: plan.data })} />
         </DetailGrid>
       </Box>
 

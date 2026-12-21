@@ -117,13 +117,13 @@ const SHOTS: Shot[] = [
     },
   },
   {
-    name: 'election-legacy-freeze-technical',
-    hub: second,
-    path: `${election('lost-policy', second)}?check=manual`,
+    name: 'election-legacy-suite-technical',
+    hub: main,
+    path: `${election('weights')}?check=manual`,
     act: async (page) => {
       await verify(page, VERIFY)
       await page.getByTestId('election-tabs').getByRole('tab', { name: 'Technical', exact: true }).click()
-      await page.getByTestId('protocol-bodies-bound').waitFor()
+      await page.getByTestId('protocol-proofs-root').waitFor()
     },
   },
   { name: 'election-yesno-technical', hub: main, path: `${election('motions')}?tab=technical&check=manual` },

@@ -3,7 +3,7 @@
  * a phone, the protocol rows of the technical view and the layout label in the header.
  */
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { MOCK_HUBS, mockElection, mockTrustedList } from '../src/mocks/fixtures'
+import { MOCK_HUBS, mockElection, mockHex, mockTrustedList } from '../src/mocks/fixtures'
 import { expectAccessible } from './axe'
 import { asHub, MOCK } from './env'
 import { openTab, pasteTrustedList, runVerification, switchHub, toggleProofs } from './helpers'
@@ -136,33 +136,52 @@ for (const [size, viewport] of Object.entries({ desktop: DESKTOP, phone: PHONE }
     await expectAccessible(page, `/elections/:motions proofs ${size}`)
   })
 
-  test(`the technical view shows the protocol, the proof sizes and what the freeze binds (${size})`, async ({ page }) => {
+  test(`the technical view shows the protocol, the election’s proof suite, the proof sizes and the proofs root (${size})`, async ({ page }) => {
     await open(page, main, 'motions', viewport, '?tab=technical&check=manual')
     const panel = page.getByTestId('protocol-panel')
     await expect(panel.getByTestId('protocol-hub-protocol').getByTestId('protocol-value')).toHaveText('14')
     await expect(panel.getByTestId('protocol-hub-protocol')).toContainText('The same version this explorer’s verifier speaks.')
-    await expect(panel.getByTestId('protocol-proof-suite').getByTestId('protocol-value')).toHaveText('b6c6')
+    await expect(panel.getByTestId('protocol-proof-suite').getByTestId('protocol-value')).toHaveText('b6c6 (current)')
     await expect(panel.getByTestId('protocol-ballot-size').getByTestId('protocol-value')).toHaveText(/^about 21\.0 kB each$/)
     await expect(panel.getByTestId('protocol-proof-size').getByTestId('protocol-value')).toHaveText('about 585.9 kB each')
-    // The hub's JSON has no proofs root: the page says so until a check has read the freeze.
-    const bound = page.getByTestId('protocol-bodies-bound')
-    await expect(bound.getByTestId('protocol-value')).toHaveText('Not checked yet')
-    await expect(bound).toContainText('does not serve the root itself')
+    // The root is the hub's word, and marked so; a check only finds that the signed freeze carries one.
+    const root = page.getByTestId('protocol-proofs-root')
+    const value = mockHex(`${mockElection(main, 'motions').key}/proofs-root`)
+    await expect(root.getByTestId('protocol-value')).toContainText(`${value.slice(0, 8)}`)
+    await expect(root.getByTestId('protocol-value')).toContainText('Reported by the hub')
+    await expect(root).toContainText('Shown as the hub reports it')
+    await expect(page.getByRole('main')).not.toContainText('JSON API')
     await expectAccessible(page, `/elections/:motions Technical ${size}`)
     await openTab(page, 'Results')
     await runVerification(page)
     await openTab(page, 'Technical')
-    await expect(bound.getByTestId('protocol-value')).toHaveText('Yes')
-    await expect(bound).toContainText('carries the proofs root')
+    await expect(root).toContainText('The check in this browser confirmed that the signed freeze carries a root; it does not compare this value.')
+    await expect(root.getByTestId('protocol-value')).toContainText('Reported by the hub')
   })
 }
 
-test('a freeze from before protocol 14 is said not to bind the ballots, once a check has read it', async ({ page }) => {
-  await open(page, second, 'lost-policy', DESKTOP)
+test('an election of an earlier proof suite says so, and its freeze from before protocol 14 has no proofs root', async ({ page }) => {
+  await open(page, main, 'weights', DESKTOP, '?tab=technical&check=manual')
+  const suite = page.getByTestId('protocol-proof-suite')
+  await expect(suite.getByTestId('protocol-value')).toHaveText('b6c5 (earlier suite)')
+  await expect(suite).toContainText('They are still verified; new elections use suite b6c6.')
+  const root = page.getByTestId('protocol-proofs-root')
+  await expect(root.getByTestId('protocol-value')).toHaveText('None')
+  await expect(root).toContainText('This freeze is from before protocol 14: it does not bind the counted ballots’ contents.')
+  await expectAccessible(page, '/elections/:weights Technical')
+  await openTab(page, 'Results')
   await expect(await runVerification(page)).toHaveText('The count is correct')
   await expect(page.getByLabel('What this check covers')).toContainText('This election was counted before protocol 14')
   await openTab(page, 'Technical')
-  const bound = page.getByTestId('protocol-bodies-bound')
-  await expect(bound.getByTestId('protocol-value')).toHaveText('No')
-  await expect(bound).toContainText('before protocol 14')
+  await expect(root).toContainText('The check in this browser found the same.')
+})
+
+test('a hub that reports neither the suite nor the root leaves the root to the check', async ({ page }) => {
+  await open(page, second, 'lost-policy', DESKTOP)
+  await expect(await runVerification(page)).toHaveText('The count is correct')
+  await openTab(page, 'Technical')
+  await expect(page.getByTestId('protocol-proof-suite')).toContainText('This hub does not report it.')
+  const root = page.getByTestId('protocol-proofs-root')
+  await expect(root.getByTestId('protocol-value')).toHaveText('None')
+  await expect(root).toContainText('Found by the check in this browser: this freeze is from before protocol 14')
 })
