@@ -2142,8 +2142,10 @@ digest its params carry, and the ballot verifier picks the proof version and FRI
 suite. So does the complaint verifier: hubs and wardens (`WardensComplaintVerifier`) take the
 current `0xC6` only, and an auditor (`AuditingComplaintVerifier`, in the SDK, WASM and CLI checks)
 binds each election's policy to its signed params first and takes only the complaint version that
-policy's suite names, so a `0xC5` complaint counts only in an election whose rules name `0xC5`
-(the current suite without a policy). `flags` packs `unique_values`,
+policy's suite names, so a `0xC5` complaint counts only in an election whose rules name `0xC5`.
+Without a policy an auditor checks complaints under the current suite, and a `0xC5` one gets no
+verdict: the full check reports `incomplete`, and the WASM `verify_rejection`, which takes the
+policy bytes when the caller has them, fails with reason `incomplete`. `flags` packs `unique_values`,
 `cost_from_weight` and `weighted` in bits 0 to 2; `B`, `k` and `L` are the [packing](#85-packing).
 `profile` is `wardens_crypto::lattice::profile_bytes`: the profile id, `d`, `n`, `m`, the bound,
 `σ` and the digest of the sampler table, so a verifier only serves elections under the lattice
@@ -2916,7 +2918,14 @@ the file as it was. From 21 the migration drops `exclusion_reports` and creates
 refuses to start, naming the first such election and their count, while the file holds an
 election that is not terminal or one without `FLAG_VERIFIED`, terminal ones included: finish them
 with the previous build or wipe the data directory. Terminal verified elections migrate with no
-stored policy (their policy route answers 404). `--check-upgrade` reports the same refusal. An
+stored policy (their policy route answers 404). `--check-upgrade` reports the same refusal.
+Proof suites roll out the same way: a hub or warden refuses to start, at the current schema
+too and with the file unchanged, while it holds a live election (for a warden, one not finished
+with its seed kept) whose stored policy names a legacy suite (`LEGACY_PROOF_SUITES`), naming the
+first such election, its suite and their count. Its complaints would be proved and accepted at
+`0xC6` while its auditors take only `0xC5`, so close and tally every such election with the
+previous build before upgrading; `wardens-hub --check-upgrade` and `warden check-upgrade` report
+the same refusal (the hub's exits non-zero). An
 older binary refuses a newer file; 22 does not go back (`--downgrade-schema 21` refuses);
 `wardens-hub --data-dir <dir>
 --downgrade-schema 20` takes a version 21 file back to 20 while it holds no group object,

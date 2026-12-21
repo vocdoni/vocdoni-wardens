@@ -259,7 +259,8 @@ rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The election's
 profile, never the proof: `verify_complaint` (hubs, wardens) takes `0xC6` only, and
 `verify_complaint_of_suite` takes the one version a suite names, so `0xC5` only in an election whose
 `ballot_rules` name a `0xC5` suite (`tests/legacy_c5.rs`). `AuditingComplaintVerifier` (SDK, WASM and
-CLI) binds each election's policy to its signed params before checking its complaints. Every
+CLI) binds each election's policy to its signed params before checking its complaints; without one
+a `0xC5` complaint is `NeedsPolicy`, no verdict. Every
 commitment must hold exactly its profile's cap digests. The 4 MiB cap applies before decoding (a complaint blob, tag, ciphertext, seed and proof, is capped at 4,195,425 bytes
 in `wardens_protocol::wire`); any
 other version, trailing or missing bytes, and

@@ -22,7 +22,7 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 | Warden tally | 1.44 ms of CPU per counted ballot per warden; 0.30 ms of wall time per counted ballot with five wardens on 32 threads (5 minutes at 10^6) |
 | Receipt check | light: 220 KB and 3 ms at ν = 5 at any size; full: about 64 KB per ballot (verified), the unverified audit 119 KB per ballot at 1.1 GB/s (unverified, historical); verified LAN audit with every proof 104 s for 76 GB |
 | Complaint proof, profile P32x4 (current) | 1.66 to 1.74 s on one thread, 0.30 to 0.32 s on 32; 2.0 MB; 1.12 to 1.16 GB peak; 28 to 32 ms cold verify, 6 ms cached (Intel i9-14900K, [Complaint proofs](#complaint-proofs)) |
-| Complaint proof (P16, earlier elections) | 0.89 s on one thread, 0.18 s on 16; 2.44 MB; 30 ms cold verify, 8 ms cached |
+| Complaint proof (P16, earlier elections) | 0.92 s on one thread, 0.21 s on 16; 2.44 MB; 30 ms cold verify, 7.5 ms cached (same Intel i9-14900K) |
 
 Download and disk figures were measured with version 7 packages; a version 8 public package is
 1,056 bytes per warden smaller.
