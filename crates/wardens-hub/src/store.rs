@@ -3986,6 +3986,53 @@ pub struct Db {
     checkpoint_delay: Option<std::time::Duration>,
     /// The body files, settled after every writer job ([`crate::store::after_job`]).
     files: Arc<std::sync::OnceLock<Arc<crate::bodies::FileBodies>>>,
+    /// Set while [`drain_later`] runs, so one drainer at most.
+    draining: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Drains `body_unlinks` a chunk at a time on the blocking pool, taking the writer's connection
+/// for each chunk only, until it is empty or the hub is dead.
+fn drain_later(
+    conn: Arc<Mutex<Connection>>,
+    files: Arc<crate::bodies::FileBodies>,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+    draining: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if draining.swap(true, SeqCst) {
+        return;
+    }
+    rt.spawn_blocking(move || {
+        let _done = DrainDone(draining);
+        loop {
+            let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
+            if dead.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            match after_job(&mut guard, &files) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, "body files not settled");
+                    return;
+                }
+            }
+            drop(guard);
+            std::thread::yield_now();
+        }
+    });
+}
+
+/// Clears the drainer's flag when it ends, by any path.
+struct DrainDone(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DrainDone {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Db {
@@ -3999,6 +4046,7 @@ impl Db {
             #[cfg(feature = "test-hooks")]
             checkpoint_delay: None,
             files: Arc::default(),
+            draining: Arc::default(),
         }
     }
 
@@ -4139,7 +4187,7 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
         let (conn, wal) = (self.conn.clone(), self.wal.clone());
-        let dead = self.dead.clone();
+        let (dead, draining) = (self.dead.clone(), self.draining.clone());
         let files = self.files.get().cloned();
         #[cfg(feature = "test-hooks")]
         let delay = self.checkpoint_delay;
@@ -4152,9 +4200,14 @@ impl Db {
             let out = f(&mut guard).map_err(HubError::from);
             if let Some(files) = files
                 && !dead.load(std::sync::atomic::Ordering::SeqCst)
-                && let Err(e) = after_job(&mut guard, &files)
             {
-                tracing::warn!(error = %e, "body files not settled after a writer job");
+                match after_job(&mut guard, &files) {
+                    Ok(true) => drain_later(conn.clone(), files, dead.clone(), draining),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "body files not settled after a writer job")
+                    }
+                }
             }
             if let Some(w) = wal {
                 match forced_restart(&guard, &w, WAL_POLICY) {

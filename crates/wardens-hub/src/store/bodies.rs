@@ -810,8 +810,9 @@ END;
 "#;
 
 /// After every writer job, before the writer takes the next: the bodies logged leave the
-/// unlogged set, and `body_unlinks` is drained ([`drain_unlinks`]).
-pub fn after_job(conn: &mut Connection, files: &FileBodies) -> Result<(), HubStoreError> {
+/// unlogged set, and one chunk of `body_unlinks` is drained, so a terminal state's many entries
+/// never hold the writer for long. Returns whether entries are left.
+pub fn after_job(conn: &mut Connection, files: &FileBodies) -> Result<bool, HubStoreError> {
     let logged: Vec<(Vec<u8>, Vec<u8>)> = conn
         .prepare_cached("SELECT election_id, body_hash FROM temp.body_logged")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -827,25 +828,42 @@ pub fn after_job(conn: &mut Connection, files: &FileBodies) -> Result<(), HubSto
             }
         }
     }
-    drain_unlinks(conn, files)?;
-    Ok(())
+    drain_unlinks_chunk(conn, files)?;
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM body_unlinks LIMIT 1")?
+        .exists([])?)
 }
 
 /// Entries of `body_unlinks` one drain takes at most.
-const UNLINK_CHUNK: i64 = 4096;
+pub const UNLINK_CHUNK: i64 = 4096;
 
-/// Unlinks each address in `body_unlinks` unless a row holds it again (a purged row keeps its
-/// `.env`), fsyncs the directories, then deletes the entries and drops the bodies from the
-/// unlogged set. Returns the entries drained.
+/// Drains all of `body_unlinks` ([`drain_unlinks_chunk`] until it is empty). Returns the entries
+/// drained.
 pub fn drain_unlinks(conn: &mut Connection, files: &FileBodies) -> Result<usize, HubStoreError> {
     let mut total = 0;
     loop {
+        let n = drain_unlinks_chunk(conn, files)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        total += n;
+    }
+}
+
+/// Unlinks each address of one chunk of `body_unlinks` unless a row holds it again (a purged
+/// row keeps its `.env`), fsyncs the directories, then deletes the entries and drops the bodies
+/// from the unlogged set. Returns the entries drained.
+pub fn drain_unlinks_chunk(
+    conn: &mut Connection,
+    files: &FileBodies,
+) -> Result<usize, HubStoreError> {
+    {
         let entries: Vec<(Vec<u8>, Vec<u8>)> = conn
             .prepare_cached("SELECT election_id, body_hash FROM body_unlinks LIMIT ?1")?
             .query_map([UNLINK_CHUNK], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         if entries.is_empty() {
-            return Ok(total);
+            return Ok(0);
         }
         let mut dirs = BTreeSet::new();
         let mut gone = Vec::new();
@@ -882,7 +900,7 @@ pub fn drain_unlinks(conn: &mut Connection, files: &FileBodies) -> Result<usize,
         for (eid, hash) in gone {
             files.remove_unlogged(&eid, &hash);
         }
-        total += entries.len();
+        Ok(entries.len())
     }
 }
 

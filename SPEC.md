@@ -1294,7 +1294,9 @@ address is never unlinked on that path. When a transaction rolls back (also the 
 each job is tried alone), each address it linked is unlinked unless a row holds it. An
 `AFTER DELETE` trigger lists a deleted row's address in `body_unlinks` in the same transaction;
 after every writer job, before the next, the writer unlinks each listed file (and its `.env`)
-unless a row with that address exists again, fsyncs the directories and deletes the entries. A
+unless a row with that address exists again, fsyncs the directories and deletes the entries, at
+most 4,096 entries a job; what is left (a terminal state's queue) drains a chunk at a time
+between jobs. A
 queue row, then the log row (`log_packages.body_id`) or the quarantine row that takes the package
 over, references the body, and each keeps `head` (the header and `cd_1..cd_ν`, what the explorer
 reads) and `pkg_len`; `commit_batch` takes each package's reference from its queue row, or for a

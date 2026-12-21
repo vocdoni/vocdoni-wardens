@@ -328,6 +328,53 @@ fn refused_envelopes_write_no_body() {
     sound(&conn);
 }
 
+/// `n` synthetic entries in `body_unlinks` (addresses without files).
+fn unlinks(conn: &Connection, n: i64) {
+    conn.execute(
+        "WITH RECURSIVE n(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM n WHERE k + 1 < ?2)
+         INSERT INTO body_unlinks (election_id, body_hash) SELECT ?1, randomblob(32) FROM n",
+        params![EID.as_slice(), n],
+    )
+    .unwrap();
+}
+
+fn unlinks_left(conn: &Connection) -> i64 {
+    (conn.query_row("SELECT count(*) FROM body_unlinks", [], |r| r.get(0))).unwrap()
+}
+
+/// A writer job drains one chunk of `body_unlinks` and says whether more is left, so a terminal
+/// state's many unlinks never hold the writer for long.
+#[test]
+fn a_writer_job_drains_one_chunk_of_unlinks() {
+    let (_, mut conn) = store("unlink_chunk");
+    conn.execute_batch(hub_store::BODY_LOGGED_TEMP).unwrap();
+    let chunk = hub_store::UNLINK_CHUNK;
+    unlinks(&conn, 2 * chunk + 5);
+    let files = bs(&conn);
+    assert!(hub_store::after_job(&mut conn, &files).unwrap());
+    assert_eq!(unlinks_left(&conn), chunk + 5);
+    assert!(hub_store::after_job(&mut conn, &files).unwrap());
+    assert!(!hub_store::after_job(&mut conn, &files).unwrap());
+    assert_eq!(unlinks_left(&conn), 0);
+}
+
+/// The rest drains after the job, a chunk at a time, off the job that left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_unlinks_a_job_leaves_drain_after_it() {
+    let (path, conn) = store("unlink_later");
+    let files = Arc::new(bs(&conn));
+    unlinks(&conn, 3 * hub_store::UNLINK_CHUNK);
+    let db = hub_store::Db::new(conn, Arc::default());
+    db.attach_files(files).unwrap();
+    db.write(|_| Ok(())).await.unwrap();
+    let probe = Connection::open(&path).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while unlinks_left(&probe) > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(unlinks_left(&probe), 0);
+}
+
 /// F5: the terminal state of an election with 100,000 queued rows frees their bodies within its
 /// transaction in under 5 s: each body delete finds its references by index.
 #[test]
