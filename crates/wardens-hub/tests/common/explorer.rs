@@ -259,6 +259,7 @@ fn matches_pattern(p: &str, s: &str) -> bool {
     let hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     match p {
         "^[0-9a-f]{64}$" => s.len() == 64 && hex(s),
+        "^[0-9a-f]{4}$" => s.len() == 4 && hex(s),
         "^([0-9a-f]{2})*$" => s.len().is_multiple_of(2) && hex(s),
         "^(0|[1-9][0-9]*)$" => {
             s == "0"

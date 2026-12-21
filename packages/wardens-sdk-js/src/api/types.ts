@@ -25,13 +25,15 @@ export type ApiErrorBody = Schemas['ErrorBody'];
 /** `title` is the hub's reading of the description, unchecked: show it as such. */
 export type ElectionSummary = Since17<Schemas['ElectionSummary'], 'title'>;
 /**
- * `pruned` comes from hubs of schema 19 on, `group` from schema 21 on; an older hub sends
- * neither. `group` is the description's claim: show it only once a pinned manifest lists it.
+ * `pruned` comes from hubs of schema 19 on, `group` from schema 21 on, `proofSuite` from protocol
+ * 14 on. `group` is the description's claim: show it only once a pinned manifest lists it.
  */
 export type ElectionDetail = Since17<
   Schemas['ElectionDetail'],
-  'title' | 'timeline' | 'pruned' | 'group'
+  'title' | 'timeline' | 'pruned' | 'group' | 'proofSuite'
 >;
+/** The proof suite of an election's stored policy, and whether it is an earlier one. */
+export type ProofSuite = Schemas['ProofSuite'];
 /** The group the election's description claims, and the manifest this hub stored for it. */
 export type ElectionGroupClaim = Schemas['ElectionGroup'];
 /** Every manifest and amendment a hub holds for a group, as signed, hub-reported. */
@@ -57,9 +59,12 @@ export type BallotLookupStatus = BallotDetail['status'];
 export type LoggedBallot = Extract<BallotDetail, { status: 'logged' }>;
 export type RejectedBallot = Extract<BallotDetail, { status: 'rejected' }>;
 
-export type ResultDetail = Since17<Schemas['ResultView'], 'countedCount'>;
+/** `proofsRoot` is `null` for a freeze from before protocol 14; an older hub does not send it. */
+export type FreezeView = Since17<Schemas['FreezeView'], 'proofsRoot'>;
+export type ResultDetail = Omit<Since17<Schemas['ResultView'], 'countedCount'>, 'freeze'> & {
+  freeze: FreezeView | null;
+};
 export type PartialSum = Schemas['Partial'];
-export type FreezeView = Schemas['FreezeView'];
 export type Exclusion = Schemas['Exclusion'];
 export type ComplaintSummary = Schemas['Complaint'];
 export type ComplaintKind = Schemas['ComplaintKind'];

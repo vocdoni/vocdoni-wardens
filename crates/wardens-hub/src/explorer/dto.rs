@@ -461,6 +461,20 @@ pub struct ElectionDetail {
     /// The group the election's description claims; `null` for an election outside any group.
     #[schema(required = true)]
     pub group: Option<ElectionGroup>,
+    /// The proof suite of the stored policy; `null` when the hub holds no readable policy.
+    #[schema(required = true)]
+    pub proof_suite: Option<ProofSuite>,
+}
+
+/// The proof suite an election's ballot and complaint proofs are made under.
+#[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProofSuite {
+    /// The suite's two bytes in hex.
+    #[schema(example = "b6c6", pattern = "^[0-9a-f]{4}$")]
+    pub suite: String,
+    /// An earlier suite: its proofs are still verified, and no new election takes it.
+    pub legacy: bool,
 }
 
 /// A registered warden; informational, never a trust anchor.
@@ -684,6 +698,9 @@ pub struct FreezeView {
     pub ack_indices: Vec<u8>,
     /// The freeze certificate is complete.
     pub certified: bool,
+    /// Root of the counted bodies' proofs tree; `null` for a freeze made before protocol 14.
+    #[schema(required = true)]
+    pub proofs_root: Option<Hex32>,
 }
 
 /// `GET /elections/{electionId}/result`.

@@ -605,6 +605,36 @@ async fn the_served_document_is_the_committed_one() {
     h.kill().await;
 }
 
+/// An election the previous release finished (`fixtures/hub-v22.db`, migrated on open) reads
+/// with its earlier proof suite, and its freeze with no proofs root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_election_reads_its_suite_and_a_freeze_without_proofs_root() {
+    let dir = tmpdir("explorer_legacy");
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fixtures.join("hub-v22.db"), dir.join("hub.db")).unwrap();
+    let side: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixtures.join("hub-v22.json")).unwrap())
+            .unwrap();
+    let e = format!("/elections/{}", side["election_id"].as_str().unwrap());
+    let h = start_hub(hub_config(&dir, 3)).await;
+    let ex = Explorer::new(h.addr).await;
+    let detail = ex.ok(ROUTES[2], &e).await;
+    assert_eq!(detail["state"], "finished");
+    let suite = wardens_ballot::params::LEGACY_PROOF_SUITES
+        .map(|[b, c]| format!("{b:02x}{c:02x}"))
+        .into_iter()
+        .find(|s| detail["proofSuite"]["suite"] == s.as_str())
+        .expect("a legacy suite");
+    assert_eq!(
+        detail["proofSuite"],
+        serde_json::json!({"suite": suite, "legacy": true})
+    );
+    let r = ex.ok(ROUTES[7], &format!("{e}/result")).await;
+    assert_eq!(r["freeze"]["certified"], true);
+    assert!(r["freeze"]["proofsRoot"].is_null());
+    h.kill().await;
+}
+
 /// The `cast_at` of an envelope's package.
 fn cast_at(e: &BallotEnvelope) -> u64 {
     wardens_protocol::package::header_cast_at(&e.package).unwrap()
@@ -823,6 +853,15 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
     assert_eq!(r["excludedCount"], 1);
     assert_eq!(r["exclusionDigest"], hex32(&set.exclusion_digest));
     assert!(!r["freeze"].is_null() && r["failure"].is_null());
+    // The freeze reads with the proofs root the `/v1` freeze serves.
+    let f: wardens_protocol::wire::FreezeResponse =
+        c.http.get_ok(&routes::freeze(&org.eid())).await;
+    let root = f
+        .summary
+        .unwrap()
+        .proofs_root
+        .expect("a protocol 14 freeze");
+    assert_eq!(r["freeze"]["proofsRoot"], hex32(&root));
     assert_eq!(r["abstains"], serde_json::json!([]));
     let x = ex.ok(ROUTES[8], &format!("{e}/exclusions")).await;
     assert_eq!(
@@ -840,6 +879,10 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
     let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
     let detail = ex.ok(ROUTES[2], &e).await;
     assert_eq!(detail["manifestHead"], hex32(&m.manifest.manifest_head));
+    assert_eq!(
+        detail["proofSuite"],
+        serde_json::json!({"suite": "b6c6", "legacy": false})
+    );
     assert_eq!(
         (detail["excludedCount"].as_u64(), detail["state"].as_str()),
         (Some(1), Some("finished"))

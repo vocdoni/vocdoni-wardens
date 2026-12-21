@@ -1958,7 +1958,8 @@
               "complaintCount",
               "timeline",
               "pruned",
-              "group"
+              "group",
+              "proofSuite"
             ],
             "properties": {
               "committee": {
@@ -2051,6 +2052,17 @@
               "paramsHex": {
                 "$ref": "#/components/schemas/HexBytes",
                 "description": "The canonical params bytes the organizer signed."
+              },
+              "proofSuite": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ProofSuite",
+                    "description": "The proof suite of the stored policy; `null` when the hub holds no readable policy."
+                  }
+                ]
               },
               "pruned": {
                 "type": "boolean",
@@ -2365,7 +2377,8 @@
           "sumsDigest",
           "readyIndices",
           "ackIndices",
-          "certified"
+          "certified",
+          "proofsRoot"
         ],
         "properties": {
           "ackIndices": {
@@ -2383,6 +2396,17 @@
           },
           "countedSetDigest": {
             "$ref": "#/components/schemas/Hex32"
+          },
+          "proofsRoot": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Hex32",
+                "description": "Root of the counted bodies' proofs tree; `null` for a freeze made before protocol 14."
+              }
+            ]
           },
           "readyIndices": {
             "type": "array",
@@ -3058,6 +3082,26 @@
               "$ref": "#/components/schemas/Decimal"
             },
             "description": "Its share of each field's sum."
+          }
+        }
+      },
+      "ProofSuite": {
+        "type": "object",
+        "description": "The proof suite an election's ballot and complaint proofs are made under.",
+        "required": [
+          "suite",
+          "legacy"
+        ],
+        "properties": {
+          "legacy": {
+            "type": "boolean",
+            "description": "An earlier suite: its proofs are still verified, and no new election takes it."
+          },
+          "suite": {
+            "type": "string",
+            "description": "The suite's two bytes in hex.",
+            "example": "b6c6",
+            "pattern": "^[0-9a-f]{4}$"
           }
         }
       },

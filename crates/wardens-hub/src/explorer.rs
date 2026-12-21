@@ -254,6 +254,7 @@ async fn election(
                 timeline,
                 pruned: e.purged,
                 group: sql::election_group(c, &eid)?,
+                proof_suite: sql::proof_suite(c, &eid, &e.params)?,
             })
         })
         .await?;

@@ -539,6 +539,7 @@ export interface components {
       params: components['schemas']['Params'];
       /** @description The canonical params bytes the organizer signed. */
       paramsHex: components['schemas']['HexBytes'];
+      proofSuite: null | components['schemas']['ProofSuite'];
       /**
        * @description The election ended and its purge ran: refusals, the quarantine and the complaints not
        *     behind an exclusion are not kept, so their counts read 0 and a package the log does not
@@ -675,6 +676,7 @@ export interface components {
       /** @description The freeze certificate is complete. */
       certified: boolean;
       countedSetDigest: components['schemas']['Hex32'];
+      proofsRoot: null | components['schemas']['Hex32'];
       /** @description Committee indices of the frozen Ready messages. */
       readyIndices: number[];
       sumsDigest: components['schemas']['Hex32'];
@@ -915,6 +917,16 @@ export interface components {
       index: number;
       /** @description Its share of each field's sum. */
       sums: components['schemas']['Decimal'][];
+    };
+    /** @description The proof suite an election's ballot and complaint proofs are made under. */
+    ProofSuite: {
+      /** @description An earlier suite: its proofs are still verified, and no new election takes it. */
+      legacy: boolean;
+      /**
+       * @description The suite's two bytes in hex.
+       * @example b6c6
+       */
+      suite: string;
     };
     /**
      * @description One custody offer to one member: milliseconds queued on its session before the first byte

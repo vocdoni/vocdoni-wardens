@@ -15,9 +15,9 @@ use super::dto::{
     BatchDetail, BatchesPage, Complaint, ComplaintKind, ComplaintPackageStatus, ComplaintsPage,
     ConsistencyName, Decimal, ElectionGroup, ElectionSummary, ElectionsPage, Exclusion,
     ExclusionsPage, Failure, FreezeView, GroupAmendView, GroupManifestView, GroupRule, GroupShard,
-    GroupView, Hex32, HexBytes, HitKind, LoggedBallot, Partial, QueuedBallot, RefusedBallot,
-    RejectedBallot, ResultView, SearchHit, StateCounts, StateName, Time, TimelineStep,
-    TimelineStepName,
+    GroupView, Hex32, HexBytes, HitKind, LoggedBallot, Partial, ProofSuite, QueuedBallot,
+    RefusedBallot, RejectedBallot, ResultView, SearchHit, StateCounts, StateName, Time,
+    TimelineStep, TimelineStepName,
 };
 use super::error::{Code, ExplorerError};
 use super::input::Page;
@@ -808,6 +808,26 @@ fn indices(c: &Connection, table: &str, eid: &ElectionId) -> Result<Vec<u8>, Exp
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The proof suite named by the election's stored policy, which its signed params bind.
+pub fn proof_suite(
+    c: &Connection,
+    eid: &ElectionId,
+    params: &ElectionParams,
+) -> Result<Option<ProofSuite>, ExplorerError> {
+    let Some(bytes) = crate::store::stored_policy(c, eid)? else {
+        return Ok(None);
+    };
+    Ok(wardens_ballot::validator::policy_of(params, &bytes)
+        .ok()
+        .map(|p| {
+            let suite = p.suite();
+            ProofSuite {
+                suite: format!("{:02x}{:02x}", suite[0], suite[1]),
+                legacy: suite != wardens_ballot::params::PROOF_SUITE,
+            }
+        }))
+}
+
 /// The election's result, partials, abstains, exclusion set and (verified) freeze.
 pub fn result(c: &Connection, eid: &ElectionId) -> Result<ResultView, ExplorerError> {
     let state = election_state(c, eid)?;
@@ -838,6 +858,7 @@ pub fn result(c: &Connection, eid: &ElectionId) -> Result<ResultView, ExplorerEr
                 ready_indices: crate::store::frozen_ready_indices(c, eid)?,
                 ack_indices: indices(c, "freeze_acks", eid)?,
                 certified,
+                proofs_root: f.proofs_root.as_ref().map(Hex32::of),
             })
         }
         None => None,
