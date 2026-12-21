@@ -8,12 +8,17 @@ use std::time::Duration;
 
 use common::readiness::*;
 use common::*;
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 use wardens_protocol::Digest;
 use wardens_protocol::wire::{
     ANNOUNCE_WINDOW, AdmissionError, ErrorCode, HubToWarden, MAX_ANNOUNCE_ITEMS,
     MAX_PUSHES_PER_SEC, PackageStatus, SubmitOutcome,
 };
+
+/// Held by the tests that compare the process-global `BODY_CORRUPT` counter, so that no other
+/// test of this binary bumps it meanwhile.
+static CORRUPT_COUNTER: Mutex<()> = Mutex::const_new(());
 
 fn logged(s: &PackageStatus) -> bool {
     matches!(s, PackageStatus::Logged { .. })
@@ -425,6 +430,7 @@ async fn bodies_missing_offers_the_same_rows_again_after_backoff() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_damaged_body_is_refused_within_three_offers_and_the_rest_logged() {
+    let _serial = CORRUPT_COUNTER.lock().await;
     let corrupt = wardens_hub::store::BODY_CORRUPT.load(std::sync::atomic::Ordering::SeqCst);
     let store = std::sync::OnceLock::new();
     let mut s = Setup::new("ready_ac16", 8, |c| {
@@ -460,6 +466,7 @@ async fn a_damaged_body_is_refused_within_three_offers_and_the_rest_logged() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_intact_body_is_a_delivery_fault() {
+    let _serial = CORRUPT_COUNTER.lock().await;
     let corrupt = wardens_hub::store::BODY_CORRUPT.load(std::sync::atomic::Ordering::SeqCst);
     let store = std::sync::OnceLock::new();
     let mut s = Setup::new("ready_intact", 8, |c| {
