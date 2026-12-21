@@ -289,14 +289,14 @@ fn own_cts(nu: u8, batch_cts: &[Vec<Vec<u8>>]) -> Vec<Vec<Vec<u8>>> {
 }
 
 /// Queued rows as [`store::load_queued`] reads them, apart from the damaged ones.
-type Loaded = Result<(Vec<store::Queued>, Vec<u64>), HubError>;
+type Loaded = Result<(Vec<store::Queued>, Vec<store::Damaged>), HubError>;
 
 /// True if `rows` and `damaged`, loaded ahead, are exactly the rows of `seqs`.
-fn same_rows(rows: &[store::Queued], damaged: &[u64], seqs: &[u64]) -> bool {
+fn same_rows(rows: &[store::Queued], damaged: &[store::Damaged], seqs: &[u64]) -> bool {
     let mut got: Vec<u64> = rows
         .iter()
         .map(|r| r.seq)
-        .chain(damaged.iter().copied())
+        .chain(damaged.iter().map(|d| d.seq()))
         .collect();
     let mut want = seqs.to_vec();
     got.sort_unstable();
@@ -1491,38 +1491,50 @@ impl Worker {
         Ok(())
     }
 
-    /// Of the rows whose body or ciphertexts did not load, those to refuse: all but the ones
-    /// whose body the hub cannot check now (an I/O error), which stay queued.
-    async fn unreadable(&mut self, damaged: Vec<u64>) -> Result<Vec<u64>, Stop> {
-        if damaged.is_empty() {
-            return Ok(damaged);
+    /// Of the rows that did not load, those to refuse: damaged ciphertexts, and bodies the hub's
+    /// own check finds not intact. A body that reads intact now or fails to read stays queued.
+    async fn unreadable(&mut self, damaged: Vec<store::Damaged>) -> Result<Vec<u64>, Stop> {
+        let mut refuse = Vec::new();
+        let mut bodies_of = Vec::new();
+        for d in damaged {
+            match d {
+                store::Damaged::Cts(seq) => refuse.push(seq),
+                store::Damaged::Body(seq) => bodies_of.push(seq),
+            }
         }
-        let (eid, bodies, d2) = (self.eid, self.app.bodies.clone(), damaged.clone());
+        if bodies_of.is_empty() {
+            return Ok(refuse);
+        }
+        let (eid, bodies) = (self.eid, self.app.bodies.clone());
         let checked = self
             .app
             .db
             .query(move |c| {
-                let mut out = Vec::with_capacity(d2.len());
-                for seq in d2 {
+                let mut out = Vec::with_capacity(bodies_of.len());
+                for seq in bodies_of {
                     let (_, row) = store::announce_rows(c, &eid, seq, 1)?;
-                    let found = row.first().filter(|r| r.0 == seq).copied();
-                    let readable = found.map(|r| bodies.intact(&eid, &r.2, u64::from(r.3)).is_ok());
-                    out.push((seq, readable.unwrap_or(true)));
+                    if let Some(r) = row.first().filter(|r| r.0 == seq) {
+                        out.push((seq, bodies.intact(&eid, &r.2, u64::from(r.3)).ok()));
+                    }
                 }
                 Ok(out)
             })
             .await;
         match checked {
             Ok(rows) => {
-                let keep: Vec<u64> = rows.iter().filter(|r| !r.1).map(|r| r.0).collect();
+                let keep: Vec<u64> = (rows.iter())
+                    .filter(|r| r.1 != Some(false))
+                    .map(|r| r.0)
+                    .collect();
                 if !keep.is_empty() {
-                    tracing::warn!(election = %self.eid_hex(), seqs = ?keep, "queued bodies not readable now: kept queued");
+                    tracing::warn!(election = %self.eid_hex(), seqs = ?keep, "queued bodies not read now: kept queued");
                 }
-                Ok(rows.into_iter().filter(|r| r.1).map(|r| r.0).collect())
+                refuse.extend(rows.iter().filter(|r| r.1 == Some(false)).map(|r| r.0));
+                Ok(refuse)
             }
             Err(e) => {
                 self.db_failed("check unreadable bodies", &e)?;
-                Ok(damaged)
+                Ok(refuse)
             }
         }
     }

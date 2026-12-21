@@ -666,7 +666,7 @@ fn a_row_with_damaged_ciphertexts_is_reported_by_the_load() {
     .unwrap();
     let (loaded, damaged) = hub_store::load_queued(&conn, &bs(&conn), &EID, &[0, 1], 2).unwrap();
     assert_eq!(loaded.iter().map(|q| q.seq).collect::<Vec<_>>(), [1]);
-    assert_eq!(damaged, [0]);
+    assert_eq!(damaged, [hub_store::Damaged::Cts(0)]);
 }
 
 /// SPEC.md "Secrets and backups": a refusal and the close sweep zero the ciphertexts they free,

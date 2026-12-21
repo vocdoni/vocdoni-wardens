@@ -779,15 +779,31 @@ pub fn queue_window(
     Ok(out)
 }
 
+/// A queued row that did not load: its body (read error or damaged, which the worker checks
+/// again) or its ciphertexts (damaged, refused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damaged {
+    Body(u64),
+    Cts(u64),
+}
+
+impl Damaged {
+    pub fn seq(self) -> u64 {
+        match self {
+            Damaged::Body(s) | Damaged::Cts(s) => s,
+        }
+    }
+}
+
 /// The rows of `seqs` still in the queue, in that order, with their ciphertexts, and apart the
-/// seqs of rows whose envelope or ciphertexts are damaged, which the worker refuses.
+/// rows whose body or ciphertexts did not load.
 pub fn load_queued(
     conn: &Connection,
     bodies: &dyn BodyStore,
     eid: &ElectionId,
     seqs: &[u64],
     nu: u8,
-) -> Result<(Vec<Queued>, Vec<u64>), HubStoreError> {
+) -> Result<(Vec<Queued>, Vec<Damaged>), HubStoreError> {
     let mut stmt = conn.prepare_cached(
         "SELECT q.pkg_digest, q.voter_id, q.nonce, q.body_id, b.body_hash, b.len, q.env_bytes
          FROM ingest_queue q JOIN ballot_bodies b ON b.id = q.body_id
@@ -822,14 +838,14 @@ pub fn load_queued(
             hash.and_then(|h| Digest::try_from(h.as_slice()).ok()),
             u32::try_from(len),
         ) else {
-            damaged.push(*seq);
+            damaged.push(Damaged::Body(*seq));
             continue;
         };
         let digest = d32(d)?;
         let cts = match body_cts(conn, body_id, nu) {
             Err(HubStoreError::Corrupt(why)) => {
                 tracing::error!(package = ?digest, why, "queued package ciphertexts damaged, not offered");
-                damaged.push(*seq);
+                damaged.push(Damaged::Cts(*seq));
                 continue;
             }
             r => r?,

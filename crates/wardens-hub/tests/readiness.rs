@@ -503,6 +503,33 @@ async fn an_intact_body_is_a_delivery_fault() {
     s.c.kill().await;
 }
 
+/// A body whose read fails once and then reads intact is not refused: it stays queued and is
+/// logged.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_read_failing_once_is_not_refused() {
+    let store = std::sync::OnceLock::new();
+    let mut s = Setup::new("ready_flaky", 8, |c| {
+        let d = Damaging::new(c);
+        c.bodies_override = Some(d.clone());
+        let _ = store.set(d);
+    })
+    .await;
+    let store = store.get().unwrap().clone();
+    let envs = s.ballots(0..2);
+    let r: Vec<Digest> = envs.iter().map(|e| s.d(e)).collect();
+    store.flaky.lock().unwrap().insert(s.body_hash(&envs[0]));
+    s.submit(&envs).await;
+    let fates = s.settle(&r).await;
+    assert!(fates.iter().all(logged), "{fates:?}");
+    assert!(
+        store.flaky.lock().unwrap().is_empty(),
+        "the failed read happened"
+    );
+    assert!(store.intact_calls() > 0, "checked again");
+    s.c.kill().await;
+}
+
 /// A body the hub cannot read for a moment (an I/O error on its own check too) stays queued while
 /// the rest of its batch is logged, and is logged once it reads again.
 #[cfg(feature = "test-hooks")]

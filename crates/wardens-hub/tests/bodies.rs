@@ -622,7 +622,10 @@ fn a_damaged_body_fails_its_read_and_is_refused_when_queued() {
     bytes[..2].copy_from_slice(&[0x02, 0xff]);
     std::fs::write(&addr, bytes).unwrap();
     let (rows, damaged) = hub_store::load_queued(&conn, &bs(&conn), &EID, &[0, 1], 2).unwrap();
-    assert_eq!((rows.len(), damaged), (1, vec![0]));
+    assert_eq!(
+        (rows.len(), damaged),
+        (1, vec![hub_store::Damaged::Body(0)])
+    );
     assert!(hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) > before);
     sound(&conn);
 }

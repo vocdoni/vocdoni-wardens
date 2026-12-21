@@ -135,12 +135,13 @@ pub async fn collect(
 
 /// A body store over the hub's own: the bodies in `damaged` (by address) are served with a
 /// flipped byte and are not intact; the hub's own reads of those in `unreadable` fail with an
-/// I/O error; `intact` calls are counted.
+/// I/O error, and the next envelope read of each in `flaky` once; `intact` calls are counted.
 pub struct Damaging {
     config: HubConfig,
     inner: OnceLock<Arc<dyn BodyStore>>,
     pub damaged: Mutex<HashSet<Digest>>,
     pub unreadable: Mutex<HashSet<Digest>>,
+    pub flaky: Mutex<HashSet<Digest>>,
     pub intact_calls: AtomicU64,
 }
 
@@ -158,6 +159,7 @@ impl Damaging {
             inner: OnceLock::new(),
             damaged: Mutex::default(),
             unreadable: Mutex::default(),
+            flaky: Mutex::default(),
             intact_calls: AtomicU64::new(0),
         })
     }
@@ -203,7 +205,7 @@ impl BodyStore for Damaging {
         hash: &Digest,
         env_len: u64,
     ) -> std::io::Result<Option<Vec<u8>>> {
-        if self.is_unreadable(hash) {
+        if self.is_unreadable(hash) || self.flaky.lock().unwrap().remove(hash) {
             return Err(std::io::Error::other("test: unreadable"));
         }
         self.inner().read_envelope(eid, hash, env_len)
