@@ -146,6 +146,8 @@ pub struct AppInner {
     pub fetches_in_flight: sessions::FetchesInFlight,
     /// Request bodies being read or admitted, hub-wide, in KiB (`HubConfig::body_budget`).
     pub body_budget: Arc<tokio::sync::Semaphore>,
+    /// Permits for background drains of refused request bodies (`HubConfig::refusal_drains`).
+    pub refusal_drains: Arc<tokio::sync::Semaphore>,
     /// Close and deadline-extension bodies being read, in KiB: apart from `body_budget`, so large
     /// uploads never keep an organizer from closing.
     pub control_budget: Arc<tokio::sync::Semaphore>,
@@ -554,6 +556,7 @@ async fn finish_start(
         offers_in_flight: Default::default(),
         creating: Default::default(),
         body_budget,
+        refusal_drains: Arc::new(tokio::sync::Semaphore::new(config.refusal_drains)),
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),
         body_seats: api::BodySeats::new(config.body_reads),
