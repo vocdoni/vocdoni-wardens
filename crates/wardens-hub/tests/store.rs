@@ -1832,3 +1832,67 @@ async fn a_writer_job_hold_counts_its_forced_checkpoint() {
     assert_eq!(watch.forced.load(Relaxed), 1, "no forced checkpoint ran");
     assert!(held >= Duration::from_millis(300), "{held:?}");
 }
+
+/// A fixture policy (ν = 3) whose signed `ballot_rules` name proof suite `suite`.
+fn policy_under(suite: [u8; 2]) -> wardens_ballot::params::StarkElectionParams {
+    use wardens_ballot::params::{StarkElectionParams, rules_digest_for};
+    let mode = wardens_ballot::mode::BallotMode {
+        num_fields: 2,
+        min_value: 0,
+        max_value: 3,
+        unique_values: false,
+        cost_exponent: 1,
+        max_value_sum: 6,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: false,
+    };
+    let f = wardens_ballot::testing::fixture(3, 2, mode, 100, 4, 5);
+    let p = &f.policy;
+    let mut w = p.wardens.clone();
+    w.ballot_rules = rules_digest_for(suite, &p.mode, p.max_weight, p.packing());
+    StarkElectionParams::new(w, p.mode, p.max_weight).unwrap()
+}
+
+/// SPEC.md §13.2: a live election of a legacy proof suite (`0xB6 0xC5`) stops the start and
+/// `--check-upgrade`, naming it, its suite and the count, the file unchanged; once it is
+/// terminal, or for a current-suite election, the hub opens.
+#[test]
+fn a_live_legacy_suite_election_refuses_the_start() {
+    use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE};
+    let caps = hub_store::LiveCaps {
+        per_organizer: 8,
+        total: 8,
+    };
+    for (suite, refused) in [(PROOF_SUITE, false), (LEGACY_PROOF_SUITES[1], true)] {
+        let dir = tmpdir(&format!("legacy_suite_{:02x}", suite[1]));
+        let path = dir.join("hub.db");
+        let p = policy_under(suite);
+        let mut conn = hub_store::open(&path).unwrap();
+        hub_store::insert_election(&mut conn, &p.wardens, b"sig", &[], &p.encode(), 0, caps)
+            .unwrap();
+        drop(conn);
+        let check = hub_store::check_upgrade(&path).unwrap();
+        assert_eq!(check.refused(), refused, "{check}");
+        match hub_store::open(&path) {
+            Err(HubStoreError::Schema(m)) if refused => {
+                let id = wardens_protocol::wire::hex32(&p.wardens.election_id);
+                assert!(m.contains(&id) && m.contains("suite b6c5 (1 such)"), "{m}");
+                assert!(check.to_string().contains("REFUSED"), "{check}");
+            }
+            Ok(_) if !refused => {}
+            other => panic!("{suite:02x?}: {:?}", other.map(|_| ())),
+        }
+        if refused {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute(
+                "UPDATE elections SET state = ?1",
+                params![ElectionState::Finished.as_db_str()],
+            )
+            .unwrap();
+            drop(c);
+            assert!(!hub_store::check_upgrade(&path).unwrap().refused());
+            hub_store::open(&path).unwrap();
+        }
+    }
+}

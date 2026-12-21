@@ -61,3 +61,12 @@ pub fn policy_of(
     }
     Ok(policy)
 }
+
+/// The legacy suite named by a stored election's canonical `params` and policy; `None` for the
+/// current suite or bytes this build cannot read. A live election of a legacy suite must not
+/// resume: its complaints would be proved under the current profile (SPEC.md §13.2).
+pub fn legacy_suite(params: &[u8], policy: &[u8]) -> Option<[u8; 2]> {
+    let params = ElectionParams::decode_canonical(params).ok()?;
+    let suite = policy_of(&params, policy).ok()?.suite();
+    (suite != crate::params::PROOF_SUITE).then_some(suite)
+}

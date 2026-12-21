@@ -1119,6 +1119,11 @@ impl std::fmt::Display for UpgradeCheck {
         let to = super::HUB_SCHEMA_VERSION;
         match self.version {
             v if !(16..=to).contains(&v) => write!(f, "schema {v}: this build reads 16 to {to}"),
+            v if v == to && self.refusal.is_some() => write!(
+                f,
+                "schema {v}: REFUSED: {}",
+                self.refusal.as_deref().unwrap_or_default()
+            ),
             v if self.refusal.is_some() => write!(
                 f,
                 "schema {v} to {to}: REFUSED: {}",
@@ -1181,6 +1186,8 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreErr
         .unwrap_or(std::path::Path::new("."));
     let refusal = if (16..super::HUB_SCHEMA_VERSION).contains(&version) {
         super::upgrade_refusal(&conn)?
+    } else if version == super::HUB_SCHEMA_VERSION {
+        super::suite_refusal(&conn)?
     } else {
         None
     };
