@@ -2,6 +2,7 @@
 //! text. A verdict belongs to the one run that produced it.
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
+use wardens_protocol::error::TallyError;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally;
 use wardens_sdk::{CheckedElection, Phase, Progress, ReceiptStatus, SdkError, VerifyError};
@@ -303,14 +304,16 @@ pub(crate) fn verify_verdict(e: VerifyError) -> (Verdict, String) {
     (verdict, e.to_string())
 }
 
-/// Evidence a hub publishes only at or after the tally: missing, it proves nothing either way
-/// (a closing election has no exclusion set yet).
+/// Evidence a hub publishes only at or after the tally, or the ballot policy an earlier
+/// complaint needs: missing, it proves nothing either way (a closing election has no exclusion
+/// set yet).
 pub(crate) fn awaits_tally(e: &VerifyError) -> bool {
     matches!(
         e,
         VerifyError::MissingExclusionSet
             | VerifyError::MissingFreezeRequest
             | VerifyError::MissingFreezeCertificate
+            | VerifyError::Tally(TallyError::ComplaintNeedsPolicy { .. })
     )
 }
 
@@ -336,4 +339,28 @@ pub fn progress_json(p: &Progress) -> String {
         "{{\"phase\":\"{phase}\",\"batchesDone\":{},\"batchesTotal\":{},\"proofsChecked\":{}}}",
         p.batches_done, p.batches_total, p.proofs_checked
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An earlier complaint with no policy to admit it is no verdict; a bad one refutes.
+    #[test]
+    fn a_complaint_that_needs_the_policy_is_incomplete() {
+        let needs = TallyError::ComplaintNeedsPolicy {
+            index: 3,
+            digest: [1; 32],
+        };
+        assert_eq!(
+            verify_verdict(VerifyError::Tally(needs)).0,
+            Verdict::Incomplete
+        );
+        let bad = TallyError::BadComplaint {
+            index: 3,
+            digest: [1; 32],
+            reason: "unsupported version".into(),
+        };
+        assert_eq!(verify_verdict(VerifyError::Tally(bad)).0, Verdict::Refuted);
+    }
 }

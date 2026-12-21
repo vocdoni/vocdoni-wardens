@@ -2277,8 +2277,8 @@ pub struct UpgradeCheck {
     /// Free bytes on the file's filesystem, and what the moves need.
     pub free: u64,
     pub needed: u64,
-    /// What stops the upgrade: an election ([`super::upgrade_refusal`]), or two bodies that
-    /// would share an address.
+    /// What stops the upgrade: an election ([`super::upgrade_refusal`]) or two bodies that would
+    /// share an address; at the current schema, what stops the start ([`super::suite_refusal`]).
     pub refusal: Option<String>,
 }
 
@@ -2305,6 +2305,11 @@ impl std::fmt::Display for UpgradeCheck {
         };
         match self.version {
             v if !(16..=to).contains(&v) => write!(f, "schema {v}: this build reads 16 to {to}"),
+            v if v == to && self.refusal.is_some() => write!(
+                f,
+                "schema {v}: REFUSED: {}",
+                self.refusal.as_deref().unwrap_or_default()
+            ),
             v if self.refusal.is_some() => write!(
                 f,
                 "schema {v} to {to}: REFUSED: {}",
@@ -2429,6 +2434,8 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreErr
             }
             r => r,
         }
+    } else if version == super::HUB_SCHEMA_VERSION {
+        super::suite_refusal(&conn)?
     } else {
         None
     };

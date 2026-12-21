@@ -1543,3 +1543,116 @@ fn downgrade_18_to_17_drops_the_new_columns() {
     drop(conn);
     assert_eq!(user_version(&open(&path).unwrap()), 18);
 }
+
+/// A fixture policy (ν = 3) whose signed `ballot_rules` name proof suite `suite`.
+fn policy_under(suite: [u8; 2]) -> wardens_ballot::params::StarkElectionParams {
+    use wardens_ballot::params::{StarkElectionParams, rules_digest_for};
+    let mode = wardens_ballot::mode::BallotMode {
+        num_fields: 2,
+        min_value: 0,
+        max_value: 3,
+        unique_values: false,
+        cost_exponent: 1,
+        max_value_sum: 6,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: false,
+    };
+    let f = wardens_ballot::testing::fixture(3, 2, mode, 100, 4, 5);
+    let p = &f.policy;
+    let mut w = p.wardens.clone();
+    w.ballot_rules = rules_digest_for(suite, &p.mode, p.max_weight, p.packing());
+    StarkElectionParams::new(w, p.mode, p.max_weight).unwrap()
+}
+
+/// SPEC.md §13.2: an unfinished election of a legacy proof suite (`0xB6 0xC5`) stops the start
+/// and `check-upgrade`, naming it, its suite and the count; once finished, or for a
+/// current-suite election, the warden opens.
+#[test]
+fn a_live_legacy_suite_election_refuses_the_start() {
+    use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE};
+    for (suite, refused) in [(PROOF_SUITE, false), (LEGACY_PROOF_SUITES[1], true)] {
+        let dir = tmpdir(&format!("legacy_suite_{:02x}", suite[1]));
+        let path = dir.join("warden.db");
+        let p = policy_under(suite);
+        let mut conn = open(&path).unwrap();
+        insert_election(
+            &mut conn,
+            &p.wardens,
+            b"sig",
+            1,
+            b"key",
+            &[],
+            &p.encode(),
+            0,
+        )
+        .unwrap();
+        drop(conn);
+        let id = wardens_protocol::wire::hex32(&p.wardens.election_id);
+        let named = |m: &str| m.contains(&id) && m.contains("suite b6c5 (1 such)");
+        match (check_upgrade(&path), refused) {
+            (Err(StoreError::Schema(m)), true) => assert!(named(&m), "{m}"),
+            (Ok(m), false) => assert_eq!(m, "schema 18: nothing to do"),
+            (other, _) => panic!("{suite:02x?}: {other:?}"),
+        }
+        match (open(&path), refused) {
+            (Err(StoreError::Schema(m)), true) => assert!(named(&m), "{m}"),
+            (Ok(_), false) => {}
+            (other, _) => panic!("{suite:02x?}: {:?}", other.map(|_| ())),
+        }
+        if refused {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE elections SET hub_state = 'finished'", [])
+                .unwrap();
+            assert_eq!(check_upgrade(&path).unwrap(), "schema 18: nothing to do");
+            open(&path).unwrap();
+        }
+    }
+}
+
+/// Refusal order: a schema 17 file is refused for any unfinished election before the suite is
+/// read, so a live legacy-suite one is named "not finished"; once finished the file moves to 18
+/// and the suite check passes it.
+#[test]
+fn a_live_legacy_suite_election_at_schema_17_is_refused_as_unfinished() {
+    let p = policy_under(wardens_ballot::params::LEGACY_PROOF_SUITES[1]);
+    let path = tmpdir("legacy_suite_v17").join("warden.db");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    for ddl in [NODE_SCHEMA, NODE_SCHEMA_15, NODE_SCHEMA_16, NODE_SCHEMA_17] {
+        c.execute_batch(ddl).unwrap();
+    }
+    let eid = p.wardens.election_id;
+    c.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, ?2, x'00', 1, x'00', 0, 'ready', 0)",
+        params![eid.as_slice(), p.wardens.canonical()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO election_policies (election_id, policy) VALUES (?1, ?2)",
+        params![eid.as_slice(), p.encode()],
+    )
+    .unwrap();
+    c.execute_batch("PRAGMA user_version = 17;").unwrap();
+    drop(c);
+    let before = std::fs::read(&path).unwrap();
+    for refusal in [check_upgrade(&path).map(|_| ()), open(&path).map(|_| ())] {
+        match refusal {
+            Err(StoreError::Schema(m)) => assert!(
+                m.contains("schema 17 to 18 refused")
+                    && m.contains("not finished (1 such)")
+                    && !m.contains("suite"),
+                "{m}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    assert_eq!(user_version(&open(&path).unwrap()), 18);
+    assert_eq!(check_upgrade(&path).unwrap(), "schema 18: nothing to do");
+}

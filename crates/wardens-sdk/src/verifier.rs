@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo, verify_cert_in_log};
 use wardens_protocol::body::{max_body_len, open_body};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet};
-use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry};
+use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier, ReadyEntry};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::{BallotEnvelope, Package, parse_full_package, pkg_digest};
@@ -1139,10 +1139,16 @@ pub fn verify_rejection(
         proof,
     )
     .map_err(|e| {
-        VerifyError::Tally(TallyError::BadComplaint {
-            index,
-            digest: pkg.digest(),
-            reason: e.to_string(),
+        VerifyError::Tally(match e {
+            ComplaintError::NeedsPolicy => TallyError::ComplaintNeedsPolicy {
+                index,
+                digest: pkg.digest(),
+            },
+            e => TallyError::BadComplaint {
+                index,
+                digest: pkg.digest(),
+                reason: e.to_string(),
+            },
         })
     })
 }

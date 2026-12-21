@@ -2,8 +2,9 @@
 //! in-memory fixture served as a transcript, checked with its test complaints and fake ballot
 //! proofs; the recorded ones come from a real hub and wardens
 //! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without their ballot proofs, and are
-//! checked with the real verifiers: `legacy-p16x4.*` from protocol 12, served as the upgraded hub
-//! serves it (`common::upgrade_protocol_12`), and `verified.*` from protocol 14.
+//! checked with the real verifiers: `legacy-p16x4.*` from protocol 12 and `legacy-b6c5.*` from
+//! protocol 13, served as the upgraded hub serves them (`common::upgrade_protocol_12`), and
+//! `verified.*` from protocol 14.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -129,6 +130,17 @@ fn verified() -> &'static Verified {
             Transcript::decode(include_bytes!("fixtures/verified.transcript")).unwrap(),
             include_str!("fixtures/verified.json"),
         )
+    })
+}
+
+/// The election recorded under the `0xB6 0xC5` suite (ballot P64x4, complaint P16) at protocol 13,
+/// served as the upgraded hub serves it.
+fn legacy_b6c5() -> &'static Verified {
+    static V: OnceLock<Verified> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut t = Transcript::decode(include_bytes!("fixtures/legacy-b6c5.transcript")).unwrap();
+        common::upgrade_protocol_12(&mut t);
+        recorded(t, include_str!("fixtures/legacy-b6c5.json"))
     })
 }
 
@@ -370,15 +382,16 @@ async fn a_protocol_14_transcript_verifies_bound_by_its_freeze() {
     assert_eq!((got.final_for_voter, got.counted), (Some(false), false));
 }
 
-/// An election recorded under the P16x4 suite still verifies in full, with its tally and
+/// Elections recorded under each legacy suite still verify in full, with their tally and
 /// receipt.
 #[tokio::test]
 async fn a_p16x4_election_still_verifies_after_stage_2() {
-    let v = legacy();
-    let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
-    assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
-    assert_eq!(r.tally, Some(v.tally.clone()));
-    assert!(r.receipt.unwrap().counted);
+    for v in [legacy(), legacy_b6c5()] {
+        let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
+        assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+        assert_eq!(r.tally, Some(v.tally.clone()));
+        assert!(r.receipt.unwrap().counted);
+    }
 }
 
 /// With ballot proofs asked, the policy of either suite registers with the auditing validator
@@ -389,6 +402,7 @@ async fn either_ballot_suite_registers_for_an_audit() {
     for (v, suite) in [
         (verified(), PROOF_SUITE),
         (legacy(), LEGACY_PROOF_SUITES[0]),
+        (legacy_b6c5(), LEGACY_PROOF_SUITES[1]),
     ] {
         let policy = &v.transcript.responses[&routes::policy(&id_bytes(&v.id))].1;
         assert_eq!(StarkElectionParams::decode(policy).unwrap().suite(), suite);
@@ -397,6 +411,53 @@ async fn either_ballot_suite_registers_for_an_audit() {
         let error = r.error.clone().unwrap_or_default();
         assert!(!error.starts_with("policy:"), "{suite:02x?}: {r:?}");
         assert_ne!(r.verdict, Verdict::Verified, "{r:?}");
+    }
+}
+
+/// The full check binds each election's policy in the auditor's complaint verifier: the recorded
+/// `0xC5` complaint (`wardens-complaint/tests/fixtures/c5-seed.*`) gets no verdict before, then
+/// counts in either legacy-suite election and is refused in the new one (the CLI runs the same).
+#[tokio::test]
+async fn a_0xc5_complaint_counts_only_in_a_legacy_suite_election() {
+    use wardens_complaint::wardens::AuditingComplaintVerifier;
+    use wardens_crypto::Ciphertext;
+    use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier};
+
+    let public: &[u8] = include_bytes!("../../wardens-complaint/tests/fixtures/c5-seed.public");
+    let proof: &[u8] = include_bytes!("../../wardens-complaint/tests/fixtures/c5-seed.proof");
+    let (ek, rest) = public.split_at(1184);
+    let (ct, rest) = rest.split_at(1088);
+    let ct = Ciphertext::from_slice(ct).unwrap();
+    let (&index, rest) = rest.split_first().unwrap();
+    let (ctx, seed) = rest.split_at(32);
+    let (ctx, claim) = (
+        ctx.try_into().unwrap(),
+        ComplaintClaim::Seed(seed.try_into().unwrap()),
+    );
+    for (v, suite, takes) in [
+        (verified(), PROOF_SUITE, false),
+        (legacy(), LEGACY_PROOF_SUITES[0], true),
+        (legacy_b6c5(), LEGACY_PROOF_SUITES[1], true),
+    ] {
+        let complaints = AuditingComplaintVerifier::new();
+        let params = params_of(&v.params_hex);
+        let unbound = complaints.verify(&params, index, ek, &ct, &ctx, &claim, proof);
+        assert!(
+            matches!(unbound, Err(ComplaintError::NeedsPolicy)),
+            "{suite:02x?}: no verdict before the policy is bound"
+        );
+        let validator = wardens_circuit::validator::StarkValidator::auditing();
+        let checkers = Checkers {
+            complaints: &complaints,
+            validator: &validator,
+        };
+        let bytes = v.transcript.encode().unwrap();
+        let run = (false, None, None);
+        let r = verify_election_bytes_with(&bytes, &v.id, &v.trusted, "user", run, checkers).await;
+        assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
+        assert_eq!(complaints.suite_of(&params), suite);
+        let res = complaints.verify(&params, index, ek, &ct, &ctx, &claim, proof);
+        assert_eq!(res.is_ok(), takes, "{suite:02x?}: {res:?}");
     }
 }
 

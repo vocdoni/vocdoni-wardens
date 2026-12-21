@@ -852,6 +852,32 @@ mod legacy {
         );
     }
 
+    /// An election of the `0xB6 0xC5` suite (P64x4 ballots, complaints before their P64x4
+    /// profile): only the auditing validator registers it, its circuit proves nothing, and a
+    /// proof for the same election under the current suite fails, its rules being in the digest.
+    #[test]
+    fn a_b6c5_election_is_audited_but_never_proved() {
+        let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
+        let (_, pkg, w) = f.ballot(0, &[1, 2], 1, &mut StdRng::seed_from_u64(2));
+        let cfg = ProverConfig::from_os().unwrap();
+        let bytes = ElectionCircuit::new(f.policy.clone())
+            .unwrap()
+            .prove(&cfg, &pkg, &w, 1)
+            .unwrap();
+        let b6c5 = under(&f.policy, LEGACY_PROOF_SUITES[1]);
+        assert_eq!(b6c5.suite(), [PROOF_VERSION, 0xC5]);
+        let res = StarkValidator::new().register(b6c5.clone());
+        assert!(matches!(res, Err(CircuitError::Suite)), "{res:?}");
+        let auditor = StarkValidator::auditing();
+        auditor.register(b6c5.clone()).unwrap();
+        let res = auditor.check(&b6c5.wardens, &pkg, 1, Some(&bytes));
+        assert!(matches!(res, Err(ValidityError::Invalid(_))), "{res:?}");
+        let circuit = ElectionCircuit::new(b6c5).unwrap();
+        assert!(circuit.verify(&pkg, 1, &bytes).is_err());
+        let res = circuit.prove(&cfg, &pkg, &w, 1);
+        assert!(matches!(res, Err(ProveError::LegacySuite)), "{res:?}");
+    }
+
     /// A circuit of a legacy suite refuses to prove before any witness work; the current one
     /// makes `PROOF_VERSION` proofs only.
     #[test]

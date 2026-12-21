@@ -640,6 +640,42 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreErro
     }))
 }
 
+/// Why this build must not start on a current-schema file: a live election whose stored policy
+/// names a legacy proof suite (`wardens_ballot::validator::legacy_suite`). The first such
+/// election, its suite and the count; `None` when there is none.
+pub fn suite_refusal(conn: &Connection) -> Result<Option<String>, HubStoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.election_id, e.params, p.policy FROM elections e
+         JOIN election_policies p ON p.election_id = e.election_id
+         WHERE e.state IN {LIVE_STATES} ORDER BY e.election_id"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+    let mut legacy = Vec::new();
+    for row in rows {
+        let (id, params, policy) = row?;
+        let id: ElectionId = id
+            .try_into()
+            .map_err(|_| HubStoreError::Corrupt("election_id"))?;
+        if let Some(suite) = wardens_ballot::validator::legacy_suite(&params, &policy) {
+            legacy.push((id, suite));
+        }
+    }
+    Ok(legacy.first().map(|(id, [b, c])| {
+        format!(
+            "election {} is live under the legacy proof suite {b:02x}{c:02x} ({} such): close \
+             and tally it with the previous build before upgrading",
+            wardens_protocol::wire::hex32(id),
+            legacy.len()
+        )
+    }))
+}
+
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`: a new file gets every schema
 /// text; a 16 to 22 file is migrated in the transaction that reads its version, then its bodies
 /// move ([`move_into_bodies`], [`move_into_files`]); any other version is refused.
@@ -682,6 +718,11 @@ fn open_with(
             return Err(HubStoreError::Schema(format!(
                 "schema {version} to {HUB_SCHEMA_VERSION} refused: {why}"
             )));
+        }
+        if version == HUB_SCHEMA_VERSION
+            && let Some(why) = suite_refusal(&ro)?
+        {
+            return Err(HubStoreError::Schema(format!("start refused: {why}")));
         }
     }
     let mut conn = Connection::open(path)?;

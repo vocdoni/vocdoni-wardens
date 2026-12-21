@@ -416,6 +416,17 @@ ael.Decision("ballot_profile_p64x4") {
     rejected_alternatives = {keep_p16x4 = "Proofs of about 600 KB make every warden's download the ingest bottleneck.", proven_bits_under_dkt26_only = "The claim would rest on one recent preprint."}
 }
 
+
+
+ael.Decision("complaint_profile_p32x4") {
+    title = "Complaint proofs under FRI profile P32x4"
+    statement = "New complaint proofs use blowup 32, 4-to-1 folding, 36 queries, query, commit and batch proof of work of 20, 8 and 20 bits and caps of 32 digests (proof version 0xC6, proof suite B6 C6); an election takes only the complaint version its suite names, so 0xC5 complaints count only in elections whose ballot_rules name a 0xC5 suite, an auditor without the policy reports a 0xC5 complaint incomplete, and hubs and wardens take 0xC6 only. Hubs and wardens refuse to start while a live election names a legacy suite: such elections are closed and tallied with the previous build before an upgrade."
+    rationale = "Exclusions rest on the complaint proof, which kept 100 proven bits under DKT26 only; P32x4 keeps at least 100 under DKT26 and both BCHKS25 readings with an 18 percent smaller proof at under twice the prove time and memory."
+    governs = [ref.component("complaint"), ref.component("ballot"), ref.component("sdk"), ref.component("sdk_wasm"), ref.component("hub"), ref.component("warden")]
+    motivated_by = [ref.requirement("universal_verifiability")]
+    rejected_alternatives = {more_pow_at_p16 = "Clears the bounds at the same speed but keeps 2.44 MB proofs.", p64x4 = "A 12 percent smaller proof for about 1.8 times the prove time and twice the memory per proving slot.", profile_from_the_version_byte = "An auditor would take a weaker 0xC5 complaint in a new election.", proving_by_suite_after_upgrade = "Keeps the 0xC5 prover alive in every warden for elections that can be tallied before the upgrade.", protocol_bump = "The suite in ballot_rules already makes every mismatched hub, warden and SDK refuse the election before any complaint."}
+}
+
 # ---------------------------------------------------------------------------------------------
 # Behavior
 # ---------------------------------------------------------------------------------------------

@@ -55,6 +55,10 @@ pub enum ComplaintError {
     /// the complaint or its warden.
     #[error("complaint check failed: {0}")]
     Internal(String),
+    /// The proof is of an earlier complaint version, which only the election's ballot policy can
+    /// admit, and none is bound: no verdict on the complaint.
+    #[error("the election's ballot policy is needed to check this complaint")]
+    NeedsPolicy,
 }
 
 /// What a complaint proves about warden `i`'s slot. `Seed(s)`: FIPS 203 decapsulation of `ct_i`
@@ -126,6 +130,13 @@ pub trait ComplaintProver: Send + Sync {
 
 /// Hub, warden and verifier side of [`ComplaintProver`]: the proof of `claim` alone.
 pub trait ComplaintVerifier: Send + Sync {
+    /// Binds the election's ballot `policy` bytes to its authenticated `params` before its
+    /// complaints are checked, for a verifier whose accepted proofs depend on the election's
+    /// suite. A verifier of one suite ignores it.
+    fn bind_policy(&self, _params: &ElectionParams, _policy: &[u8]) -> Result<(), ComplaintError> {
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn verify(
         &self,
@@ -372,7 +383,13 @@ pub fn check_entry(
     if complaint_digest(blob) != entry.proof_digest {
         return Err(bad(&"proof is not the signed one"));
     }
-    verify_complaint(verifier, params, matrix, index, ek, pkg, blob).map_err(|e| bad(&e))
+    verify_complaint(verifier, params, matrix, index, ek, pkg, blob).map_err(|e| match e {
+        ComplaintError::NeedsPolicy => TallyError::ComplaintNeedsPolicy {
+            index,
+            digest: entry.digest,
+        },
+        e => bad(&e),
+    })
 }
 
 /// One listed package of a [`Ready`] and the digest of its complaint proof.

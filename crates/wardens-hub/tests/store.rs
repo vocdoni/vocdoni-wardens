@@ -1925,3 +1925,118 @@ fn schema_23_bodies_have_a_unique_body_hash() {
         wardens_hub::bodies::BodyRead::Missing
     );
 }
+
+/// A fixture policy (ν = 3) whose signed `ballot_rules` name proof suite `suite`.
+fn policy_under(suite: [u8; 2]) -> wardens_ballot::params::StarkElectionParams {
+    use wardens_ballot::params::{StarkElectionParams, rules_digest_for};
+    let mode = wardens_ballot::mode::BallotMode {
+        num_fields: 2,
+        min_value: 0,
+        max_value: 3,
+        unique_values: false,
+        cost_exponent: 1,
+        max_value_sum: 6,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: false,
+    };
+    let f = wardens_ballot::testing::fixture(3, 2, mode, 100, 4, 5);
+    let p = &f.policy;
+    let mut w = p.wardens.clone();
+    w.ballot_rules = rules_digest_for(suite, &p.mode, p.max_weight, p.packing());
+    StarkElectionParams::new(w, p.mode, p.max_weight).unwrap()
+}
+
+/// SPEC.md §13.2: a live election of a legacy proof suite (`0xB6 0xC5`) stops the start and
+/// `--check-upgrade`, naming it, its suite and the count, the file unchanged; once it is
+/// terminal, or for a current-suite election, the hub opens.
+#[test]
+fn a_live_legacy_suite_election_refuses_the_start() {
+    use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE};
+    let caps = hub_store::LiveCaps {
+        per_organizer: 8,
+        total: 8,
+    };
+    for (suite, refused) in [(PROOF_SUITE, false), (LEGACY_PROOF_SUITES[1], true)] {
+        let dir = tmpdir(&format!("legacy_suite_{:02x}", suite[1]));
+        let path = dir.join("hub.db");
+        let p = policy_under(suite);
+        let mut conn = hub_store::open(&path).unwrap();
+        hub_store::insert_election(&mut conn, &p.wardens, b"sig", &[], &p.encode(), 0, caps)
+            .unwrap();
+        drop(conn);
+        let check = hub_store::check_upgrade(&path).unwrap();
+        assert_eq!(check.refused(), refused, "{check}");
+        match hub_store::open(&path) {
+            Err(HubStoreError::Schema(m)) if refused => {
+                let id = wardens_protocol::wire::hex32(&p.wardens.election_id);
+                assert!(m.contains(&id) && m.contains("suite b6c5 (1 such)"), "{m}");
+                assert!(check.to_string().contains("REFUSED"), "{check}");
+            }
+            Ok(_) if !refused => {}
+            other => panic!("{suite:02x?}: {:?}", other.map(|_| ())),
+        }
+        if refused {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute(
+                "UPDATE elections SET state = ?1",
+                params![ElectionState::Finished.as_db_str()],
+            )
+            .unwrap();
+            drop(c);
+            assert!(!hub_store::check_upgrade(&path).unwrap().refused());
+            hub_store::open(&path).unwrap();
+        }
+    }
+}
+
+/// Refusal order: a schema 22 file is refused for any live election before the suite is read,
+/// so a live legacy-suite one is named "not finished"; once it is terminal the file moves to 23
+/// and the suite check passes it.
+#[test]
+fn a_live_legacy_suite_election_at_schema_22_is_refused_as_unfinished() {
+    use wardens_ballot::params::LEGACY_PROOF_SUITES;
+    let caps = hub_store::LiveCaps {
+        per_organizer: 8,
+        total: 8,
+    };
+    let path = tmpdir("legacy_suite_v22").join("hub.db");
+    let p = policy_under(LEGACY_PROOF_SUITES[1]);
+    let mut conn = hub_store::open(&path).unwrap();
+    hub_store::insert_election(&mut conn, &p.wardens, b"sig", &[], &p.encode(), 0, caps).unwrap();
+    drop(conn);
+    common::back_to_22(&path);
+    let before = std::fs::read(&path).unwrap();
+    let check = hub_store::check_upgrade(&path).unwrap();
+    assert_eq!(check.version, 22);
+    let why = check.refusal.clone().expect("refused");
+    assert!(
+        why.contains("not finished") && !why.contains("suite"),
+        "{why}"
+    );
+    match hub_store::open(&path) {
+        Err(HubStoreError::Schema(m)) => {
+            assert!(
+                m.contains("schema 22 to 23 refused") && m.contains("not finished"),
+                "{m}"
+            )
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the refused file is unchanged"
+    );
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute(
+        "UPDATE elections SET state = ?1",
+        params![ElectionState::Finished.as_db_str()],
+    )
+    .unwrap();
+    drop(c);
+    assert!(!hub_store::check_upgrade(&path).unwrap().refused());
+    drop(hub_store::open(&path).unwrap());
+    let after = hub_store::check_upgrade(&path).unwrap();
+    assert_eq!((after.version, after.refusal), (23, None));
+}

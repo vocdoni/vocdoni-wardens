@@ -6,7 +6,7 @@ use std::time::Duration;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::validator::PolicyValidator;
 use wardens_circuit::validator::StarkValidator;
-use wardens_complaint::wardens::WardensComplaintVerifier;
+use wardens_complaint::wardens::AuditingComplaintVerifier;
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::crypto::WardenPublicKey;
@@ -60,7 +60,7 @@ pub async fn verify_election(
             };
             let validator = StarkValidator::auditing();
             let checkers = Checkers {
-                complaints: &WardensComplaintVerifier,
+                complaints: &AuditingComplaintVerifier::new(),
                 validator: &validator,
             };
             election(&client, &mut r, &args, run, checkers, progress).await;
@@ -92,7 +92,7 @@ pub async fn verify_election_bytes(
 ) -> Report {
     let validator = StarkValidator::auditing();
     let checkers = Checkers {
-        complaints: &WardensComplaintVerifier,
+        complaints: &AuditingComplaintVerifier::new(),
         validator: &validator,
     };
     verify_election_bytes_with(
@@ -388,7 +388,18 @@ async fn election(
     let mut with_proofs = false;
     if run.check_ballot_proofs {
         r.check_kind = CheckKind::FullWithProofs;
-        match bind_policy(client, &id, &params, checkers.validator).await {
+    }
+    // The policy's suite, bound to the signed `ballot_rules`, decides which complaint proofs the
+    // election takes; without one only the current suite's.
+    let policy = match client.policy(&id).await {
+        Ok(p) => p,
+        Err(e) => {
+            let (verdict, e) = fetch_verdict(e);
+            return r.stop(verdict, e);
+        }
+    };
+    if run.check_ballot_proofs {
+        match bind_policy(policy.as_deref(), &params, checkers.validator) {
             Ok(true) => {
                 opts.validator = Some(checkers.validator as &dyn BallotValidator);
                 with_proofs = true;
@@ -398,6 +409,11 @@ async fn election(
             Ok(false) => return r.no_ballot_policy(),
             Err((verdict, e)) => return r.stop(verdict, e),
         }
+    }
+    if let Some(bytes) = &policy
+        && let Err((verdict, e)) = bind_complaints(bytes, &params, checkers.complaints)
+    {
+        return r.stop(verdict, e);
     }
     let e = match verify_election_with(client, &id, &trusted, opts).await {
         Ok(Ok(c)) => return r.proven(c, with_proofs),
@@ -415,25 +431,34 @@ async fn election(
     r.stop(verdict, e.to_string());
 }
 
-/// The hub's policy for `id`, capped, strictly decoded, registered in the fresh `validator` and
-/// bound to the authenticated `params`; `false` when the hub serves none (404). Unusable is
-/// `incomplete`; one that does not bind the params is `refuted`.
-async fn bind_policy(
-    client: &HubClient,
-    id: &ElectionId,
+/// The hub's policy (capped), strictly decoded, registered in the fresh `validator` and bound to
+/// the authenticated `params`; `false` when the hub serves none (404). Unusable is `incomplete`;
+/// one that does not bind the params is `refuted`.
+fn bind_policy(
+    bytes: Option<&[u8]>,
     params: &ElectionParams,
     validator: &dyn PolicyValidator,
 ) -> Result<bool, (Verdict, String)> {
-    let bytes = match client.policy(id).await {
-        Ok(Some(b)) => b,
-        Ok(None) => return Ok(false),
-        Err(e) => return Err(fetch_verdict(e)),
+    let Some(bytes) = bytes else {
+        return Ok(false);
     };
-    let policy = StarkElectionParams::decode(&bytes)
+    let policy = StarkElectionParams::decode(bytes)
         .map_err(|e| (Verdict::Incomplete, format!("policy: {e}")))?;
     (validator.register(&policy)).map_err(|e| (Verdict::Incomplete, format!("policy: {e}")))?;
     (validator.serves(params)).map_err(|e| (Verdict::Refuted, format!("policy: {e}")))?;
     Ok(true)
+}
+
+/// The policy bound in the complaint verifier, which takes the complaint version its suite
+/// names; unusable bytes are `incomplete`, a policy that does not bind the params `refuted`.
+fn bind_complaints(
+    bytes: &[u8],
+    params: &ElectionParams,
+    complaints: &dyn ComplaintVerifier,
+) -> Result<(), (Verdict, String)> {
+    StarkElectionParams::decode(bytes)
+        .map_err(|e| (Verdict::Incomplete, format!("policy: {e}")))?;
+    (complaints.bind_policy(params, bytes)).map_err(|e| (Verdict::Refuted, format!("policy: {e}")))
 }
 
 async fn light(

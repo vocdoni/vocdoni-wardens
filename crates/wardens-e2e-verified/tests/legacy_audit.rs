@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use wardens_ballot::validator::PolicyValidator;
 use wardens_circuit::validator::StarkValidator;
-use wardens_complaint::wardens::WardensComplaintVerifier;
+use wardens_complaint::wardens::{AuditingComplaintVerifier, WardensComplaintVerifier};
 use wardens_crypto::Ciphertext;
 use wardens_protocol::Digest;
 use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier};
@@ -113,8 +113,10 @@ async fn sdk_audit(
     let url = format!("http://{}", hub.addr);
     let client = wardens_sdk::HubClient::new(&url, Duration::from_secs(60)).expect("client");
     let eid = wardens_protocol::wire::parse_hex32(&f.election).expect("id");
-    let policy = (client.policy(&eid).await.expect("policy")).expect("a stored policy");
-    let policy = wardens_ballot::params::StarkElectionParams::decode(&policy).expect("decode");
+    let bytes = (client.policy(&eid).await.expect("policy")).expect("a stored policy");
+    let policy = wardens_ballot::params::StarkElectionParams::decode(&bytes).expect("decode");
+    // The fixture's complaint is a `0xC5` proof: only its election's legacy suite admits it.
+    (complaints.bind_policy(&policy.wardens, &bytes)).expect("the policy binds");
     let auditor = StarkValidator::auditing();
     PolicyValidator::register(&auditor, &policy).expect("the legacy suite registers");
     let out =
@@ -124,15 +126,20 @@ async fn sdk_audit(
     out
 }
 
-/// The real complaint verifier, counting its calls; with `flip`, on the proof with one byte
-/// changed after the warden's signature over it was checked.
+/// The auditor's real complaint verifier, counting its calls; with `flip`, on the proof with one
+/// byte changed after the warden's signature over it was checked.
 #[derive(Default)]
 struct RealComplaints {
     flip: bool,
     calls: AtomicUsize,
+    inner: AuditingComplaintVerifier,
 }
 
 impl ComplaintVerifier for RealComplaints {
+    fn bind_policy(&self, params: &ElectionParams, policy: &[u8]) -> Result<(), ComplaintError> {
+        self.inner.bind_policy(params, policy)
+    }
+
     fn verify(
         &self,
         params: &ElectionParams,
@@ -149,7 +156,7 @@ impl ComplaintVerifier for RealComplaints {
             let mid = proof.len() / 2;
             proof[mid] ^= 0x01;
         }
-        WardensComplaintVerifier.verify(params, index, ek, ct, ctx, claim, &proof)
+        self.inner.verify(params, index, ek, ct, ctx, claim, &proof)
     }
 }
 

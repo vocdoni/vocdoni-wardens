@@ -52,8 +52,8 @@ export const VERIFIED = {
   ...meta,
   routes: decodeTranscript(new Uint8Array(readFileSync(`${dir}verified.transcript`))),
   /** Its params' window (unix seconds); ballots are built inside it. */
-  start: 1797797981,
-  end: 1797798581,
+  start: 1797830073,
+  end: 1797830673,
   /** `counted` is position 0 of batch 1, `superseded` position 0 of batch 0. */
   countedBatch: 1,
   supersededBatch: 0,

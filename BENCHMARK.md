@@ -21,7 +21,8 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 | Verified, single machine | largest 20,000 voters at ν = 5; 97 proofs/s on 32 threads (about 6 per physical core), 27/s at ν = 16; verified ingest about 110 ballots/s with one batch in flight |
 | Warden tally | 1.44 ms of CPU per counted ballot per warden; 0.30 ms of wall time per counted ballot with five wardens on 32 threads (5 minutes at 10^6) |
 | Receipt check | light: 220 KB and 3 ms at ν = 5 at any size; full: about 64 KB per ballot (verified), the unverified audit 119 KB per ballot at 1.1 GB/s (unverified, historical); verified LAN audit with every proof 104 s for 76 GB |
-| Complaint proof | 0.89 s on one thread, 0.18 s on 16; 2.44 MB; 30 ms cold verify, 8 ms cached |
+| Complaint proof, profile P32x4 (current) | 1.66 to 1.74 s on one thread, 0.30 to 0.32 s on 32; 2.0 MB; 1.12 to 1.16 GB peak; 28 to 32 ms cold verify, 6 ms cached (Intel i9-14900K, [Complaint proofs](#complaint-proofs)) |
+| Complaint proof (P16, earlier elections) | 0.92 s on one thread, 0.21 s on 16; 2.44 MB; 30 ms cold verify, 7.5 ms cached (same Intel i9-14900K) |
 
 Download and disk figures were measured with version 7 packages; a version 8 public package is
 1,056 bytes per warden smaller.
@@ -392,11 +393,19 @@ cold and 1 GiB that `scripts/wasm-bench.sh` enforces.
 
 ## Complaint proofs
 
-`complaint-bench` (P16, 45 queries, 14-bit batch proof of work; conjectured 107.06 bits, proven
-100.48 bits), built with `--features parallel`. Each configuration ran in three fresh processes of
-five proofs each, so each process gives one cold verification (the first, which builds the setup)
-and four with the setup cached. Prove is the median of each process's median; ranges are across the
-three processes.
+New complaints (`0xC6`) prove under P32x4: blowup 32, 4-to-1 folding, 36 queries, query, commit
+and batch proof of work of 20, 8 and 20 bits, caps of 32 digests. They have at least 105.05 proven
+bits under DKT26, 101.99 under BCHKS25 at its proof's proximity parameter and 100.20 under BCHKS25
+read literally (weakest round; 103.05, 100.69 and 97.94 summed over the rounds), 107.06
+conjectured, for both claims by every warden index (`complaint_keeps_100_bits`). The earlier
+profile, P16 with 45 queries and a 14-bit batch proof of work (`0xC5`), had 100.48, 97.73 and 95.08.
+
+Measured on an Intel Core i9-14900K with `complaint-bench`, built with `--features parallel`, one
+thread pinned with `taskset`. Each configuration ran in fresh processes of five proofs each, so
+each process gives one cold verification (the first, which builds the setup) and four with the
+setup cached. Prove is each process's median; the ranges are across two processes. Two more rounds
+ran while other jobs loaded the host to a load average of 24 to 31 (up to 3.6 s on one thread)
+and are left out.
 
 ```sh
 B/complaint-bench --threads <t> --kind <seed|malformed> --runs 5
@@ -404,25 +413,32 @@ B/complaint-bench --threads <t> --kind <seed|malformed> --runs 5
 
 | Kind | Threads | Prove | Verify, cold | Verify, setup cached | Proof | Peak RSS |
 |---|---|---|---|---|---|---|
-| seed claim | 1 | 0.893 s (0.891 to 0.901) | 30 ms (29 to 30) | 8 ms | 2.44 MB | 0.58 GB |
-| seed claim | 4 | 0.306 s (0.305 to 0.306) | 27 ms (27 to 28) | 8 ms | 2.44 MB | 0.59 GB |
-| seed claim | 8 | 0.219 s (0.219 to 0.221) | 27 ms | 8 ms | 2.44 MB | 0.59 GB |
-| seed claim | 16 | 0.184 s (0.182 to 0.191) | 27 ms (27 to 28) | 8 to 9 ms | 2.44 MB | 0.58 GB |
-| seed claim | 32 | 0.190 s (0.190 to 0.191) | 27 ms | 8 to 9 ms | 2.44 MB | 0.61 GB |
-| malformed claim | 1 | 0.901 s (0.897 to 0.902) | 29 ms (29 to 30) | 8 ms | 2.44 MB | 0.57 GB |
-| malformed claim | 32 | 0.194 s (0.193 to 0.196) | 28 ms (27 to 29) | 8 to 10 ms | 2.44 MB | 0.60 GB |
+| seed claim | 1 | 1.663 to 1.744 s | 31 to 32 ms | 6 ms | 1.99 to 2.00 MB | 1.12 GB |
+| seed claim | 8 | 0.361 to 0.377 s | 30 to 35 ms | 7 to 8 ms | 1.99 to 2.00 MB | 1.13 GB |
+| seed claim | 16 | 0.355 to 0.359 s | 30 to 32 ms | 6 ms | 2.00 MB | 1.13 to 1.14 GB |
+| seed claim | 32 | 0.311 to 0.316 s | 28 ms | 6 ms | 1.99 MB | 1.15 to 1.16 GB |
+| malformed claim | 1 | 1.682 to 1.701 s | 31 ms | 6 ms | 1.99 to 2.00 MB | 1.12 GB |
+| malformed claim | 32 | 0.302 to 0.320 s | 28 to 29 ms | 6 to 7 ms | 1.99 MB | 1.16 GB |
 
-```mermaid
-xychart-beta
-    title "Complaint proof, seed claim: prove time vs threads (s)"
-    x-axis "threads" [1, 4, 8, 16, 32]
-    y-axis "prove (s)" 0 --> 1
-    line [0.893, 0.306, 0.219, 0.184, 0.190]
-```
+Both claims cost the same; one thread to 32 is 5.4 times faster.
 
-The complaint proof scales to the 16 physical cores (4.9 times faster) and no further: the 16 SMT
-siblings add nothing. Both claims cost the same. A complaint is rare (one per misbehaving ballot and
-warden), so even one thread is cheap next to a batch acknowledgement.
+The profile was chosen among these candidates, each the cheapest setting at its blowup that clears
+100 proven bits under all three accountings (measured in one session on the same host with
+another job running, seed claim, seven proofs per cell; batch PoW 20 bits in each). The proven
+columns are DKT26 / BCHKS25 at its proof's `m` / BCHKS25 read literally, weakest round.
+
+| Profile (queries, query / commit PoW bits, cap) | Proven | Proof | Prove, 1 / 16 threads | Verify, cold / cached | Peak RSS |
+|---|---|---|---|---|---|
+| earlier `0xC5`: P16 (45, 16 / 0, 1 digest; batch PoW 14) | 100.48 / 97.73 / 95.08 | 2,442,640 B | 0.918 / 0.214 s | 29.8 / 7.5 ms | 0.58 GB |
+| P16 (45, 19 / 6, 1 digest) | 105.06 / 102.29 / 100.05 | 2,440,720 B | 0.953 / 0.225 s | 29.5 / 7.5 ms | 0.58 GB |
+| P16x4 (44, 21 / 8, 32 digests) | 105.25 / 102.70 / 100.46 | 2,383,611 B | 1.063 / 0.217 s | 29.5 / 7.2 ms | 0.57 GB |
+| **shipped** P32x4 (36, 20 / 8, 32 digests) | 105.05 / 101.99 / 100.20 | 1,997,099 B | 1.696 / 0.325 s | 31.7 / 6.1 ms | 1.15 GB |
+| P64x4 (31, 20 / 8, 32 digests) | 105.57 / 100.95 / 100.13 | 1,756,241 B | 3.180 / 0.514 s | 37.8 / 5.4 ms | 2.21 GB |
+
+At blowup 16 proof of work alone reaches the floors at the old size and speed. P32x4 cuts the proof
+by 18 % at 1.8 times the one-thread prove time and twice the memory; P64x4 would cut 12 % more for
+1.9 and 1.9 times again. A warden proves about `proving_slots` / 1.7 complaints a second, and the
+default slot budget is one per 1.25 GiB of free memory (SPEC.md "Sizing").
 
 ## Admission
 

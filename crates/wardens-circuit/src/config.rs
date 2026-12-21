@@ -70,8 +70,8 @@ pub const P16X4: FriProfile = FriProfile {
     max_log_arity: 2,
 };
 
-/// The profile of the `*_with_batch_pow` and `*_with_profile` configs (`wardens-complaint`, which
-/// sets its own query count), with binary folding.
+/// The profile of the `*_with_batch_pow` configs, with binary folding; `wardens-complaint`'s
+/// earlier profile is it at 45 queries.
 pub const P16: FriProfile = FriProfile {
     name: "P16",
     log_blowup: 4,
@@ -149,20 +149,6 @@ pub const fn legacy_fri_parameters<M>(mmcs: M) -> FriParameters<M> {
 /// batch-combination term loses a bit per doubling of the trace).
 pub const fn fri_parameters_with<M>(mmcs: M, batch_pow_bits: usize) -> FriParameters<M> {
     fri_parameters_of(P16, mmcs, batch_pow_bits)
-}
-
-/// [`fri_parameters_with`] with another query count (the complaint profile).
-pub const fn fri_parameters_for<M>(
-    mmcs: M,
-    batch_pow_bits: usize,
-    num_queries: usize,
-) -> FriParameters<M> {
-    fri_parameters_of(p16_with(num_queries), mmcs, batch_pow_bits)
-}
-
-/// P16 with `num_queries` queries.
-const fn p16_with(num_queries: usize) -> FriProfile {
-    FriProfile { num_queries, ..P16 }
 }
 
 pub const fn fri_parameters_of<M>(
@@ -292,13 +278,14 @@ impl ProverConfig {
         Self::new(P16, B, Some(mix))
     }
 
-    /// `hedged_with_batch_pow` with `Q` queries; the verifier must use
-    /// `PublicConfig::with_profile::<B, Q>`.
-    pub fn hedged_with_profile<const B: usize, const Q: usize>(
+    /// `hedged` under `profile` and batch PoW `batch_pow` (`wardens-complaint`, which asserts its
+    /// PoW bits below 32); the verifier must use `PublicConfig::with_fri` with the same two.
+    pub fn hedged_with_fri(
+        profile: FriProfile,
+        batch_pow: usize,
         mix: &[u8; 32],
     ) -> Result<Self, ConfigError> {
-        const { assert!(B < 32 && Q > 0) };
-        Self::new(p16_with(Q), B, Some(mix))
+        Self::new(profile, batch_pow, Some(mix))
     }
 
     /// Deterministic prover config, for reproducible tests only.
@@ -349,10 +336,9 @@ impl PublicConfig {
         Self::of(P16, B)
     }
 
-    /// The public config of a statement proved with `ProverConfig::hedged_with_profile::<B, Q>`.
-    pub fn with_profile<const B: usize, const Q: usize>() -> Self {
-        const { assert!(B < 32 && Q > 0) };
-        Self::of(p16_with(Q), B)
+    /// The public config of a statement proved with `ProverConfig::hedged_with_fri`.
+    pub fn with_fri(profile: FriProfile, batch_pow: usize) -> Self {
+        Self::of(profile, batch_pow)
     }
 
     pub(crate) const fn inner(&self) -> &Config {

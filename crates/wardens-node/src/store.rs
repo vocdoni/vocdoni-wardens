@@ -389,6 +389,39 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, StoreError> 
     }))
 }
 
+/// Why this build must not start on a current-schema file: an election not finished (seed kept)
+/// whose stored policy names a legacy proof suite (`wardens_ballot::validator::legacy_suite`).
+/// The first such election, its suite and the count; `None` when there is none.
+pub fn suite_refusal(conn: &Connection) -> Result<Option<String>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.election_id, e.params, p.policy FROM elections e
+         JOIN election_policies p ON p.election_id = e.election_id
+         WHERE e.hub_state NOT IN ({}) AND e.secrets_destroyed = 0 ORDER BY e.election_id",
+        terminal_list()
+    ))?;
+    let mut legacy = Vec::new();
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+        ))
+    })? {
+        let (id, params, policy) = row?;
+        if let Some(suite) = wardens_ballot::validator::legacy_suite(&params, &policy) {
+            legacy.push((to32(id, "election_id")?, suite));
+        }
+    }
+    Ok(legacy.first().map(|(id, [b, c])| {
+        format!(
+            "election {} is live under the legacy proof suite {b:02x}{c:02x} ({} such): close \
+             and tally it with the previous build before upgrading",
+            wardens_protocol::wire::hex32(id),
+            legacy.len()
+        )
+    }))
+}
+
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
 /// file gets [`NODE_SCHEMA`] to [`NODE_SCHEMA_18`]; a version 14 to 17 file is migrated in the
 /// transaction that reads its version, after [`upgrade_refusal`] found nothing; any other
@@ -406,6 +439,11 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
             return Err(StoreError::Schema(format!(
                 "schema {version} to {NODE_SCHEMA_VERSION} refused: {why}"
             )));
+        }
+        if version == NODE_SCHEMA_VERSION
+            && let Some(why) = suite_refusal(&ro)?
+        {
+            return Err(StoreError::Schema(format!("start refused: {why}")));
         }
     }
     let mut conn = Connection::open(path)?;
@@ -1267,6 +1305,13 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<String, StoreError> {
     {
         return Err(StoreError::Schema(format!(
             "schema {v} to {to} refused: {why}"
+        )));
+    }
+    if v == to
+        && let Some(why) = suite_refusal(&conn)?
+    {
+        return Err(StoreError::Schema(format!(
+            "schema {v}: start refused: {why}"
         )));
     }
     let bodies = "the body address of each package and the verified set's columns; cached \

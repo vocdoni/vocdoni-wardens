@@ -48,8 +48,9 @@ impl Default for NodeTimeouts {
     }
 }
 
-/// Memory one complaint proof needs in flight, with margin (0.57 GB measured at P16).
-pub const COMPLAINT_PROOF_MEMORY: u64 = 644_245_094; // 0.6 GiB
+/// Memory one complaint proof needs in flight, with margin (1.12 to 1.18 GB peak measured at
+/// P32x4, its blowup-32 LDEs).
+pub const COMPLAINT_PROOF_MEMORY: u64 = 1_342_177_280; // 1.25 GiB
 
 /// Slots of the proving budget for `cores` cores and `mem_available` bytes free: one per core
 /// while each gets [`COMPLAINT_PROOF_MEMORY`]; with the memory unknown, at most 4. Always at
@@ -176,9 +177,9 @@ mod tests {
 
     #[test]
     fn proving_slots_are_capped_by_cores_and_memory() {
-        // One thread per 0.6 GiB, never more than the cores, never fewer than one.
+        // One thread per 1.25 GiB, never more than the cores, never fewer than one.
         assert_eq!(proving_slots_for(32, Some(64 * GIB)), 32);
-        assert_eq!(proving_slots_for(32, Some(8 * GIB)), 13);
+        assert_eq!(proving_slots_for(32, Some(8 * GIB)), 6);
         assert_eq!(proving_slots_for(8, Some(GIB)), 1);
         assert_eq!(proving_slots_for(8, Some(0)), 1);
         assert_eq!(proving_slots_for(2, Some(64 * GIB)), 2);
