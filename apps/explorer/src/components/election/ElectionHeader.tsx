@@ -1,4 +1,4 @@
-import { Box, Flex, Text } from '@chakra-ui/react'
+import { Box, Flex, Tag, Text } from '@chakra-ui/react'
 import { ElectionStateTag, HashDisplay, Notice, PageHeader, RelativeTime, utc } from '@vocdoni/wardens-ui'
 import { LuBadgeCheck, LuCalendarClock } from 'react-icons/lu'
 import type { MetadataState } from '~api/hooks'
@@ -71,7 +71,17 @@ export const ElectionHeader = ({ election, metadata }: Props) => {
             {electionName(election.electionId, doc?.title)}
           </span>
         }
-        badges={<ElectionStateTag state={election.state} failure={election.failure} />}
+        badges={
+          <>
+            <ElectionStateTag state={election.state} failure={election.failure} />
+            {/* Beside the state at every width: after the id it was the last thing a phone reader got to. */}
+            {kind && (
+              <Tag.Root colorPalette='gray' variant='outline' data-testid='election-layout' data-kind={kind}>
+                <Tag.Label>{LAYOUT_NAMES[kind]}</Tag.Label>
+              </Tag.Root>
+            )}
+          </>
+        }
         subtitle={<Window election={election} />}
       />
       <Flex align='center' gap={2} mt={-3} mb={4} fontSize='sm' color='fg.muted' wrap='wrap' data-testid='election-identity'>
@@ -80,7 +90,6 @@ export const ElectionHeader = ({ election, metadata }: Props) => {
         </Text>
         <Text>· Election id</Text>
         <HashDisplay value={election.electionId} copyLabel='Election id' left={12} right={8} />
-        {kind && <Text data-testid='election-layout'>· {LAYOUT_NAMES[kind]}</Text>}
       </Flex>
       {metadata.status === 'mismatch' && (
         <Notice status='warning' title={TEXT.mismatch}>

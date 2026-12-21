@@ -52,24 +52,65 @@ const BrokenTotals = ({ view, title }: { view: LayoutView; title: string }) => (
 const chunks = <T,>(items: T[], size: number | null): T[][] =>
   size && size < items.length ? Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size)) : [items]
 
+// Below `sm` the four columns do not fit a phone: each statement becomes a block with its three
+// figures labelled under it. The ARIA roles keep it a table once `display` no longer says so.
+const STACKED_ROW = { base: 'grid', sm: 'table-row' }
+const figure = (label: string) => ({
+  role: 'cell',
+  'data-label': label,
+  display: { base: 'block', sm: 'table-cell' },
+  textAlign: { base: 'start', sm: 'end' },
+  fontFamily: 'mono',
+  borderBottomWidth: { base: 0, sm: '1px' },
+  pt: { base: 0, sm: 2 },
+  _before: {
+    content: 'attr(data-label)',
+    display: { base: 'block', sm: 'none' },
+    fontFamily: 'body',
+    fontSize: 'xs',
+    color: 'fg.muted',
+  },
+}) as const
+
 /** A `yesno` layout: per statement who approved it and the rest of the counted ballots, never a "No" count. */
 const Statements = ({ statements, groupSize, title }: { statements: StatementView[]; groupSize: number | null; title: string }) => (
   <Stack gap={4} data-testid='statements'>
     {chunks(statements, groupSize).map((group, g) => (
-      <Table.ScrollArea key={g}>
-        <Table.Root size='sm' variant='outline' aria-label={groupSize && groupSize < statements.length ? `${title}, statements ${Number(group[0].id) + 1} to ${Number(group[group.length - 1].id) + 1}` : title}>
-          <Table.Header>
-            <Table.Row>
-              <Table.ColumnHeader>Statement</Table.ColumnHeader>
-              <Table.ColumnHeader textAlign='end'>Approved</Table.ColumnHeader>
-              <Table.ColumnHeader textAlign='end'>{NOT_APPROVED_LABEL}</Table.ColumnHeader>
-              <Table.ColumnHeader textAlign='end'>Approved by</Table.ColumnHeader>
+      <Table.ScrollArea key={g} data-testid='statements-scroll'>
+        <Table.Root
+          role='table'
+          display={{ base: 'block', sm: 'table' }}
+          size='sm'
+          variant='outline'
+          aria-label={groupSize && groupSize < statements.length ? `${title}, statements ${Number(group[0].id) + 1} to ${Number(group[group.length - 1].id) + 1}` : title}
+        >
+          {/* Kept for screen readers on a phone, where each figure shows its own label instead. */}
+          <Table.Header role='rowgroup' srOnly={{ base: true, sm: false }}>
+            <Table.Row role='row'>
+              <Table.ColumnHeader role='columnheader'>Statement</Table.ColumnHeader>
+              <Table.ColumnHeader role='columnheader' textAlign='end'>
+                Approved
+              </Table.ColumnHeader>
+              <Table.ColumnHeader role='columnheader' textAlign='end'>
+                {NOT_APPROVED_LABEL}
+              </Table.ColumnHeader>
+              <Table.ColumnHeader role='columnheader' textAlign='end'>
+                Approved by
+              </Table.ColumnHeader>
             </Table.Row>
           </Table.Header>
-          <Table.Body>
+          <Table.Body role='rowgroup' display={{ base: 'block', sm: 'table-row-group' }}>
             {group.map((s) => (
-              <Table.Row key={s.id} data-testid='statement' data-statement={s.id}>
-                <Table.Cell>
+              <Table.Row
+                key={s.id}
+                role='row'
+                display={STACKED_ROW}
+                gridTemplateColumns='repeat(3, minmax(0, 1fr))'
+                borderBottomWidth={{ base: '1px', sm: 0 }}
+                data-testid='statement'
+                data-statement={s.id}
+              >
+                <Table.Cell role='cell' display={{ base: 'block', sm: 'table-cell' }} gridColumn='1 / -1' borderBottomWidth={{ base: 0, sm: '1px' }} pb={{ base: 1, sm: 2 }}>
                   <Text fontWeight='medium' overflowWrap='anywhere'>
                     {s.label}
                   </Text>
@@ -79,13 +120,13 @@ const Statements = ({ statements, groupSize, title }: { statements: StatementVie
                     </Text>
                   )}
                 </Table.Cell>
-                <Table.Cell textAlign='end' fontFamily='mono' data-testid='statement-yes'>
+                <Table.Cell {...figure('Approved')} data-testid='statement-yes'>
                   {decimal(s.yes)}
                 </Table.Cell>
-                <Table.Cell textAlign='end' fontFamily='mono' data-testid='statement-not-approved'>
+                <Table.Cell {...figure(NOT_APPROVED_LABEL)} data-testid='statement-not-approved'>
                   {decimal(s.notApproved)}
                 </Table.Cell>
-                <Table.Cell textAlign='end' fontFamily='mono' color='fg.muted' data-testid='statement-share'>
+                <Table.Cell {...figure('Approved by')} color='fg.muted' data-testid='statement-share'>
                   {s.share === null ? '—' : percent(s.share * 10_000, 10_000)}
                 </Table.Cell>
               </Table.Row>
@@ -324,7 +365,7 @@ export const ResultBlock = ({ election, doc, tally, result, decoding, fields, co
         ) : view && metadata && !paramsMismatch ? (
           <Layout view={view} title={metadata.title} counted={counted ?? 0} />
         ) : decoding ? (
-          <Stack gap={3} aria-busy='true' aria-label='Reading the results'>
+          <Stack gap={3} role='status' aria-busy='true' aria-label='Reading the results'>
             <Skeleton height='28px' />
             <Skeleton height='28px' />
           </Stack>
