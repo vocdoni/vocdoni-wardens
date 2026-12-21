@@ -1902,6 +1902,136 @@ fn move_parts_chunk(
     Ok(ids.len() as u64)
 }
 
+/// The envelope of a package logged inline (before schema 20), with its `log_voters` and
+/// `log_proofs` rows.
+fn inline_envelope(
+    conn: &Connection,
+    eid: &[u8],
+    n: i64,
+    pos: i64,
+    package: Vec<u8>,
+) -> Result<BallotEnvelope, HubStoreError> {
+    type Voter = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+    let voter: Option<Voter> = conn
+        .prepare_cached(
+            "SELECT voter_pk, voter_sig, csp_sig FROM log_voters
+             WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+        )?
+        .query_row(params![eid, n, pos], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let proof: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT proof FROM log_proofs
+             WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+        )?
+        .query_row(params![eid, n, pos], |r| r.get(0))
+        .optional()?;
+    let (voter_pk, voter_sig, csp_sig) = voter.unwrap_or_default();
+    Ok(BallotEnvelope {
+        version: ENVELOPE_VERSION,
+        package,
+        voter_pk,
+        voter_sig,
+        csp_sig,
+        validity_proof: proof,
+    })
+}
+
+/// What stops the move to schema 23 with the file left as it is ([`migrate_22_to_23`],
+/// [`move_inline_chunk`]): two bodies of one election with the same bytes, or a package logged
+/// inline whose bytes a body row holds. Hashes only bodies that agree on length and first part.
+fn move_dead_end(conn: &Connection) -> Result<Option<String>, HubStoreError> {
+    let hex = |e: &[u8]| wardens_protocol::wire::hex32(&e.try_into().unwrap_or([0; 32]));
+    let hash_of = |id: i64| -> Result<Digest, HubStoreError> {
+        Ok(body::body_hash(&body_bytes(conn, id, None)?.0))
+    };
+    let groups: Vec<(Vec<u8>, i64)> = conn
+        .prepare(
+            "SELECT election_id, len FROM ballot_bodies GROUP BY election_id, len
+             HAVING count(*) > 1",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut first_part = conn.prepare(
+        "SELECT bytes FROM ballot_body_parts WHERE id >= ?1 AND id < ?2 ORDER BY id LIMIT 1",
+    )?;
+    for (eid, len) in groups {
+        let ids: Vec<i64> = conn
+            .prepare_cached(
+                "SELECT id FROM ballot_bodies WHERE election_id = ?1 AND len = ?2 ORDER BY id",
+            )?
+            .query_map(params![eid, len], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut by_head: std::collections::BTreeMap<Vec<u8>, Vec<i64>> = Default::default();
+        for id in ids {
+            let head: Option<Vec<u8>> = first_part
+                .query_row(params![id * BODY_PARTS, (id + 1) * BODY_PARTS], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            by_head
+                .entry(head.unwrap_or_default())
+                .or_default()
+                .push(id);
+        }
+        for ids in by_head.into_values().filter(|v| v.len() > 1) {
+            let mut seen = std::collections::HashMap::new();
+            for id in ids {
+                if let Some(first) = seen.insert(hash_of(id)?, id) {
+                    return Ok(Some(format!(
+                        "ballot bodies {first} and {id} of election {} hold the same bytes",
+                        hex(&eid)
+                    )));
+                }
+            }
+        }
+    }
+    if !has_table(conn, "log_voters")? {
+        return Ok(None);
+    }
+    // A package logged inline and also held, queued or logged with a body of the same digest.
+    let with_body = "SELECT body_id FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2
+            AND body_id IS NOT NULL
+        UNION SELECT body_id FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2
+            AND body_id IS NOT NULL
+        UNION SELECT body_id FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2
+            AND body_id IS NOT NULL";
+    type Inline = (Vec<u8>, i64, i64, Vec<u8>, Vec<u8>);
+    let inline: Vec<Inline> = conn
+        .prepare(
+            "SELECT election_id, batch_no, position, pkg_digest, bytes FROM log_packages
+             WHERE body_id IS NULL ORDER BY rowid",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (eid, n, pos, digest, package) in inline {
+        let ids: Vec<i64> = conn
+            .prepare_cached(with_body)?
+            .query_map(params![eid, digest], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if ids.is_empty() {
+            continue;
+        }
+        let hash = body::body_hash(&body::body_bytes(&inline_envelope(
+            conn, &eid, n, pos, package,
+        )?)?);
+        for id in ids {
+            if hash_of(id)? == hash {
+                return Ok(Some(format!(
+                    "the package logged inline at batch {n}, position {pos} of election {} \
+                     has the bytes of ballot body {id}",
+                    hex(&eid)
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Packages logged inline, in row order after `cursor`, up to `chunk` bytes (at least one):
 /// each becomes a body with its file, and one transaction points the log row at it and drops the
 /// inline bytes, the `log_voters` row and the `log_proofs` row.
@@ -1912,7 +2042,6 @@ fn move_inline_chunk(
     cursor: &mut i64,
 ) -> Result<u64, HubStoreError> {
     type Row = (i64, Vec<u8>, i64, i64, Vec<u8>);
-    type Voter = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
     let rows: Vec<Row> = conn
         .prepare(
             "SELECT rowid, election_id, batch_no, position, bytes FROM log_packages
@@ -1925,31 +2054,7 @@ fn move_inline_chunk(
     let mut nus: std::collections::HashMap<Vec<u8>, usize> = Default::default();
     let (mut todo, mut total, mut dirs) = (Vec::new(), 0u64, BTreeSet::new());
     for (rowid, eid, n, pos, package) in rows {
-        let voter: Option<Voter> = conn
-            .prepare_cached(
-                "SELECT voter_pk, voter_sig, csp_sig FROM log_voters
-                 WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
-            )?
-            .query_row(params![eid, n, pos], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()?;
-        let proof: Option<Vec<u8>> = conn
-            .prepare_cached(
-                "SELECT proof FROM log_proofs
-                 WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
-            )?
-            .query_row(params![eid, n, pos], |r| r.get(0))
-            .optional()?;
-        let (voter_pk, voter_sig, csp_sig) = voter.unwrap_or_default();
-        let env = BallotEnvelope {
-            version: ENVELOPE_VERSION,
-            package,
-            voter_pk,
-            voter_sig,
-            csp_sig,
-            validity_proof: proof,
-        };
+        let env = inline_envelope(conn, &eid, n, pos, package)?;
         let bytes = body::body_bytes(&env)?;
         if !todo.is_empty() && total.saturating_add(bytes.len() as u64) > chunk {
             break;
@@ -2154,7 +2259,8 @@ pub struct UpgradeCheck {
     /// Free bytes on the file's filesystem, and what the moves need.
     pub free: u64,
     pub needed: u64,
-    /// The election that stops the upgrade ([`super::upgrade_refusal`]).
+    /// What stops the upgrade: an election ([`super::upgrade_refusal`]), or two bodies that
+    /// would share an address.
     pub refusal: Option<String>,
 }
 
@@ -2190,10 +2296,16 @@ impl std::fmt::Display for UpgradeCheck {
                 write!(f, "schema {v}: nothing to do")
             }
             v if self.queued + self.held == 0 => {
+                write!(f, "schema {v} to {to}: ")?;
+                if v < to {
+                    write!(
+                        f,
+                        "hashes every ballot body in one transaction (not resumable), then "
+                    )?;
+                }
                 write!(
                     f,
-                    "schema {v} to {to}: moves {} bytes of ballot bodies into files, 64 MiB a \
-                     transaction",
+                    "moves {} bytes of ballot bodies into files, 64 MiB a transaction",
                     self.to_files
                 )?;
                 room(f)
@@ -2205,6 +2317,12 @@ impl std::fmt::Display for UpgradeCheck {
                      body files, 64 MiB a transaction",
                     self.queued, self.held, self.bytes,
                 )?;
+                if v < to {
+                    write!(
+                        f,
+                        ", then hashes every ballot body in one transaction (not resumable)"
+                    )?;
+                }
                 room(f)
             }
         }
@@ -2287,7 +2405,12 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreErr
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     let refusal = if (16..super::HUB_SCHEMA_VERSION).contains(&version) {
-        super::upgrade_refusal(&conn)?
+        match super::upgrade_refusal(&conn)? {
+            None if version >= 20 && has_table(&conn, "ballot_body_parts")? => {
+                move_dead_end(&conn)?
+            }
+            r => r,
+        }
     } else {
         None
     };

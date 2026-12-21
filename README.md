@@ -160,7 +160,11 @@ hub, every warden, the SDKs and the web apps speak protocol 14 together. Upgrade
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
 Before a hub rollout, run `wardens-hub --check-upgrade --data-dir ...` (stopped) to see the
-migration ahead. A starting hub listens at once: `/v1/health` answers 200 with
+migration ahead. The step to 23 first hashes every ballot body in one transaction: it reads every
+body once, shows no progress on `/v1/health` meanwhile, and a stop starts it over. It refuses,
+leaving the file at 22, if two bodies of one election hold the same bytes or a package logged
+inline has the bytes of a body row; `--check-upgrade` names either, and such a file stays with
+the previous release. A starting hub listens at once: `/v1/health` answers 200 with
 `"status":"starting"` or `"migrating"` and the current step (rows done and total where known)
 while every other route answers 503 `Unavailable`, so a health check on any 200 survives a long
 migration; `{"status":"ok"}` means ready. The hub logs the step every 10 s.

@@ -768,6 +768,77 @@ fn migration_refuses_two_equal_bodies_naming_them() {
     assert!(!has_table(&c, "body_unlinks"), "nothing of 23 was created");
 }
 
+/// `--check-upgrade` names two equal bodies of one election, as the migration would, without
+/// changing the file; bodies of equal length that differ pass.
+#[test]
+fn check_upgrade_names_two_equal_bodies() {
+    let (path, ids) = v22_with_bodies(
+        "v22_check_equal",
+        "finished",
+        &[body_of(1), body_of(2), body_of(1)],
+    );
+    let before = std::fs::read(&path).unwrap();
+    let c = hub_store::check_upgrade(&path).unwrap();
+    let why = c.refusal.clone().unwrap_or_default();
+    assert!(
+        why.contains(&format!("ballot bodies {} and {}", ids[0], ids[2])),
+        "{c}"
+    );
+    assert!(c.refused() && c.to_string().contains("REFUSED"), "{c}");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+    let (path, _) = v22_with_bodies("v22_check_distinct", "finished", &[body_of(1), body_of(2)]);
+    let c = hub_store::check_upgrade(&path).unwrap();
+    assert_eq!(c.refusal, None, "{c}");
+}
+
+/// `--check-upgrade` names a package logged inline whose bytes a held body row holds, which stops
+/// the migration too.
+#[test]
+fn check_upgrade_names_an_inline_package_at_a_bodys_address() {
+    let (dir, side) = v22_fixture("v22_check_inline");
+    let path = dir.join("hub.db");
+    let eid = fixture_eid(&side);
+    let inline = log_inline_rows(&path, &eid);
+    let (pos, bytes) = &inline[0];
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute(
+            "INSERT INTO ballot_bodies (election_id, len, env_len) VALUES (?1, ?2, ?2)",
+            params![eid.as_slice(), bytes.len() as i64],
+        )
+        .unwrap();
+        let id = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO ballot_body_parts (id, bytes) VALUES (?1, ?2)",
+            params![id * 4096, bytes],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, cast_at,
+                 package, proof, nacked_by, state, held_at, voter_pk, voter_sig, body_id, head,
+                 pkg_len)
+             VALUES (?1, ?2, ?4, ?4, 10, x'', x'', 0, 'held', 0, x'', x'', ?3, x'00', 400)",
+            params![
+                eid.as_slice(),
+                [*pos as u8; 32].as_slice(),
+                id,
+                [0x99u8; 32].as_slice()
+            ],
+        )
+        .unwrap();
+    }
+    let c = hub_store::check_upgrade(&path).unwrap();
+    let why = c.refusal.clone().unwrap_or_default();
+    assert!(
+        why.contains(&format!("batch 1, position {pos}")) && why.contains("has the bytes"),
+        "{c}"
+    );
+    assert!(
+        hub_store::open(&path).is_err(),
+        "the migration stops there too"
+    );
+}
+
 /// A copy of the schema 22 fixture (`fixtures/hub-v22.db`: one verified election finished by the
 /// previous release with a re-vote, one exclusion and two batches) as `<dir>/hub.db`, and its
 /// sidecar.
@@ -1098,6 +1169,10 @@ fn check_upgrade_reports_bytes_and_space() {
     assert!(
         text.contains(&format!("moves {total} bytes of ballot bodies into files"))
             && text.contains(&format!("{} needed", c.needed)),
+        "{text}"
+    );
+    assert!(
+        text.contains("hashes every ballot body in one transaction (not resumable)"),
         "{text}"
     );
     assert_eq!(
