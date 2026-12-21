@@ -647,7 +647,11 @@ async fn submit_election(
         if part.is_empty() {
             continue;
         }
-        let chunks: Vec<Vec<BallotEnvelope>> = part.chunks(batch).map(<[_]>::to_vec).collect();
+        // `--batch` caps the count; the split keeps each request under the hub's byte limits.
+        let chunks: Vec<Vec<BallotEnvelope>> = part
+            .chunks(batch)
+            .flat_map(|c| wardens_sdk::split_for_submission(c.to_vec()))
+            .collect();
         let (recs, errs, fatal) = submit_chunks(ctx.clone(), r.keys.clone(), chunks).await;
         st.batches.extend(recs);
         for (k, v) in errs {
