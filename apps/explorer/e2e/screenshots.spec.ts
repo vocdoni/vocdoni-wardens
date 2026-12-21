@@ -2,7 +2,7 @@
  * The page gallery: main pages in light and dark, at desktop and phone width, against the mock
  * hubs. Run with `pnpm screenshots`; files go to SCREENSHOT_DIR (default ./test-results/screens).
  */
-import { test, type Page } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import path from 'node:path'
 import { MOCK_HUBS, mockElection, mockReceipt, mockReceiptCode, mockTrustedList, pkgDigestAt } from '../src/mocks/fixtures'
 
@@ -105,6 +105,27 @@ const SHOTS: Shot[] = [
   { name: 'election-multiple', hub: main, path: `${election('projects')}?check=manual` },
   { name: 'election-ranked', hub: main, path: `${election('days')}?check=manual` },
   { name: 'election-yesno', hub: main, path: `${election('motions')}?check=manual` },
+  {
+    name: 'election-yesno-proofs-audit',
+    hub: main,
+    path: `${election('motions')}?check=manual`,
+    act: async (page) => {
+      await page.locator('label').filter({ hasText: 'Check every ballot proof' }).click()
+      await verify(page, VERIFY)
+      await page.getByText('For auditors: details of this check').click()
+      await page.getByTestId('report-warnings').waitFor()
+    },
+  },
+  {
+    name: 'election-legacy-freeze-technical',
+    hub: second,
+    path: `${election('lost-policy', second)}?check=manual`,
+    act: async (page) => {
+      await verify(page, VERIFY)
+      await page.getByTestId('election-tabs').getByRole('tab', { name: 'Technical', exact: true }).click()
+      await page.getByTestId('protocol-bodies-bound').waitFor()
+    },
+  },
   { name: 'election-yesno-technical', hub: main, path: `${election('motions')}?tab=technical&check=manual` },
   { name: 'election-participation', hub: main, path: `/elections/${board.electionId}?tab=participation` },
   { name: 'election-committee', hub: second, path: `/elections/${secondMain.electionId}?tab=committee` },
@@ -143,6 +164,8 @@ for (const [size, viewport] of Object.entries(VIEWPORTS)) {
           await page.getByRole('main').waitFor()
           await page.waitForLoadState('networkidle')
           await shot.act?.(page)
+          // The mocks answer without the network, so "idle" can come before a skeleton is replaced.
+          await expect(page.locator('[aria-busy="true"]')).toHaveCount(0)
           // A full-page capture draws the sticky header wherever the page is scrolled to.
           await page.evaluate(() => window.scrollTo(0, 0))
           await page.waitForTimeout(250)

@@ -1,7 +1,9 @@
 import { Table, Text } from '@chakra-ui/react'
 import { count, decimal, HashDisplay, HubReported, PageSection, Term } from '@vocdoni/wardens-ui'
 import { memberName } from '~components/election/committee'
+import { ProtocolRows } from '~components/election/ParamsPanel'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
+import { bodiesBoundRow } from '~election/protocol'
 import type { ElectionDetail, ResultDetail } from '~types/api'
 
 const CONSISTENCY: Record<string, string> = {
@@ -13,7 +15,14 @@ const names = (election: ElectionDetail, indexes: number[] | null) =>
   indexes === null ? '—' : indexes.length === 0 ? 'none yet' : indexes.map((i) => memberName(election.committee, i)).join(', ')
 
 /** The pieces the totals were opened from: the freeze and each warden's partial sum. */
-export const PartialsPanel = ({ election, result }: { election: ElectionDetail; result: ResultDetail }) => (
+interface Props {
+  election: ElectionDetail
+  result: ResultDetail
+  /** `bodiesBoundByFreeze` of the check this page ran, when one passed. */
+  bodiesBound?: boolean | null
+}
+
+export const PartialsPanel = ({ election, result, bodiesBound }: Props) => (
   <PageSection
     title='How the totals were opened'
     subtitle='Each warden adds up its shares of the counted ballots. One sum alone shows nothing.'
@@ -83,6 +92,7 @@ export const PartialsPanel = ({ election, result }: { election: ElectionDetail; 
       <DetailRow label='Commitment sums digest'>
         <HashDisplay value={result.freeze?.sumsDigest ?? null} copyLabel='Commitment sums digest' />
       </DetailRow>
+      {result.freeze && <ProtocolRows rows={[bodiesBoundRow(bodiesBound)]} />}
     </DetailGrid>
     <Text fontSize='xs' color='fg.muted' mt={3}>
       The wardens freeze the counted set before tallying: each signs the set and its commitment sums, and each partial

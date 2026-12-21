@@ -241,7 +241,7 @@ const ElectionDetailPage = () => {
               opened from. The <Term id='params-digest'>params digest</Term> of a check fixes all of these settings at once.
             </Text>
             <ParamsPanel election={election} metadata={metadata} />
-            {result.data && <PartialsPanel election={election} result={result.data} />}
+            {result.data && <PartialsPanel election={election} result={result.data} bodiesBound={check.report?.bodiesBoundByFreeze} />}
           </Grid>
         </Tabs.Content>
       </Tabs.Root>

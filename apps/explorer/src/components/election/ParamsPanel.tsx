@@ -1,13 +1,33 @@
 import { Box, Skeleton, Text } from '@chakra-ui/react'
-import { usePolicy, type MetadataState } from '~api/hooks'
+import { WardensSDK } from '@vocdoni/wardens-sdk'
+import { usePolicy, useVerificationPlan, type MetadataState } from '~api/hooks'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { count, decimal, HashDisplay, HubReported, Notice, PageSection, utc } from '@vocdoni/wardens-ui'
+import { count, decimal, HashDisplay, HubReported, Notice, PageSection, useInfo, utc } from '@vocdoni/wardens-ui'
 import { TechnicalDetails, TechnicalField } from '~components/shared/TechnicalDetails'
 import { LAYOUT_NAMES, layoutRule } from '~election/present'
+import { protocolRows, type ProtocolRow } from '~election/protocol'
 import type { ElectionDetail } from '~types/api'
 import { ballotRules, valueRange } from '~utils/ballotMode'
 
 const yes = (value: boolean) => (value ? 'yes' : 'no')
+
+/** Protocol rows: the value, and under it what it is and where it comes from. */
+export const ProtocolRows = ({ rows }: { rows: ProtocolRow[] }) => (
+  <>
+    {rows.map((row) => (
+      <DetailRow key={row.id} label={row.label}>
+        <Box data-testid={`protocol-${row.id}`}>
+          <Text as='span' data-testid='protocol-value'>
+            {row.value}
+          </Text>
+          <Text fontSize='xs' fontWeight='normal' color='fg.muted'>
+            {row.note}
+          </Text>
+        </Box>
+      </DetailRow>
+    ))}
+  </>
+)
 
 /** The organizer-signed parameters: who may vote, when, and how many wardens it takes. */
 export const ParamsPanel = ({ election, metadata }: { election: ElectionDetail; metadata?: MetadataState }) => {
@@ -16,6 +36,9 @@ export const ParamsPanel = ({ election, metadata }: { election: ElectionDetail; 
   // The signed numFields and maxValue are the packing; the served policy has the ballot.
   const policy = usePolicy(election.electionId)
   const doc = metadata?.status === 'ok' ? metadata.doc : undefined
+  const info = useInfo()
+  // Without proofs: the same plan the check on the Results tab reads, so it costs no request.
+  const plan = useVerificationPlan(election.electionId, false, true)
   return (
     <PageSection
       title='Parameters'
@@ -126,6 +149,18 @@ export const ParamsPanel = ({ election, metadata }: { election: ElectionDetail; 
           The ballot’s fields travel packed into lanes. The lanes and the lane maximum are the “fields” and “maximum
           value” of the signed parameters, and what the wardens sum.
         </Text>
+      </Box>
+
+      <Box mt={6} pt={4} borderTop='1px solid' borderColor='border.muted' data-testid='protocol-panel'>
+        <Text fontSize='sm' fontWeight='bold' mb={1}>
+          Protocol and proofs
+        </Text>
+        <Text fontSize='xs' color='fg.muted' mb={4}>
+          Which version of the protocol this hub speaks, and how large a sealed ballot and its proof are.
+        </Text>
+        <DetailGrid columns={{ base: 1, sm: 2 }}>
+          <ProtocolRows rows={protocolRows({ hubProtocol: info.data?.protocolVersion, sdk: WardensSDK.protocol, plan: plan.data })} />
+        </DetailGrid>
       </Box>
 
       <Box mt={4}>
