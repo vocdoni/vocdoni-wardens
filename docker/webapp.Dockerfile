@@ -11,12 +11,12 @@ COPY vendor vendor
 COPY scripts scripts
 RUN mkdir -p packages/wardens-sdk-js
 # wasm-bindgen-cli must match the lockfile's wasm-bindgen exactly (the script checks).
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo install wasm-bindgen-cli --locked \
       --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     CARGO_TARGET_DIR=/src/target scripts/sdk-wasm-build.sh production \
     && scripts/no-test-hooks.sh packages/wardens-sdk-js/wasm/wardens_sdk_wasm_bg.wasm

@@ -8,13 +8,13 @@ COPY crates crates
 COPY vendor vendor
 COPY scripts scripts
 RUN mkdir -p packages/wardens-sdk-js
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo install wasm-bindgen-cli --locked \
       --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
 # Both variants: the e2e helpers use the test-hooks one, the explorer under test the production one.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     CARGO_TARGET_DIR=/src/target scripts/sdk-wasm-build.sh all
 
