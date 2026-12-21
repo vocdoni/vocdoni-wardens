@@ -45,17 +45,17 @@ describe('checkStart', () => {
 
 describe('proofsUnasked', () => {
   it('checks the ballot proofs unasked only when their download fits the same budget', () => {
-    // A proof is about 600 kB, which the served package sizes leave out.
-    expect(proofsUnasked({ estimatedBytes: 8_000, ballotCount: 8 })).toBe(true)
-    expect(proofsUnasked({ estimatedBytes: 9_000, ballotCount: 9 })).toBe(false)
-    expect(proofsUnasked({ estimatedBytes: null, ballotCount: 8 })).toBe(true)
-    expect(proofsUnasked({ estimatedBytes: null, ballotCount: 9 })).toBe(false)
+    // A proof is about 450 kB, which the served package sizes leave out.
+    expect(proofsUnasked({ estimatedBytes: 11_000, ballotCount: 11 })).toBe(true)
+    expect(proofsUnasked({ estimatedBytes: 12_000, ballotCount: 12 })).toBe(false)
+    expect(proofsUnasked({ estimatedBytes: null, ballotCount: 11 })).toBe(true)
+    expect(proofsUnasked({ estimatedBytes: null, ballotCount: 12 })).toBe(false)
     // The count alone still starts by itself; the proofs wait for a click.
-    expect(checkStart({ allowed: true, estimatedBytes: 9_000, ballotCount: 9 })).toBe('auto')
+    expect(checkStart({ allowed: true, estimatedBytes: 12_000, ballotCount: 12 })).toBe('auto')
   })
 
   it('quotes the proofs in the download it asks about', () => {
-    expect(sizeText(proofBytes(9))).toBe('about 5.4 MB')
+    expect(sizeText(proofBytes(12))).toBe('about 5.4 MB')
     expect(proofsUnasked({ estimatedBytes: 0, ballotCount: 2_001 })).toBe(false)
   })
 })
