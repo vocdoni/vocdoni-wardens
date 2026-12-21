@@ -250,6 +250,26 @@ async fn the_hubs_differing_content_length_is_refused() {
     assert!(m.starts_with("wrong body length"), "{m}");
 }
 
+/// The bodies of one announcement are reported together, so the hub sees its rows ready at
+/// once and does not cut a batch at the first one reported.
+#[tokio::test]
+async fn one_announcement_is_reported_in_one_envelopes_checked() {
+    let mut h = Harness::new("fetch_one_report", election(&[0, 1, 2], 2, 2, 1, 30, 310));
+    h.ready().await;
+    for round in 0..3 {
+        let (_, envs) = ballots(&mut h, round * 10..round * 10 + 10);
+        h.hub.with(|s| s.sent.clear());
+        announce(&h, &envs).await;
+        let (mut v, _) = reported_n(&h.hub, 10, WAIT).await;
+        let mut want = digests(&envs);
+        v.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(v, want, "round {round}");
+        assert_eq!(h.hub.checked().len(), 1, "round {round}: one report");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+}
+
 /// SPEC.md "Limits": no redirect is followed, from a mirror or the hub, so the fetch token
 /// goes to the configured sources only.
 #[tokio::test]

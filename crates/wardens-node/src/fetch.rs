@@ -30,7 +30,8 @@ pub(crate) const PER_WARDEN: usize = 64;
 /// First skip of a mirror that served a wrong body; each fault while not skipped doubles it.
 pub(crate) const SKIP_FIRST: Duration = Duration::from_secs(60);
 pub(crate) const SKIP_MAX: Duration = Duration::from_secs(600);
-/// Two sink calls per flush keep `EnvelopesChecked` within `MAX_PUSHES_PER_SEC`.
+/// Longest an announced item's result waits for the fetches still running, so the bodies of one
+/// announcement are recorded and reported together (the hub batches the rows reported ready).
 const FLUSH_EVERY: Duration = Duration::from_millis(500);
 /// Longest wait on a busy hub, once per item, before the item is reported `Unavailable`.
 const MAX_BUSY_WAIT: Duration = Duration::from_secs(5);
@@ -454,19 +455,27 @@ fn hub_fault(e: &NodeError) -> FetchFailure {
     }
 }
 
+/// A fetch job's result: checked here now, or held in the verified set already.
+enum Fetched {
+    Verified(Verified),
+    Held,
+}
+
 /// Checked results not yet handed to the sink.
 #[derive(Default)]
 struct Results {
     verified: HashMap<ElectionId, Vec<Verified>>,
+    held: HashMap<ElectionId, Vec<Item>>,
     failed: HashMap<ElectionId, Vec<(Item, Failed)>>,
     /// An offered item's result waits for no flush.
     urgent: bool,
 }
 
 impl Results {
-    fn push(&mut self, eid: ElectionId, item: Item, r: Result<Verified, Failed>) {
+    fn push(&mut self, eid: ElectionId, item: Item, r: Result<Fetched, Failed>) {
         match r {
-            Ok(v) => self.verified.entry(eid).or_default().push(v),
+            Ok(Fetched::Verified(v)) => self.verified.entry(eid).or_default().push(v),
+            Ok(Fetched::Held) => self.held.entry(eid).or_default().push(item),
             Err(why) => self.failed.entry(eid).or_default().push((item, why)),
         }
     }
@@ -475,6 +484,9 @@ impl Results {
         for (eid, v) in self.verified.drain() {
             sink.verified(eid, v);
         }
+        for (eid, h) in self.held.drain() {
+            sink.held(eid, h);
+        }
         for (eid, f) in self.failed.drain() {
             sink.failed(eid, f);
         }
@@ -482,7 +494,7 @@ impl Results {
     }
 
     fn is_empty(&self) -> bool {
-        self.verified.is_empty() && self.failed.is_empty()
+        self.verified.is_empty() && self.held.is_empty() && self.failed.is_empty()
     }
 }
 
@@ -491,10 +503,11 @@ type Job = (ElectionId, Item, bool);
 /// Hands out fetches within the bounds and collects their results until the node is gone; the
 /// fetches running then are dropped with it.
 async fn run<A: HubApi + 'static>(core: Weak<Core>, fetcher: Weak<Fetcher<A>>) {
-    let mut tasks: JoinSet<Result<Verified, Failed>> = JoinSet::new();
+    let mut tasks: JoinSet<Result<Fetched, Failed>> = JoinSet::new();
     let mut jobs: HashMap<tokio::task::Id, Job> = HashMap::new();
     let mut results = Results::default();
-    let mut last_flush = tokio::time::Instant::now();
+    // When the oldest result not handed to the sink arrived.
+    let mut since: Option<tokio::time::Instant> = None;
     loop {
         let (Some(c), Some(f)) = (core.upgrade(), fetcher.upgrade()) else {
             return;
@@ -506,6 +519,7 @@ async fn run<A: HubApi + 'static>(core: Weak<Core>, fetcher: Weak<Fetcher<A>>) {
         if !prefetch_ok {
             for (eid, item) in locked(&f.sched).drain_prefetch() {
                 results.push(eid, item, Err(Failed::Unavailable));
+                since.get_or_insert_with(tokio::time::Instant::now);
             }
         }
         loop {
@@ -516,23 +530,34 @@ async fn run<A: HubApi + 'static>(core: Weak<Core>, fetcher: Weak<Fetcher<A>>) {
             let Some(row) = election_row(&c, &f, eid).await else {
                 locked(&f.sched).done(eid, urgent);
                 results.push(eid, item, Err(Failed::Unavailable));
+                since.get_or_insert_with(tokio::time::Instant::now);
                 results.urgent |= urgent;
                 continue;
             };
-            let job = fetch_one(core.clone(), f.sources.clone(), row, item, c.fetch_token());
+            let (src, token, weak) = (f.sources.clone(), c.fetch_token(), core.clone());
+            let job = async move {
+                if !urgent && held(&weak, eid, item).await {
+                    return Ok(Fetched::Held);
+                }
+                fetch_one(weak, src, row, item, token)
+                    .await
+                    .map(Fetched::Verified)
+            };
             jobs.insert(tasks.spawn(job).id(), (eid, item, urgent));
         }
-        let due = last_flush + FLUSH_EVERY;
-        if results.urgent || (!results.is_empty() && tokio::time::Instant::now() >= due) {
+        let due = since.map(|t| t + FLUSH_EVERY);
+        let now = tokio::time::Instant::now();
+        if !results.is_empty()
+            && (results.urgent || tasks.is_empty() || due.is_some_and(|d| now >= d))
+        {
             results.flush(&*f.sink);
-            last_flush = tokio::time::Instant::now();
+            since = None;
         }
-        let pending = !results.is_empty();
+        let due = since.map(|t| t + FLUSH_EVERY);
         let flush_at = async move {
-            if !pending {
-                std::future::pending().await
-            } else {
-                tokio::time::sleep_until(due).await
+            match due {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
             }
         };
         drop(c);
@@ -547,12 +572,26 @@ async fn run<A: HubApi + 'static>(core: Weak<Core>, fetcher: Weak<Fetcher<A>>) {
                     locked(&f.sched).done(eid, urgent);
                     results.push(eid, item, r);
                     results.urgent |= urgent;
+                    since.get_or_insert_with(tokio::time::Instant::now);
                 }
             }
             _ = flush_at => {}
             _ = tokio::time::sleep(TICK) => {}
         }
     }
+}
+
+/// Whether the verified set holds an announced item with its body (a re-announcement after a
+/// reconnect): reported, not read again.
+async fn held(core: &Weak<Core>, eid: ElectionId, item: Item) -> bool {
+    let Some(core) = core.upgrade() else {
+        return false;
+    };
+    let want = [(item.pkg_digest, item.body_hash)];
+    (core
+        .db(move |c| store::verified_bodies(c, &eid, &want))
+        .await)
+        .is_ok_and(|h| h.first() == Some(&true))
 }
 
 /// The election's row, read once; `None` for an election this warden does not hold.

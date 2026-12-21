@@ -1,6 +1,5 @@
 //! `EnvelopesAvailable` at a warden (SPEC.md "Limits"): taken only for an election held here and
-//! not ended, at most [`MAX_PUSHES_PER_SEC`] a second per election from the session, and its items
-//! already in the verified set are reported, not fetched again.
+//! not ended, at most [`MAX_PUSHES_PER_SEC`] a second per election from the session.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -130,13 +129,9 @@ async fn live(core: &Arc<Core>, eid: ElectionId) -> bool {
     true
 }
 
-/// Handles one announcement: the window to the sink, the items held in the verified set with
-/// the same body reported at once, the others to the fetcher.
-pub(crate) async fn handle(core: &Arc<Core>, a: Announced) {
-    if !live(core, a.eid).await {
-        tracing::debug!(election = %wardens_protocol::wire::hex32(&a.eid), "announcement of an election not held here or ended: dropped");
-        return;
-    }
+/// One announcement of a live election: the window to the sink and the items to the fetcher,
+/// which reports those the verified set holds without reading them.
+fn hand_over(core: &Arc<Core>, a: Announced) {
     let (Some(fetcher), Some(sink)) = (core.fetcher.get(), core.sink.get()) else {
         return;
     };
@@ -149,27 +144,29 @@ pub(crate) async fn handle(core: &Arc<Core>, a: Announced) {
             seq: Some(seq),
         })
         .collect();
-    let want: Vec<(Digest, Digest)> = items.iter().map(|i| (i.pkg_digest, i.body_hash)).collect();
-    let eid = a.eid;
-    let held = (core
-        .db(move |c| store::verified_bodies(c, &eid, &want))
-        .await)
-        .unwrap_or_else(|_| vec![false; items.len()]);
-    let (have, fetch): (Vec<_>, Vec<_>) = (items.into_iter().zip(held)).partition(|(_, h)| *h);
-    sink.window(eid, a.first_seq);
-    if !have.is_empty() {
-        sink.held(eid, have.into_iter().map(|(i, _)| i).collect());
-    }
-    if !fetch.is_empty() {
-        fetcher.announce(eid, fetch.into_iter().map(|(i, _)| i).collect());
-    }
+    sink.window(a.eid, a.first_seq);
+    fetcher.announce(a.eid, items);
 }
 
-/// Queues a session's announcement for the announce task, started on first use; dropped over
-/// its bucket or a full queue.
+/// Handles one announcement of an election that may not be held here.
+pub(crate) async fn handle(core: &Arc<Core>, a: Announced) {
+    if !live(core, a.eid).await {
+        tracing::debug!(election = %wardens_protocol::wire::hex32(&a.eid), "announcement of an election not held here or ended: dropped");
+        return;
+    }
+    hand_over(core, a);
+}
+
+/// A session's announcement: dropped over its bucket; an election not known live is looked up
+/// by the announce task, started on first use (dropped when its queue is full).
 pub(crate) fn from_session(core: &Arc<Core>, a: Announced) {
     if !core.gate.admit(Instant::now(), &a.eid) {
         tracing::debug!(election = %wardens_protocol::wire::hex32(&a.eid), "announcement over its rate: dropped");
+        return;
+    }
+    // A live election's items go to the fetcher at once, in the order the hub sent them.
+    if core.gate.is_live(&a.eid) {
+        hand_over(core, a);
         return;
     }
     let mut q = locked(&core.gate.queue);
