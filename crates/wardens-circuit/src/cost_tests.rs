@@ -138,14 +138,14 @@ fn cost_model_mirrors_the_statement() {
             for suite in [PROOF_SUITE, LEGACY_PROOF_SUITES[2]] {
                 let p = policy_under(suite, nu, theta, mode, w, cap);
                 let fri = ballot_profile(p.suite()[0]).unwrap().fri;
-                assert_eq!(log_blowup(&p), fri.log_blowup);
+                assert_eq!(log_blowup(&p), Some(fri.log_blowup));
                 assert_eq!(
-                    table_shapes(&p).to_vec(),
+                    table_shapes(&p).unwrap().to_vec(),
                     real_shapes(&p),
                     "mode {k}, nu {nu}, theta {theta}, suite {suite:02x?}"
                 );
                 if suite == PROOF_SUITE {
-                    chunk_logs.insert(layout(&p).chunk_log);
+                    chunk_logs.insert(layout(&p).unwrap().chunk_log);
                 }
             }
         }
@@ -193,7 +193,7 @@ fn estimate_covers_the_measured_wasm_shapes() {
             16,
         ),
     ] {
-        assert_eq!(layout(&p).chunk(), chunk, "{name}");
+        assert_eq!(layout(&p).map(|l| l.chunk()), Some(chunk), "{name}");
         let estimate = prover_memory_estimate(&p) as f64 / 1e6;
         assert!(
             (measured..=measured * 1.12).contains(&estimate),
@@ -225,8 +225,8 @@ fn b7_chunk_rule_golden_vectors() {
         let p = policy(nu, nu, mode, 1, 4);
         let label = format!("nu {nu}, {} fields", mode.num_fields);
         assert_eq!(
-            (b7_rule_bytes(&p), layout(&p).chunk()),
-            (bytes, chunk),
+            (b7_rule_bytes(&p), layout(&p).map(|l| l.chunk())),
+            (bytes, Some(chunk)),
             "{label}"
         );
         let matrix = Arc::new(Matrix::for_election(&p.wardens.election_id).unwrap());

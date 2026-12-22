@@ -707,7 +707,7 @@ fn lane_functional_matches_the_commitment() {
     let (m, lanes) = (&*f.matrix, 6);
     let r = lat::expand_r(&[9; 32]);
     let c = lat::commit(m, &[Fp::ZERO; 6], &r).unwrap();
-    let l = layout(&f.policy);
+    let l = layout(&f.policy).unwrap();
     let ntt = Ntt::new(l.stages);
     let hats: Vec<Vec<Val>> = (r.as_chunks::<D>().0.iter())
         .map(|rj| {

@@ -40,7 +40,7 @@ impl Statement {
     /// Ballot, Ntt, Prod, Range: the ring order of STATEMENT.md §Statement, in the layout of the
     /// policy's suite. `matrix` must be `Matrix::for_election` of the policy's election.
     pub fn new(p: &StarkElectionParams, matrix: Arc<Matrix>) -> Result<Statement, CircuitError> {
-        Self::with_layout(p, matrix, layout(p))
+        Self::with_layout(p, matrix, layout(p).ok_or(CircuitError::Suite)?)
     }
 
     /// [`Statement::new`] in layout `l`, which the suite may not give this policy.

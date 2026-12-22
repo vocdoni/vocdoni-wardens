@@ -177,8 +177,9 @@ const _: () = {
 pub const NUM_RANDOM_CODEWORDS: usize = 2;
 pub const SALT_ELEMS: usize = 2;
 /// Per table the hiding budget needs `height >= 2 * (queries + 2 * opening points)`. On the
-/// combined codeword FRI reveals `16 + queries * sum(arity - 1)` values against the random
-/// codeword's `2 * tallest` unknowns (`ring_has_all_four_tables` checks both).
+/// combined codeword FRI reveals the final polynomial (`2^log_final_poly_len` values, 128 at
+/// `0xB7`) and `queries * sum(arity - 1)` more, against the random codeword's `2 * tallest`
+/// unknowns (`ring_has_all_four_tables` checks both).
 pub const MIN_TABLE_HEIGHT: usize = 128;
 
 /// Seed of the public setup config. Preprocessed traces are public and the verifier must
@@ -580,7 +581,7 @@ mod tests {
         assert_eq!(f.policy.packing().lanes, lanes);
         suite_profiles().map(|(p, suite, other_chunk)| {
             let policy = under(&f.policy, suite);
-            let mut l = layout(&policy);
+            let mut l = layout(&policy).unwrap();
             if other_chunk {
                 l = layout_b7(7 - l.chunk_log);
             }

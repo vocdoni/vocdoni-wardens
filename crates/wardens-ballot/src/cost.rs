@@ -84,9 +84,14 @@ fn ballot_width(mode: &BallotMode, max_weight: u64, lanes: usize) -> usize {
     n + n * bits + inv + p2 + 1 + 2 * cost_bits + 1 + lanes
 }
 
-/// Log2 of the FRI blowup of the policy's ballot profile: 16 at `0xB5`, 64 after.
-pub fn log_blowup(p: &StarkElectionParams) -> usize {
-    if p.suite()[0] == 0xB5 { 4 } else { 6 }
+/// Log2 of the FRI blowup of the policy's ballot profile: 16 at `0xB5`, 64 at `0xB6` and `0xB7`;
+/// `None` for a ballot version this build does not know.
+pub fn log_blowup(p: &StarkElectionParams) -> Option<usize> {
+    match p.suite()[0] {
+        0xB5 => Some(4),
+        0xB6 | 0xB7 => Some(6),
+        _ => None,
+    }
 }
 
 /// T_ntt's LogUp columns after packing at budget `pack`: a column holds `pack - 1` fractions of
@@ -95,9 +100,10 @@ fn ntt_lookups(l: Layout) -> usize {
     D.div_ceil(l.pack - 1) + l.chunks().div_ceil(l.pack - 1) + 1
 }
 
-/// T_ballot, T_ntt, T_prod and T_range of the policy, in instance order.
-pub fn table_shapes(p: &StarkElectionParams) -> [TableShape; 4] {
-    table_shapes_at(p, layout(p))
+/// T_ballot, T_ntt, T_prod and T_range of the policy, in instance order; `None` for an unknown
+/// ballot version.
+pub fn table_shapes(p: &StarkElectionParams) -> Option<[TableShape; 4]> {
+    Some(table_shapes_at(p, layout(p)?))
 }
 
 fn table_shapes_at(p: &StarkElectionParams, l: Layout) -> [TableShape; 4] {
@@ -137,13 +143,12 @@ fn table_shapes_at(p: &StarkElectionParams, l: Layout) -> [TableShape; 4] {
 }
 
 /// Estimated peak memory, in bytes, of one ballot proof for `p` on the single-threaded prover
-/// (the WASM linear memory), from the LDE sizes of [`table_shapes`].
+/// (the WASM linear memory), from the LDE sizes of [`table_shapes`]; `u64::MAX`, over any
+/// budget, for an unknown ballot version.
 pub fn prover_memory_estimate(p: &StarkElectionParams) -> u64 {
-    estimate_at(p, layout(p))
-}
-
-fn estimate_at(p: &StarkElectionParams, l: Layout) -> u64 {
-    let lb = log_blowup(p);
+    let (Some(l), Some(lb)) = (layout(p), log_blowup(p)) else {
+        return u64::MAX;
+    };
     let lde: u64 = (table_shapes_at(p, l).iter())
         .map(|t| t.lde_bytes(lb))
         .sum();

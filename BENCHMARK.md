@@ -114,7 +114,7 @@ and batch proof of work of 22, 12 and 23 bits, a final polynomial of 128 coeffic
 digests) and compact openings (one quotient matrix per table, no preprocessed opening). At its 27
 shapes (`security_bound_holds_on_supported_shapes`) it keeps at least 104.88 proven bits under
 DKT26, 102.97 under BCHKS25 at its proof's proximity parameter and 101.37 read literally, weakest
-round (103.61, 101.72 and 99.53 summed over the rounds), 104.88 conjectured; at the chunk width the
+round (103.59, 101.72 and 99.53 summed over the rounds), 104.88 conjectured; at the chunk width the
 rule did not pick, 104.88, 103.02 and 101.37.
 
 Measured at each commit of the change on this machine while it was shared (times indicative; sizes
