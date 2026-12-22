@@ -53,7 +53,13 @@ export interface Report {
   bytesReceived: number;
   error: string | null;
   /** Set for the reasons it names; `error` still has the text. */
-  errorCode: 'receipt_params_mismatch' | 'no_ballot_policy' | 'body_missing' | 'substituted' | null;
+  errorCode:
+    | 'receipt_params_mismatch'
+    | 'no_ballot_policy'
+    | 'body_missing'
+    | 'substituted'
+    | 'complaint_missing'
+    | null;
 }
 export interface Progress {
   /** In `proofs`, `batchesDone` and `batchesTotal` count counted bodies. */

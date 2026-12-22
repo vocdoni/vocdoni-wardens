@@ -1928,7 +1928,12 @@ only after the Ready lists pass. The second pass streams the batches in log orde
 against its log entry and `D_b` before it keeps anything, and keeps about 150 bytes per ballot
 plus up to 4 batches in flight (about 256 MiB at most). Batches that hold superseded or excluded
 packages are read twice, to subtract them from the commitment sums and to check the complaints. A
-complaint that cannot be fetched is a fetch error, not a verification failure. It downloads every logged package and
+complaint that cannot be fetched is a fetch error, not a verification failure. A complaint the hub
+does not serve (404, undecodable, too large) or serves with bytes that do not hash to the signed
+`proof_digest` is bad serving, evidence against no signer: an excluded package that no listing
+proves and one of whose listings is served so is `ComplaintMissing` (`incomplete`,
+`complaint_missing`), reported only once every other check passed; it is refuted only when every
+listing serves its signed blob and each fails its check. It downloads every logged package and
 recomputes each package digest, each `D_b` and the counted set and its digest. It checks the freeze
 request as a warden does (at least r valid Ready messages, X their union) and the quorum certificate
 over that freeze, and one valid complaint for every excluded package, which is what "excluded by a

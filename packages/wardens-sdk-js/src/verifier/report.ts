@@ -84,6 +84,7 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
     'no_ballot_policy',
     'body_missing',
     'substituted',
+    'complaint_missing',
     null
   ),
 };

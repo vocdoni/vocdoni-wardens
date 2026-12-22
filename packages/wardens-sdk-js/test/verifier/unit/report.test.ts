@@ -160,7 +160,7 @@ describe('the report contract with the wasm crate', () => {
       'bodiesBoundByFreeze'
     );
 
-    for (const errorCode of ['body_missing', 'substituted']) {
+    for (const errorCode of ['body_missing', 'substituted', 'complaint_missing']) {
       const r = parseReport(
         { ...specReport, verdict: 'incomplete', receipt: null, error: 'a body', errorCode },
         context

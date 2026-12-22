@@ -429,8 +429,9 @@ receipt whose params are not the election's signed params is `incomplete` (2), n
 receipts are unsigned. `verify` checks the ballot proof of every counted package by default, read
 from the body route and bound by the freeze's `proofs_root`; `--no-proofs` skips that and the
 report says so. A counted body the hub no longer serves gives `incomplete` with `errorCode`
-`body_missing` (2), and a body other than the one the freeze bound `refuted` with `substituted`
-(1). `bodiesBoundByFreeze` is `false` for an election frozen before protocol 14, whose bodies
+`body_missing` (2), an excluded package whose signed complaint no listing serves `incomplete`
+with `complaint_missing` (2), and a body other than the one the freeze bound `refuted` with
+`substituted` (1). `bodiesBoundByFreeze` is `false` for an election frozen before protocol 14, whose bodies
 the freeze does not bind. The CLI has no command
 to create elections, vote or issue credentials: use the SDKs.
 

@@ -782,19 +782,28 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
     let mut one_bad = f.data.clone();
     one_bad.evidence.complaints.insert(keys[0], vec![0; 32]);
     assert_eq!(check(&one_bad).unwrap().tally, vec![2]);
-    // Both replaced, or both missing: the exclusion is unproven and the election fails.
+    // F2: both replaced by other bytes, both missing, or one missing and the other failing: no
+    // listing proves it and one serves no signed blob, so there is no verdict (`incomplete`).
+    let d = f.data.evidence.request.as_ref().unwrap().set.excluded[0];
     let mut swapped = f.data.clone();
     for k in &keys {
         swapped.evidence.complaints.insert(*k, vec![0; 32]);
     }
-    assert!(matches!(
-        check(&swapped),
-        Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
-    ));
+    let unserved = Err(VerifyError::ComplaintMissing { digest: d });
+    assert_eq!(check(&swapped).map(|o| o.tally), unserved);
     let mut missing = f.data.clone();
     missing.evidence.complaints.clear();
+    assert_eq!(check(&missing).map(|o| o.tally), unserved);
+    let id = f.params.election_id;
+    let mut one = f.data.clone();
+    one.evidence.complaints.remove(&keys[0]);
+    assert_eq!(
+        verify_verified_election_data(&one, &id, &f.trusted, &Refusing, None).map(|o| o.tally),
+        unserved
+    );
+    // Every listing's signed blob served and failing its check: refuted.
     assert!(matches!(
-        check(&missing),
+        verify_verified_election_data(&f.data, &id, &f.trusted, &Refusing, None),
         Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
     ));
     // One Ready fewer than the quorum.
@@ -904,6 +913,26 @@ fn offline_data_of_another_verified_election_is_refused() {
 }
 
 /// A `ComplaintVerifier` that counts its calls.
+/// Refuses every complaint it is asked to check.
+struct Refusing;
+
+impl wardens_protocol::complaint::ComplaintVerifier for Refusing {
+    fn verify(
+        &self,
+        _: &ElectionParams,
+        _: u8,
+        _: &[u8],
+        _: &wardens_crypto::Ciphertext,
+        _: &wardens_protocol::Digest,
+        _: &wardens_protocol::complaint::ComplaintClaim,
+        _: &[u8],
+    ) -> Result<(), wardens_protocol::complaint::ComplaintError> {
+        Err(wardens_protocol::complaint::ComplaintError::Invalid(
+            "refused".into(),
+        ))
+    }
+}
+
 struct Counting<'a>(&'a DecapsComplaintVerifier, std::sync::atomic::AtomicUsize);
 
 impl wardens_protocol::complaint::ComplaintVerifier for Counting<'_> {
@@ -972,7 +1001,7 @@ async fn ready_lists_and_signatures_come_before_batches_and_complaints() {
 }
 
 /// A complaint fetch that fails is a fetch error, not a verdict; a listing the hub has no proof
-/// for (404) moves on to the next listing.
+/// for (404) moves on to the next listing, and with none served the check is `incomplete`.
 #[tokio::test]
 async fn a_failed_complaint_fetch_is_not_a_verdict() {
     use wardens_protocol::wire::{ApiError, ErrorCode, encode, routes};
@@ -1025,7 +1054,7 @@ async fn a_failed_complaint_fetch_is_not_a_verdict() {
     let fetched = wardens_sdk::fetch_verified_election_data(&c, &id, false).await;
     assert!(matches!(fetched, Err(SdkError::Http { status: 503, .. })));
 
-    let url = serve_with(not_found).await;
+    let url = serve_with(not_found.clone()).await;
     let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
     let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
     assert_eq!(out.unwrap().tally, vec![2]);
@@ -1050,6 +1079,61 @@ async fn a_failed_complaint_fetch_is_not_a_verdict() {
         .await
         .unwrap();
     assert_eq!(fetched.evidence.complaints.len(), 1);
+
+    // F2: no listing serves its signed blob (404, other bytes): `incomplete`; every signed
+    // blob served and failing: refuted.
+    for bytes in [false, true] {
+        let mut m = common::election_routes(&f.data.data, Some(&f.data.evidence));
+        for index in [2, 3] {
+            let other = wardens_protocol::wire::ComplaintResponse {
+                index,
+                digest: d,
+                proof: vec![0; 32],
+            };
+            let answer = match bytes {
+                true => (200, encode(&other).unwrap()),
+                false => not_found.clone(),
+            };
+            m.insert(format!("GET {}", routes::complaint(&id, index, &d)), answer);
+        }
+        let url = common::serve(common::static_routes(m)).await;
+        let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+        let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
+        assert!(
+            matches!(out, Err(SdkError::Verify(VerifyError::ComplaintMissing { digest })) if digest == d),
+            "{out:?}"
+        );
+        let out = verify_verified_election(&c, &id, &f.trusted, &Refusing, None).await;
+        assert!(
+            matches!(
+                out,
+                Err(SdkError::Verify(VerifyError::ComplaintMissing { .. }))
+            ),
+            "{out:?}"
+        );
+    }
+    let url = serve_with(not_found).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &Refusing, None).await;
+    assert!(
+        matches!(
+            out,
+            Err(SdkError::Verify(VerifyError::ComplaintMissing { .. }))
+        ),
+        "{out:?}"
+    );
+    let (url, _) = common::serve_election(&f.data.data, Some(&f.data.evidence)).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &Refusing, None).await;
+    assert!(
+        matches!(
+            out,
+            Err(SdkError::Verify(VerifyError::Tally(
+                TallyError::BadComplaint { .. }
+            )))
+        ),
+        "{out:?}"
+    );
 }
 
 /// The light evidence of `receipt` as an honest hub serves it.

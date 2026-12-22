@@ -10,7 +10,7 @@ use wardens_protocol::batch::{
 };
 use wardens_protocol::body::{body_bytes, body_hash};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, key_set_digest};
-use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry};
+use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry, complaint_digest};
 use wardens_protocol::error::{CustodyError, TallyError};
 use wardens_protocol::freeze::{
     Freeze, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
@@ -248,6 +248,8 @@ pub(super) struct Stream<'a> {
     /// The position in `log` of each counted package.
     counted_at: Vec<usize>,
     proven: BTreeSet<Digest>,
+    /// Excluded packages with no complaint served as signed.
+    unserved: BTreeSet<Digest>,
 }
 
 impl<'a> Stream<'a> {
@@ -300,6 +302,7 @@ impl<'a> Stream<'a> {
             counted: Vec::new(),
             counted_at: Vec::new(),
             proven: BTreeSet::new(),
+            unserved: BTreeSet::new(),
         })
     }
 
@@ -550,12 +553,19 @@ impl<'a> Stream<'a> {
         self.proven.insert(d);
     }
 
+    /// Excluded package `d` has no complaint served as signed: [`Self::finish`] reports it
+    /// `ComplaintMissing` once every other check passed.
+    pub fn unserved(&mut self, d: Digest) {
+        self.unserved.insert(d);
+    }
+
     /// Every excluded package proven, every partial's aggregate against the sums of the counted
     /// set, the published result and its range.
     pub fn finish(self) -> Result<(VerifiedOutcome, CountedView), VerifyError> {
         let params = &self.vks.params;
         let eid = params.election_id;
-        if let Some(d) = self.excluded.iter().find(|d| !self.proven.contains(*d)) {
+        let settled = |d: &&Digest| self.proven.contains(*d) || self.unserved.contains(*d);
+        if let Some(d) = self.excluded.iter().find(|d| !settled(d)) {
             return Err(unproven(*d).into());
         }
         let count = u64::try_from(self.counted.len()).unwrap_or(u64::MAX);
@@ -607,6 +617,10 @@ impl<'a> Stream<'a> {
             }
             other => return Err(VerifyError::NotVerifiable(other)),
         };
+        // No verdict on an exclusion whose complaint is not served, after every refutation.
+        if let Some(d) = self.excluded.iter().find(|d| !self.proven.contains(*d)) {
+            return Err(VerifyError::ComplaintMissing { digest: *d });
+        }
         let view = CountedView {
             log: self.log,
             excluded: self.excluded,
@@ -626,6 +640,19 @@ pub(super) struct Complaints<'a> {
 }
 
 impl Complaints<'_> {
+    /// [`Self::check`] of a served blob; `None` if it is not the one the Ready signed, which is
+    /// bad serving and evidence against no signer.
+    pub fn check_served(
+        &self,
+        index: u8,
+        entry: &ReadyEntry,
+        pkg: &Package,
+        proof: &[u8],
+    ) -> Option<Result<(), TallyError>> {
+        (complaint_digest(proof) == entry.proof_digest)
+            .then(|| self.check(index, entry, pkg, proof))
+    }
+
     pub fn check(
         &self,
         index: u8,
