@@ -3625,31 +3625,39 @@ and after the close; [README.md](README.md#running-the-simulator) gives the comm
 ### 14.3 Measured numbers
 
 AMD Ryzen 9 9950X3D (16 cores, 32 threads), rustc 1.99.1, release build, Node 22 (V8, simd128) for
-WASM. The proving and verifying rows run on one thread; the ballot rows use the `bench` fixture of
-`scripts/wasm-bench.sh` at `n` 8 (`L` 2), warm medians of three Node processes (BENCHMARK.md). The
-ballot rows were measured with the P16x4 profile of earlier elections ([STARK
-security](#11-stark-security)); a P64x4 proof at 5 / 3 and 8 fields is about 434 KB, 72 % of the
-P16x4 one, and takes about 371 ms to prove on one thread of an Intel i9-14900K (1.09 s at 16 / 9
-and 16 fields), with 1.7 to 2.2 ms to verify (BENCHMARK.md "Ballot STARK, profile P64x4").
+WASM. The ballot rows prove under the shipped P64x4 profile ([STARK security](#11-stark-security))
+on one thread, with the fixtures of `crates/wardens-wasm/examples/fixture.rs` (arguments in the
+first column). Times are warm medians on a shared machine (load average 5 to 14), so they are
+indicative; memory and proof sizes are exact. WASM memory is the linear memory after the last call,
+its peak.
 
-| ν / θ | Native prove | WASM prove | WASM memory | Proof | Native verify |
-|---|---|---|---|---|---|
-| 5 / 3 | 161 ms | about 275 ms (cold 336 ms) | 53 MB | about 602 KB | 2.5 ms |
-| 16 / 9 | 513 ms | about 0.9 s (cold 1.0 s) | 146 MB | about 627 KB | 2.8 ms |
+| ν / θ, ballot (fixture) | Native prove | WASM prove, warm (cold) | WASM memory | Native peak RSS | Proof | Native verify |
+|---|---|---|---|---|---|---|
+| 5 / 3, 8 approval fields (`5 3 8 light`) | 447 ms | 0.79 to 0.85 s (1.3 s) | 201.7 MB | 199.3 MB | 436.6 KB | 1.9 ms |
+| 16 / 9, 16 approval fields (`16 9 16 light`) | 1.22 s | 2.3 to 2.4 s (3.1 s) | 594.8 MB | 583.2 MB | 472.3 KB | 2.4 ms |
+| 5 / 3, 32 ranked fields (`5 3 32 c=1000000,m=63,w=1,e=1,u=1`) | about 0.58 s | about 1.06 s (1.6 s) | 307.8 MB | 303.0 MB | 642.8 KB | not measured |
+| 16 / 16, 64 fields of 20-bit values (`16 16 64 c=1,m=1048574,w=1,e=2,u=0`) | about 1.75 s | 3.3 to 3.5 s (4.0 s) | 1,038.9 MB | 1,015.2 MB | 1,270.6 KB | 4.4 ms |
 
-The WASM figures are inside the browser budget, 15 s cold and 1 GiB (`WASM_BENCH_MAX_MEM_BYTES`), by
-a wide margin. Native prove includes the commitment check of every warden.
+Native prove includes the commitment check of every warden. The prover's memory is almost all the
+low-degree extensions of the main, permutation and quotient matrices, each about width × height ×
+blowup, so it follows ν first (T_ntt has 512 rows from ν = 15) and the width of the policy second.
+The last row is 99 % of the widest T_ballot a policy can have, which packing allows only with a
+voter cap of 1 or 2; at ν = 16 a cap of 1,000 still allows an estimated 0.87 to 0.94 GB. Its
+1,038.9 MB is 97 % of the 1 GiB that `scripts/wasm-bench.sh` allows, and mobile browsers often stop
+a tab well below that. The P16x4 profile of earlier elections needs about a quarter of this memory
+(53 MB at 5 / 3 and 146 MB at 16 / 9, BENCHMARK.md). Intel i9-14900K figures for P64x4 are in
+BENCHMARK.md "Ballot STARK, profile P64x4".
 
-Larger ballots (BENCHMARK.md). "Heavy" is a voter cap of 10^6, values 0 to 15, cost exponent 3,
-weighted with `max_weight = 2^32 − 1`: one lane per field. "Approval" is 64 approval fields,
-unweighted, voter cap 10^6, in 22 lanes. At ν = 5 a heavy ballot of 24 fields has a proof of about
-695 KB and an approval ballot of 64 fields one of about 652 KB; 64 approval fields at ν = θ = 16
-give about 795 KB. The largest proof in the benchmark grid is 959,225 bytes (32 ranked fields with
-`unique_values` at ν = 16). The widest policy the circuit accepts (64 fields of 20-bit values and a
-62-bit cost range at ν = θ = 16, 22 lanes) gives 1,816,281 bytes, under half of `MAX_PROOF_BYTES`;
-`largest_honest_proofs_fit_the_cap` pins that bound. Prove time grows with ν far more
-than with the fields: one thread proves 1 to 64 approval fields in 155 to 182 ms at ν = 5 and 498 to
-547 ms at ν = 16. `unique_values` adds `n(n−1)/2` columns: at 32 fields, the cap, 496.
+Larger ballots, measured with P16x4 (BENCHMARK.md). "Heavy" is a voter cap of 10^6, values 0 to 15,
+cost exponent 3, weighted with `max_weight = 2^32 − 1`: one lane per field. "Approval" is 64
+approval fields, unweighted, voter cap 10^6, in 22 lanes. At ν = 5 a heavy ballot of 24 fields has a
+proof of about 695 KB and an approval ballot of 64 fields one of about 652 KB; 64 approval fields at
+ν = θ = 16 give about 795 KB. The largest proof in the benchmark grid is 959,225 bytes (32 ranked
+fields with `unique_values` at ν = 16). The widest policy the circuit accepts (64 fields of 20-bit
+values and a 62-bit cost range at ν = θ = 16, 22 lanes) gives 1,816,281 bytes, under half of
+`MAX_PROOF_BYTES`; `largest_honest_proofs_fit_the_cap` pins that bound. Prove time grows with ν far
+more than with the fields: one thread proves 1 to 64 approval fields in 155 to 182 ms at ν = 5 and
+498 to 547 ms at ν = 16. `unique_values` adds `n(n−1)/2` columns: at 32 fields, the cap, 496.
 
 End to end (`crates/wardens-e2e-verified/tests/bench.rs`, an ignored test: `cargo test --release -p wardens-e2e-verified --test bench --
 --ignored --nocapture`), a hub and ν warden nodes in one process on 32 threads, 1000 proved ballots
@@ -4268,10 +4276,15 @@ backup policy of warden machines.
 
 ### 15.6 Limits of the proofs and the binaries
 
-- Proof size. A ballot proof is about 0.6 to 0.7 MB for the measured shapes, and 1.82 MB for the
-  widest supported one, under the 4 MiB cap. Each FRI query opens a full row of every table, so size
-  follows total width and query count. The hub stores and checks every
-  proof, so this costs bandwidth and disk, not correctness.
+- Proof size. A P64x4 ballot proof is about 0.44 to 0.65 MB for the measured shapes, and 1.27 MB
+  for a policy near the widest one, under the 4 MiB cap. Each FRI query opens a full row of every
+  table, so size follows total width and query count. The hub stores and checks every proof, so
+  this costs bandwidth and disk, not correctness.
+- Prover memory and time. The voter proves in one thread, in the browser for the web SDK. Under
+  P64x4 that takes 0.2 GB and about 0.8 s at ν = 5, 0.6 GB and about 2.4 s at ν = 16, and up to
+  1.04 GB and 4.0 s cold near the widest policy (desktop Node, [Measured
+  numbers](#143-measured-numbers)). A phone is slower and may stop a tab that large: a voter whose
+  device cannot prove cannot vote, and nothing in the proof or the policy checks the device.
 - Table heights. T_ntt has 128 rows up to ν = 7, 256 up to 14 and 512 above; T_prod has 128 rows
   up to ν = 8 and 256 above. Those are where the cost steps up (see [Measured numbers](#143-measured-numbers)).
 - Lanes and fields. T_prod's width grows with the number of lanes and T_ballot's with the number
