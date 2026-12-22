@@ -4212,6 +4212,12 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   freed together, and the response ends in an error, so the connection closes when it is next
   written to. So clients that stop reading hold at most the seats for a bounded time each and then
   only the frame their connection took, and the next reader gets `Busy`.
+- `GET /complaints/{i}/{digest}` (up to 4 MiB) and `GET /readys/{i}` (up to `MAX_WARDEN_TRANSFER`)
+  take no heavy seat, since each warden fetches 4 complaints at once during a freeze check and
+  4 seats would fail the freeze. They share a budget of their own, 128 MiB hub-wide: a request
+  reads the stored length first and waits `--admission-wait-ms` for that room (`Busy` without
+  it), so a waiting request holds no answer, and the answer holds its room under the same write
+  deadline as a heavy read.
 - Explorer readers. `/explorer/v1` reads on two connections of its own, with at most 2 requests
   running and 16 waiting for at most 2 s; the rest get 503 code 5030 with `Retry-After: 1`. The
   SQLite authorizer allows only reads and refuses the `cts` table. Each request has a work budget

@@ -1215,6 +1215,22 @@ pub fn stored_ready(
     row.map(|(b, c, f)| Ok((decode(&b)?, c, f))).transpose()
 }
 
+/// Bytes of warden `index`'s stored Ready, if any, read without the Ready.
+pub fn stored_ready_len(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<usize>, HubStoreError> {
+    let len: Option<i64> = conn
+        .query_row(
+            "SELECT length(ready) FROM readys WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(len.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
 /// The `(complete, frozen)` flags of warden `index`'s stored Ready, if any.
 pub fn ready_flags(
     conn: &Connection,
@@ -1325,6 +1341,24 @@ pub fn frozen_ready_indices(conn: &Connection, eid: &ElectionId) -> Result<Vec<u
 }
 
 /// The complaint proof warden `index` listed for `digest`.
+/// Bytes of the complaint proof of `(index, digest)`, if stored, read without the proof.
+pub fn complaint_len(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<Option<usize>, HubStoreError> {
+    let len: Option<i64> = conn
+        .query_row(
+            "SELECT length(proof) FROM complaints
+             WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+            params![eid.as_slice(), index, digest.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(len.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
 pub fn complaint(
     conn: &Connection,
     eid: &ElectionId,

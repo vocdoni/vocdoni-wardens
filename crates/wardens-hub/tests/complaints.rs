@@ -340,6 +340,63 @@ async fn a_re_proved_complaint_completes_the_ready_that_signs_it() {
     s.c.kill().await;
 }
 
+/// S1: complaint and Ready answers take room in a byte budget of their own, so with it full they
+/// are `Busy` after `admission_wait`, and served once it frees.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complaint_and_ready_answers_wait_for_their_budget() {
+    let mut s = Setup::with("complaint-budget", 4, |cfg| {
+        cfg.admission_wait = Duration::from_millis(200);
+    })
+    .await;
+    let b = s.ballot(0);
+    s.submit(std::slice::from_ref(&b)).await.expect("logged");
+    let eid = s.org.eid();
+    let _: CloseResponse = s.c.http.post_ok(&routes::close(&eid), &s.org.close()).await;
+    let m =
+        s.c.http
+            .get_ok::<ManifestResponse>(&routes::manifest(&eid))
+            .await
+            .manifest;
+    let w = &s.c.wardens[0];
+    let upload = s.complaint(1, &b, &[0xB]);
+    let WardenToHub::Complaint { proof: blob, .. } = &upload else {
+        unreachable!()
+    };
+    let entry = ReadyEntry {
+        digest: s.org.digest(&b),
+        proof_digest: complaint_digest(blob),
+    };
+    let ready = Ready::create(&m, 1, vec![entry], w.sk(), &mut os_rng()).unwrap();
+    assert_eq!(w.send_initiated(upload).await, Some(HubToWarden::Ok));
+    assert_eq!(
+        w.send_initiated(WardenToHub::Ready(ready)).await,
+        Some(HubToWarden::Ok)
+    );
+    let paths = [
+        routes::complaint(&eid, 1, &entry.digest),
+        routes::ready(&eid, 1),
+    ];
+    let hub = s.c.hub.as_ref().unwrap();
+    let held = hub.hold_answer_budget().await;
+    for p in &paths {
+        let (status, body) = s.c.http.get(p).await;
+        assert_eq!(status, 503, "{p}");
+        let e: wardens_protocol::wire::ApiError = wardens_protocol::wire::decode(&body).unwrap();
+        assert_eq!(e.code, ErrorCode::Busy);
+    }
+    drop(held);
+    let mut served = Vec::new();
+    for p in &paths {
+        served.push(s.c.http.get(p).await.0);
+    }
+    assert_eq!(served, [200, 200]);
+    // Each answer gave its room back.
+    let all = tokio::time::timeout(Duration::from_secs(5), hub.hold_answer_budget()).await;
+    assert!(matches!(all, Ok(Some(_))));
+    s.c.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ready_and_a_complaint_from_outside_the_committee_are_unauthorized() {
     // Warden 4 is registered and connected but not in the committee.

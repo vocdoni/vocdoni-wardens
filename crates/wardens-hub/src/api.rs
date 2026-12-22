@@ -262,6 +262,13 @@ const SMALL_BODY_BYTES: usize = 64 * 1024;
 /// `AppInner::control_budget`, in KiB: sixteen close or extension bodies at once.
 pub(crate) const CONTROL_BUDGET_KIB: usize = 16 * SMALL_BODY_BYTES / 1024;
 
+/// `AppInner::answer_budget`, in KiB: complaint and Ready answers written at once, hub-wide. Not
+/// the heavy seats, which a freeze check's complaint fetches (4 per warden) would exhaust.
+pub(crate) const ANSWER_BUDGET_KIB: usize = 128 * 1024;
+
+/// Bytes an answer adds to its stored blob: the index, the digest and the length prefixes.
+const ANSWER_FRAMING: usize = 64;
+
 /// Longest read of a close or extension body.
 const SMALL_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -401,6 +408,48 @@ fn ok_heavy_bytes(app: &AppState, body: Vec<u8>, seat: OwnedSemaphorePermit) -> 
         (header::CONTENT_LENGTH, HeaderValue::from(len)),
     ];
     Ok((headers, heavy_body(body, end, seat)).into_response())
+}
+
+/// Room for an answer of `len` bytes in `answer_budget`, waited for `admission_wait`; `Busy`
+/// without it. Taken before the answer is read, so waiting requests hold no answer.
+async fn answer_room(app: &AppState, len: usize) -> Result<OwnedSemaphorePermit, ApiErr> {
+    let room = app
+        .answer_budget
+        .clone()
+        .acquire_many_owned(answer_kib(len));
+    match tokio::time::timeout(app.config.admission_wait, room).await {
+        Ok(Ok(p)) => Ok(p),
+        Ok(Err(_)) => Err(unavailable()),
+        Err(_) => Err(answers_full()),
+    }
+}
+
+fn answer_kib(len: usize) -> u32 {
+    let kib = len.saturating_add(ANSWER_FRAMING).div_ceil(1024);
+    u32::try_from(kib.min(ANSWER_BUDGET_KIB)).unwrap_or(u32::MAX)
+}
+
+fn answers_full() -> ApiErr {
+    err(
+        ErrorCode::Busy,
+        "complaint and Ready answers fill the hub's budget",
+    )
+}
+
+/// `v` written under `room` and its write deadline; a stored row that grew since its length
+/// was read takes the difference now or is `Busy`.
+fn ok_answer<T: Serialize>(app: &AppState, v: &T, mut room: OwnedSemaphorePermit) -> ApiResult {
+    let body = wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    let need = answer_kib(body.len());
+    let have = u32::try_from(room.num_permits()).unwrap_or(u32::MAX);
+    if need > have {
+        let more = app
+            .answer_budget
+            .clone()
+            .try_acquire_many_owned(need - have);
+        room.merge(more.map_err(|_| answers_full())?);
+    }
+    ok_heavy_bytes(app, body, room)
 }
 
 /// When a response of `len` bytes that holds a seat must be written by: `heavy_write_timeout`
@@ -1622,16 +1671,24 @@ async fn get_complaint(
         .map_err(|_| err(ErrorCode::BadRequest, "index must be a u8"))?;
     let digest = parse_hex32(&digest)
         .map_err(|_| err(ErrorCode::BadRequest, "digest must be 64 hex digits"))?;
+    let missing = || err(ErrorCode::NotFound, "no stored complaint");
+    let len = app
+        .db
+        .query(move |c| store::complaint_len(c, &eid, index, &digest))
+        .await?
+        .ok_or_else(missing)?;
+    let room = answer_room(&app, len).await?;
     let proof = app
         .db
         .query(move |c| store::complaint(c, &eid, index, &digest))
         .await?
-        .ok_or_else(|| err(ErrorCode::NotFound, "no stored complaint"))?;
-    ok(&ComplaintResponse {
+        .ok_or_else(missing)?;
+    let answer = ComplaintResponse {
         index,
         digest,
         proof,
-    })
+    };
+    ok_answer(&app, &answer, room)
 }
 
 fn parse_index(index: &str) -> Result<u8, ApiErr> {
@@ -1645,12 +1702,19 @@ async fn get_ready(
     Path((id, index)): Path<(String, String)>,
 ) -> ApiResult {
     let (eid, index) = (parse_id(&id)?, parse_index(&index)?);
+    let missing = || err(ErrorCode::NotFound, "no stored Ready");
+    let len = app
+        .db
+        .query(move |c| store::stored_ready_len(c, &eid, index))
+        .await?
+        .ok_or_else(missing)?;
+    let room = answer_room(&app, len).await?;
     let (ready, complete, _) = app
         .db
         .query(move |c| store::stored_ready(c, &eid, index))
         .await?
-        .ok_or_else(|| err(ErrorCode::NotFound, "no stored Ready"))?;
-    ok(&ReadyResponse { ready, complete })
+        .ok_or_else(missing)?;
+    ok_answer(&app, &ReadyResponse { ready, complete }, room)
 }
 
 async fn get_ready_status(
