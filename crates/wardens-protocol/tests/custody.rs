@@ -163,6 +163,33 @@ fn certificate_counts_distinct_positions_only() {
     );
 }
 
+/// F1: more acks than members are refused before any signature is checked (a list of valid
+/// copies included), and a repeated position's signature is not checked, as it cannot count.
+#[test]
+fn certificate_checks_only_the_acks_that_can_count() {
+    let mut f = fixture(3, 2, 2, 1, 3, 25);
+    let genesis = f.verified.genesis;
+    let b = make_batch(&mut f, 0, genesis, &[1, 2, 3]);
+    let mut padded = b.cert.clone();
+    padded.acks.push(b.cert.acks[0].clone());
+    assert_eq!(
+        padded.verify(&f.params, &f.trusted),
+        Err(CustodyError::TooManyAcks { got: 4, nu: 3 })
+    );
+    let b = make_batch(&mut f, 0, genesis, &[1, 2]);
+    let mut repeated = b.cert.clone();
+    let mut copy = b.cert.acks[1].clone();
+    copy.sig[100] ^= 1;
+    repeated.acks.push(copy);
+    repeated.verify(&f.params, &f.trusted).unwrap();
+    // The first ack of a position is the one checked.
+    repeated.acks.swap(1, 2);
+    assert!(matches!(
+        repeated.verify(&f.params, &f.trusted),
+        Err(CustodyError::Signature(_))
+    ));
+}
+
 #[test]
 fn certificate_rejects_forged_ack_tampered_package_and_wrong_k() {
     let mut f = fixture(3, 2, 2, 1, 3, 24);

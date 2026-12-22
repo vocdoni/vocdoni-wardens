@@ -159,6 +159,8 @@ pub enum CustodyError {
     WrongElection,
     #[error("empty batch")]
     EmptyBatch,
+    #[error("{got} acks, more than the {nu} committee members")]
+    TooManyAcks { got: usize, nu: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

@@ -236,8 +236,9 @@ pub struct CustodyCertificate {
 }
 
 impl CustodyCertificate {
-    /// D6.9 (signature part): every ack matches the certificate fields and verifies, and the
-    /// acks cover >= q **distinct** committee positions. Duplicated signers count once.
+    /// D6.9 (signature part): at most ν acks, each matching the certificate fields, and the
+    /// first ack of each committee position verifies; they cover >= q **distinct** positions.
+    /// A repeated position counts once and its signature is not checked.
     pub fn verify(
         &self,
         params: &ElectionParams,
@@ -249,13 +250,22 @@ impl CustodyCertificate {
         if self.k == 0 {
             return Err(CustodyError::EmptyBatch);
         }
+        // Count first: an honest certificate holds at most one ack per member, so a longer list
+        // costs no signature check.
+        if self.acks.len() > usize::from(params.nu) {
+            return Err(CustodyError::TooManyAcks {
+                got: self.acks.len(),
+                nu: params.nu,
+            });
+        }
         let mut positions = BTreeSet::new();
         for ack in &self.acks {
             if !ack.matches(self) {
                 return Err(CustodyError::AckMismatch);
             }
-            ack.verify(params, trusted)?;
-            positions.insert(ack.index);
+            if positions.insert(ack.index) {
+                ack.verify(params, trusted)?;
+            }
         }
         if positions.len() < usize::from(params.quorum_q) {
             return Err(CustodyError::InsufficientQuorum {
