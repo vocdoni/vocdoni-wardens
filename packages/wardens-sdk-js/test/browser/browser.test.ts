@@ -66,7 +66,7 @@ const mockHub = async (appOrigin: string) => {
         res.end();
         return;
       }
-      const path = new URL(req.url ?? '/', 'http://x').pathname;
+      const { pathname: path, search } = new URL(req.url ?? '/', 'http://x');
       if (req.method === 'POST' && path === `${electionPath}/batches`) {
         posts.push(Date.now());
         const first = posts.length === 1;
@@ -77,7 +77,7 @@ const mockHub = async (appOrigin: string) => {
         res.end(first ? apiError('Unavailable') : submitResponse({ outcome: 'queued', seq: 0 }));
         return;
       }
-      const answer = verifiedHandler({ method: req.method ?? 'GET', path }) ?? {
+      const answer = verifiedHandler({ method: req.method ?? 'GET', path, search }) ?? {
         status: 404,
         body: apiError('NotFound'),
       };

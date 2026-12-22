@@ -8,6 +8,8 @@ import { VERIFIED, apiError, electionPath, packageStatus } from './verifiedFixtu
 export interface HttpRequest {
   method: string;
   path: string;
+  /** The query string with its `?`, or empty. */
+  search: string;
 }
 
 /** Bytes are served as postcard, anything else as JSON. */
@@ -32,7 +34,8 @@ export const httpHub = async (handler: HttpHandler) => {
   const requests: HttpRequest[] = [];
   const server = createServer((req, res) => {
     void drain(req).then(() => {
-      const r = { method: req.method ?? 'GET', path: new URL(req.url ?? '/', 'http://x').pathname };
+      const url = new URL(req.url ?? '/', 'http://x');
+      const r = { method: req.method ?? 'GET', path: url.pathname, search: url.search };
       requests.push(r);
       const answer = handler(r) ?? { status: 404, body: apiError('NotFound') };
       const bytes = answer.body instanceof Uint8Array;
@@ -70,7 +73,7 @@ const TRUSTED_KEYS = VERIFIED.trusted
  * election summary, `/v1/wardens` listing the trusted wardens, and the two receipts' fates.
  * POSTs are refused with `BadRequest`.
  */
-export const verifiedHandler: HttpHandler = ({ method, path }) => {
+export const verifiedHandler: HttpHandler = ({ method, path, search }) => {
   if (method !== 'GET') return { status: 400, body: apiError('BadRequest') };
   if (path === '/explorer/v1/info') return { body: info() };
   if (path === `/explorer/v1/elections/${VERIFIED.electionId}`) {
@@ -101,6 +104,7 @@ export const verifiedHandler: HttpHandler = ({ method, path }) => {
   }
   if (path.startsWith('/explorer/'))
     return { status: 404, body: { error: 'not found', code: 4041 } };
-  const bytes = VERIFIED.routes.get(path);
+  // The recording keys a paged read, such as `/log?from=0&limit=2`, by its query.
+  const bytes = VERIFIED.routes.get(path + search) ?? VERIFIED.routes.get(path);
   return bytes ? { body: bytes } : undefined;
 };
