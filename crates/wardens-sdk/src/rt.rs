@@ -55,6 +55,12 @@ impl<T> Task<T> {
             .map_err(|_| SdkError::Task("fetch task ended without a result".into()));
         r
     }
+
+    /// The result if the task has finished, without waiting.
+    pub(crate) fn try_join(&mut self) -> Option<Result<T, SdkError>> {
+        use futures_util::FutureExt;
+        self.join().now_or_never()
+    }
 }
 
 impl<T> Drop for Task<T> {

@@ -928,6 +928,55 @@ const BODY_WINDOW: usize = 8;
 #[cfg(target_arch = "wasm32")]
 const BODY_WINDOW: usize = 4;
 
+/// Body reads run by spawned tasks, in order, at most [`BODY_WINDOW`] in flight, so they go on
+/// while the caller checks the bodies already read; dropping it aborts the rest.
+struct BodyReads {
+    client: HubClient,
+    id: ElectionId,
+    max: usize,
+    todo: std::vec::IntoIter<Digest>,
+    inflight: VecDeque<rt::Task<Result<Option<Vec<u8>>, SdkError>>>,
+}
+
+impl BodyReads {
+    fn new(client: &HubClient, id: &ElectionId, max: usize, hashes: Vec<Digest>) -> Self {
+        let mut r = BodyReads {
+            client: client.clone(),
+            id: *id,
+            max,
+            todo: hashes.into_iter(),
+            inflight: VecDeque::new(),
+        };
+        r.fill();
+        r
+    }
+
+    fn fill(&mut self) {
+        while self.inflight.len() < BODY_WINDOW {
+            let Some(h) = self.todo.next() else { return };
+            let (client, id, max) = (self.client.clone(), self.id, self.max);
+            self.inflight
+                .push_back(rt::spawn(async move { client.body(&id, &h, max).await }));
+        }
+    }
+
+    /// The next body in order, waiting for it; `None` past the last.
+    async fn next(&mut self) -> Option<Result<Option<Vec<u8>>, SdkError>> {
+        let mut task = self.inflight.pop_front()?;
+        let read = task.join().await.and_then(|r| r);
+        self.fill();
+        Some(read)
+    }
+
+    /// The next body in order if it is already read.
+    fn ready(&mut self) -> Option<Result<Option<Vec<u8>>, SdkError>> {
+        let read = self.inflight.front_mut()?.try_join()?.and_then(|r| r);
+        self.inflight.pop_front();
+        self.fill();
+        Some(read)
+    }
+}
+
 /// Each of `hashes` read from the body route, at most [`BODY_WINDOW`] at once.
 async fn fetch_bodies(
     client: &HubClient,
@@ -970,7 +1019,8 @@ struct Bodies<'c, 'p> {
 impl Bodies<'_, '_> {
     /// Each counted body read by the address the hub lists, opened and its proof checked, then
     /// `proofs_root` recomputed from those addresses; the paths are read only on a mismatch.
-    /// Returns the first counted package whose body is not served.
+    /// Reads go on while the bodies already read are checked in parallel; errors come in log
+    /// order. Returns the first counted package whose body is not served.
     async fn check(
         &mut self,
         s: &Stream<'_>,
@@ -986,9 +1036,27 @@ impl Bodies<'_, '_> {
         self.done.batches_total = u32::try_from(bodies.len()).unwrap_or(u32::MAX);
         let mut missing = BTreeSet::new();
         let mut first_missing = None;
-        let step = BODY_WINDOW * 2;
-        for (part, hashes) in bodies.chunks(step).zip(listed.chunks(step)) {
-            let read = fetch_bodies(self.client, self.id, self.max, hashes).await?;
+        let mut reads = BodyReads::new(self.client, self.id, self.max, listed.clone());
+        let mut at = 0;
+        while let Some(first) = reads.next().await {
+            // The bodies read so far, up to a failed read, which is reported after their checks.
+            let (mut read, mut failed) = (Vec::new(), None);
+            let mut next = Some(first);
+            while let Some(r) = next {
+                match r {
+                    Ok(body) => read.push(body),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                next = (read.len() < BODY_WINDOW).then(|| reads.ready()).flatten();
+            }
+            let end = at + read.len();
+            let (Some(part), Some(hashes)) = (bodies.get(at..end), listed.get(at..end)) else {
+                return Err(SdkError::InvalidInput("more bodies read than listed").into());
+            };
+            at = end;
             let items: Vec<_> = part.iter().zip(hashes).zip(&read).collect();
             let checked = cpu(|| {
                 parallel::map(&items, s.threads, |((b, h), body)| match body {
@@ -1011,6 +1079,9 @@ impl Bodies<'_, '_> {
                 .saturating_add(u32::try_from(part.len()).unwrap_or(u32::MAX));
             if let Some(f) = self.progress {
                 f(self.done);
+            }
+            if let Some(e) = failed {
+                return Err(e.into());
             }
         }
         if let Some(root) = s.proofs_root() {
