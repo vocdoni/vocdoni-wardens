@@ -79,13 +79,24 @@ fn jitter() -> u64 {
 /// `MAX_BODY_BYTES` with its proofs and `MAX_BATCH_BYTES` without them (an envelope too large on
 /// its own goes alone).
 pub fn split_for_submission(envelopes: Vec<BallotEnvelope>) -> Vec<Vec<BallotEnvelope>> {
+    split_at(envelopes, MAX_BODY_BYTES)
+}
+
+/// Bytes of one request [`Sequencer::enqueue_batches`] sends by default: the hub reserves a
+/// request's declared length in a budget of four 64 MiB bodies, so smaller requests let more
+/// slow uploads share it.
+pub const DEFAULT_REQUEST_BYTES: usize = 16 << 20;
+
+/// [`split_for_submission`] with requests of at most `max_body` bytes (at most `MAX_BODY_BYTES`).
+fn split_at(envelopes: Vec<BallotEnvelope>, max_body: usize) -> Vec<Vec<BallotEnvelope>> {
+    let max_body = max_body.min(MAX_BODY_BYTES);
     let mut out: Vec<Vec<BallotEnvelope>> = Vec::new();
     let mut cur: Vec<BallotEnvelope> = Vec::new();
     let (mut size, mut public) = (BATCH_FRAMING_BYTES, BATCH_FRAMING_BYTES);
     for e in envelopes {
         let (item, item_public) = (envelope_bytes(&e), public_envelope_bytes(&e));
         if !cur.is_empty()
-            && (size.saturating_add(item) > MAX_BODY_BYTES
+            && (size.saturating_add(item) > max_body
                 || public.saturating_add(item_public) > MAX_BATCH_BYTES)
         {
             out.push(std::mem::take(&mut cur));
@@ -132,11 +143,25 @@ const MOVING_MIN: Duration = Duration::from_secs(1);
 pub struct Sequencer {
     client: HubClient,
     trusted: TrustedWardens,
+    request_bytes: usize,
 }
 
 impl Sequencer {
     pub fn new(client: HubClient, trusted: TrustedWardens) -> Self {
-        Sequencer { client, trusted }
+        Sequencer {
+            client,
+            trusted,
+            request_bytes: DEFAULT_REQUEST_BYTES,
+        }
+    }
+
+    /// [`Self::enqueue_batches`] cuts requests at `bytes` (at most `MAX_BODY_BYTES`) instead of
+    /// [`DEFAULT_REQUEST_BYTES`].
+    pub fn with_request_bytes(self, bytes: usize) -> Self {
+        Sequencer {
+            request_bytes: bytes.min(MAX_BODY_BYTES),
+            ..self
+        }
     }
 
     /// Sends `envelopes` as one request (see [`split_for_submission`]) and returns the outcome of
@@ -152,8 +177,8 @@ impl Sequencer {
             .await
     }
 
-    /// [`Self::enqueue`] of [`split_for_submission`]'s requests, in order; the outcomes of all.
-    /// On an error the requests before it are already queued.
+    /// [`Self::enqueue`] of requests of at most `request_bytes` (see [`split_for_submission`]),
+    /// in order; the outcomes of all. On an error the requests before it are already queued.
     pub async fn enqueue_batches(
         &self,
         keys: &VerifiedKeySet,
@@ -161,7 +186,7 @@ impl Sequencer {
         retry: RetryPolicy,
     ) -> Result<Vec<SubmitOutcome>, SdkError> {
         let mut out = Vec::new();
-        for batch in split_for_submission(envelopes) {
+        for batch in split_at(envelopes, self.request_bytes) {
             out.extend(self.enqueue(keys, batch, retry).await?);
         }
         Ok(out)
@@ -388,6 +413,29 @@ mod tests {
             envelope(3, 10),
         ];
         assert_eq!(split_for_submission(huge).len(), 3);
+    }
+
+    /// HUB-8: `enqueue_batches` cuts its requests at 16 MiB by default, or at the size set,
+    /// never above `MAX_BODY_BYTES`, with the same order and envelopes.
+    #[test]
+    fn enqueue_batches_cuts_at_the_request_size() {
+        let envs: Vec<_> = (0..70).map(|i| envelope(i, 1_500_000)).collect();
+        for cut in [DEFAULT_REQUEST_BYTES, 4 << 20, usize::MAX] {
+            let batches = split_at(envs.clone(), cut);
+            let cut = cut.min(MAX_BODY_BYTES);
+            assert_eq!(batches.concat(), envs);
+            for b in &batches {
+                assert!(batch_bytes(b) <= cut);
+            }
+            for w in batches.windows(2) {
+                assert!(batch_bytes(w[0].iter().chain(&w[1][..1])) > cut);
+            }
+        }
+        assert_eq!(split_at(envs.clone(), DEFAULT_REQUEST_BYTES).len(), 7);
+        assert_eq!(
+            split_at(envs.clone(), usize::MAX),
+            split_for_submission(envs)
+        );
     }
 
     const MS: Duration = Duration::from_millis(1);

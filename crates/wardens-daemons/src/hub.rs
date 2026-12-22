@@ -202,6 +202,10 @@ pub struct HubArgs {
     /// The same rate at other times (default: unlimited).
     #[arg(long)]
     pub body_read_rate_idle: Option<u64>,
+    /// MiB of request bodies read or admitted at once, hub-wide (default 256, at least 64); the
+    /// hub's memory for them is up to about twice this.
+    #[arg(long)]
+    pub body_budget_mib: Option<usize>,
     /// Bytes per second the background check of the body files reads, election by election
     /// (default 64 MiB/s; 0 does not pace).
     #[arg(long)]
@@ -406,6 +410,9 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
         cfg.body_read_rate = n;
     }
     cfg.body_read_rate_idle = args.body_read_rate_idle;
+    if let Some(n) = args.body_budget_mib {
+        cfg.body_budget = n.saturating_mul(1 << 20);
+    }
     if let Some(n) = args.body_check_rate {
         cfg.body_check_rate = n;
     }
@@ -448,4 +455,45 @@ pub async fn start(args: &HubArgs) -> anyhow::Result<Hub> {
     let hub = wardens_hub::run(cfg).await.context("starting the hub")?;
     tracing::info!(addr = %hub.addr, wardens = n, "wardens-hub running");
     Ok(Hub { hub, validator })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The limit flags reach the hub config.
+    #[test]
+    fn limit_flags_reach_the_config() {
+        let dir = std::env::temp_dir().join(format!("hub-flags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = dir.join("registry");
+        std::fs::write(&registry, format!("{} w1\n", "11".repeat(32))).unwrap();
+        let args = HubArgs::try_parse_from([
+            "wardens-hub",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--registry",
+            registry.to_str().unwrap(),
+            "--voter-burst",
+            "0",
+            "--voter-refill-secs",
+            "5",
+            "--body-check-rate",
+            "1000",
+            "--body-check-period-secs",
+            "0",
+            "--body-budget-mib",
+            "512",
+        ])
+        .unwrap();
+        let cfg = hub_config(&args, Arc::new(StarkValidator::new())).unwrap();
+        assert_eq!(
+            (cfg.voter_burst, cfg.voter_refill),
+            (0, Duration::from_secs(5))
+        );
+        assert_eq!(cfg.body_check_rate, 1000);
+        assert_eq!(cfg.body_check_period, Duration::ZERO);
+        assert_eq!(cfg.body_budget, 512 << 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

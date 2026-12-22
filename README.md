@@ -193,8 +193,8 @@ without them the hub sends no CORS header at all:
 
 [Explorer API](SPEC.md#135-explorer-api) has the CORS rules.
 
-Ballot bodies (a ballot's envelope and proof, by address) and the batches formed from verified
-rows have their own flags:
+Ballot bodies (a ballot's envelope and proof, by address), the batches formed from verified
+rows, request bodies, the writer's cache and the per-voter-key rate have their own flags:
 
 | Flag | Effect |
 |---|---|
@@ -202,6 +202,7 @@ rows have their own flags:
 | `--body-reads N` | Body reads served at once to requests without a member's fetch token, and to a member's beyond its 16 seats per election (default 8) |
 | `--body-read-rate BYTES` | Bytes per second of those reads, for the whole hub, while an election takes ballots or drains and custody needs the link: ballots queued or a member read in the last 5 s (default 16 MiB/s) |
 | `--body-read-rate-idle BYTES` | The same rate at other times (default: unlimited) |
+| `--body-budget-mib N` | MiB of request bodies read or admitted at once, hub-wide (default 256, at least 64); memory up to about twice this. The SDK's `Sequencer::enqueue_batches` sends requests of 16 MiB (`with_request_bytes`), so 16 slow uploads share the default |
 | `--body-check-rate BYTES` | Bytes per second the background check of the body files reads, election by election (default 64 MiB/s, 0: unpaced) |
 | `--body-check-period-secs N` | That check runs at start and then this often (default 86400, 0: at start only) |
 | `--voter-burst N` | Packages one voter key may queue at once (default 10, 0: no limit); past it that key's envelope alone is refused `VoterRateLimited` with the wait until its next token. Keep it generous: revoting is the voter's answer to coercion |

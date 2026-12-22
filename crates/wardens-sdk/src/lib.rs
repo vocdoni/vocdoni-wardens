@@ -45,7 +45,7 @@ pub use error::{NotCounted, ReceiptError, SdkError, VerifyError};
 pub use organizer::{ElectionSpec, Organizer, census_eligibility};
 pub use receipt_code::{ReceiptCode, ReceiptCodeError, resolve_receipt_code};
 #[cfg(not(target_arch = "wasm32"))]
-pub use sequencer::{Fate, RetryPolicy, Sequencer, split_for_submission};
+pub use sequencer::{DEFAULT_REQUEST_BYTES, Fate, RetryPolicy, Sequencer, split_for_submission};
 pub use transcript::Transcript;
 pub use trusted::{load_trusted_wardens, parse_trusted_wardens};
 pub use verifier::{
