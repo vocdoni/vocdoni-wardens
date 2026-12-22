@@ -846,8 +846,13 @@ fn security_report_meets_thresholds() {
             .circuit
             .prove(&ProverConfig::from_os().unwrap(), &c.pkg, &c.w, WEIGHT);
         let proof = decode_proof(&proof.unwrap()).unwrap();
+        // One opened row per table: each chunk's values and random values but the last's.
+        let per_chunk = 2 + NUM_RANDOM_CODEWORDS;
         let committed = (proof.opened_values.instances.iter())
-            .map(|i| i.base_opened_values.quotient_chunks.len())
+            .map(|i| match i.base_opened_values.quotient_chunks.as_slice() {
+                [row] => (row.len() + NUM_RANDOM_CODEWORDS) / per_chunk,
+                _ => 0,
+            })
             .max();
         assert_eq!(committed, Some(chunks), "nu {nu}");
     }
@@ -2063,8 +2068,17 @@ fn structural_proof_mutations_never_panic() {
                 }),
             ),
             (
-                "preprocessed none",
-                Box::new(move |p| inst(p, i).base_opened_values.preprocessed = None),
+                "preprocessed flip",
+                Box::new(move |p| {
+                    let pre = &mut inst(p, i).base_opened_values.preprocessed;
+                    *pre = match pre.take() {
+                        Some(_) => None,
+                        None => Some(p3_uni_stark::PreprocessedOpenedValues {
+                            local: vec![z],
+                            next: None,
+                        }),
+                    }
+                }),
             ),
             (
                 "quotient chunks pop",
@@ -2124,4 +2138,74 @@ fn structural_proof_mutations_never_panic() {
             Err(_) => panic!("{what}: verifier panicked"),
         }
     }
+}
+
+// --- compact openings (vendored p3-batch-stark, `CommonData::enable_compact_openings`) ---
+
+/// A `0xB7` proof carries one quotient row per table and no preprocessed value. Either edited
+/// back to the upstream shape, a chunk row per chunk or the preprocessed values it computes, it
+/// is refused by shape before any check.
+#[test]
+fn a_compact_proof_in_the_upstream_shape_is_refused() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    let pvs = c.pvs(&c.pkg, WEIGHT);
+    let proof = decode_proof(&bytes).unwrap();
+    for inst in &proof.opened_values.instances {
+        let b = &inst.base_opened_values;
+        assert!(b.preprocessed.is_none() && b.quotient_chunks.len() == 1);
+    }
+    let shape = |e: &str| e.contains("QuotientChunk") || e.contains("Preprocessed");
+    let refused = |p: &BatchProof<Config>| match c.circuit.verify_pvs(&pvs, p) {
+        Err(VerifyError::Stark(StarkError::Verify(e))) => assert!(shape(&e), "{e}"),
+        other => panic!("not refused by shape: {other:?}"),
+    };
+    let mut split = decode_proof(&bytes).unwrap();
+    for inst in &mut split.opened_values.instances {
+        let row = core::mem::take(&mut inst.base_opened_values.quotient_chunks[0]);
+        inst.base_opened_values.quotient_chunks = row.chunks(2).map(<[_]>::to_vec).collect();
+    }
+    refused(&split);
+    let mut pre = decode_proof(&bytes).unwrap();
+    let width = c.tables()[1].inner_preprocessed_width() + RING_PRE;
+    pre.opened_values.instances[1]
+        .base_opened_values
+        .preprocessed = Some(p3_uni_stark::PreprocessedOpenedValues {
+        local: vec![Challenge::ZERO; width],
+        next: None,
+    });
+    refused(&pre);
+    c.circuit.verify_pvs(&pvs, &proof).unwrap();
+}
+
+/// The opening flow is the verifier's setup's, never the proof's: an upstream-flow proof of the
+/// same statement, profile and traces is refused by a `0xB7` verifier, and a `0xB7` proof by a
+/// verifier set up for the upstream flow.
+#[test]
+fn the_opening_flow_follows_the_verifiers_setup() {
+    let c = case(3, 2);
+    let st = &c.circuit.cached.statement;
+    let (mut traces, pvs) = honest(&c);
+    fill_ring(&st.tables, &mut traces, &RingValues::from_os(4).unwrap());
+    let upstream = PublicConfig::with_fri(BALLOT_PROFILE, crate::config::BALLOT_BATCH_POW_BITS);
+    assert!(!upstream.compact() && PublicConfig::new().compact());
+    let b = budgets(&st.tables);
+    let setup = |p: &PublicConfig| stark::setup_with_budgets(p, &st.tables, &st.heights, &b);
+    let (old, new) = (
+        setup(&upstream).unwrap(),
+        setup(&PublicConfig::new()).unwrap(),
+    );
+    let cfg = ProverConfig::from_os().unwrap();
+    let old_proof = stark::prove(&cfg, &old, &st.tables, &traces, &pvs).unwrap();
+    let new_proof = stark::prove(&cfg, &new, &st.tables, &traces, &pvs).unwrap();
+    let verify = |p: &PublicConfig, common, proof| {
+        stark::verify(p, common, &st.tables, &st.heights, proof, &pvs)
+    };
+    verify(&upstream, &old.common, &old_proof).unwrap();
+    verify(&PublicConfig::new(), &new.common, &new_proof).unwrap();
+    let res = verify(&PublicConfig::new(), &new.common, &old_proof);
+    assert!(matches!(res, Err(StarkError::Verify(_))), "{res:?}");
+    let res = verify(&upstream, &old.common, &new_proof);
+    assert!(matches!(res, Err(StarkError::Verify(_))), "{res:?}");
 }

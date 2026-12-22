@@ -95,12 +95,12 @@ describe('useResultCheck', () => {
   })
 
   it('counts by itself above the budget, and checks the proofs on a click, saying their size', async () => {
-    mocks.plan.mockResolvedValue(plan(12, 12_000))
+    mocks.plan.mockResolvedValue(plan(15, 15_000))
     const hook = run()
     const first = await done(hook)
     expect(proofsAsked()).toEqual([false])
     expect(first.outcome).toMatchObject({ kind: 'checked', proofs: false })
-    expect(first.proofs?.size).toBe('about 5.4 MB')
+    expect(first.proofs?.size).toBe('about 5.1 MB')
     act(() => first.proofs?.run())
     await waitFor(() => expect(proofsAsked()).toEqual([false, true]))
     const second = await done(hook)

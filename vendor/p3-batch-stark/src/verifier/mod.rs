@@ -10,7 +10,9 @@ use p3_challenger::GrindingChallenger;
 use p3_commit::{
     CommitmentWithOpeningPoints, Pcs, PeriodicColumns, PolynomialSpace, UnivariateStarkPcs,
 };
-use p3_field::{Algebra, BasedVectorSpace, ExtensionField, PrimeCharacteristicRing, PrimeField64};
+use p3_field::{
+    Algebra, BasedVectorSpace, ExtensionField, Field, PrimeCharacteristicRing, PrimeField64,
+};
 use p3_lookup::logup::LogUpGadget;
 use p3_lookup::{
     InteractionSymbolicBuilder, LookupError, LookupProtocol, check_multiplicity_height_bound,
@@ -236,6 +238,17 @@ where
         let inst_qcs = &opened_values.instances[i]
             .base_opened_values
             .quotient_chunks;
+        if common.compact.is_some() {
+            // One matrix of all chunks, all on the same domain; the row is checked in full.
+            let (Some(d), [vals]) = (domains.first(), inst_qcs.as_slice()) else {
+                return Err(VerificationError::from(
+                    InvalidProofShapeError::QuotientDomainsCountMismatch { air: i },
+                )
+                .into());
+            };
+            qc_round.push((*d, vec![(zeta, vals.clone())]));
+            continue;
+        }
         for (d, vals) in zip_eq(
             domains.iter(),
             inst_qcs,
@@ -250,8 +263,13 @@ where
 
     // Preprocessed rounds: a single global commitment with one matrix per
     // instance that has preprocessed columns.
-    let preprocessed_index = common.preprocessed.as_ref().map(|_| coms_to_verify.len());
-    if let Some(global) = &common.preprocessed {
+    // Compact openings open no preprocessed trace: the verifier evaluates the public ones.
+    let opened_preprocessed = common
+        .preprocessed
+        .as_ref()
+        .filter(|_| common.compact.is_none());
+    let preprocessed_index = opened_preprocessed.map(|_| coms_to_verify.len());
+    if let Some(global) = opened_preprocessed {
         let mut pre_round = Vec::new();
 
         for (matrix_index, &inst_idx) in global.matrix_to_instance.iter().enumerate() {
@@ -518,7 +536,20 @@ where
 
         // Validate quotient chunks structure
         let n_chunks = num_quotient_chunks[i];
-        if inst_base_opened_vals.quotient_chunks.len() != n_chunks {
+        if let Some(compact) = &common.compact {
+            // One row: each chunk's `DIMENSION` values and random values, but the last chunk's
+            // random values, which the PCS proof carries.
+            let per_chunk = Challenge::<SC>::DIMENSION + compact.random_codewords;
+            let want = n_chunks * per_chunk - compact.random_codewords;
+            match inst_base_opened_vals.quotient_chunks.as_slice() {
+                [row] if row.len() == want => {}
+                _ => {
+                    return Err(
+                        InvalidProofShapeError::QuotientChunkDimensionMismatch { air: i }.into(),
+                    );
+                }
+            }
+        } else if inst_base_opened_vals.quotient_chunks.len() != n_chunks {
             return Err(InvalidProofShapeError::QuotientChunksCountMismatch {
                 air: i,
                 expected: n_chunks,
@@ -527,7 +558,9 @@ where
             .into());
         }
 
-        for chunk in &inst_base_opened_vals.quotient_chunks {
+        for chunk in
+            (inst_base_opened_vals.quotient_chunks.iter()).filter(|_| common.compact.is_none())
+        {
             if chunk.len() != Challenge::<SC>::DIMENSION {
                 return Err(
                     InvalidProofShapeError::QuotientChunkDimensionMismatch { air: i }.into(),
@@ -556,6 +589,12 @@ where
         let pre_w = preprocessed_widths[i];
         let pre_next_used = !airs[i].preprocessed_next_row_columns().is_empty();
         match &inst_base_opened_vals.preprocessed {
+            Some(_) if common.compact.is_some() => {
+                return Err(
+                    InvalidProofShapeError::UnexpectedPreprocessedValues { air: Some(i) }.into(),
+                );
+            }
+            None if common.compact.is_some() => {}
             Some(_) if pre_w == 0 => {
                 return Err(
                     InvalidProofShapeError::UnexpectedPreprocessedValues { air: Some(i) }.into(),
@@ -729,13 +768,21 @@ where
         let qc_domains = &quotient_domains[i];
 
         // Recompose quotient(zeta) from chunks using utility function.
-        let quotient = recompose_quotient_from_chunks::<SC>(
-            qc_domains,
-            &opened_values.instances[i]
-                .base_opened_values
-                .quotient_chunks,
-            zeta,
-        );
+        let opened_chunks = &opened_values.instances[i]
+            .base_opened_values
+            .quotient_chunks;
+        let split_chunks;
+        let chunks = match &common.compact {
+            Some(c) => {
+                let per_chunk = Challenge::<SC>::DIMENSION + c.random_codewords;
+                split_chunks = (opened_chunks[0].chunks(per_chunk))
+                    .map(|v| v[..Challenge::<SC>::DIMENSION].to_vec())
+                    .collect::<Vec<_>>();
+                &split_chunks
+            }
+            None => opened_chunks,
+        };
+        let quotient = recompose_quotient_from_chunks::<SC>(qc_domains, chunks, zeta);
 
         // Recompose permutation openings into extension-field columns.
         //
@@ -784,11 +831,37 @@ where
                 &trace_next_zeros
             }
         };
+        // Compact openings: the committed zero-interleaved polynomials at zeta (and zeta's
+        // next point), from the public traces the setup kept.
+        let compact_pre = match (&common.compact, &common.preprocessed) {
+            (Some(c), Some(global)) => match (&c.preprocessed[i], &global.instances[i]) {
+                (Some(trace), Some(meta)) => {
+                    let dom = pcs.natural_domain_for_degree(1 << meta.degree_bits);
+                    let local = interleaved_at::<SC>(trace, dom, zeta)?;
+                    let next = match airs[i].preprocessed_next_row_columns().is_empty() {
+                        true => None,
+                        false => {
+                            let zeta_next = trace_domains[i]
+                                .next_point(zeta)
+                                .ok_or(VerificationError::NextPointUnavailable)?;
+                            Some(interleaved_at::<SC>(trace, dom, zeta_next)?)
+                        }
+                    };
+                    Some((local, next))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let pre_next_zeros;
-        let pre_next_ref = match opened_values.instances[i]
-            .base_opened_values
-            .preprocessed_next()
-        {
+        let pre_next_ref = match compact_pre.as_ref().map_or_else(
+            || {
+                opened_values.instances[i]
+                    .base_opened_values
+                    .preprocessed_next()
+            },
+            |(_, next)| next.as_deref(),
+        ) {
             Some(v) => v,
             None => {
                 pre_next_zeros = SC::Challenge::zero_vec(preprocessed_widths[i]);
@@ -806,10 +879,14 @@ where
         let verifier_data = VerifierData {
             trace_local: &opened_values.instances[i].base_opened_values.trace_local,
             trace_next: trace_next_ref,
-            preprocessed_local: opened_values.instances[i]
-                .base_opened_values
-                .preprocessed_local()
-                .unwrap_or(&[]),
+            preprocessed_local: compact_pre.as_ref().map_or_else(
+                || {
+                    (opened_values.instances[i].base_opened_values)
+                        .preprocessed_local()
+                        .unwrap_or(&[])
+                },
+                |(local, _)| local.as_slice(),
+            ),
             preprocessed_next: pre_next_ref,
             permutation_local: &perm_local_ext,
             permutation_next: &perm_next_ext,
@@ -846,4 +923,39 @@ where
     lookup_gadget.verify_terminal_sum(lookup_terminals)?;
 
     Ok(())
+}
+
+/// The polynomial the hiding PCS commits for `trace` on `dom` (size `2h`, trace rows on the even
+/// points, zeros on the odd ones), at `point`: barycentric over `dom`, `point` outside it.
+fn interleaved_at<SC: SGC>(
+    trace: &p3_matrix::dense::RowMajorMatrix<Val<SC>>,
+    dom: Domain<SC>,
+    point: Challenge<SC>,
+) -> Result<Vec<Challenge<SC>>, VerificationError<PcsError<SC>>> {
+    let z = dom.vanishing_poly_at_point(point);
+    if z == Challenge::<SC>::ZERO {
+        return Err(VerificationError::OodPointInDomain);
+    }
+    let g = dom
+        .next_point(Challenge::<SC>::ONE)
+        .ok_or(VerificationError::NextPointUnavailable)?;
+    let g2 = g.square();
+    let width = trace.width;
+    if width == 0 {
+        return Ok(vec![]);
+    }
+    let h = trace.values.len() / width;
+    // `x_i = g^(2i)` holds row `i`; its weight is `z·x_i / (2h·(point − x_i))`.
+    let xs: Vec<Challenge<SC>> = g2.powers().take(h).collect();
+    let dens: Vec<Challenge<SC>> = xs.iter().map(|&x| point - x).collect();
+    let invs = p3_field::batch_multiplicative_inverse(&dens);
+    let scale = z * Challenge::<SC>::from_usize(2 * h).inverse();
+    let mut out = Challenge::<SC>::zero_vec(width);
+    for (row, (&x, &inv)) in trace.values.chunks_exact(width).zip(xs.iter().zip(&invs)) {
+        let w = scale * x * inv;
+        for (o, &v) in out.iter_mut().zip(row) {
+            *o += w * v;
+        }
+    }
+    Ok(out)
 }

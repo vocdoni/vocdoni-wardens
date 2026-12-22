@@ -143,7 +143,7 @@ for (const [size, viewport] of Object.entries({ desktop: DESKTOP, phone: PHONE }
     await expect(panel.getByTestId('protocol-hub-protocol')).toContainText('The same version this explorer’s verifier speaks.')
     await expect(panel.getByTestId('protocol-proof-suite').getByTestId('protocol-value')).toHaveText('b7c7 (current)')
     await expect(panel.getByTestId('protocol-ballot-size').getByTestId('protocol-value')).toHaveText(/^about 21\.0 kB each$/)
-    await expect(panel.getByTestId('protocol-proof-size').getByTestId('protocol-value')).toHaveText('about 439.5 kB each')
+    await expect(panel.getByTestId('protocol-proof-size').getByTestId('protocol-value')).toHaveText('about 332.0 kB each')
     // The root is the hub's word, and marked so; a check only finds that the signed freeze carries one.
     const root = page.getByTestId('protocol-proofs-root')
     const value = mockHex(`${mockElection(main, 'motions').key}/proofs-root`)

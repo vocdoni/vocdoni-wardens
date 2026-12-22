@@ -1,9 +1,10 @@
 # Upstream record
 
 Vendored from `p3-batch-stark` 0.8.0 (crates.io, Plonky3 commit
-`a21e3ed42905040ad49c519e402f018381c12d0c`, `batch-stark/`) with two changes: the quotient-degree
-cache described in `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md`, applied unchanged, and
-the deadlock fix under "Local fix" below.
+`a21e3ed42905040ad49c519e402f018381c12d0c`, `batch-stark/`) with three changes: the
+quotient-degree cache described in `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md`, applied
+unchanged, the deadlock fix under "Local fix" below and the compact openings of ballot suite 0xB7
+under "Local change" below.
 
 Why: `verify_batch` re-infers each instance's quotient degree (a symbolic walk of the AIR and its
 LogUp constraints) on every proof, which is most of a ballot verification. The patch computes it
@@ -16,8 +17,8 @@ Drop this copy once a released `p3-batch-stark` carries the change.
 - Upstream `.crate` sha256: `3de9ea6d9df5aaa3bcd70a2deb1be64b88281f0908f7b5032079dc1b1b1ead02`
   (the `Cargo.lock` checksum of the registry crate).
 - Exact source difference: `upstream-src.diff` (`diff -ru upstream/src vendored/src`, paths
-  normalised). Its hunks are the PR text's, line for line, including that text's whitespace,
-  plus those of the local fix below.
+  normalised). With the compact-openings diff below undone, its hunks are the PR text's, line for
+  line, including that text's whitespace, plus those of the local fix below.
 - Checked by `scripts/check-vendor.sh`, run from `crates/wardens-circuit/tests/vendor.rs`.
 
 ## Edited files
@@ -97,4 +98,410 @@ parallel inside. Upstream fixed the lock in `p3-fri` instead (Plonky3 #2368, fir
          let start = quotient_chunk_domains.len();
          quotient_chunk_domains.extend(chunk_domains);
          quotient_chunk_mats.extend(ldes);
+```
+
+## Local change: compact openings (ballot suite 0xB7)
+`CommonData::enable_compact_openings` switches a batch to two PCS bookkeeping changes; without it
+the prover and verifier run upstream's flow unchanged, which earlier ballot proofs (0xB5, 0xB6)
+and complaint proofs need. The verifier's setup decides, never the proof.
+
+- The prover commits each instance's quotient chunks as one matrix (their LDEs side by side, each
+  chunk's random columns kept), so the proof carries one salt and one opened row per instance
+  instead of one per chunk. The verifier checks the row's exact width and splits it back.
+- The preprocessed traces are not opened. Their commitment is still absorbed in the transcript;
+  the verifier keeps the public traces from its setup and evaluates at `zeta` (and its next
+  point) the polynomial the hiding PCS commits, of degree `< 2h` with zero rows interleaved, and
+  refuses a `zeta` inside that domain.
+
+The hunks below are the difference from the vendored tree before this change (upstream plus the
+patch and the fix above); `scripts/check-vendor.sh` undoes them before comparing the rest.
+
+```diff compact
+diff -ru base/src/common.rs vendored/src/common.rs
+--- base/src/common.rs
++++ vendored/src/common.rs
+@@ -10,12 +10,13 @@
+ use alloc::vec;
+ use alloc::vec::Vec;
+ 
+-use p3_air::Air;
+ use p3_air::symbolic::{AirLayout, SymbolicExpressionExt};
++use p3_air::{Air, BaseAir};
+ use p3_commit::{Pcs, PolynomialSpace, UnivariateStarkPcs};
+ use p3_field::{Algebra, BasedVectorSpace};
+ use p3_lookup::{InteractionSymbolicBuilder, LogUpGadget, Lookups};
+ use p3_matrix::Matrix;
++use p3_matrix::dense::RowMajorMatrix;
+ use p3_uni_stark::Val;
+ use p3_util::log2_strict_usize;
+ 
+@@ -77,6 +78,17 @@
+     /// `(base degree bits, log quotient chunks)` per instance, inferred once at setup. Prover
+     /// and verifier use it for an instance at that degree instead of inferring it per proof.
+     pub log_quotient_chunks: Vec<Option<(usize, usize)>>,
++    /// Compact openings ([`CompactOpenings`]) when set; upstream's otherwise.
++    pub compact: Option<CompactOpenings<Val<SC>>>,
++}
++
++/// A batch whose prover commits each instance's quotient chunks as one matrix and opens no
++/// preprocessed trace: the verifier evaluates the public traces it keeps here at the OOD point.
++pub struct CompactOpenings<F> {
++    /// Instance `i`'s preprocessed trace, `None` where it has none.
++    pub preprocessed: Vec<Option<RowMajorMatrix<F>>>,
++    /// Random columns the hiding PCS adds to every quotient chunk.
++    pub random_codewords: usize,
+ }
+ 
+ /// Prover-exclusive data not shared with the verifier.
+@@ -111,9 +123,32 @@
+             preprocessed,
+             lookups,
+             log_quotient_chunks: Vec::new(),
++            compact: None,
+         }
+     }
+ 
++    /// Switches this batch to compact openings, keeping each AIR's preprocessed trace for the
++    /// verifier. The preprocessed commitment is still absorbed into the transcript.
++    pub fn enable_compact_openings<A: BaseAir<Val<SC>>>(
++        &mut self,
++        airs: &[A],
++        random_codewords: usize,
++    ) {
++        let preprocessed = (airs.iter().enumerate())
++            .map(|(i, air)| {
++                let meta = self
++                    .preprocessed
++                    .as_ref()
++                    .and_then(|g| g.instances[i].as_ref());
++                meta.and(air.preprocessed_trace())
++            })
++            .collect();
++        self.compact = Some(CompactOpenings {
++            preprocessed,
++            random_codewords,
++        });
++    }
++
+     /// The setup's log quotient chunk count of instance `i`, if it was set up at `base_db`.
+     pub fn cached_log_quotient_chunks(&self, i: usize, base_db: usize) -> Option<usize> {
+         match self.log_quotient_chunks.get(i) {
+@@ -131,6 +166,7 @@
+             preprocessed: None,
+             lookups,
+             log_quotient_chunks: Vec::new(),
++            compact: None,
+         }
+     }
+ }
+@@ -447,6 +483,7 @@
+                 preprocessed,
+                 lookups,
+                 log_quotient_chunks,
++                compact: None,
+             },
+             prover_only: ProverOnlyData {
+                 preprocessed_prover_data,
+diff -ru base/src/prover.rs vendored/src/prover.rs
+--- base/src/prover.rs
++++ vendored/src/prover.rs
+@@ -499,6 +499,7 @@
+         .collect();
+ 
+     // Concatenate in instance order so the commit layout stays deterministic.
++    let compact = common.compact.is_some();
+     let mut quotient_chunk_domains = Vec::new();
+     let mut quotient_chunk_mats = Vec::new();
+     let mut quotient_chunk_ranges = Vec::with_capacity(n_instances);
+@@ -515,6 +516,12 @@
+             })?;
+         let start = quotient_chunk_domains.len();
+         quotient_chunk_domains.extend(chunk_domains);
++        if compact {
++            // One matrix per instance: its chunks' LDEs side by side, random columns included.
++            quotient_chunk_mats.push(hconcat(ldes));
++            quotient_chunk_ranges.push((i, i + 1));
++            continue;
++        }
+         quotient_chunk_mats.extend(ldes);
+         let end = quotient_chunk_domains.len();
+         quotient_chunk_ranges.push((start, end));
+@@ -602,7 +609,8 @@
+ 
+         // Round 3 (optional): preprocessed columns. Open at zeta, and also
+         // at the next-row point if the AIR reads preprocessed next-row columns.
+-        if let Some(global) = &common.preprocessed {
++        // Compact openings leave them to the verifier, which holds the public traces.
++        if let Some(global) = common.preprocessed.as_ref().filter(|_| !compact) {
+             let preprocessed_prover_data = prover_data
+                 .prover_only
+                 .preprocessed_prover_data
+@@ -653,6 +661,7 @@
+                 common
+                     .preprocessed
+                     .as_ref()
++                    .filter(|_| !compact)
+                     .map(|_| opening_layout.preprocessed),
+             )
+         })
+@@ -669,7 +678,7 @@
+     // Parse opened values into per-instance structures
+ 
+     // Permutation round follows preprocessed (if present), else takes its slot.
+-    let permutation_idx = if common.preprocessed.is_some() {
++    let permutation_idx = if common.preprocessed.is_some() && !compact {
+         opening_layout.preprocessed + 1
+     } else {
+         opening_layout.preprocessed
+@@ -685,6 +694,7 @@
+     let preprocessed_openings = common
+         .preprocessed
+         .as_ref()
++        .filter(|_| !compact)
+         .map(|_| &opened_values[opening_layout.preprocessed]);
+ 
+     // Iterator over permutation opened values (one per instance with lookups).
+@@ -1080,3 +1090,19 @@
+ 
+     result
+ }
++
++/// The rows of `mats`, all of one height, side by side. Each input is dropped once copied, so the
++/// peak is the output and one input.
++fn hconcat<F: Clone + Default + Send + Sync>(mats: Vec<RowMajorMatrix<F>>) -> RowMajorMatrix<F> {
++    let width = mats.iter().map(|m| m.width).sum();
++    let height = mats.first().map_or(0, |m| m.height());
++    let mut values = vec![F::default(); width * height];
++    let mut at = 0;
++    for m in mats {
++        for (out, row) in values.chunks_exact_mut(width).zip(m.values.chunks_exact(m.width)) {
++            out[at..at + m.width].clone_from_slice(row);
++        }
++        at += m.width;
++    }
++    RowMajorMatrix::new(values, width)
++}
+diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
+--- base/src/verifier/mod.rs
++++ vendored/src/verifier/mod.rs
+@@ -10,7 +10,9 @@
+ use p3_commit::{
+     CommitmentWithOpeningPoints, Pcs, PeriodicColumns, PolynomialSpace, UnivariateStarkPcs,
+ };
+-use p3_field::{Algebra, BasedVectorSpace, ExtensionField, PrimeCharacteristicRing, PrimeField64};
++use p3_field::{
++    Algebra, BasedVectorSpace, ExtensionField, Field, PrimeCharacteristicRing, PrimeField64,
++};
+ use p3_lookup::logup::LogUpGadget;
+ use p3_lookup::{
+     InteractionSymbolicBuilder, LookupError, LookupProtocol, check_multiplicity_height_bound,
+@@ -236,6 +238,17 @@
+         let inst_qcs = &opened_values.instances[i]
+             .base_opened_values
+             .quotient_chunks;
++        if common.compact.is_some() {
++            // One matrix of all chunks, all on the same domain; the row is checked in full.
++            let (Some(d), [vals]) = (domains.first(), inst_qcs.as_slice()) else {
++                return Err(VerificationError::from(
++                    InvalidProofShapeError::QuotientDomainsCountMismatch { air: i },
++                )
++                .into());
++            };
++            qc_round.push((*d, vec![(zeta, vals.clone())]));
++            continue;
++        }
+         for (d, vals) in zip_eq(
+             domains.iter(),
+             inst_qcs,
+@@ -250,8 +263,13 @@
+ 
+     // Preprocessed rounds: a single global commitment with one matrix per
+     // instance that has preprocessed columns.
+-    let preprocessed_index = common.preprocessed.as_ref().map(|_| coms_to_verify.len());
+-    if let Some(global) = &common.preprocessed {
++    // Compact openings open no preprocessed trace: the verifier evaluates the public ones.
++    let opened_preprocessed = common
++        .preprocessed
++        .as_ref()
++        .filter(|_| common.compact.is_none());
++    let preprocessed_index = opened_preprocessed.map(|_| coms_to_verify.len());
++    if let Some(global) = opened_preprocessed {
+         let mut pre_round = Vec::new();
+ 
+         for (matrix_index, &inst_idx) in global.matrix_to_instance.iter().enumerate() {
+@@ -518,7 +536,20 @@
+ 
+         // Validate quotient chunks structure
+         let n_chunks = num_quotient_chunks[i];
+-        if inst_base_opened_vals.quotient_chunks.len() != n_chunks {
++        if let Some(compact) = &common.compact {
++            // One row: each chunk's `DIMENSION` values and random values, but the last chunk's
++            // random values, which the PCS proof carries.
++            let per_chunk = Challenge::<SC>::DIMENSION + compact.random_codewords;
++            let want = n_chunks * per_chunk - compact.random_codewords;
++            match inst_base_opened_vals.quotient_chunks.as_slice() {
++                [row] if row.len() == want => {}
++                _ => {
++                    return Err(
++                        InvalidProofShapeError::QuotientChunkDimensionMismatch { air: i }.into(),
++                    );
++                }
++            }
++        } else if inst_base_opened_vals.quotient_chunks.len() != n_chunks {
+             return Err(InvalidProofShapeError::QuotientChunksCountMismatch {
+                 air: i,
+                 expected: n_chunks,
+@@ -527,7 +558,9 @@
+             .into());
+         }
+ 
+-        for chunk in &inst_base_opened_vals.quotient_chunks {
++        for chunk in
++            (inst_base_opened_vals.quotient_chunks.iter()).filter(|_| common.compact.is_none())
++        {
+             if chunk.len() != Challenge::<SC>::DIMENSION {
+                 return Err(
+                     InvalidProofShapeError::QuotientChunkDimensionMismatch { air: i }.into(),
+@@ -556,6 +589,12 @@
+         let pre_w = preprocessed_widths[i];
+         let pre_next_used = !airs[i].preprocessed_next_row_columns().is_empty();
+         match &inst_base_opened_vals.preprocessed {
++            Some(_) if common.compact.is_some() => {
++                return Err(
++                    InvalidProofShapeError::UnexpectedPreprocessedValues { air: Some(i) }.into(),
++                );
++            }
++            None if common.compact.is_some() => {}
+             Some(_) if pre_w == 0 => {
+                 return Err(
+                     InvalidProofShapeError::UnexpectedPreprocessedValues { air: Some(i) }.into(),
+@@ -729,13 +768,21 @@
+         let qc_domains = &quotient_domains[i];
+ 
+         // Recompose quotient(zeta) from chunks using utility function.
+-        let quotient = recompose_quotient_from_chunks::<SC>(
+-            qc_domains,
+-            &opened_values.instances[i]
+-                .base_opened_values
+-                .quotient_chunks,
+-            zeta,
+-        );
++        let opened_chunks = &opened_values.instances[i]
++            .base_opened_values
++            .quotient_chunks;
++        let split_chunks;
++        let chunks = match &common.compact {
++            Some(c) => {
++                let per_chunk = Challenge::<SC>::DIMENSION + c.random_codewords;
++                split_chunks = (opened_chunks[0].chunks(per_chunk))
++                    .map(|v| v[..Challenge::<SC>::DIMENSION].to_vec())
++                    .collect::<Vec<_>>();
++                &split_chunks
++            }
++            None => opened_chunks,
++        };
++        let quotient = recompose_quotient_from_chunks::<SC>(qc_domains, chunks, zeta);
+ 
+         // Recompose permutation openings into extension-field columns.
+         //
+@@ -784,11 +831,37 @@
+                 &trace_next_zeros
+             }
+         };
++        // Compact openings: the committed zero-interleaved polynomials at zeta (and zeta's
++        // next point), from the public traces the setup kept.
++        let compact_pre = match (&common.compact, &common.preprocessed) {
++            (Some(c), Some(global)) => match (&c.preprocessed[i], &global.instances[i]) {
++                (Some(trace), Some(meta)) => {
++                    let dom = pcs.natural_domain_for_degree(1 << meta.degree_bits);
++                    let local = interleaved_at::<SC>(trace, dom, zeta)?;
++                    let next = match airs[i].preprocessed_next_row_columns().is_empty() {
++                        true => None,
++                        false => {
++                            let zeta_next = trace_domains[i]
++                                .next_point(zeta)
++                                .ok_or(VerificationError::NextPointUnavailable)?;
++                            Some(interleaved_at::<SC>(trace, dom, zeta_next)?)
++                        }
++                    };
++                    Some((local, next))
++                }
++                _ => None,
++            },
++            _ => None,
++        };
+         let pre_next_zeros;
+-        let pre_next_ref = match opened_values.instances[i]
+-            .base_opened_values
+-            .preprocessed_next()
+-        {
++        let pre_next_ref = match compact_pre.as_ref().map_or_else(
++            || {
++                opened_values.instances[i]
++                    .base_opened_values
++                    .preprocessed_next()
++            },
++            |(_, next)| next.as_deref(),
++        ) {
+             Some(v) => v,
+             None => {
+                 pre_next_zeros = SC::Challenge::zero_vec(preprocessed_widths[i]);
+@@ -806,10 +879,14 @@
+         let verifier_data = VerifierData {
+             trace_local: &opened_values.instances[i].base_opened_values.trace_local,
+             trace_next: trace_next_ref,
+-            preprocessed_local: opened_values.instances[i]
+-                .base_opened_values
+-                .preprocessed_local()
+-                .unwrap_or(&[]),
++            preprocessed_local: compact_pre.as_ref().map_or_else(
++                || {
++                    (opened_values.instances[i].base_opened_values)
++                        .preprocessed_local()
++                        .unwrap_or(&[])
++                },
++                |(local, _)| local.as_slice(),
++            ),
+             preprocessed_next: pre_next_ref,
+             permutation_local: &perm_local_ext,
+             permutation_next: &perm_next_ext,
+@@ -847,3 +924,38 @@
+ 
+     Ok(())
+ }
++
++/// The polynomial the hiding PCS commits for `trace` on `dom` (size `2h`, trace rows on the even
++/// points, zeros on the odd ones), at `point`: barycentric over `dom`, `point` outside it.
++fn interleaved_at<SC: SGC>(
++    trace: &p3_matrix::dense::RowMajorMatrix<Val<SC>>,
++    dom: Domain<SC>,
++    point: Challenge<SC>,
++) -> Result<Vec<Challenge<SC>>, VerificationError<PcsError<SC>>> {
++    let z = dom.vanishing_poly_at_point(point);
++    if z == Challenge::<SC>::ZERO {
++        return Err(VerificationError::OodPointInDomain);
++    }
++    let g = dom
++        .next_point(Challenge::<SC>::ONE)
++        .ok_or(VerificationError::NextPointUnavailable)?;
++    let g2 = g.square();
++    let width = trace.width;
++    if width == 0 {
++        return Ok(vec![]);
++    }
++    let h = trace.values.len() / width;
++    // `x_i = g^(2i)` holds row `i`; its weight is `z·x_i / (2h·(point − x_i))`.
++    let xs: Vec<Challenge<SC>> = g2.powers().take(h).collect();
++    let dens: Vec<Challenge<SC>> = xs.iter().map(|&x| point - x).collect();
++    let invs = p3_field::batch_multiplicative_inverse(&dens);
++    let scale = z * Challenge::<SC>::from_usize(2 * h).inverse();
++    let mut out = Challenge::<SC>::zero_vec(width);
++    for (row, (&x, &inv)) in trace.values.chunks_exact(width).zip(xs.iter().zip(&invs)) {
++        let w = scale * x * inv;
++        for (o, &v) in out.iter_mut().zip(row) {
++            *o += w * v;
++        }
++    }
++    Ok(out)
++}
 ```

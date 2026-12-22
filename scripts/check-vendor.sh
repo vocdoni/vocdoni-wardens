@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fails unless each vendored crate equals its upstream 0.8.0 release except for its recorded
 # upstream-src.diff: p3-goldilocks minus the Poseidon removals, p3-batch-stark plus the
-# quotient-degree cache of crates/wardens-circuit/UPSTREAM-p3-batch-stark.md and the local fix of
-# its UPSTREAM.md. See each UPSTREAM.md.
+# quotient-degree cache of crates/wardens-circuit/UPSTREAM-p3-batch-stark.md and the local fix and
+# compact openings of its UPSTREAM.md. See each UPSTREAM.md.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -83,7 +83,19 @@ blocks "$ROOT/crates/wardens-circuit/UPSTREAM-p3-batch-stark.md" > "$WORK/pr.dif
 blocks "$B/UPSTREAM.md" > "$WORK/local.diff"
 [ -s "$WORK/local.diff" ] || die "p3-batch-stark: no local fix found in UPSTREAM.md"
 cat "$WORK/pr.diff" "$WORK/local.diff" | hunks > "$WORK/expected.hunks"
-hunks < "$B/upstream-src.diff" | cmp -s - "$WORK/expected.hunks" \
+# The compact openings are recorded against the tree above: undo them exactly (no fuzz), then the
+# rest must be the PR's and the local fix's hunks.
+awk '/^```diff compact$/{f=1;next} /^```$/{f=0} f' "$B/UPSTREAM.md" > "$WORK/compact.diff"
+[ -s "$WORK/compact.diff" ] || die "p3-batch-stark: no compact-openings diff in UPSTREAM.md"
+rm -rf "${WORK:?}/base" "${WORK:?}/cmp-base"
+mkdir -p "$WORK/base" "$WORK/cmp-base"
+cp -r "$B/src" "$WORK/base/src"
+(cd "$WORK/base" && patch -R -p1 -F0 -s --no-backup-if-mismatch < "$WORK/compact.diff") \
+  || die "p3-batch-stark: the compact-openings diff does not undo cleanly"
+ln -s "$WORK/p3-batch-stark" "$WORK/cmp-base/upstream"
+ln -s "$WORK/base" "$WORK/cmp-base/vendored"
+(cd "$WORK/cmp-base" && { LC_ALL=C command diff -ru upstream/src vendored/src || [ $? -eq 1 ]; } \
+  | sed -E '/^(---|\+\+\+) /s/\t.*//') | hunks | cmp -s - "$WORK/expected.hunks" \
   || die "p3-batch-stark: recorded diff is not UPSTREAM-p3-batch-stark.md's plus UPSTREAM.md's"
 # Same dependencies and features as upstream.
 [ "$(dep_tables "$WORK/p3-batch-stark/Cargo.toml")" = "$(dep_tables "$B/Cargo.toml")" ] \
