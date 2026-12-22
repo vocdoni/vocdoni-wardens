@@ -367,6 +367,14 @@ fn honest_request_excludes_the_proven_packages() {
         freeze.check_sums(&w.sums(&[w.log[0]])),
         Err(TallyError::SumsMismatch)
     );
+    // SDK-7: the lists' check hands out the counted set it built, the one the digest binds.
+    let cx = FreezeContext {
+        params: &w.params,
+        trusted: &w.f.trusted,
+        log: &w.log,
+    };
+    let (f, set) = req.check_lists_counted(&cx).unwrap();
+    assert_eq!((f, set), (req.freeze(), counted.to_vec()));
 }
 
 #[test]

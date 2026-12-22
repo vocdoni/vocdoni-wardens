@@ -19,8 +19,7 @@ use crate::params::{ElectionParams, TrustedWardens};
 use crate::proofs::ProofsTree;
 use crate::tags::sig as st;
 use crate::tally::{
-    CommitmentSums, ExclusionSet, FinalManifest, LoggedPackage, counted_set, final_digests,
-    verify_warden_sig,
+    CommitmentSums, ExclusionSet, FinalManifest, LoggedPackage, counted_set, verify_warden_sig,
 };
 
 /// `H("counted-root", election_id || count || root)`, `root` the Merkle root over the counted
@@ -232,6 +231,15 @@ impl FreezeRequest {
     /// packages only, `X` their union, and the counted set from the log and `X`. The caller then
     /// checks every complaint ([`check_entry`]) and its own sums ([`Freeze::check_sums`]).
     pub fn check_lists(&self, cx: &FreezeContext<'_>) -> Result<Freeze, TallyError> {
+        self.check_lists_counted(cx).map(|(freeze, _)| freeze)
+    }
+
+    /// [`Self::check_lists`], with the counted set it built from the log, in log order: its
+    /// digest is the freeze's `counted_set_digest`.
+    pub fn check_lists_counted(
+        &self,
+        cx: &FreezeContext<'_>,
+    ) -> Result<(Freeze, Vec<LoggedPackage>), TallyError> {
         let (params, m, set) = (cx.params, &self.manifest, &self.set);
         if m.election_id != params.election_id
             || set.election_id != params.election_id
@@ -247,13 +255,15 @@ impl FreezeRequest {
                 need,
             });
         }
-        let finals = final_digests(params, cx.log)?;
+        // Every voter's final package, built once: the Readys' universe, then the counted set.
+        let finals = counted_set(params, cx.log, &BTreeSet::new())?;
+        let final_digests: BTreeSet<Digest> = finals.iter().map(|p| p.digest).collect();
         let mut seen = BTreeSet::new();
         for r in &self.readys {
             if !seen.insert(r.index) {
                 return Err(TallyError::DuplicateIndex(r.index));
             }
-            r.verify(params, cx.trusted, m, &finals)?;
+            r.verify(params, cx.trusted, m, &final_digests)?;
         }
         let union = ExclusionSet::from_digests(
             params.election_id,
@@ -263,11 +273,14 @@ impl FreezeRequest {
         if union != *set {
             return Err(TallyError::ExclusionMismatch);
         }
-        let counted = counted_set(params, cx.log, &set.as_set())?;
+        let excluded = set.as_set();
+        let counted: Vec<LoggedPackage> = (finals.into_iter())
+            .filter(|p| !excluded.contains(&p.digest))
+            .collect();
         if counted_set_digest(&params.election_id, &counted) != self.counted_set_digest {
             return Err(TallyError::CountedSetMismatch);
         }
-        Ok(self.freeze())
+        Ok((self.freeze(), counted))
     }
 
     /// [`Self::check_lists`], then every complaint from `cs`, in parallel; the error reported
