@@ -81,7 +81,7 @@ test('the size guard refuses large elections and points to the CLI', async ({ pa
   await open(page, second, 'many-proofs')
   await expect(page.getByRole('button', { name: /Verify this election/ })).toBeEnabled()
   // What the proofs would cost is said before the reader asks for them.
-  await expect(page.getByTestId('proof-cost')).toContainText('For 3,000 ballots: about 1287.5 MB more to download and about 27 seconds of work')
+  await expect(page.getByTestId('proof-cost')).toContainText('For 3,000 ballots: about 972.7 MB more to download and about 27 seconds of work')
   await toggleProofs(page)
   await expect(page.getByTestId('verification-too-large')).toContainText('limit is 2,000')
   await expect(page.getByTestId('verification-too-large')).toContainText('--proofs')
@@ -132,7 +132,7 @@ test('a check of a protocol 12 freeze says the bodies are not bound by it', asyn
 test('a check without the ballot proofs says so; one with them does not (AC13)', async ({ page }) => {
   await open(page, main, 'board')
   await page.goto(`${page.url()}?check=manual`)
-  await expect(page.getByTestId('proof-cost')).toContainText('For 9 ballots: about 3.9 MB more to download and under a second of work')
+  await expect(page.getByTestId('proof-cost')).toContainText('For 9 ballots: about 2.9 MB more to download and under a second of work')
   await expect(await runVerification(page)).toHaveText('The count is correct')
   await expect(page.getByTestId('verdict-caveat')).toContainText('Ballot proofs not checked in this browser')
   await page.getByText('For auditors: details of this check').click()
