@@ -292,11 +292,88 @@ fn own_cts(nu: u8, batch_cts: &[Vec<Vec<u8>>]) -> Vec<Vec<Vec<u8>>> {
         .collect()
 }
 
-/// Queued rows as [`store::load_queued`] reads them, apart from the damaged ones.
-type Loaded = Result<(Vec<store::Queued>, Vec<store::Damaged>), HubError>;
+/// A queued row as the worker keeps it while it forms and offers a batch: its header fields,
+/// not its envelope, which stays in its body (SPEC.md "Batches").
+struct Row {
+    seq: u64,
+    digest: Digest,
+    voter_id: wardens_protocol::VoterId,
+    nonce: [u8; 32],
+    cast_at: u64,
+    cts: Vec<Vec<u8>>,
+    body_hash: Digest,
+    len: u32,
+}
+
+/// Queued rows as [`store::load_queued`] reads them, apart from the damaged ones, and the
+/// commitment sums of the rows' packages.
+type Loaded = Result<(Vec<Row>, Vec<store::Damaged>, CommitmentSums), HubError>;
+
+/// [`store::load_queued`] of `seqs`, each package parsed into the sums and then dropped; one
+/// that does not parse is damaged.
+fn load_rows(
+    c: &rusqlite::Connection,
+    bodies: &dyn crate::bodies::BodyStore,
+    params: &ElectionParams,
+    seqs: &[u64],
+) -> Result<(Vec<Row>, Vec<store::Damaged>, CommitmentSums), HubStoreError> {
+    let eid = params.election_id;
+    let (rows, mut damaged) = store::load_queued(c, bodies, &eid, seqs, params.nu)?;
+    let mut sums = CommitmentSums::new(params);
+    let mut out = Vec::with_capacity(rows.len());
+    for q in rows {
+        let parsed = wardens_protocol::package::parse_package(params, &q.envelope.package);
+        if !parsed.is_ok_and(|p| sums.add(&p).is_ok()) {
+            damaged.push(store::Damaged::Package(q.seq));
+            continue;
+        }
+        out.push(Row {
+            seq: q.seq,
+            digest: q.digest,
+            voter_id: q.voter_id,
+            nonce: q.nonce,
+            cast_at: header_cast_at(&q.envelope.package).unwrap_or(0),
+            cts: q.cts,
+            body_hash: q.body_hash,
+            len: q.len,
+        });
+    }
+    Ok((out, damaged, sums))
+}
+
+/// The one envelope [`store::envelopes_of`] read, or `None`, logged, if its body is gone or
+/// damaged: the package is then neither held nor parked, as if its NACK had not listed it.
+fn readable(
+    r: Result<Vec<wardens_protocol::package::BallotEnvelope>, HubStoreError>,
+) -> Option<wardens_protocol::package::BallotEnvelope> {
+    match r {
+        Ok(mut v) => v.pop(),
+        Err(e) => {
+            tracing::error!(error = %e, "envelope of a NACKed package not read");
+            None
+        }
+    }
+}
+
+/// `base` plus `more`, warden by warden.
+fn merged(base: &CommitmentSums, more: &CommitmentSums, nu: u8) -> Option<CommitmentSums> {
+    let sums = (1..=nu)
+        .map(|i| {
+            let (mut s, m) = (base.warden(i)?.clone(), more.warden(i)?);
+            (s.t0.len() == m.t0.len() && s.t1.len() == m.t1.len()).then_some(())?;
+            s.t0.iter_mut().zip(&m.t0).for_each(|(a, b)| *a += *b);
+            s.t1.iter_mut().zip(&m.t1).for_each(|(a, b)| *a += *b);
+            Some(s)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(CommitmentSums::from_parts(
+        sums,
+        base.count().checked_add(more.count())?,
+    ))
+}
 
 /// True if `rows` and `damaged`, loaded ahead, are exactly the rows of `seqs`.
-fn same_rows(rows: &[store::Queued], damaged: &[store::Damaged], seqs: &[u64]) -> bool {
+fn same_rows(rows: &[Row], damaged: &[store::Damaged], seqs: &[u64]) -> bool {
     let mut got: Vec<u64> = rows
         .iter()
         .map(|r| r.seq)
@@ -859,16 +936,28 @@ impl Worker {
                     validity_proof: None,
                     ..env
                 };
-                batch.push(env, d, hash, vid, nonce, cts);
+                let cast_at = header_cast_at(&env.package).unwrap_or(0);
+                batch.push(cast_at, d, hash, vid, nonce, cts);
+                batch.sums = None;
             }
         }
         #[cfg(feature = "test-hooks")]
         if self.app.config.alter_offered_cd
-            && let (Some(e), Some(d)) = (batch.envelopes.first_mut(), batch.digests.first_mut())
-            && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
+            && let Some(d) = batch.digests.first().copied()
         {
-            *b ^= 1;
-            *d = wardens_protocol::package::pkg_digest(&e.package);
+            let bodies = self.app.bodies.clone();
+            let read = (self.app.db)
+                .read(move |c| store::envelopes_of(c, &*bodies, &eid, &[d]))
+                .await;
+            if let Ok(mut envs) = read
+                && let Some(mut e) = envs.pop()
+                && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
+                && let Some(first) = batch.digests.first_mut()
+            {
+                *b ^= 1;
+                *first = wardens_protocol::package::pkg_digest(&e.package);
+                batch.sums = None;
+            }
         }
         let _offering = Offering::new(&self.app.offers_in_flight);
         let mut removed: Vec<(Digest, Fate)> = Vec::new();
@@ -1047,39 +1136,52 @@ impl Worker {
         parked: &BTreeMap<Digest, i64>,
         out: &[(Digest, Fate)],
     ) -> Step {
-        let rows: Vec<(store::Held, i64)> = out
+        type ParkRow = (
+            Digest,
+            wardens_protocol::VoterId,
+            [u8; 32],
+            Vec<Vec<u8>>,
+            i64,
+        );
+        let rows: Vec<ParkRow> = out
             .iter()
             .filter(|r| r.1 == Fate::Parked)
             .filter_map(|(d, _)| {
                 let pos = batch.digests.iter().position(|x| x == d)?;
-                let held = store::Held {
-                    digest: *d,
-                    voter_id: *batch.voter_ids.get(pos)?,
-                    nonce: *batch.nonces.get(pos)?,
-                    envelope: batch.envelopes.get(pos)?.clone(),
-                    body_hash: *batch.body_hashes.get(pos)?,
-                    cts: batch.cts.get(pos)?.clone(),
-                };
-                Some((held, parked.get(d).copied().unwrap_or(0)))
+                let bits = parked.get(d).copied().unwrap_or(0);
+                Some((
+                    *d,
+                    *batch.voter_ids.get(pos)?,
+                    *batch.nonces.get(pos)?,
+                    batch.cts.get(pos)?.clone(),
+                    bits,
+                ))
             })
             .collect();
         if rows.is_empty() {
             return Ok(());
         }
         let (eid, due) = (self.eid, now_ms().saturating_sub(self.quarantine_ms()));
-        let digests: Vec<Digest> = rows.iter().map(|r| r.0.digest).collect();
+        let digests: Vec<Digest> = rows.iter().map(|r| r.0).collect();
+        let bodies = self.app.bodies.clone();
         let r = self
             .app
             .db
             .write(move |c| {
                 let mut cancelled = Vec::new();
-                for (h, bits) in &rows {
+                for (d, voter_id, nonce, cts, bits) in &rows {
+                    // Rare (a NACK the offer could not wait for): the envelope comes from its body.
+                    let Some(envelope) = readable(store::envelopes_of(c, &*bodies, &eid, &[*d]))
+                    else {
+                        continue;
+                    };
+                    let envelope = &envelope;
                     let q = store::QuarantineIn {
-                        digest: h.digest,
-                        voter_id: h.voter_id,
-                        nonce: h.nonce,
-                        envelope: &h.envelope,
-                        cts: &h.cts,
+                        digest: *d,
+                        voter_id: *voter_id,
+                        nonce: *nonce,
+                        envelope,
+                        cts,
                     };
                     cancelled.extend(store::park(c, &eid, &q, *bits, due)?);
                 }
@@ -1228,7 +1330,7 @@ impl Worker {
             return Ok(());
         }
         let c = &self.app.config;
-        let (eid, max, nu) = (self.eid, c.max_batch as usize, self.params.nu);
+        let (eid, max) = (self.eid, c.max_batch as usize);
         let bodies = self.app.bodies.clone();
         let rest = self.split_rest.clone();
         let held_bound = Some((
@@ -1301,21 +1403,21 @@ impl Worker {
         };
         let prefetched = match self.prefetch.take() {
             Some(h) => match h.await {
-                Ok(Ok((rows, damaged))) if same_rows(&rows, &damaged, &seqs) => {
-                    Some((rows, damaged))
+                Ok(Ok((rows, damaged, sums))) if same_rows(&rows, &damaged, &seqs) => {
+                    Some((rows, damaged, sums))
                 }
                 _ => None,
             },
             None => None,
         };
-        let (rows, damaged) = match prefetched {
+        let (rows, damaged, sums) = match prefetched {
             Some(loaded) => loaded,
             None => {
-                let s2 = seqs.clone();
+                let (s2, params) = (seqs.clone(), self.params.clone());
                 match self
                     .app
                     .db
-                    .query(move |c| store::load_queued(c, &*bodies, &eid, &s2, nu))
+                    .query(move |c| load_rows(c, &*bodies, &params, &s2))
                     .await
                 {
                     Ok(r) => r,
@@ -1365,22 +1467,19 @@ impl Worker {
             }
             return Ok(());
         }
-        let mut by_seq: std::collections::HashMap<u64, store::Queued> =
+        let mut by_seq: std::collections::HashMap<u64, Row> =
             rows.into_iter().map(|r| (r.seq, r)).collect();
         let mut batch = AdmittedBatch::with_capacity(marked.len());
         let mut offered: Vec<OfferedRow> = Vec::with_capacity(marked.len());
         for seq in &marked {
             if let Some(r) = by_seq.remove(seq) {
                 offered.push((r.seq, r.digest, r.body_hash, r.len));
-                batch.push(
-                    r.envelope,
-                    r.digest,
-                    r.body_hash,
-                    r.voter_id,
-                    r.nonce,
-                    r.cts,
-                );
+                batch.push(r.cast_at, r.digest, r.body_hash, r.voter_id, r.nonce, r.cts);
             }
+        }
+        // The loaded sums are the batch's only if it offers every loaded row.
+        if by_seq.is_empty() && batch.len() == marked.len() {
+            batch.sums = Some(sums);
         }
         self.start_prefetch();
         let (end, _) = self.submit_inner(batch, false).await?;
@@ -1649,11 +1748,11 @@ impl Worker {
 
     /// Reads the window after the batch just marked offered, while it is in custody.
     fn start_prefetch(&mut self) {
-        let (db, eid, max, nu) = (
+        let (db, eid, max, params) = (
             self.app.db.clone(),
             self.eid,
             self.app.config.max_batch as usize,
-            self.params.nu,
+            self.params.clone(),
         );
         let bodies = self.app.bodies.clone();
         self.prefetch = Some(tokio::spawn(async move {
@@ -1662,7 +1761,7 @@ impl Worker {
                     .into_iter()
                     .map(|w| w.0)
                     .collect();
-                store::load_queued(c, &*bodies, &eid, &seqs, nu)
+                load_rows(c, &*bodies, &params, &seqs)
             })
             .await
         }));
@@ -1673,7 +1772,7 @@ impl Worker {
     /// and the rows to offer, in order.
     async fn check_rows(
         &self,
-        rows: &[store::Queued],
+        rows: &[Row],
     ) -> Result<(Vec<u64>, Vec<(u64, AdmissionError)>, Vec<u64>), HubError> {
         let eid = self.eid;
         let (max_rejected, cap) = (
@@ -1682,10 +1781,7 @@ impl Worker {
         );
         let keys: Vec<(u64, Digest, wardens_protocol::VoterId, [u8; 32], u64)> = rows
             .iter()
-            .map(|r| {
-                let cast_at = header_cast_at(&r.envelope.package).unwrap_or(0);
-                (r.seq, r.digest, r.voter_id, r.nonce, cast_at)
-            })
+            .map(|r| (r.seq, r.digest, r.voter_id, r.nonce, r.cast_at))
             .collect();
         self.app
             .db
@@ -1943,7 +2039,7 @@ impl Worker {
         let mut batch = AdmittedBatch::with_capacity(held.len());
         for h in held {
             batch.push(
-                h.envelope,
+                header_cast_at(&h.envelope.package).unwrap_or(0),
                 h.digest,
                 h.body_hash,
                 h.voter_id,
@@ -2435,21 +2531,27 @@ impl Worker {
             self.app.config.max_quarantine,
             self.app.config.max_held_per_warden,
         );
+        let bodies = self.app.bodies.clone();
         let r = self
             .app
             .db
             .write(move |c| {
                 let (mut out, mut cancelled, mut capped) = (Vec::new(), Vec::new(), Vec::new());
                 for pos in listed {
-                    let (Some(d), Some(envelope), Some(voter_id), Some(nonce), Some(cts)) = (
+                    let (Some(d), Some(voter_id), Some(nonce), Some(cts)) = (
                         batch.digests.get(pos),
-                        batch.envelopes.get(pos),
                         batch.voter_ids.get(pos),
                         batch.nonces.get(pos),
                         batch.cts.get(pos),
                     ) else {
                         continue;
                     };
+                    // The NACK path only: the envelope comes from its body.
+                    let Some(envelope) = readable(store::envelopes_of(c, &*bodies, &eid, &[*d]))
+                    else {
+                        continue;
+                    };
+                    let envelope = &envelope;
                     let q = store::QuarantineIn {
                         digest: *d,
                         voter_id: *voter_id,
@@ -2678,19 +2780,26 @@ impl Worker {
             }
         };
         let params = self.params.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut sums = base;
-            for env in &batch.envelopes {
-                let pkg = wardens_protocol::package::parse_package(&params, &env.package)
-                    .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
-                sums.add(&pkg)
-                    .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
-            }
-            Ok::<_, HubStoreError>(sums)
-        })
-        .await
-        .map_err(|e| HubError::Join(e.to_string()))?
-        .map_err(HubError::from)
+        if let Some(more) = &batch.sums {
+            return merged(&base, more, params.nu)
+                .ok_or(HubError::Store(HubStoreError::Corrupt("batch sums")));
+        }
+        // A batch with a package removed or added: its packages summed again from their bodies,
+        // on a reader (as the window loads), since it reads every body file of the batch.
+        let (eid, bodies) = (self.eid, self.app.bodies.clone());
+        self.app
+            .db
+            .query(move |c| {
+                let mut sums = base;
+                for env in store::envelopes_of(c, &*bodies, &eid, &batch.digests)? {
+                    let pkg = wardens_protocol::package::parse_package(&params, &env.package)
+                        .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
+                    sums.add(&pkg)
+                        .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
+                }
+                Ok(sums)
+            })
+            .await
     }
 
     /// Logs the batch in flight; its packages leave the queue in the same transaction.

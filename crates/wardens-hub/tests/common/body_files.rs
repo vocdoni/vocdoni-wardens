@@ -89,12 +89,15 @@ pub fn inflight(r: &QueueIn) -> wardens_hub::custody::InFlight {
         d_b: [7; 32],
         k: 1,
         batch: Arc::new(wardens_hub::admission::AdmittedBatch {
-            envelopes: vec![r.envelope.clone()],
+            cast_ats: vec![
+                wardens_protocol::package::header_cast_at(&r.envelope.package).unwrap_or(0),
+            ],
             digests: vec![r.digest],
             body_hashes: vec![address(&r.envelope)],
             voter_ids: vec![r.voter_id],
             nonces: vec![r.nonce],
             cts: vec![r.cts.clone()],
+            sums: None,
         }),
         acks: Default::default(),
         nacked: Default::default(),

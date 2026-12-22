@@ -1530,3 +1530,37 @@ async fn the_parked_path_is_bounded_per_voter_and_in_total() {
     s.wait_status(&other, "logged", logged).await;
     s.c.kill().await;
 }
+
+/// HUB-7: the worker keeps no envelope of a batch in custody. A whole batch commits with the
+/// sums of its loaded window; one with a NACKed package taken out sums the rest again from their
+/// bodies. Either way the stored running sums equal a recount of the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_sums_after_a_nack_removal_equal_a_recount_of_the_log() {
+    use wardens_protocol::tally::CommitmentSums;
+    let mut s = Setup::new("nack-sums", |_| {}).await;
+    let whole = [s.ballot(3), s.ballot(4)];
+    s.submit(&whole).await.expect("commits whole");
+    let b = [s.ballot(0), s.ballot(1), s.ballot(2)];
+    s.nack(0, &[&b[1]]);
+    s.nack(1, &[&b[1]]);
+    let r = s.submit(&b).await.expect("the rest commits");
+    assert_eq!(r.certificate.k, 2);
+    let path = s.c.dir.join("hub.db");
+    let conn = wardens_hub::store::open_reader(&path).unwrap();
+    let files = wardens_hub::bodies::FileBodies::open(&path);
+    let params = s.org.params.clone();
+    let mut recount = CommitmentSums::new(&params);
+    for n in 0..=r.certificate.batch_no {
+        let (_, envs) = wardens_hub::store::batch(&conn, &files, &params.election_id, n)
+            .unwrap()
+            .unwrap();
+        for e in envs {
+            let pkg = wardens_protocol::package::parse_package(&params, &e.package).unwrap();
+            recount.add(&pkg).unwrap();
+        }
+    }
+    assert_eq!(recount.count(), 4);
+    let running = wardens_hub::store::running_sums(&conn, &params).unwrap();
+    assert_eq!(running, recount);
+    s.c.kill().await;
+}

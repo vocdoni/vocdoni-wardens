@@ -1491,7 +1491,13 @@ leaves it with its ciphertexts and a refusal record (`ingest_refused`). A row wh
 one whose body the hub cannot read at that moment (an I/O error on its own check) stays queued. A refusal never
 deletes the ciphertexts of a digest that the log or the quarantine holds. While a batch is in
 custody the worker reads the next window; it re-reads the rows' state before the offer, so a refusal
-or a terminal state in between wins. A commit (`commit_batch`) takes its rows out of the queue in
+or a terminal state in between wins. Neither window keeps an envelope in memory: each package is
+read from its body, checked against its digest, added to the window's commitment sums and dropped,
+so the worker holds per row its header fields and ciphertexts (about 5.6 KB at ν = 5, against
+about 63 KB with the envelope). A batch that offers every row of its window commits with those
+sums; one that lost or gained a package (a NACK, a hold, a refusal before the offer) sums its
+packages again from their bodies at the commit, and a hold or a park reads the envelopes it needs
+from the bodies too. A commit (`commit_batch`) takes its rows out of the queue in
 its transaction, and the worker forms the next batch at once, without waiting for a tick; it does
 the same after an offer whose rows all left the queue. A verified NACK moves a row to the quarantine
 in the transaction that holds or parks it (its ciphertexts stay, the quarantine owns them); a NACKed
