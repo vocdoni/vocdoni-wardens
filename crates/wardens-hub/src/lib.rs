@@ -151,6 +151,8 @@ pub struct AppInner {
     /// Close and deadline-extension bodies being read, in KiB: apart from `body_budget`, so large
     /// uploads never keep an organizer from closing.
     pub control_budget: Arc<tokio::sync::Semaphore>,
+    /// KiB of complaint and Ready answers being written ([`api::ANSWER_BUDGET_KIB`]).
+    pub answer_budget: Arc<tokio::sync::Semaphore>,
     /// Seats for the HTTP reads that build large responses (census, log, batches).
     pub heavy_reads: api::HeavySeats,
     /// Seats and rate of the body route, apart from every database reader.
@@ -558,6 +560,7 @@ async fn finish_start(
         body_budget,
         refusal_drains: Arc::new(tokio::sync::Semaphore::new(config.refusal_drains)),
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
+        answer_budget: Arc::new(tokio::sync::Semaphore::new(api::ANSWER_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),
         body_seats: api::BodySeats::new(config.body_reads),
         explorer,
@@ -785,6 +788,18 @@ impl HubHandle {
     #[cfg(feature = "test-hooks")]
     pub async fn hold_readers(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.app.db.hold_readers().await
+    }
+
+    /// Takes the whole complaint and Ready answer budget until the guard drops.
+    #[cfg(feature = "test-hooks")]
+    pub async fn hold_answer_budget(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let kib = u32::try_from(api::ANSWER_BUDGET_KIB).ok()?;
+        self.app
+            .answer_budget
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .ok()
     }
 
     /// How many tampered catch-up ciphertext answers this hub served.
