@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
+use wardens_ballot::cost::OverBudget;
 use wardens_ballot::params::{PROOF_SUITE, StarkElectionParams};
 use wardens_ballot::public::{LayoutError, public_values};
 use wardens_crypto::lattice::Matrix;
@@ -48,6 +49,9 @@ pub enum ProveError {
     LegacySuite,
     #[error("public values: {0}")]
     Layout(#[from] LayoutError),
+    /// The policy's estimated prover memory is over the browser budget (`wardens_ballot::cost`).
+    #[error(transparent)]
+    Budget(#[from] OverBudget),
     /// Every attempt drew a LogUp `beta` in the base field (each about 2^-64).
     #[error("lookup challenge in the base field on every attempt")]
     BaseFieldChallenge,

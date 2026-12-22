@@ -93,7 +93,8 @@ fn versions_name_every_protocol_constant_and_error() {
             "Internal",
             "Unavailable",
             "ProtocolVersion",
-            "BodiesMissing"
+            "BodiesMissing",
+            "ProverBudget"
         ])
     );
     assert_eq!(

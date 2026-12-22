@@ -232,7 +232,8 @@
       "Internal",
       "Unavailable",
       "ProtocolVersion",
-      "BodiesMissing"
+      "BodiesMissing",
+      "ProverBudget"
     ],
     "packageVersion": 8,
     "paramsVersion": 5,

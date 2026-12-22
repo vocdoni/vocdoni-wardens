@@ -2088,16 +2088,28 @@ read.
 
 The hub handles `CreateElection` in this order, each step refusing before the next: the organizer
 allowlist on the leading params; the body, a policy over 8,192 bytes refused `BadRequest`;
-`params.validate`; an existing election id; the committee connected; the organizer signature;
-only then the policy against the signed params (`InvalidParams`), the census
-(`check_creation_census` with the policy's `max_weight`, then `StarkElectionParams::check_census`
-in census mode, `CensusMismatch`) and `PolicyValidator::register`. It stores the election and the
-policy bytes in one transaction (`election_policies`, written once, never deleted); if that
-fails and no row of the election exists, it unregisters the policy. A worker that reaches a
-terminal state unregisters its election. On start the hub registers the stored policy of every
-election that is not terminal before it serves any route or session; a policy that fails to
-register is logged at error level and that election refuses every ballot (`InvalidProof`), and
-the hub still starts.
+`params.validate`; an existing election id; the committee connected; the organizer signature; only
+then the policy against the signed params (`InvalidParams`), its prover budget (`ProverBudget`,
+below), the census (`check_creation_census` with the policy's `max_weight`, then
+`StarkElectionParams::check_census` in census mode, `CensusMismatch`) and
+`PolicyValidator::register`. It stores the election and the policy bytes in one transaction
+(`election_policies`, written once, never deleted); if that fails and no row of the election exists,
+it unregisters the policy. A worker that reaches a terminal state unregisters its election. On start
+the hub registers the stored policy of every election that is not terminal before it serves any
+route or session; a policy that fails to register is logged at error level and that election refuses
+every ballot (`InvalidProof`), and the hub still starts.
+
+The prover budget. A voter proves on one thread, in the browser for the web SDK, and the prover's
+memory grows with ν and the policy's width ([Measured numbers](#143-measured-numbers)).
+`wardens_ballot::cost::prover_memory_estimate` estimates it from the size of every table's
+low-degree extensions under the current profile, scaled to stay above the measured WASM runs
+(`estimate_covers_the_measured_wasm_shapes` pins five, each within 12 % below it). The hub refuses a
+policy whose estimate is over `WASM_PROVER_BUDGET_BYTES` (1 GiB) with 400 `ProverBudget`, and the
+voter SDK (`wardens_circuit::voter::build_unsigned`, so the WASM SDK too, as `VerificationError`
+`prover_budget`) refuses to start such a proof. Only policies with ν ≥ 15 and a wide T_ballot reach
+it, such as 64 fields of 16-bit or wider values. This is an admission rule of the hub, not a
+validity rule: `StarkElectionParams::validate`, the wardens and auditors do not check it, and an
+election created before it, or by another hub, stays valid.
 
 A warden obtains the policy from the hub's policy route at the key ceremony and checks, registers
 and stores it before it keys ([Eligibility and election setup order](#87-eligibility-and-election-setup-order)).
@@ -3161,9 +3173,10 @@ hand: there are no policy directories.
 
 A warden keys every well-formed election its hub forwards: the hub's organizer allowlist
 ([Limits](#155-limits)) is the only admission control, and a warden does not inspect policies by
-hand. The hub creates, and a warden keys, only an election whose policy is registered, whose
-signed params are the policy's and whose params carry `FLAG_VERIFIED`; anything else gets
-`InvalidParams` or `BadRequest` before any key exists. Fail-closed: the hub admits no ballot of an
+hand. The hub creates, and a warden keys, only an election whose policy is registered, whose signed
+params are the policy's and whose params carry `FLAG_VERIFIED`; anything else gets `InvalidParams`
+or `BadRequest` before any key exists, and a policy over the voter's prover budget gets
+`ProverBudget` ([Ballot policy](#74-ballot-policy)). Fail-closed: the hub admits no ballot of an
 election without a registered policy (`InvalidProof`), and a warden acks no batch without one.
 `warden policy --data-dir D --election ID` prints the election id, the ballot rules digest (to
 compare with the signed params), the policy digest, the organizer key digest, the committee shape,
@@ -3644,9 +3657,10 @@ blowup, so it follows ν first (T_ntt has 512 rows from ν = 15) and the width o
 The last row is 99 % of the widest T_ballot a policy can have, which packing allows only with a
 voter cap of 1 or 2; at ν = 16 a cap of 1,000 still allows an estimated 0.87 to 0.94 GB. Its
 1,038.9 MB is 97 % of the 1 GiB that `scripts/wasm-bench.sh` allows, and mobile browsers often stop
-a tab well below that. The P16x4 profile of earlier elections needs about a quarter of this memory
-(53 MB at 5 / 3 and 146 MB at 16 / 9, BENCHMARK.md). Intel i9-14900K figures for P64x4 are in
-BENCHMARK.md "Ballot STARK, profile P64x4".
+a tab well below that; the hub refuses to create that election ([Ballot policy](#74-ballot-policy)).
+The P16x4 profile of earlier elections needs about a quarter of this memory (53 MB at 5 / 3 and
+146 MB at 16 / 9, BENCHMARK.md). Intel i9-14900K figures for P64x4 are in BENCHMARK.md "Ballot
+STARK, profile P64x4".
 
 Larger ballots, measured with P16x4 (BENCHMARK.md). "Heavy" is a voter cap of 10^6, values 0 to 15,
 cost exponent 3, weighted with `max_weight = 2^32 − 1`: one lane per field. "Approval" is 64
@@ -4284,7 +4298,8 @@ backup policy of warden machines.
   P64x4 that takes 0.2 GB and about 0.8 s at ν = 5, 0.6 GB and about 2.4 s at ν = 16, and up to
   1.04 GB and 4.0 s cold near the widest policy (desktop Node, [Measured
   numbers](#143-measured-numbers)). A phone is slower and may stop a tab that large: a voter whose
-  device cannot prove cannot vote, and nothing in the proof or the policy checks the device.
+  device cannot prove cannot vote. The hub refuses only policies estimated over 1 GiB
+  ([Ballot policy](#74-ballot-policy)); nothing checks the voter's device.
 - Table heights. T_ntt has 128 rows up to ν = 7, 256 up to 14 and 512 above; T_prod has 128 rows
   up to ν = 8 and 256 above. Those are where the cost steps up (see [Measured numbers](#143-measured-numbers)).
 - Lanes and fields. T_prod's width grows with the number of lanes and T_ballot's with the number

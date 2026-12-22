@@ -54,6 +54,8 @@ pub fn build_unsigned<R: CryptoRng + ?Sized>(
     if keys.params != p.wardens {
         return Err(ProveError::Package);
     }
+    // Before any work: a browser that proves a policy over the budget may lose the tab.
+    wardens_ballot::cost::check_prover_budget(p)?;
     if weight == 0 || weight > p.max_weight {
         return Err(ProveError::Weight);
     }
@@ -143,5 +145,38 @@ mod tests {
         assert_eq!(env.voter_sig, signed.voter_sig);
         c.verify(&pkg, weight, env.validity_proof.as_deref().unwrap())
             .unwrap();
+    }
+
+    /// A policy over the browser's prover budget (64 fields of 20-bit values at ν = 16) is
+    /// refused before any package is built.
+    #[test]
+    fn a_policy_over_the_prover_budget_is_refused() {
+        let mode = BallotMode {
+            num_fields: 64,
+            min_value: 0,
+            max_value: (1 << 20) - 2,
+            unique_values: false,
+            cost_exponent: 2,
+            max_value_sum: ((1 << 20) - 2u64).pow(2) * 64,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: false,
+        };
+        let f = fixture(16, 16, mode, 1, 1, 32);
+        let c = ElectionCircuit::new(f.policy.clone()).unwrap();
+        let votes = vec![1; 64];
+        let res = build_unsigned(
+            &c,
+            &f.keys,
+            &f.voter_id(0),
+            &votes,
+            1,
+            f.keys.params.start,
+            &mut StdRng::seed_from_u64(5),
+        );
+        let Err(ProveError::Budget(e)) = res else {
+            panic!("{res:?}");
+        };
+        assert!(e.estimate > e.budget, "{e:?}");
     }
 }
