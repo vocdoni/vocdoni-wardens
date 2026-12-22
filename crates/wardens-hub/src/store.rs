@@ -2306,6 +2306,22 @@ pub fn election_state(
     }
 }
 
+/// `f` and whether the election is terminal, in one read transaction (`None` for an unknown
+/// election), so an answer is marked final only if the data read is the final data.
+pub fn with_state<T>(
+    conn: &Connection,
+    eid: &ElectionId,
+    f: impl FnOnce(&Connection) -> Result<T, HubStoreError>,
+) -> Result<Option<(T, bool)>, HubStoreError> {
+    let _snapshot = (conn.is_autocommit())
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let Some(state) = election_state(conn, eid)? else {
+        return Ok(None);
+    };
+    Ok(Some((f(conn)?, state.is_terminal())))
+}
+
 pub fn non_terminal_elections(conn: &Connection) -> Result<Vec<ElectionId>, HubStoreError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT election_id FROM elections WHERE state IN {LIVE_STATES}"

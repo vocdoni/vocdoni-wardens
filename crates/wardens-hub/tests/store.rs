@@ -2097,3 +2097,33 @@ fn a_live_legacy_suite_election_at_schema_22_is_refused_as_unfinished() {
     let after = hub_store::check_upgrade(&path).unwrap();
     assert_eq!((after.version, after.refusal), (23, None));
 }
+
+/// ARCH-1: an audit answer and the state that decides its caching come from one snapshot, so
+/// a close committed while the answer is read cannot mark a log still growing as final.
+#[test]
+fn an_audit_read_and_its_state_share_one_snapshot() {
+    let path = tmpdir("audit_snapshot").join("hub.db");
+    let conn = hub_store::open(&path).unwrap();
+    let eid = [31u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    let reader = hub_store::open_reader(&path).unwrap();
+    let state = |c: &rusqlite::Connection| -> Result<String, hub_store::HubStoreError> {
+        let sql = "SELECT state FROM elections WHERE election_id = ?1";
+        Ok(c.query_row(sql, [eid.as_slice()], |r| r.get(0))?)
+    };
+    let read = hub_store::with_state(&reader, &eid, |tx| {
+        conn.execute(
+            "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
+            [eid.as_slice()],
+        )
+        .unwrap();
+        state(tx)
+    });
+    assert_eq!(read.unwrap(), Some(("ready".to_string(), false)));
+    let again = hub_store::with_state(&reader, &eid, state).unwrap();
+    assert_eq!(again, Some(("finished".to_string(), true)));
+    assert_eq!(
+        hub_store::with_state(&reader, &[1; 32], state).unwrap(),
+        None
+    );
+}

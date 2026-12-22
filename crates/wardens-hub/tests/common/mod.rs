@@ -430,6 +430,16 @@ impl Http {
         (s, r.bytes().await.unwrap().to_vec())
     }
 
+    /// GET returning `(status, Cache-Control header)`.
+    pub async fn get_cache(&self, path: &str) -> (u16, Option<String>) {
+        let r = (self.client.get(format!("{}{path}", self.base)))
+            .send()
+            .await
+            .unwrap();
+        let cc = (r.headers().get("cache-control")).map(|v| v.to_str().unwrap().to_string());
+        (r.status().as_u16(), cc)
+    }
+
     /// POST with the protocol header, as the SDKs send it.
     pub async fn post(&self, path: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
         let (s, _, b) = self.post_retry_after(path, body).await;
