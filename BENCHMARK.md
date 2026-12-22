@@ -25,8 +25,8 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 | Verified, single machine | largest 20,000 voters at ν = 5; 97 proofs/s on 32 threads (about 6 per physical core), 27/s at ν = 16; verified ingest about 110 ballots/s with one batch in flight |
 | Warden tally | 1.44 ms of CPU per counted ballot per warden; 0.30 ms of wall time per counted ballot with five wardens on 32 threads (5 minutes at 10^6) |
 | Receipt check | light: 220 KB and 3 ms at ν = 5 at any size; full: about 64 KB per ballot (verified; batches are read newest first, so a revote costs no second read, and excluded packages are kept for their complaints up to 64 MiB, so no batch is read twice for an honest hub: an in-memory election of 200 voters with 10 % revotes went from 13.0 MB to 9.2 MB, -29 %, and with 9 exclusions spread over its 22 batches from 12.3 MB to 8.9 MB once they are kept; the proof phase reads bodies while it checks those already read: on a simulated WAN of 159 ms per body read and 2.2 ms per check, 199 bodies, the audit with proofs took 4.7 to 5.2 s instead of 6.7 to 7.0 s, not measured on a real WAN), the unverified audit 119 KB per ballot at 1.1 GB/s (unverified, historical); verified LAN audit with every proof 104 s for 76 GB |
-| Complaint proof, profile P64x4 (current, 0xC7) | 3.0 to 3.1 s on one thread, 0.53 s on 32; 1.70 MB; 2.20 to 2.24 GB peak; 28 to 38 ms cold verify, 6 ms cached; 104.90 / 101.95 / 100.14 proven bits ([Complaint proofs](#complaint-proofs)) |
-| Complaint proof, profile P32x4 (0xC6, earlier elections) | 1.66 to 1.74 s on one thread, 0.30 to 0.32 s on 32; 2.0 MB; 1.12 to 1.16 GB peak; 28 to 32 ms cold verify, 6 ms cached (Intel i9-14900K, [Complaint proofs](#complaint-proofs)) |
+| Complaint proof, profile P32x4 (current, 0xC6) | 1.66 to 1.74 s on one thread, 0.30 to 0.32 s on 32; 2.0 MB; 1.12 to 1.16 GB peak, so a 1.25 GiB proving slot (15 slots in a 24 GB container); 28 to 32 ms cold verify, 6 ms cached; 105.05 / 101.99 / 100.20 proven bits (Intel i9-14900K, [Complaint proofs](#complaint-proofs)) |
+| Complaint proof, profile P64x4 (0xC7, `0xB7 0xC7` elections) | 3.0 to 3.1 s on one thread, 0.53 s on 32; 1.70 MB; 2.20 to 2.24 GB peak; 28 to 38 ms cold verify, 6 ms cached; 104.90 / 101.95 / 100.14 proven bits ([Complaint proofs](#complaint-proofs)) |
 | Complaint proof (P16, earlier elections) | 0.92 s on one thread, 0.21 s on 16; 2.44 MB; 30 ms cold verify, 7.5 ms cached (same Intel i9-14900K) |
 
 Download and disk figures were measured with version 7 packages; a version 8 public package is
@@ -107,7 +107,7 @@ aggregate check and the commitment sums are negligible next to them.
 
 ## Ballot STARK, suite 0xB7
 
-New elections prove under suite `[0xB7, 0xC7]` (SPEC.md "STARK security"): T_ntt packs seven range
+New elections prove under suite `[0xB7, 0xC6]` (SPEC.md "STARK security"): T_ntt packs seven range
 lookups per LogUp column, T_prod takes chunks of 8 NTT positions when the policy's prover-memory
 estimate with them is within 1 GiB (else 16), the FRI profile P64x4q29 (29 queries, query, commit
 and batch proof of work of 22, 12 and 23 bits, a final polynomial of 128 coefficients, caps of 16
@@ -452,32 +452,13 @@ committee needs over 0.59 GB, and a policy near the widest about 1.04 GB (the ta
 
 ## Complaint proofs
 
-New complaints (`0xC7`) prove under P64x4: blowup 64, 4-to-1 folding, 30 queries, query, commit and
-batch proof of work of 20, 9 and 21 bits (a query fewer or a bit less at any site falls below 100),
-caps of 32 digests: at least 104.90 proven bits under DKT26, 101.95 under BCHKS25 at its proof's
-proximity parameter and 100.14 read literally (weakest round; 102.91, 99.81 and 97.86 summed),
-107.06 conjectured (`complaint_keeps_100_bits`). Measured with `complaint-bench --runs 3` on this
-machine while it was shared (times indicative):
-
-| Kind | Threads | Prove | Verify, cold | Verify, setup cached | Proof | Peak RSS |
-|---|---|---|---|---|---|---|
-| seed claim | 1 | 3.107 s | 38 ms | 6 ms | 1,704,735 B | 2.20 GB |
-| malformed claim | 1 | 3.049 s | 38 ms | 6 ms | 1,702,655 B | 2.20 GB |
-| seed claim | 32 | 0.531 s | 28 ms | 6 ms | 1,703,295 B | 2.24 GB |
-| malformed claim | 32 | 0.533 s | 28 ms | 6 ms | 1,702,047 B | 2.24 GB |
-
-The proof is 15 % smaller than P32x4's for about 1.8 times the prove time and twice the memory, so
-a warden's proving slot takes 2.5 GiB. The verification's P64x4 setting (proof of work 20 / 12 /
-23) has more margin (100.69 read literally) but is not the cheapest; the shipped one grinds about a
-third of its hashes for the same size. The P32x4 measurements below are those of the `0xC6`
-complaints of earlier elections.
-
-Complaints of `0xC6` elections prove under P32x4: blowup 32, 4-to-1 folding, 36 queries, query, commit
+New complaints (`0xC6`) prove under P32x4: blowup 32, 4-to-1 folding, 36 queries, query, commit
 and batch proof of work of 20, 8 and 20 bits, caps of 32 digests. They have at least 105.05 proven
 bits under DKT26, 101.99 under BCHKS25 at its proof's proximity parameter and 100.20 under BCHKS25
 read literally (weakest round; 103.05, 100.69 and 97.94 summed over the rounds), 107.06
 conjectured, for both claims by every warden index (`complaint_keeps_100_bits`). The earlier
-profile, P16 with 45 queries and a 14-bit batch proof of work (`0xC5`), had 100.48, 97.73 and 95.08.
+profiles had 100.48, 97.73 and 95.08 (P16 with 45 queries and a 14-bit batch proof of work,
+`0xC5`) and 104.90, 101.95 and 100.14 (P64x4, `0xC7`, below).
 
 Measured on an Intel Core i9-14900K with `complaint-bench`, built with `--features parallel`, one
 thread pinned with `taskset`. Each configuration ran in fresh processes of five proofs each, so
@@ -501,6 +482,27 @@ B/complaint-bench --threads <t> --kind <seed|malformed> --runs 5
 
 Both claims cost the same; one thread to 32 is 5.4 times faster.
 
+The `0xC7` complaints of `0xB7 0xC7` elections prove under P64x4: blowup 64, 30 queries, query,
+commit and batch proof of work of 20, 9 and 21 bits (a query fewer or a bit less at any site falls
+below 100), caps of 32 digests: 104.90 / 101.95 / 100.14 proven bits (weakest round; 102.91, 99.81
+and 97.86 summed), 107.06 conjectured. Measured with `complaint-bench --runs 3` on the AMD Ryzen 9
+9950X3D while it was shared (times indicative):
+
+| Kind | Threads | Prove | Verify, cold | Verify, setup cached | Proof | Peak RSS |
+|---|---|---|---|---|---|---|
+| seed claim | 1 | 3.107 s | 38 ms | 6 ms | 1,704,735 B | 2.20 GB |
+| malformed claim | 1 | 3.049 s | 38 ms | 6 ms | 1,702,655 B | 2.20 GB |
+| seed claim | 32 | 0.531 s | 28 ms | 6 ms | 1,703,295 B | 2.24 GB |
+| malformed claim | 32 | 0.533 s | 28 ms | 6 ms | 1,702,047 B | 2.24 GB |
+
+That proof is 15 % smaller than P32x4's for about 1.8 times the prove time and twice the memory: a
+proving slot of 2.5 GiB instead of 1.25 GiB. A 24 GB container (2 GiB of headroom, 0.7 GB used)
+runs 7 complaint proofs at once instead of 15, so by `ready_deadline` (30 min) a warden proves
+about 7 × 1800 / 3.1 ≈ 4,060 complaints instead of 15 × 1800 / 1.7 ≈ 15,900 (−74 %; −45 % at a
+fixed 4 slots). Failing an election with forced complaints gets that much cheaper, while
+complaints are rare enough that their size barely matters, so new elections went back to P32x4
+(`0xC6`); `0xC7` proofs are verified, never made.
+
 The profile was chosen among these candidates, each the cheapest setting at its blowup that clears
 100 proven bits under all three accountings (measured in one session on the same host with
 another job running, seed claim, seven proofs per cell; batch PoW 20 bits in each). The proven
@@ -516,7 +518,9 @@ columns are DKT26 / BCHKS25 at its proof's `m` / BCHKS25 read literally, weakest
 
 At blowup 16 proof of work alone reaches the floors at the old size and speed. P32x4 cuts the proof
 by 18 % at 1.8 times the one-thread prove time and twice the memory; P64x4 would cut 12 % more for
-1.9 and 1.9 times again; `0xC7` takes it at 30 queries.
+1.9 and 1.9 times again (`0xC7` took it at 30 queries). A warden proves about `proving_slots` / 1.7
+complaints a second, and the default slot budget is one per 1.25 GiB of free memory (SPEC.md
+"Sizing").
 
 ## Admission
 
