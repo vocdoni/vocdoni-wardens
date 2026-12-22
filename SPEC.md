@@ -1293,7 +1293,11 @@ first byte), which holds exactly those bytes; hub.db holds none of them. A `ball
 holds the address, `len`, `env_len` and `proof_purged`, one row per address and election
 (`UNIQUE (election_id, body_hash)`; a row without an address is refused). The request handler
 writes each admitted envelope to `<election>/tmp/<body_hash hex>.<random>` and fsyncs it before it
-hands the job to the writer. In the enqueue group the writer inserts the row after every check of
+hands the job to the writer: on up to 8 threads per request and 16 hub-wide (each holds one body
+copy, at most 4 MiB, outside the body budget), every file fsynced before the job leaves and each
+staged file paired with its own row by position, never by completion order; a request whose
+staging fails unlinks what it wrote. A 125-body request of 490 KB bodies stages in about 20 ms
+instead of 70 to 80 ms. In the enqueue group the writer inserts the row after every check of
 that transaction passed; only for an inserted row it adds the address to the unlogged set (below)
 and hard-links the temporary file to the address (a file left there by a deleted row of the same
 bytes is replaced), fsyncs each touched directory once per group, then commits; the 202 follows
@@ -4201,6 +4205,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   admission seat, so unauthenticated requests can push honest submitters to `Busy`; they store
   nothing, since only an envelope signed by an eligible voter is queued. A deployment SHOULD put a
   per-client rate limit in front of the batch route.
+- Staging a request's bodies runs after its admission seat is released, on at most 16 threads
+  hub-wide; each holds one body copy (at most 4 MiB), so staging adds at most 64 MiB outside the
+  body budget.
 - The hub's database has one writer and 4 read-only WAL connections for the protocol API.
   `GET /census`, `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large
   responses and share `--heavy-reads` seats (default 4); a request that finds none free within

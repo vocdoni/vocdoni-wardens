@@ -14,6 +14,44 @@ use wardens_protocol::wire::{AdmissionError, PackageStatus, SubmitOutcome as O};
 
 const EID: [u8; 32] = [0x51; 32];
 
+/// HUB-2: a request's bodies are staged on several threads, each file still under its own row:
+/// bodies of distinct sizes come back in row order. Staging that fails leaves no temporary file.
+#[test]
+fn staged_bodies_keep_their_row_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_, conn) = store_with("stage_order", &[EID]);
+    let files = wardens_hub::bodies::FileBodies::of(&conn);
+    let rows: Vec<_> = (1..=40u8)
+        .map(|d| {
+            let mut r = row(d, d);
+            r.envelope.package.extend(vec![d; usize::from(d) * 37]);
+            r.digest = wardens_protocol::package::pkg_digest(&r.envelope.package);
+            r
+        })
+        .collect();
+    let staged = hub_store::stage_job(&files, &job(EID, rows.clone())).unwrap();
+    assert_eq!(staged.0.len(), rows.len());
+    for (s, r) in staged.0.iter().zip(&rows) {
+        let bytes = wardens_protocol::body::body_bytes(&r.envelope).unwrap();
+        assert_eq!((s.hash, s.len), (address(&r.envelope), bytes.len() as u64));
+        assert_eq!(std::fs::read(&s.tmp).unwrap(), bytes);
+    }
+    drop(staged);
+    assert!(files.tmp_files().unwrap().is_empty());
+    let tmp = (files
+        .address(&EID, &[0; 32])
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap())
+    .join("tmp");
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = hub_store::stage_job(&files, &job(EID, rows));
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(failed.is_err());
+    assert!(files.tmp_files().unwrap().is_empty());
+}
+
 /// AC14: two submissions of the same bytes, in one group and in the next, are `AlreadyQueued`;
 /// each one's temporary file is unlinked by its own name and the first row's file stays.
 #[test]
