@@ -1361,6 +1361,83 @@ fn the_light_check_pins_the_election() {
     );
 }
 
+/// SDK-3: the light check's four reads after the key set go out together; an unfrozen election
+/// still reports `MissingFreezeCertificate`, however soon another read fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_light_check_reads_its_evidence_at_once() {
+    use common::Handler;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wardens_protocol::wire::{
+        CountedProofResponse, FreezeResponse, SumsResponse, decode, encode, routes,
+    };
+    use wardens_sdk::verify_ballot_counted_light;
+    let f = fixture();
+    let id = f.params.election_id;
+    let receipt = f.counted[0];
+    let serve = |unfrozen: bool| {
+        let mut m = common::election_routes(&f.data.data, Some(&f.data.evidence));
+        let sums = SumsResponse {
+            sums: f.sums.encode(),
+        };
+        m.insert(
+            format!("GET {}", routes::sums(&id)),
+            (200, encode(&sums).unwrap()),
+        );
+        let counted = CountedProofResponse {
+            proof: CountedTree::new(f.counted.iter().copied()).prove(&receipt),
+            body: None,
+        };
+        let path = format!("GET {}", routes::counted(&id, &receipt));
+        m.insert(path, (200, encode(&counted).unwrap()));
+        if unfrozen {
+            let key = format!("GET {}", routes::freeze(&id));
+            let mut fr: FreezeResponse = decode(&m[&key].1).unwrap();
+            fr.certificate = None;
+            m.insert(key, (200, encode(&fr).unwrap()));
+            m.remove(&format!("GET {}", routes::sums(&id)));
+        }
+        let slow: Vec<String> = [
+            routes::freeze(&id),
+            routes::sums(&id),
+            routes::counted(&id, &receipt),
+            routes::result(&id),
+        ]
+        .into_iter()
+        .collect();
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let inner = common::static_routes(m);
+        let (n, top) = (now.clone(), most.clone());
+        let h: Handler = Arc::new(move |m, p, b| {
+            if !slow.iter().any(|s| s == p) {
+                return inner(m, p, b);
+            }
+            top.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            // The freeze answers last, so a sooner failure would win if errors were not ordered.
+            let ms = if p.ends_with("/freeze") { 400 } else { 200 };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            n.fetch_sub(1, Ordering::SeqCst);
+            inner(m, p, b)
+        });
+        (h, most)
+    };
+    let (h, most) = serve(false);
+    let c = HubClient::new(&common::serve(h).await, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_ballot_counted_light(&c, &id, &f.trusted, &f.params, &receipt).await;
+    assert!(matches!(out, Ok(Ok(_))), "{out:?}");
+    assert_eq!(most.load(Ordering::SeqCst), 4, "reads in flight at once");
+    let (h, _) = serve(true);
+    let c = HubClient::new(&common::serve(h).await, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_ballot_counted_light(&c, &id, &f.trusted, &f.params, &receipt).await;
+    assert!(
+        matches!(
+            out,
+            Err(SdkError::Verify(VerifyError::MissingFreezeCertificate))
+        ),
+        "{out:?}"
+    );
+}
+
 // ------------------------------------------------------------------ proofs from the body route
 
 mod bodies {
