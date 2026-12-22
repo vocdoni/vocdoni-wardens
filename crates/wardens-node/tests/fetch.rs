@@ -267,6 +267,60 @@ async fn one_announcement_is_reported_in_one_envelopes_checked() {
     }
 }
 
+/// SPEC.md "Custody": a flush over `RECORD_GROUP_BODIES` is recorded in one transaction and
+/// reported in one `EnvelopesChecked`, so the hub offers the whole request in one batch.
+#[tokio::test]
+async fn a_flush_of_40_bodies_is_reported_in_one_envelopes_checked() {
+    let mut h = Harness::new("fetch_one_flush", election(&[0, 1, 2], 2, 2, 1, 40, 317));
+    h.ready().await;
+    let (_, envs) = ballots(&mut h, 0..40);
+    announce(&h, &envs).await;
+    let (v, f) = reported_n(&h.hub, 40, WAIT).await;
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(v, digests(&envs), "in queue order");
+    assert_eq!(h.hub.checked().len(), 1, "one report");
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 40);
+}
+
+/// Crash safety of the record: a warden killed after a record commit and before its report
+/// sends nothing; after a restart the recorded bodies are reported without a second read.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_crash_after_the_record_commit_reports_nothing_and_the_restart_reports_without_a_read() {
+    use wardens_node::hooks::{NodeCrashPoint, NodeHooks};
+    let mut h = Harness::new("fetch_crash_record", election(&[0, 1, 2], 2, 2, 1, 40, 318));
+    h.ready().await;
+    h.node = open_node(&h.dir, &h.hub, &h.e).with_hooks(NodeHooks {
+        crash_at: Some(NodeCrashPoint::AfterBodiesRecorded),
+        ..NodeHooks::default()
+    });
+    let (_, envs) = ballots(&mut h, 0..40);
+    announce(&h, &envs).await;
+    let deadline = Instant::now() + WAIT;
+    while !h.node.is_dead() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(h.node.is_dead());
+    assert!(h.hub.checked().is_empty(), "reported before the restart");
+    let recorded: Vec<Digest> = {
+        let db = h.db();
+        let mut st = db.prepare("SELECT body_hash FROM validated").unwrap();
+        st.query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .map(|b| b.unwrap().try_into().unwrap())
+            .collect()
+    };
+    assert!(!recorded.is_empty(), "the group is durable");
+    h.node = open_node(&h.dir, &h.hub, &h.e);
+    announce(&h, &envs).await;
+    let (v, f) = reported_n(&h.hub, 40, WAIT).await;
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(v.len(), 40);
+    for hash in &recorded {
+        assert_eq!(hub_reads(&h.hub, hash), 1, "a recorded body read again");
+    }
+}
+
 /// SPEC.md "Limits": no redirect is followed, from a mirror or the hub, so the fetch token
 /// goes to the configured sources only.
 #[tokio::test]

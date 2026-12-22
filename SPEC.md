@@ -417,12 +417,15 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   own index.
 - **The verified set.** A warden acks only bodies it fetched and checked itself: eligibility,
   voter signature and proof against the election's signed params and registered policy, and
-  `cast_at` not over `CLOCK_SKEW` ahead of its clock. A body that passes is recorded, in groups
-  of at most `RECORD_GROUP_BODIES` (16) bodies or `RECORD_GROUP_WAIT` (25 ms) per
-  `synchronous=FULL` transaction: the package's public form in `package_bodies` and a `validated`
-  row keyed by `(election_id, pkg_digest)` with its `body_hash`, `verified_at` (the warden's
-  clock at the end of the check) and, for an announced body, the row's announced `seq`. Only
-  after that commit does `EnvelopesChecked` name it. A body that hashes right and fails a check
+  `cast_at` not over `CLOCK_SKEW` ahead of its clock. A body that passes is recorded with the
+  rest of its fetch flush in one `synchronous=FULL` transaction: whole flushes of at most
+  `RECORD_MAX_BODIES` (256) bodies and `RECORD_MAX_BYTES` (16 MiB) of packages each, a larger
+  flush split, and a queue still filling waits at most `RECORD_GROUP_WAIT` (25 ms) for
+  `RECORD_GROUP_BODIES` (16) bodies. It writes the package's public form in `package_bodies` and a
+  `validated` row keyed by `(election_id, pkg_digest)` with its `body_hash`, `verified_at` (the
+  warden's clock at the end of the check) and, for an announced body, the row's announced `seq`.
+  Only after that commit does `EnvelopesChecked` name it, and a flush's bodies are named together
+  once its last part committed, so the hub sees a request's rows ready at once. A body that hashes right and fails a check
   fails from every source, since its address fixes the bytes: it is kept in memory by address with
   its code (at most `ANNOUNCE_WINDOW` per election) and never fetched again for an offer. The set
   survives a restart; fetches in flight do not. A voter keeps at most `VALIDATED_PER_VOTER` (4)
