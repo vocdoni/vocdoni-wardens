@@ -1013,3 +1013,144 @@ fn audit_bytes() {
         );
     }
 }
+
+/// The test validator, each check taking `cost` (as a real proof does) and recorded.
+struct Timed {
+    cost: std::time::Duration,
+    spans: Mutex<Vec<(std::time::Instant, std::time::Instant)>>,
+}
+
+impl Timed {
+    fn new(cost: std::time::Duration) -> Self {
+        Timed {
+            cost,
+            spans: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl BallotValidator for Timed {
+    fn check(
+        &self,
+        params: &ElectionParams,
+        package: &Package,
+        weight: u64,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        let start = std::time::Instant::now();
+        std::thread::sleep(self.cost);
+        let r = validator().check(params, package, weight, proof);
+        self.spans
+            .lock()
+            .unwrap()
+            .push((start, std::time::Instant::now()));
+        r
+    }
+
+    fn serves(
+        &self,
+        params: &ElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        validator().serves(params)
+    }
+
+    fn max_weight(&self, params: &ElectionParams) -> Option<u64> {
+        validator().max_weight(params)
+    }
+
+    fn check_census(
+        &self,
+        params: &ElectionParams,
+        census: &[CensusEntry],
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        validator().check_census(params, census)
+    }
+}
+
+/// The revote plan's election, built once.
+fn revote_election() -> &'static VerifiedElectionData {
+    static D: OnceLock<VerifiedElectionData> = OnceLock::new();
+    D.get_or_init(|| build(&revote_plan(), Lie::None, Serve::Honest, 7))
+}
+
+/// A hub serving `d` on a runtime of its own whose body reads each take `delay`, and the
+/// arrival time of each body request.
+fn slow_hub(
+    d: &VerifiedElectionData,
+    delay: std::time::Duration,
+) -> (
+    tokio::runtime::Runtime,
+    String,
+    Arc<Mutex<Vec<std::time::Instant>>>,
+) {
+    let id = base().params.election_id;
+    let routes_map = election_routes(&d.data, Some(&d.evidence));
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let seen = arrivals.clone();
+    let bodies = format!("{}/bodies/", routes::election(&id));
+    let handler: common::Handler = Arc::new(move |m, p, _| {
+        if p.starts_with(&bodies) {
+            seen.lock().unwrap().push(std::time::Instant::now());
+            std::thread::sleep(delay);
+        }
+        (routes_map.get(&format!("{m} {p}")).cloned()).unwrap_or((404, b"not found".to_vec()))
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(16)
+        .enable_all()
+        .build()
+        .unwrap();
+    let url = rt.block_on(serve(handler));
+    (rt, url, arrivals)
+}
+
+/// The audit with proofs against `url`, checked with `v`; its wall time.
+fn timed_audit(url: &str, v: &Timed) -> std::time::Duration {
+    let b = base();
+    let id = b.params.election_id;
+    let start = std::time::Instant::now();
+    runtime().block_on(async {
+        let client = HubClient::new(url, std::time::Duration::from_secs(30)).unwrap();
+        verify_verified_election(&client, &id, &b.trusted, &b.complaints, Some(v))
+            .await
+            .unwrap();
+    });
+    start.elapsed()
+}
+
+/// SDK-4: body reads go on while the proofs already read are checked, so requests reach the hub
+/// during the checks.
+#[test]
+fn body_reads_go_on_during_the_proof_checks() {
+    let d = revote_election();
+    let (_hub, url, arrivals) = slow_hub(d, std::time::Duration::from_millis(20));
+    let v = Timed::new(std::time::Duration::from_millis(10));
+    timed_audit(&url, &v);
+    let spans = v.spans.lock().unwrap();
+    let arrivals = arrivals.lock().unwrap();
+    let during = (arrivals.iter())
+        .filter(|t| spans.iter().any(|(a, b)| a < *t && *t < b))
+        .count();
+    assert!(
+        during >= arrivals.len() / 4,
+        "{during} of {}",
+        arrivals.len()
+    );
+}
+
+/// The proof phase on a simulated WAN: each body read takes a round trip of 80 ms plus 494 KB
+/// at 6.25 MB/s (a 50 MB/s link shared by 8 reads), each check 2.2 ms; `cargo test --release -p
+/// wardens-sdk --lib proofs_on_a_slow_link -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement"]
+fn proofs_on_a_slow_link() {
+    let d = revote_election();
+    let (_hub, url, arrivals) = slow_hub(d, std::time::Duration::from_millis(80 + 79));
+    let v = Timed::new(std::time::Duration::from_micros(2_200));
+    let took = timed_audit(&url, &v);
+    println!(
+        "{} bodies read, audit with proofs {:.2} s",
+        arrivals.lock().unwrap().len(),
+        took.as_secs_f64()
+    );
+}

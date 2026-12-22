@@ -1971,7 +1971,8 @@ Ballot validity is checked from the bodies of the counted set only: the hub dele
 proofs at the terminal step, and the report says "proofs checked for the counted set only". After
 the batches, the complaints and the sums, the verification reads each counted package's body from
 `GET /bodies/{body_hash}` by the address its batch lists, up to 8 at a time (4 in WASM), the
-hub's default public seats. Bytes over the
+hub's default public seats, and checks the bodies already read, in parallel, while the next ones
+are read; errors are reported in log order. Bytes over the
 election's largest body, or that do not hash to that address, are refused before anything is
 decoded, and a body must hold that package signed by an eligible voter (`BadBody`); its proof must
 pass a `BallotValidator` built from the election's policy, with the voter's weight
