@@ -69,6 +69,10 @@ pub const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// Default of [`HubConfig::ready_wait`].
 pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(2);
 
+/// Default of [`HubConfig::member_answer_bytes`]: a freeze check fetches 4 complaints of up to
+/// 4 MiB at once.
+pub const DEFAULT_MEMBER_ANSWER_BYTES: usize = 16 << 20;
+
 /// Default of [`HubConfig::body_reads`].
 pub const DEFAULT_BODY_READS: usize = 8;
 
@@ -208,6 +212,10 @@ pub struct HubConfig {
     pub heavy_write_timeout: Duration,
     /// Slowest write, in bytes per second, a heavy response is given time for (default 1 MiB/s).
     pub heavy_write_rate: u64,
+    /// Bytes of complaint and Ready answers written at once to one committee member's fetch
+    /// token, per election (default 16 MiB), apart from the public 128 MiB; beyond it the
+    /// member shares the public budget. 0 turns member rooms off.
+    pub member_answer_bytes: usize,
     /// Census, log and batch responses served at once (default 4); half of them, rounded down,
     /// only to requests without browser headers (`Origin`, `Sec-Fetch-*`), so browsers cannot
     /// take every seat.
@@ -365,6 +373,7 @@ impl fmt::Debug for HubConfig {
             .field("refusal_drains", &self.refusal_drains)
             .field("heavy_write_timeout", &self.heavy_write_timeout)
             .field("heavy_write_rate", &self.heavy_write_rate)
+            .field("member_answer_bytes", &self.member_answer_bytes)
             .field("heavy_reads", &self.heavy_reads)
             .field("max_log_bytes", &self.max_log_bytes)
             .field("log_page_bytes", &self.log_page_bytes)
@@ -441,6 +450,7 @@ impl HubConfig {
             refusal_drains: 8,
             heavy_write_timeout: Duration::from_secs(10),
             heavy_write_rate: 1 << 20,
+            member_answer_bytes: DEFAULT_MEMBER_ANSWER_BYTES,
             heavy_reads: DEFAULT_HEAVY_READS,
             max_log_bytes: wardens_protocol::wire::MAX_LOG_BYTES,
             log_page_bytes: wardens_protocol::wire::MAX_BODY_BYTES,
@@ -550,6 +560,7 @@ mod tests {
             Arc::new(NoComplaints),
         );
         assert_eq!(c.admission_wait, Duration::from_secs(5));
+        assert_eq!(c.member_answer_bytes, 16 << 20);
         assert_eq!(
             (
                 c.max_queued_ballots,

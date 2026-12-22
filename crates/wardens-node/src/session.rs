@@ -128,6 +128,8 @@ pub struct SessionLink {
     outbound: Mutex<Option<Out>>,
     next_id: AtomicU64,
     awaited: Mutex<HashMap<u64, oneshot::Sender<HubToWarden>>>,
+    /// The last session's fetch token, sent on complaint and Ready reads (SPEC.md "Limits").
+    token: Mutex<Option<[u8; 32]>>,
 }
 
 impl Default for SessionLink {
@@ -136,11 +138,16 @@ impl Default for SessionLink {
             outbound: Mutex::default(),
             next_id: AtomicU64::new(1),
             awaited: Mutex::default(),
+            token: Mutex::default(),
         }
     }
 }
 
 impl SessionLink {
+    pub(crate) fn token(&self) -> Option<[u8; 32]> {
+        *lock(&self.token)
+    }
+
     fn set_outbound(&self, out: Option<Out>) {
         *lock(&self.outbound) = out;
         lock(&self.awaited).clear();
@@ -793,6 +800,7 @@ async fn connect_and_auth<A: HubApi + 'static>(
                 },
         } if warden_id == sh.node.warden_id() => {
             sh.node.core.session_accepted(fetch_token);
+            *lock(&sh.link.token) = Some(fetch_token);
             Ok((sink, stream))
         }
         Frame {

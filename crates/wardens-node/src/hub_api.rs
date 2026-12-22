@@ -172,9 +172,20 @@ impl HttpHubApi {
 
     /// GET `path` with an explicit response limit.
     async fn get_limited(&self, path: &str, max: usize) -> Result<Vec<u8>, NodeError> {
-        let resp = self
-            .client
-            .get(format!("{}{path}", self.base))
+        self.get_as(path, max, false).await
+    }
+
+    /// [`Self::get_limited`]; `member` sends the session's fetch token for the hub's member
+    /// room (SPEC.md "Limits"), on the client that follows no redirect.
+    async fn get_as(&self, path: &str, max: usize, member: bool) -> Result<Vec<u8>, NodeError> {
+        let url = format!("{}{path}", self.base);
+        let req = match self.link.token().filter(|_| member) {
+            Some(t) => (self.bodies.get(url))
+                .timeout(self.timeout)
+                .header(FETCH_TOKEN_HEADER, hex32(&t)),
+            None => self.client.get(url),
+        };
+        let resp = req
             .send()
             .await
             .map_err(|e| NodeError::Unreachable(e.to_string()))?;
@@ -343,7 +354,8 @@ impl HubApi for HttpHubApi {
     }
 
     async fn ready(&self, id: &ElectionId, index: u8) -> Result<ReadyResponse, NodeError> {
-        let r: ReadyResponse = decode(&self.get(&routes::ready(id, index)).await?)?;
+        let path = routes::ready(id, index);
+        let r: ReadyResponse = decode(&self.get_as(&path, MAX_BODY_BYTES, true).await?)?;
         if r.ready.index != index || r.ready.election_id != *id {
             return Err(NodeError::Verify("hub served another Ready".into()));
         }
@@ -360,7 +372,8 @@ impl HubApi for HttpHubApi {
         index: u8,
         digest: &Digest,
     ) -> Result<Vec<u8>, NodeError> {
-        let r: ComplaintResponse = decode(&self.get(&routes::complaint(id, index, digest)).await?)?;
+        let path = routes::complaint(id, index, digest);
+        let r: ComplaintResponse = decode(&self.get_as(&path, MAX_BODY_BYTES, true).await?)?;
         if (r.index, r.digest) != (index, *digest) {
             return Err(NodeError::Verify("hub served another complaint".into()));
         }

@@ -1502,3 +1502,46 @@ async fn verified_election_finishes_on_the_theta_th_valid_aggregate_without_a_ti
     assert_eq!(r.result.as_ref().unwrap().tally, vec![3]);
     c.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_freeze_completes_while_anonymous_readers_hold_the_answer_budget() {
+    // H1: readers that never finish reading keep the public complaint and Ready budget full
+    // from before the close to the end. The members' fetch tokens take rooms of their own, so
+    // the wardens still fetch warden 3's complaint, ack the freeze and sum.
+    let mut cfg = verified_cluster(3, Duration::from_secs(20));
+    cfg.hub.tally_deadline = Duration::from_secs(45);
+    let mut c = Cluster::start("vt-answer-budget", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3], 2, 2).await;
+    c.kill_warden(3).await;
+    c.wait_until_disconnected(&[3]).await;
+    let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
+    let mut ballots = build_ballots(&e.keys, &votes).await;
+    let bad = build_corrupt_ballot(&e.keys, 4, vec![1], vec![3]).await;
+    let path = wardens_protocol::wire::routes::complaint(&e.id, 3, &digest_of(&bad.package));
+    ballots.push(bad);
+    let r = c.submit(&e, ballots).await;
+    assert!(r.quarantined.is_empty(), "wardens 1 and 2 open it");
+    c.restart_warden(3).await;
+    let hub = c.hub_db_path();
+    wait_until(
+        "complaint uploaded",
+        sc(Duration::from_secs(60)),
+        || async {
+            (hub_count(&hub, "SELECT COUNT(*) FROM complaints WHERE idx = 3") == 1).then_some(())
+        },
+    )
+    .await;
+    let held = c.hub_handle().hold_answer_budget().await;
+    assert!(held.is_some());
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(90)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
+    // The budget was full all along: an anonymous read of the same complaint is still Busy.
+    let anon = reqwest::get(format!("{}{path}", c.hub_url()))
+        .await
+        .unwrap();
+    assert_eq!(anon.status().as_u16(), 503);
+    drop(held);
+    c.shutdown().await;
+}

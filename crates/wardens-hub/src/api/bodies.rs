@@ -75,6 +75,8 @@ impl BodyGate {
 pub struct BodySeats {
     public: Arc<Semaphore>,
     members: Arc<Mutex<HashMap<(ElectionId, WardenId), usize>>>,
+    /// KiB of complaint and Ready answers being written to each member, per election.
+    answers: Arc<Mutex<HashMap<(ElectionId, WardenId), usize>>>,
     rate: Mutex<Bucket>,
     /// When a committee member last read a body (unix ms), 0 for never.
     member_read_ms: AtomicI64,
@@ -90,6 +92,7 @@ impl BodySeats {
         BodySeats {
             public: Arc::new(Semaphore::new(public)),
             members: Default::default(),
+            answers: Default::default(),
             rate: Mutex::new(Bucket {
                 balance: 1.0,
                 at: Instant::now(),
@@ -114,6 +117,21 @@ impl BodySeats {
         }
         *n += 1;
         Some(Seat::Member(self.members.clone(), key))
+    }
+
+    /// `kib` of `key`'s answer room of `cap` KiB, or `None` if they do not fit.
+    pub(super) fn member_answer_room(
+        &self,
+        key: (ElectionId, WardenId),
+        kib: usize,
+        cap: usize,
+    ) -> Option<MemberRoom> {
+        let mut room = MemberRoom {
+            used: self.answers.clone(),
+            key,
+            kib: 0,
+        };
+        room.grow(kib, cap).then_some(room)
     }
 
     fn public_seat(&self) -> Option<Seat> {
@@ -171,6 +189,57 @@ impl Drop for Seat {
     }
 }
 
+/// KiB a member's complaint or Ready answer holds in its room until written, as a [`Seat`].
+pub(super) struct MemberRoom {
+    used: Arc<Mutex<HashMap<(ElectionId, WardenId), usize>>>,
+    key: (ElectionId, WardenId),
+    kib: usize,
+}
+
+impl MemberRoom {
+    pub(super) fn kib(&self) -> usize {
+        self.kib
+    }
+
+    /// Takes `more` KiB if the member's room of `cap` KiB still has them.
+    pub(super) fn grow(&mut self, more: usize, cap: usize) -> bool {
+        let mut m = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        let n = m.entry(self.key).or_insert(0);
+        if n.saturating_add(more) > cap {
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+            return false;
+        }
+        *n += more;
+        self.kib += more;
+        true
+    }
+}
+
+impl Drop for MemberRoom {
+    fn drop(&mut self) {
+        let mut m = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = m.get_mut(&self.key) {
+            *n = n.saturating_sub(self.kib);
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The committee member of `eid` whose live session's fetch token `headers` carry.
+pub(super) fn member_of(app: &AppState, eid: &ElectionId, headers: &HeaderMap) -> Option<WardenId> {
+    let handle = app.worker(eid)?;
+    headers
+        .get(FETCH_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_hex32(v).ok())
+        .and_then(|t| app.sessions.member_of_token(&t))
+        .filter(|m| handle.body.has_member(m))
+}
+
 /// 200 with the bytes, 410 once the proof is purged, 404 for no such body, 503 over a limit.
 /// Every 4xx and 5xx carries `no-store`, so a mirror never caches a miss.
 pub(super) async fn get_body(
@@ -203,13 +272,7 @@ async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Ser
             "body hash must be 64 hex digits",
         ))
     })?;
-    let handle = app.worker(&eid);
-    let member = headers
-        .get(FETCH_TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_hex32(v).ok())
-        .and_then(|t| app.sessions.member_of_token(&t))
-        .filter(|m| handle.as_ref().is_some_and(|h| h.body.has_member(m)));
+    let member = member_of(app, &eid, headers);
     if member.is_some() {
         app.body_seats.note_member_read(now_ms());
     }
