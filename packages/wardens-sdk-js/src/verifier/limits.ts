@@ -2,7 +2,7 @@
 export const MAX_BALLOTS = 100_000;
 /** The same limit when every ballot proof is checked. */
 export const MAX_BALLOTS_WITH_PROOFS = 2_000;
-/** About what one ballot proof adds to a proof-checking download (suite b7c7: 317 KB at nu 5,
+/** About what one ballot proof adds to a proof-checking download (suite b7c6: 317 KB at nu 5,
  * 346 KB at nu 16); the served sizes leave it out. */
 export const PROOF_BYTES_PER_BALLOT = 340_000;
 /** About what checking one ballot proof takes in the shipped wasm on a desktop; a phone is slower. */

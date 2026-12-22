@@ -141,7 +141,7 @@ for (const [size, viewport] of Object.entries({ desktop: DESKTOP, phone: PHONE }
     const panel = page.getByTestId('protocol-panel')
     await expect(panel.getByTestId('protocol-hub-protocol').getByTestId('protocol-value')).toHaveText('14')
     await expect(panel.getByTestId('protocol-hub-protocol')).toContainText('The same version this explorer’s verifier speaks.')
-    await expect(panel.getByTestId('protocol-proof-suite').getByTestId('protocol-value')).toHaveText('b7c7 (current)')
+    await expect(panel.getByTestId('protocol-proof-suite').getByTestId('protocol-value')).toHaveText('b7c6 (current)')
     await expect(panel.getByTestId('protocol-ballot-size').getByTestId('protocol-value')).toHaveText(/^about 21\.0 kB each$/)
     await expect(panel.getByTestId('protocol-proof-size').getByTestId('protocol-value')).toHaveText('about 332.0 kB each')
     // The root is the hub's word, and marked so; a check only finds that the signed freeze carries one.
@@ -164,7 +164,7 @@ test('an election of an earlier proof suite says so, and its freeze from before 
   await open(page, main, 'weights', DESKTOP, '?tab=technical&check=manual')
   const suite = page.getByTestId('protocol-proof-suite')
   await expect(suite.getByTestId('protocol-value')).toHaveText('b6c5 (earlier suite)')
-  await expect(suite).toContainText('They are still verified; new elections use suite b7c7.')
+  await expect(suite).toContainText('They are still verified; new elections use suite b7c6.')
   const root = page.getByTestId('protocol-proofs-root')
   await expect(root.getByTestId('protocol-value')).toHaveText('None')
   await expect(root).toContainText('This freeze is from before protocol 14: it does not bind the counted ballots’ contents.')

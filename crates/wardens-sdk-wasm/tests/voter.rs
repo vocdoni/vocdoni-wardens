@@ -1126,7 +1126,7 @@ fn a_rejection_is_its_wardens_complaint() {
     // The blob is `tag || ct || seed? || proof`.
     let seeded = proof[0] == wardens_protocol::complaint::BLOB_SEED;
     let at = 1 + wardens_crypto::CT_LEN + if seeded { 32 } else { 0 };
-    assert_eq!(c5[at], 0xC7);
+    assert_eq!(c5[at], 0xC6);
     c5[at] = 0xC5;
     assert_err(
         verify_rejection(&ks, &bytes, 3, &c5, None),

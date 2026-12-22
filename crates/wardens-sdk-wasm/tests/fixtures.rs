@@ -4,7 +4,7 @@
 //! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without their ballot proofs, and are
 //! checked with the real verifiers: `legacy-p16x4.*` from protocol 12 and `legacy-b6c5.*` from
 //! protocol 13, served as the upgraded hub serves them (`common::upgrade_protocol_12`), and
-//! `legacy-b6c6.*` and `verified.*` (suite `0xB7 0xC7`) from protocol 14.
+//! `legacy-b6c6.*`, `legacy-b7c7.*` and `verified.*` (suite `0xB7 0xC6`) from protocol 14.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -129,6 +129,18 @@ fn verified() -> &'static Verified {
         recorded(
             Transcript::decode(include_bytes!("fixtures/verified.transcript")).unwrap(),
             include_str!("fixtures/verified.json"),
+        )
+    })
+}
+
+/// The election recorded under the `0xB7 0xC7` suite (ballot P64x4q29, complaint P64x4) at
+/// protocol 14.
+fn legacy_b7c7() -> &'static Verified {
+    static V: OnceLock<Verified> = OnceLock::new();
+    V.get_or_init(|| {
+        recorded(
+            Transcript::decode(include_bytes!("fixtures/legacy-b7c7.transcript")).unwrap(),
+            include_str!("fixtures/legacy-b7c7.json"),
         )
     })
 }
@@ -398,7 +410,7 @@ async fn a_protocol_14_transcript_verifies_bound_by_its_freeze() {
 /// receipt.
 #[tokio::test]
 async fn a_p16x4_election_still_verifies_after_stage_2() {
-    for v in [legacy(), legacy_b6c5(), legacy_b6c6()] {
+    for v in [legacy(), legacy_b6c5(), legacy_b6c6(), legacy_b7c7()] {
         let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
         assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
         assert_eq!(r.tally, Some(v.tally.clone()));
@@ -416,6 +428,7 @@ async fn either_ballot_suite_registers_for_an_audit() {
         (legacy(), LEGACY_PROOF_SUITES[0]),
         (legacy_b6c5(), LEGACY_PROOF_SUITES[1]),
         (legacy_b6c6(), LEGACY_PROOF_SUITES[2]),
+        (legacy_b7c7(), LEGACY_PROOF_SUITES[3]),
     ] {
         let policy = &v.transcript.responses[&routes::policy(&id_bytes(&v.id))].1;
         assert_eq!(StarkElectionParams::decode(policy).unwrap().suite(), suite);
@@ -427,17 +440,30 @@ async fn either_ballot_suite_registers_for_an_audit() {
     }
 }
 
-/// The full check binds each election's policy in the auditor's complaint verifier: the recorded
-/// `0xC5` complaint (`wardens-complaint/tests/fixtures/c5-seed.*`) gets no verdict before, then
-/// counts in either legacy-suite election and is refused in the new one (the CLI runs the same).
+/// The full check (the CLI's too) binds each election's policy in the auditor's complaint verifier:
+/// a recorded legacy complaint (`wardens-complaint/tests/fixtures`) gets no verdict before, then
+/// each counts only where the suite names its version, so `0xB7 0xC6` refuses `0xC7` and back.
 #[tokio::test]
-async fn a_0xc5_complaint_counts_only_in_a_legacy_suite_election() {
+async fn a_complaint_counts_only_in_an_election_of_its_suite() {
     use wardens_complaint::wardens::AuditingComplaintVerifier;
     use wardens_crypto::Ciphertext;
     use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier};
 
     let public: &[u8] = include_bytes!("../../wardens-complaint/tests/fixtures/c5-seed.public");
-    let proof: &[u8] = include_bytes!("../../wardens-complaint/tests/fixtures/c5-seed.proof");
+    let proofs: [(u8, &[u8]); 3] = [
+        (
+            0xC5,
+            include_bytes!("../../wardens-complaint/tests/fixtures/c5-seed.proof"),
+        ),
+        (
+            0xC6,
+            include_bytes!("../../wardens-complaint/tests/fixtures/c6-seed.proof"),
+        ),
+        (
+            0xC7,
+            include_bytes!("../../wardens-complaint/tests/fixtures/c7-seed.proof"),
+        ),
+    ];
     let (ek, rest) = public.split_at(1184);
     let (ct, rest) = rest.split_at(1088);
     let ct = Ciphertext::from_slice(ct).unwrap();
@@ -447,19 +473,22 @@ async fn a_0xc5_complaint_counts_only_in_a_legacy_suite_election() {
         ctx.try_into().unwrap(),
         ComplaintClaim::Seed(seed.try_into().unwrap()),
     );
-    for (v, suite, takes) in [
-        (verified(), PROOF_SUITE, false),
-        (legacy(), LEGACY_PROOF_SUITES[0], true),
-        (legacy_b6c5(), LEGACY_PROOF_SUITES[1], true),
-        (legacy_b6c6(), LEGACY_PROOF_SUITES[2], false),
+    for (v, suite) in [
+        (verified(), PROOF_SUITE),
+        (legacy(), LEGACY_PROOF_SUITES[0]),
+        (legacy_b6c5(), LEGACY_PROOF_SUITES[1]),
+        (legacy_b6c6(), LEGACY_PROOF_SUITES[2]),
+        (legacy_b7c7(), LEGACY_PROOF_SUITES[3]),
     ] {
         let complaints = AuditingComplaintVerifier::new();
         let params = params_of(&v.params_hex);
-        let unbound = complaints.verify(&params, index, ek, &ct, &ctx, &claim, proof);
-        assert!(
-            matches!(unbound, Err(ComplaintError::NeedsPolicy)),
-            "{suite:02x?}: no verdict before the policy is bound"
-        );
+        for (version, proof) in proofs.into_iter().filter(|&(c, _)| c != PROOF_SUITE[1]) {
+            let unbound = complaints.verify(&params, index, ek, &ct, &ctx, &claim, proof);
+            assert!(
+                matches!(unbound, Err(ComplaintError::NeedsPolicy)),
+                "{suite:02x?}: no verdict on {version:02x} before the policy is bound"
+            );
+        }
         let validator = wardens_circuit::validator::StarkValidator::auditing();
         let checkers = Checkers {
             complaints: &complaints,
@@ -470,8 +499,11 @@ async fn a_0xc5_complaint_counts_only_in_a_legacy_suite_election() {
         let r = verify_election_bytes_with(&bytes, &v.id, &v.trusted, "user", run, checkers).await;
         assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
         assert_eq!(complaints.suite_of(&params), suite);
-        let res = complaints.verify(&params, index, ek, &ct, &ctx, &claim, proof);
-        assert_eq!(res.is_ok(), takes, "{suite:02x?}: {res:?}");
+        for (version, proof) in proofs {
+            let res = complaints.verify(&params, index, ek, &ct, &ctx, &claim, proof);
+            let takes = version == suite[1];
+            assert_eq!(res.is_ok(), takes, "{suite:02x?}: {version:02x}: {res:?}");
+        }
     }
 }
 

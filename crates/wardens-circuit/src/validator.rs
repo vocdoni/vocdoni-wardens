@@ -23,9 +23,10 @@ const AUDITING: &[[u8; 2]] = &[
     LEGACY_PROOF_SUITES[0],
     LEGACY_PROOF_SUITES[1],
     LEGACY_PROOF_SUITES[2],
+    LEGACY_PROOF_SUITES[3],
 ];
 const _: () = assert!(
-    LEGACY_PROOF_SUITES.len() == 3,
+    LEGACY_PROOF_SUITES.len() == 4,
     "AUDITING lists every legacy suite"
 );
 
