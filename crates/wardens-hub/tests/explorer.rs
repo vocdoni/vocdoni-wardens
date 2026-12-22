@@ -881,7 +881,7 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
     assert_eq!(detail["manifestHead"], hex32(&m.manifest.manifest_head));
     assert_eq!(
         detail["proofSuite"],
-        serde_json::json!({"suite": "b6c6", "legacy": false})
+        serde_json::json!({"suite": "b7c7", "legacy": false})
     );
     assert_eq!(
         (detail["excludedCount"].as_u64(), detail["state"].as_str()),

@@ -5,7 +5,7 @@
 
 use wardens_crypto::lattice::{D, RANK};
 
-use crate::layout::{Layout, layout};
+use crate::layout::{Layout, layout, layout_b7};
 use crate::mode::BallotMode;
 use crate::params::StarkElectionParams;
 
@@ -19,7 +19,8 @@ const RING_PRE: usize = 2;
 const MIN_HEIGHT: usize = 128;
 
 /// LDE bytes times this ratio, plus `BASE_BYTES`: calibrated to stay above the WASM runs that
-/// `wardens-circuit` pins (`estimate_covers_the_measured_wasm_shapes`).
+/// `wardens-circuit` pins (`estimate_covers_the_measured_wasm_shapes`). Frozen while `0xB7`
+/// proofs are verified: its chunk rule reads the estimate (`b7_chunk_log`).
 const OVERHEAD: (u64, u64) = (6, 5);
 const BASE_BYTES: u64 = 32 << 20;
 
@@ -84,7 +85,7 @@ fn ballot_width(mode: &BallotMode, max_weight: u64, lanes: usize) -> usize {
     n + n * bits + inv + p2 + 1 + 2 * cost_bits + 1 + lanes
 }
 
-/// Log2 of the FRI blowup of the policy's ballot profile: P16x4 at `0xB5`, P64x4 after.
+/// Log2 of the FRI blowup of the policy's ballot profile: 16 at `0xB5`, 64 after.
 pub fn log_blowup(p: &StarkElectionParams) -> usize {
     if p.suite()[0] == 0xB5 { 4 } else { 6 }
 }
@@ -140,6 +141,15 @@ fn table_shapes_at(p: &StarkElectionParams, l: Layout) -> [TableShape; 4] {
 /// (the WASM linear memory), from the LDE sizes of [`table_shapes`].
 pub fn prover_memory_estimate(p: &StarkElectionParams) -> u64 {
     estimate_at(p, layout(p))
+}
+
+/// T_prod's chunk width at `0xB7`: 8 positions (`log2` 3) when the estimate with them is within
+/// [`WASM_PROVER_BUDGET_BYTES`], else 16. The estimate's constants are part of the statement.
+pub(crate) fn b7_chunk_log(p: &StarkElectionParams) -> usize {
+    match estimate_at(p, layout_b7(3)) <= WASM_PROVER_BUDGET_BYTES {
+        true => 3,
+        false => 4,
+    }
 }
 
 fn estimate_at(p: &StarkElectionParams, l: Layout) -> u64 {

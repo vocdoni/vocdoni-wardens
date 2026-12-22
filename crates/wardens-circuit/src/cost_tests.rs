@@ -9,8 +9,11 @@ use wardens_ballot::cost::{
     table_shapes,
 };
 use wardens_ballot::mode::BallotMode;
+use wardens_ballot::packing::Packing;
 use wardens_ballot::packing::wardens_shape;
-use wardens_ballot::params::{StarkElectionParams, ballot_rules};
+use wardens_ballot::params::{
+    LEGACY_PROOF_SUITES, PROOF_SUITE, StarkElectionParams, rules_digest_for,
+};
 use wardens_crypto::lattice::Matrix;
 use wardens_protocol::params::{
     ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
@@ -18,9 +21,22 @@ use wardens_protocol::params::{
 
 use crate::circuit::ElectionCircuit;
 use crate::config::{Val, ballot_profile};
+use wardens_ballot::layout::layout;
 
 /// A policy of this shape; only the shape is real (no census, no committee keys).
 fn policy(nu: u8, theta: u8, mode: BallotMode, max_weight: u64, cap: u32) -> StarkElectionParams {
+    policy_under(PROOF_SUITE, nu, theta, mode, max_weight, cap)
+}
+
+/// [`policy`] under `suite`.
+fn policy_under(
+    suite: [u8; 2],
+    nu: u8,
+    theta: u8,
+    mode: BallotMode,
+    max_weight: u64,
+    cap: u32,
+) -> StarkElectionParams {
     let (num_fields, max_value) = wardens_shape(&mode, max_weight, cap).unwrap();
     let params = ElectionParams {
         version: PARAMS_VERSION,
@@ -39,7 +55,7 @@ fn policy(nu: u8, theta: u8, mode: BallotMode, max_weight: u64, cap: u32) -> Sta
             root: [0; 32],
             size: cap,
         },
-        ballot_rules: ballot_rules(&mode, max_weight, cap).unwrap(),
+        ballot_rules: rules_digest_for(suite, &mode, max_weight, packing(&mode, max_weight, cap)),
         committee: (0..nu).map(|i| [i; 32]).collect(),
     };
     StarkElectionParams::new(params, mode, max_weight).unwrap()
@@ -76,8 +92,13 @@ fn real_shapes(p: &StarkElectionParams) -> Vec<TableShape> {
         .collect()
 }
 
-/// The mirror is the statement on every height step of ν, θ from 1 to ν, and modes that set
-/// each T_ballot group: bit decompositions, uniqueness, `e = 3`, the weight limit, 24 lanes.
+fn packing(mode: &BallotMode, max_weight: u64, cap: u32) -> Packing {
+    Packing::derive(mode, max_weight, cap).unwrap()
+}
+
+/// The mirror is the statement under the current and the `0xB6` suite, on every height step of
+/// ν, θ from 1 to ν, and modes that set each T_ballot group: bit decompositions, uniqueness,
+/// `e = 3`, the weight limit, 24 lanes; the current suite's at both chunk widths.
 #[test]
 fn cost_model_mirrors_the_statement() {
     let v20 = (1 << 20) - 2;
@@ -110,50 +131,68 @@ fn cost_model_mirrors_the_statement() {
         (15, 8),
         (16, 16),
     ];
+    let mut chunk_logs = std::collections::BTreeSet::new();
     for (k, (mode, w, cap)) in modes.into_iter().enumerate() {
         for &(nu, theta) in &committees {
-            let p = policy(nu, theta, mode, w, cap);
-            let fri = ballot_profile(p.suite()[0]).unwrap().fri;
-            assert_eq!(log_blowup(&p), fri.log_blowup);
-            assert_eq!(
-                table_shapes(&p).to_vec(),
-                real_shapes(&p),
-                "mode {k}, nu {nu}, theta {theta}"
-            );
+            for suite in [PROOF_SUITE, LEGACY_PROOF_SUITES[2]] {
+                let p = policy_under(suite, nu, theta, mode, w, cap);
+                let fri = ballot_profile(p.suite()[0]).unwrap().fri;
+                assert_eq!(log_blowup(&p), fri.log_blowup);
+                assert_eq!(
+                    table_shapes(&p).to_vec(),
+                    real_shapes(&p),
+                    "mode {k}, nu {nu}, theta {theta}, suite {suite:02x?}"
+                );
+                if suite == PROOF_SUITE {
+                    chunk_logs.insert(layout(&p).chunk_log);
+                }
+            }
         }
     }
+    assert_eq!(chunk_logs.into_iter().collect::<Vec<_>>(), [3, 4]);
 }
 
 /// The WASM linear memory of `scripts/wasm-bench.sh` on the fixtures of SPEC.md "Measured
 /// numbers" and on the widest shape under the budget (CI's): the estimate is at least each and
-/// at most 12 % above it, and only the near-widest policy is over the budget.
+/// at most 12 % above it, and only the near-widest policy is over the budget. The two widest
+/// take T_prod chunks of 16, the rest chunks of 8.
 #[test]
 fn estimate_covers_the_measured_wasm_shapes() {
     let ranked = fixture_mode(32, 63, 1, 1, true);
     let wide = fixture_mode(64, (1 << 20) - 2, 1, 2, false);
     let widest_accepted = fixture_mode(48, (1 << 20) - 2, 1, 2, false);
-    for (name, p, measured, over) in [
+    for (name, p, measured, over, chunk) in [
         (
             "n5",
             policy(5, 3, fixture_mode(8, 1, 1, 1, false), 1, 1_000_000),
-            201.7,
+            208.9,
             false,
+            8,
         ),
         (
             "n16",
             policy(16, 9, fixture_mode(16, 1, 1, 1, false), 1, 1_000_000),
-            594.8,
+            611.2,
             false,
+            8,
         ),
-        ("ranked", policy(5, 3, ranked, 1, 1_000_000), 307.8, false),
-        ("wide", policy(16, 16, wide, 1, 1), 1_038.9, true),
+        (
+            "ranked",
+            policy(5, 3, ranked, 1, 1_000_000),
+            321.1,
+            false,
+            8,
+        ),
+        ("wide", policy(16, 16, wide, 1, 1), 1_007.2, true, 16),
         (
             "accepted",
             policy(16, 16, widest_accepted, 1, 4),
-            961.2,
+            929.8,
             false,
+            16,
         ),
     ] {
+        assert_eq!(layout(&p).chunk(), chunk, "{name}");
         let estimate = prover_memory_estimate(&p) as f64 / 1e6;
         assert!(
             (measured..=measured * 1.12).contains(&estimate),

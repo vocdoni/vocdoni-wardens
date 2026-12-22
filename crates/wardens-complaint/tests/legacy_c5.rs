@@ -4,7 +4,7 @@
 
 use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE};
 use wardens_complaint::proof::{
-    COMPLAINT_PROOF_VERSION, ComplaintError, LEGACY_COMPLAINT_PROOF_VERSION,
+    COMPLAINT_PROOF_VERSION, ComplaintError, LEGACY_COMPLAINT_PROOF_VERSIONS,
     verify_complaint_of_suite,
 };
 use wardens_complaint::{Claim, verify_complaint};
@@ -42,13 +42,17 @@ fn under(suite: [u8; 2], r: &Recorded, claim: &Claim, proof: &[u8]) -> Result<()
 #[test]
 fn the_0xc5_fixture_verifies_only_under_a_0xc5_suite() {
     let r = recorded();
-    assert_eq!(r.proof[0], LEGACY_COMPLAINT_PROOF_VERSION);
-    for suite in LEGACY_PROOF_SUITES {
-        under(suite, &r, &r.claim, r.proof).unwrap();
-    }
+    assert_eq!(r.proof[0], LEGACY_COMPLAINT_PROOF_VERSIONS[0]);
     let unsupported = |res: &Result<(), ComplaintError>| {
         matches!(res, Err(ComplaintError::Wire("unsupported version")))
     };
+    for suite in LEGACY_PROOF_SUITES {
+        let res = under(suite, &r, &r.claim, r.proof);
+        match suite[1] {
+            0xC5 => res.unwrap(),
+            _ => assert!(unsupported(&res), "{suite:02x?}: {res:?}"),
+        }
+    }
     let current = verify_complaint(r.ek, r.ct, r.index, &r.ctx, &r.claim, r.proof);
     assert!(unsupported(&current), "{current:?}");
     assert!(unsupported(&under(PROOF_SUITE, &r, &r.claim, r.proof)));
@@ -65,7 +69,7 @@ fn the_0xc5_fixture_verifies_only_under_a_0xc5_suite() {
     assert!(res.is_err(), "another claim");
 }
 
-/// Relabelled `0xC6` for a new election, its one-digest caps are refused before any check.
+/// Relabelled current for a new election, its one-digest caps are refused before any check.
 #[test]
 fn a_relabelled_0xc5_proof_is_refused() {
     let r = recorded();
@@ -80,9 +84,9 @@ fn a_relabelled_0xc5_proof_is_refused() {
 }
 
 /// The reverse: a current proof relabelled `0xC5` for a legacy-suite election is refused before
-/// any check (its 32-digest caps against the profile's one), as it is by a new election.
+/// any check (its caps against the profile's one digest), as it is by a new election.
 #[test]
-fn a_relabelled_0xc6_proof_is_refused_by_a_legacy_election() {
+fn a_relabelled_current_proof_is_refused_by_a_0xc5_election() {
     use wardens_complaint::prove_complaint;
     use wardens_crypto::{KemDecapsKey, KemSeed};
     let r = recorded();
@@ -95,9 +99,9 @@ fn a_relabelled_0xc6_proof_is_refused_by_a_legacy_election() {
     );
     under(PROOF_SUITE, &r, &claim, &proof).unwrap();
     let mut relabelled = proof;
-    relabelled[0] = LEGACY_COMPLAINT_PROOF_VERSION;
+    relabelled[0] = LEGACY_COMPLAINT_PROOF_VERSIONS[0];
     let cap = ComplaintError::Wire("a commitment is not the profile's cap").to_string();
-    for suite in LEGACY_PROOF_SUITES {
+    for suite in LEGACY_PROOF_SUITES.into_iter().filter(|s| s[1] == 0xC5) {
         let res = under(suite, &r, &claim, &relabelled);
         assert!(matches!(res, Err(ref e) if e.to_string() == cap), "{res:?}");
     }

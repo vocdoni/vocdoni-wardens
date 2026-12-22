@@ -9,12 +9,13 @@ use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE};
 use crate::bounded::{self, BoundedError};
 use crate::config::{Config, ballot_profile};
 
-/// The lattice ballot statement under the P64x4 profile. The bytes `0x01` to `0x06`,
-/// `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused; a proof with any other version
-/// than the one asked for gets `WireError::Version`.
-pub const PROOF_VERSION: u8 = 0xB6;
-/// The same statement under the P16x4 profile, of earlier elections: verified, never made.
-pub const LEGACY_PROOF_VERSION: u8 = 0xB5;
+/// The lattice ballot statement in the `0xB7` layout under the P64x4q29 profile. The bytes
+/// `0x01` to `0x06`, `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused; a proof with
+/// any other version than the one asked for gets `WireError::Version`.
+pub const PROOF_VERSION: u8 = 0xB7;
+/// The same statement in the earlier layout under P16x4 (`0xB5`) and P64x4 (`0xB6`), of earlier
+/// elections: verified, never made.
+pub const LEGACY_PROOF_VERSIONS: [u8; 2] = [0xB5, 0xB6];
 /// At least twice the largest honest proof (`largest_honest_proofs_fit_the_cap`); the protocol's
 /// admission cap is the same constant.
 pub const MAX_PROOF_BYTES: usize = wardens_protocol::wire::MAX_PROOF_BYTES;
@@ -22,8 +23,11 @@ pub const MAX_PROOF_BYTES: usize = wardens_protocol::wire::MAX_PROOF_BYTES;
 /// about 1.5; without the bound a crafted proof makes postcard build about 24.
 pub const DECODE_MEMORY_PER_BYTE: usize = 3;
 // The ballot rules digest names these versions.
-const _: () =
-    assert!(PROOF_VERSION == PROOF_SUITE[0] && LEGACY_PROOF_VERSION == LEGACY_PROOF_SUITES[0][0]);
+const _: () = assert!(
+    PROOF_VERSION == PROOF_SUITE[0]
+        && LEGACY_PROOF_VERSIONS[0] == LEGACY_PROOF_SUITES[0][0]
+        && LEGACY_PROOF_VERSIONS[1] == LEGACY_PROOF_SUITES[2][0]
+);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {
@@ -130,7 +134,7 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
     decode_proof_as(bytes, PROOF_VERSION)
 }
 
-/// Decodes untrusted proof bytes of `version`, [`PROOF_VERSION`] or [`LEGACY_PROOF_VERSION`].
+/// Decodes untrusted proof bytes of `version`, [`PROOF_VERSION`] or a [`LEGACY_PROOF_VERSIONS`].
 pub fn decode_proof_as(bytes: &[u8], version: u8) -> Result<BatchProof<Config>, WireError> {
     let (body, digests) = body(bytes, version)?;
     let (proof, remainder) = take_proof_body(body).map_err(|e| match e {
@@ -401,14 +405,22 @@ mod tests {
         let earlier = [
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15, 0x16, 0xA5, 0xB4,
         ];
-        for v in earlier.into_iter().chain([0, 0xff, LEGACY_PROOF_VERSION]) {
+        for v in (earlier.into_iter())
+            .chain([0, 0xff, 0xB8])
+            .chain(LEGACY_PROOF_VERSIONS)
+        {
             let mut bytes = f.bytes.clone();
             bytes[0] = v;
             assert!(matches!(decode_proof(&bytes), Err(WireError::Version(x)) if x == v));
             let res = decode_proof_for(&bytes, f.airs.len(), PROOF_VERSION);
             assert!(matches!(res, Err(WireError::Version(x)) if x == v));
         }
-        for v in [0xB4, LEGACY_PROOF_VERSION, 0xB7] {
+        for v in [
+            0xB4,
+            LEGACY_PROOF_VERSIONS[0],
+            LEGACY_PROOF_VERSIONS[1],
+            0xB8,
+        ] {
             assert!(matches!(
                 decode_proof_as(&f.bytes, v),
                 Err(WireError::Version(x)) if x == PROOF_VERSION
@@ -417,9 +429,9 @@ mod tests {
     }
 
     /// The smallest table the statement allows (`MIN_TABLE_HEIGHT` rows) gives the shortest
-    /// trees, the last FRI round's included: p3 keeps a cap of 32 digests in each.
+    /// trees, the last FRI round's included: p3 keeps a cap of 16 digests in each.
     #[test]
-    fn p3_accepts_cap_height_5_on_the_shortest_tree() {
+    fn p3_accepts_cap_height_4_on_the_shortest_tree() {
         let f = fixture();
         assert_eq!(f.heights, [crate::config::MIN_TABLE_HEIGHT; 2]);
         let p = decode_proof(&f.bytes).unwrap();
@@ -442,16 +454,16 @@ mod tests {
             fri.len()
         );
         for cap in caps.into_iter().chain(fri) {
-            assert_eq!(cap.num_roots(), 32);
+            assert_eq!(cap.num_roots(), 16);
         }
         assert!(matches!(f.check(&f.bytes), Ok(Ok(()))));
     }
 
-    /// Each commitment, of the batch and of every FRI round, as a cap of 1, 16 or 64 digests is
+    /// Each commitment, of the batch and of every FRI round, as a cap of 1, 8 or 32 digests is
     /// refused by both decoders before verification; a proof labelled legacy, whose caps must
-    /// be one digest, is refused for its caps of 32.
+    /// be one digest (`0xB5`) or 32 (`0xB6`), is refused for its caps of 16.
     #[test]
-    fn a_commitment_that_is_not_a_32_digest_cap_is_refused() {
+    fn a_commitment_that_is_not_a_16_digest_cap_is_refused() {
         type Edit = fn(&mut BatchProof<Config>, Commitment<Config>);
         let f = fixture();
         let honest = decode_proof(&f.bytes).unwrap();
@@ -470,7 +482,7 @@ mod tests {
             }
         }));
         for (i, edit) in edits.iter().enumerate() {
-            for n in [1, 16, 64] {
+            for n in [1, 8, 32] {
                 let mut p = decode_proof(&f.bytes).unwrap();
                 edit(&mut p, Commitment::<Config>::new(vec![[7u8; 32]; n]));
                 let bytes = encode_proof(&p).unwrap();
@@ -487,12 +499,14 @@ mod tests {
                 f.assert_rejected(&bytes, &format!("edit {i} at {n} digests"));
             }
         }
-        let mut legacy = f.bytes.clone();
-        legacy[0] = LEGACY_PROOF_VERSION;
-        let res = decode_proof_as(&legacy, LEGACY_PROOF_VERSION).err();
-        assert!(matches!(res, Some(WireError::Cap(32))), "{res:?}");
-        let res = decode_proof_for(&legacy, f.airs.len(), LEGACY_PROOF_VERSION).err();
-        assert!(matches!(res, Some(WireError::Cap(32))), "{res:?}");
+        for v in LEGACY_PROOF_VERSIONS {
+            let mut legacy = f.bytes.clone();
+            legacy[0] = v;
+            let res = decode_proof_as(&legacy, v).err();
+            assert!(matches!(res, Some(WireError::Cap(16))), "{v:#x}: {res:?}");
+            let res = decode_proof_for(&legacy, f.airs.len(), v).err();
+            assert!(matches!(res, Some(WireError::Cap(16))), "{v:#x}: {res:?}");
+        }
     }
 
     #[test]

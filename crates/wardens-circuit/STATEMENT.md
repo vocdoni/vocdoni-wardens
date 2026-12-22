@@ -14,7 +14,12 @@
   `d = 256`, `n = 5` rows of `A`, rank `m = 18`, bound `B = 127`. Its NTT (roots `ZETAS`, slot `e`
   the evaluation at `ψ^(2·bitrev8(e)+1)`) is the "NTT form"; `x̂` is the NTT form of `x`.
 - `i` is a warden index `1..ν`; rows and polynomials are numbered from 0, so warden `i`'s rows start
-  at `(i−1)·18` in T_ntt and `(i−1)·16` in T_prod.
+  at `(i−1)·18` in T_ntt and `(i−1)·C` in T_prod.
+- The suite fixes the layout (`wardens_ballot::layout`): T_prod's chunk width `w` and its `C = 256/w`
+  chunks per warden, and T_ntt's LogUp packing budget. Under `0xB7`, `w = 8` when the policy's
+  prover-memory estimate with it is within the 1 GiB browser budget (`cost::b7_chunk_log`), else
+  `w = 16`, and the budget is 8; under `0xB5` and `0xB6`, `w = 16` and the budget is 4. The packing
+  budget only sets how many lookups share an aux column; no constraint below depends on it.
 - The statement has four tables (§Statement). `pv[k]` is public value `k` of the T_prod instance,
   laid out as in §Public values (`wardens_ballot::public`); no other instance has any.
 - A transition constraint holds on every row but the last; no constraint reads a preprocessed next
@@ -50,13 +55,13 @@ witness for which it is not the package's commitment (`prover_refuses_a_witness_
 and every warden's `check_share` opens the proven commitment to the proven share
 (`wardens_open_the_proven_commitment`). The statement has no Keccak and no SHAKE.
 
-Proof bytes: `PROOF_VERSION (0xB6, the P64x4 profile) || postcard(BatchProof)`. The size cap
+Proof bytes: `PROOF_VERSION (0xB7, the P64x4q29 profile) || postcard(BatchProof)`. The size cap
 applies before decoding; trailing or missing bytes and any other version are rejected. The
 bytes `0x01` to `0x06`, `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused
-(`old_proof_versions_are_refused`). `LEGACY_PROOF_VERSION (0xB5, the P16x4 profile)` is verified
-only for an election whose `ballot_rules` name the legacy suite, and never proved. Every
-commitment, of the batch and of each FRI round, is a cap of exactly 32 digests (one at 0xB5;
-`WireError::Cap`). Bytes that are not the decoded proof's own encoding (postcard accepts overlong
+(`old_proof_versions_are_refused`). `LEGACY_PROOF_VERSIONS` (`0xB5`, the P16x4 profile, and `0xB6`,
+P64x4, both with `w = 16` and packing 4) are verified only for an election whose `ballot_rules`
+name a legacy suite, and never proved. Every commitment, of the batch and of each FRI round, is a
+cap of exactly 16 digests (one at 0xB5, 32 at 0xB6; `WireError::Cap`). Bytes that are not the decoded proof's own encoding (postcard accepts overlong
 varints) are rejected too (`WireError::NonCanonical`).
 
 Verification, in order: refuse an eligibility weight outside `[1, max_weight]`; public values from the
@@ -187,13 +192,14 @@ Main columns: `r[256]`, `u[256]` (the first stage's output). Preprocessed: `acti
 | ID | Constraint |
 |---|---|
 | `NTT-STAGE` | `u[x] = Σ_{(y, c) ∈ M_0[x]} c·r[y]`, `x < 256` |
-| `NTT-SEND` | for each chunk `c < 16`: send `(TAG_XFER + c, poly, r̂[16c..16c+16])` on `xfer` with count `active`, where `r̂[x] = Σ_{(y, c) ∈ M_1[x]} c·u[y]` |
+| `NTT-SEND` | for each chunk `c < C`: send `(TAG_XFER + c, poly, r̂[wc..wc+w])` on `xfer` with count `active`, where `r̂[x] = Σ_{(y, c) ∈ M_1[x]} c·u[y]` |
 
 `r̂` is the second stage written as expressions of `u`, so it has no columns. `M_1` keeps every
-output inside its aligned block of 16 positions (`last_stage_is_block_local`): chunk `c` reads only
-`u[16c..16c+16]`. With `NTT-STAGE`, the tuple T_ntt sends for `(c, poly)` is chunk `c` of the NTT
-form of the row's `r`. The pair `(TAG_XFER + c, poly)` is unique per sent tuple and the count is a
-preprocessed selector, so T_prod receives exactly these 16·18ν tuples (§R-COM).
+output inside its aligned block of 16 positions, and `w` divides 16 (`last_stage_is_block_local`):
+chunk `c` reads only the block that holds `u[wc..wc+w]`. With `NTT-STAGE`, the tuple T_ntt sends
+for `(c, poly)` is chunk `c` of the NTT form of the row's `r`. The pair `(TAG_XFER + c, poly)` is
+unique per sent tuple and the count is a preprocessed selector, so T_prod receives exactly these
+`C·18ν` tuples (§R-COM).
 
 ## §R-RANGE
 
@@ -215,31 +221,33 @@ the sending end, or both ends.
 
 ## §R-COM
 
-Table T_prod (`tables/prod.rs`), height `max(128, next_pow2(16ν))`: 128 rows up to `ν = 8`, 256
-above. Row `(i−1)·16 + c` holds chunk `c` of warden `i`; rows from `16ν` on are padding.
+Table T_prod (`tables/prod.rs`), height `max(128, next_pow2(Cν))`: with `w = 8` (`C = 32`) 128 rows
+up to `ν = 4`, 256 up to 8, 512 above; with `w = 16` (`C = 16`) 128 rows up to `ν = 8`, 256 above
+(`heights_step_with_nu`). Row `(i−1)·C + c` holds chunk `c` of warden `i`; rows from `Cν` on are
+padding.
 
-Main columns: `R[18][16]` (`R[j][t] = r̂_{i,j}[16c + t]`), `acc[L]`, `a[L][θ]`, `weight`; `acc`, `a` and
+Main columns: `R[18][w]` (`R[j][t] = r̂_{i,j}[wc + t]`), `acc[L]`, `a[L][θ]`, `weight`; `acc`, `a` and
 `weight` are read on the next row. Preprocessed: `wsel_i` (`ν` columns, 1 on warden `i`'s rows),
-`widx` (`i − 1`), `active` (rows `< 16ν`), `ballot_row` (row 0), `cidx` (`c`). Periodic, period 16
-(`csel_c` is 1 on chunk `c`'s rows): `csel_c` (16), `Â[k][j][16c + t]` (`5·18·16`), `wb[l][j][16c + t]`
-(`L·18·16`, §R-SHARE). The periodic columns are public matrix data of the election
+`widx` (`i − 1`), `active` (rows `< Cν`), `ballot_row` (row 0), `cidx` (`c`). Periodic, period `C`
+(`csel_c` is 1 on chunk `c`'s rows): `csel_c` (`C`), `Â[k][j][wc + t]` (`5·18·w`), `wb[l][j][wc + t]`
+(`L·18·w`, §R-SHARE). The periodic columns are public matrix data of the election
 (§Matrix and sampler).
 
 | ID | Constraint |
 |---|---|
-| `PROD-RECV` | for each `j < 18`: receive `(TAG_XFER + cidx, 18·widx + j, R[j][0..16])` on `xfer` with count `−active` |
-| `PROD-T0` | `Σ_j Â[k][j][16c+t]·R[j][t] = Σ_i wsel_i·Σ_c csel_c·pv[16 + ((i−1)·5 + k)·256 + 16c + t]`, `k < 5`, `t < 16` |
+| `PROD-RECV` | for each `j < 18`: receive `(TAG_XFER + cidx, 18·widx + j, R[j][0..w])` on `xfer` with count `−active` |
+| `PROD-T0` | `Σ_j Â[k][j][wc+t]·R[j][t] = Σ_i wsel_i·Σ_c csel_c·pv[16 + ((i−1)·5 + k)·256 + wc + t]`, `k < 5`, `t < w` |
 
 `PROD-RECV` against `NTT-SEND` (§R-NTT) makes `R` on warden `i`'s chunk-`c` row the NTT form of
-`r_{i,j}` on slots `16c..16c+16`, for every `j`: tags and polynomial indices are unique and both
+`r_{i,j}` on slots `wc..wc+w`, for every `j`: tags and polynomial indices are unique and both
 counts are preprocessed. `PROD-T0` then states `t̂0_i[k][e] = Σ_j Â[k][j][e]·r̂_{i,j}[e]` for every
-slot `e = 16c + t`, which is `t0_i = A·r_i` in `R`, slot by slot; each public `t0` value appears in
+slot `e = wc + t`, which is `t0_i = A·r_i` in `R`, slot by slot; each public `t0` value appears in
 exactly one row's constraint. `Â` is the wardens' `Matrix::a_hat` (`ring::b0_hat`), so the proven
 `t0` is the one `lattice::commit` computes (`lane_functional_matches_the_commitment`).
 
 ## §R-SHARE
 
-With `lastc = csel_15`, `cont = 1 − lastc`, `inner_l = Σ_{j,t} wb[l][j][16c + t]·R[j][t]` and
+With `lastc = csel_{C−1}`, `cont = 1 − lastc`, `inner_l = Σ_{j,t} wb[l][j][wc + t]·R[j][t]` and
 `ipow_k = lastc·Σ_i wsel_i·i^k`:
 
 | ID | Constraint |
@@ -253,7 +261,7 @@ With `lastc = csel_15`, `cont = 1 − lastc`, `inner_l = Σ_{j,t} wb[l][j][16c +
 (`ring::inverse_rows`), so `Σ_{j,e} wb[l][j][e]·r̂_{i,j}[e]` is coefficient `l` of `⟨b, r_i⟩`
 (`lane_functional_matches_the_commitment`). `PROD-ACC` sets `acc` to 0 on row 0 and after every
 warden's last chunk, so on warden `i`'s last chunk `acc_l + inner_l` is that coefficient summed
-over all 16 chunks. `PROD-T1` on that row states `t1_{i,l} = Σ_k a[l][k]·i^k + [X^l]⟨b, r_i⟩`; on
+over all `C` chunks. `PROD-T1` on that row states `t1_{i,l} = Σ_k a[l][k]·i^k + [X^l]⟨b, r_i⟩`; on
 other rows it is `0 = 0`. `PROD-CARRY` keeps one `a` for every row, so the shares of all wardens
 lie on one polynomial per lane of degree `< θ`, and `PROD-BALLOT` with `BUS-BALLOT` makes its
 constant term the lane T_ballot packed. No column holds a share. The constraint has degree 3
@@ -300,8 +308,8 @@ proven complaint (the wardens-complaint crate).
 T_ntt rows from `18ν`: `active = 0`, so they send nothing on `xfer`; `NTT-STAGE` and `NTT-RANGE`
 still hold, so their `r` is in range and is counted by T_range, and nothing else reads them. An
 honest trace has zeros there; another in-range polynomial in a padding row still verifies and
-changes nothing proven (`padding_rows_are_inert`). T_prod rows from `16ν`: every `wsel_i` is 0, so
-`PROD-T0` forces every product `Σ_j Â·R` to 0 and `PROD-T1` forces `acc + inner = 0` on chunk 15:
+changes nothing proven (`padding_rows_are_inert`). T_prod rows from `Cν`: every `wsel_i` is 0, so
+`PROD-T0` forces every product `Σ_j Â·R` to 0 and `PROD-T1` forces `acc + inner = 0` on chunk `C − 1`:
 their `R` is constrained to the kernel of `Â` (5 equations on 18 unknowns per slot), not to 0; they
 receive nothing (`active = 0`), and carry `a` and `weight`, so an `R` in that kernel is inert. One
 outside it is rejected (`padding_rows_are_inert`). T_range row 255 provides 0 with multiplicity 0; a
@@ -324,8 +332,8 @@ its first-stage NTT values, the transferred chunks, the accumulators, the Shamir
 the range multiplicities (a histogram of `r`) are main witness columns only; the public values are
 package values and the weight, and the preprocessed and periodic columns come from the policy and
 the matrix (`witness_values_are_private_columns`). Every table is at least 128 rows high, above the
-hiding budget `2·(31 + 2·2) = 70` of the ballot profile's 31 queries and two opening points
-(`2·(46 + 2·2) = 100` under the legacy profile); two proofs of one ballot differ in bytes and in
+hiding budget `2·(29 + 2·2) = 66` of the ballot profile's 29 queries and two opening points
+(`2·(31 + 2·2) = 70` and `2·(46 + 2·2) = 100` under the legacy profiles); two proofs of one ballot differ in bytes and in
 every terminal (`repeated_proofs_of_one_ballot_differ`), and with the ring on no table publishes the
 terminal an observer recomputes from the witness (`ring_has_all_four_tables`). A zero LogUp
 denominator stops the prover (`zero_lookup_denominator_fails_closed`).
@@ -367,4 +375,4 @@ section has no group ID.
 | `blind` | 2 | `(rho0, rho1)` | every table `+b_send` → next table `−b_recv` |
 | `ballot_out` | 2+L | `(TAG_BALLOT=1, weight, lane_0..lane_{L−1})` | Ballot `+active` → Prod `−ballot_row` |
 | `range` | 1 | `(r)` | Ntt `+1` ×256 per row → Range `−mult` |
-| `xfer` | 18 | `(0x2000 + c, poly, r̂[16c..16c+16])` | Ntt `+active` ×16 → Prod `−active` ×18 |
+| `xfer` | 2+w | `(0x2000 + c, poly, r̂[wc..wc+w])` | Ntt `+active` ×C → Prod `−active` ×18 |

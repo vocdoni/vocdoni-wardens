@@ -435,32 +435,43 @@ mod prover_tests {
         assert!(matches!(res, Err(ProveError::Witness(_))), "{res:?}");
     }
 
-    /// A recorded `0xB5` (P16x4) proof passes the blind-ring replay under its own profile's
-    /// config, which `verify` selects from the policy's suite, and so verifies.
+    /// The recorded `0xB5` (P16x4) and `0xB6` (P64x4) proofs pass the blind-ring replay under
+    /// their own profile's config, which `verify` selects from the policy's suite, and so verify.
     #[test]
     fn a_legacy_proof_verifies_through_the_ring_replay() {
         use wardens_ballot::validator::policy_of;
         use wardens_protocol::package::parse_package;
         use wardens_protocol::params::ElectionParams;
 
-        use crate::config::LEGACY_BALLOT_PROFILE;
-        use crate::wire::LEGACY_PROOF_VERSION;
+        use crate::config::LEGACY_BALLOTS;
 
-        let params =
-            ElectionParams::decode_canonical(include_bytes!("../tests/fixtures/p16x4.params"))
-                .unwrap();
-        let policy = policy_of(&params, include_bytes!("../tests/fixtures/p16x4.policy")).unwrap();
-        let pkg =
-            parse_package(&params, include_bytes!("../tests/fixtures/p16x4.package")).unwrap();
-        let bytes = include_bytes!("../tests/fixtures/p16x4.proof");
-        let c = ElectionCircuit::new(policy).unwrap();
-        let public = public_config(c.params()).unwrap();
-        assert_eq!(public.profile(), LEGACY_BALLOT_PROFILE);
-        let (st, common) = (&c.cached.statement, &c.cached.pd.common);
-        let pvs = c.instance_pvs(st, &pkg, 1).unwrap();
-        let proof = decode_proof_for(bytes, st.tables.len(), LEGACY_PROOF_VERSION).unwrap();
-        assert!(blind::ring_hides(&public, &st.tables, &pvs, &proof, common));
-        c.verify(&pkg, 1, bytes).unwrap();
+        let recorded: [[&[u8]; 4]; 2] = [
+            [
+                include_bytes!("../tests/fixtures/p16x4.params"),
+                include_bytes!("../tests/fixtures/p16x4.policy"),
+                include_bytes!("../tests/fixtures/p16x4.package"),
+                include_bytes!("../tests/fixtures/p16x4.proof"),
+            ],
+            [
+                include_bytes!("../tests/fixtures/b6c6.params"),
+                include_bytes!("../tests/fixtures/b6c6.policy"),
+                include_bytes!("../tests/fixtures/b6c6.package"),
+                include_bytes!("../tests/fixtures/b6c6.proof"),
+            ],
+        ];
+        for ([params, policy, package, bytes], legacy) in recorded.into_iter().zip(LEGACY_BALLOTS) {
+            let params = ElectionParams::decode_canonical(params).unwrap();
+            let policy = policy_of(&params, policy).unwrap();
+            let pkg = parse_package(&params, package).unwrap();
+            let c = ElectionCircuit::new(policy).unwrap();
+            let public = public_config(c.params()).unwrap();
+            assert_eq!(public.profile(), legacy.fri);
+            let (st, common) = (&c.cached.statement, &c.cached.pd.common);
+            let pvs = c.instance_pvs(st, &pkg, 1).unwrap();
+            let proof = decode_proof_for(bytes, st.tables.len(), legacy.version).unwrap();
+            assert!(blind::ring_hides(&public, &st.tables, &pvs, &proof, common));
+            c.verify(&pkg, 1, bytes).unwrap();
+        }
     }
 
     /// A base-field LogUp `beta` (forced: a real one has probability about 2^-64) is never emitted:

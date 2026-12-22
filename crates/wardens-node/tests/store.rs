@@ -1583,14 +1583,19 @@ fn policy_under(suite: [u8; 2]) -> wardens_ballot::params::StarkElectionParams {
     StarkElectionParams::new(w, p.mode, p.max_weight).unwrap()
 }
 
-/// SPEC.md §13.2: an unfinished election of a legacy proof suite (`0xB6 0xC5`) stops the start
-/// and `check-upgrade`, naming it, its suite and the count; once finished, or for a
-/// current-suite election, the warden opens.
+/// SPEC.md §13.2: an unfinished election of a legacy proof suite (`0xB6 0xC5`, `0xB6 0xC6`)
+/// stops the start and `check-upgrade`, naming it, its suite and the count; once finished, or for
+/// a current-suite election, the warden opens.
 #[test]
 fn a_live_legacy_suite_election_refuses_the_start() {
     use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE};
-    for (suite, refused) in [(PROOF_SUITE, false), (LEGACY_PROOF_SUITES[1], true)] {
-        let dir = tmpdir(&format!("legacy_suite_{:02x}", suite[1]));
+    let suites = [
+        (PROOF_SUITE, false),
+        (LEGACY_PROOF_SUITES[1], true),
+        (LEGACY_PROOF_SUITES[2], true),
+    ];
+    for (suite, refused) in suites {
+        let dir = tmpdir(&format!("legacy_suite_{:02x}{:02x}", suite[0], suite[1]));
         let path = dir.join("warden.db");
         let p = policy_under(suite);
         let mut conn = open(&path).unwrap();
@@ -1607,7 +1612,10 @@ fn a_live_legacy_suite_election_refuses_the_start() {
         .unwrap();
         drop(conn);
         let id = wardens_protocol::wire::hex32(&p.wardens.election_id);
-        let named = |m: &str| m.contains(&id) && m.contains("suite b6c5 (1 such)");
+        let named = |m: &str| {
+            m.contains(&id)
+                && m.contains(&format!("suite {:02x}{:02x} (1 such)", suite[0], suite[1]))
+        };
         match (check_upgrade(&path), refused) {
             (Err(StoreError::Schema(m)), true) => assert!(named(&m), "{m}"),
             (Ok(m), false) => assert_eq!(m, "schema 18: nothing to do"),

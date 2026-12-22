@@ -15,7 +15,7 @@ use wardens_protocol::complaint::{self, ComplaintClaim, ComplaintError};
 use wardens_protocol::params::ElectionParams;
 
 use crate::proof::{
-    Claim, LEGACY_COMPLAINT_PROOF_VERSION, prove_complaint, verify_complaint,
+    Claim, LEGACY_COMPLAINT_PROOF_VERSIONS, prove_complaint, verify_complaint,
     verify_complaint_of_suite,
 };
 
@@ -27,8 +27,8 @@ pub struct WardensComplaintProver;
 pub struct WardensComplaintVerifier;
 
 /// Auditor side (SDK verifier, WASM, CLI): each election's complaints under the suite its policy
-/// names (`bind_policy`), so an earlier election's `0xC5` complaints verify; with no bound policy
-/// a `0xC5` complaint gets `NeedsPolicy` (no verdict) and any other the current suite.
+/// names (`bind_policy`), so an earlier election's `0xC5` or `0xC6` complaints verify; with no
+/// bound policy such a complaint gets `NeedsPolicy` (no verdict) and any other the current suite.
 #[derive(Default)]
 pub struct AuditingComplaintVerifier {
     /// Election id to its signed `ballot_rules` and the suite they name.
@@ -135,7 +135,10 @@ impl complaint::ComplaintVerifier for AuditingComplaintVerifier {
         let suite = match self.bound_suite(params) {
             Some(suite) => suite,
             // Only a policy can admit an earlier version: no verdict without one.
-            None if proof.first() == Some(&LEGACY_COMPLAINT_PROOF_VERSION) => {
+            None if proof
+                .first()
+                .is_some_and(|v| LEGACY_COMPLAINT_PROOF_VERSIONS.contains(v)) =>
+            {
                 return Err(ComplaintError::NeedsPolicy);
             }
             None => PROOF_SUITE,
@@ -334,6 +337,11 @@ mod tests {
         )));
     }
 
+    /// The recorded `0xC6` complaint of the same seed claim (`tests/fixtures/c6-seed.proof`).
+    fn c6_proof() -> &'static [u8] {
+        include_bytes!("../tests/fixtures/c6-seed.proof")
+    }
+
     /// The recorded `0xC5` complaint (`tests/fixtures/c5-seed.*`).
     fn c5() -> (
         &'static [u8],
@@ -377,9 +385,9 @@ mod tests {
         p
     }
 
-    /// The auditor takes a `0xC5` complaint only in an election whose bound policy names a
-    /// `0xC5` suite: under the current suite or by the hub's verifier it is refused, unbound it
-    /// gets no verdict, and a current complaint is refused in a legacy-suite election.
+    /// The auditor takes a `0xC5` (`0xC6`) complaint only in an election whose bound policy names
+    /// a `0xC5` (`0xC6`) suite: under another suite or by the hub's verifier it is refused, unbound
+    /// it gets no verdict, and a current complaint is refused in a legacy-suite election.
     #[test]
     fn the_auditor_takes_0xc5_complaints_only_from_legacy_suite_elections() {
         let (ek, ct, index, ctx, claim, proof) = c5();
@@ -391,6 +399,8 @@ mod tests {
             a.verify(p, index, ek, &ct, &ctx, &claim, proof)
         };
         assert!(needs(check(&a, &current.wardens)), "unbound");
+        let c6 = a.verify(&current.wardens, index, ek, &ct, &ctx, &claim, c6_proof());
+        assert!(needs(c6), "unbound 0xC6");
         a.bind_policy(&current.wardens, &current.encode()).unwrap();
         assert_eq!(a.suite_of(&current.wardens), PROOF_SUITE);
         assert!(refused(check(&a, &current.wardens)), "a new election");
@@ -404,7 +414,17 @@ mod tests {
             assert!(a.bind_policy(p, &current.encode()).is_err());
             assert!(needs(check(&a, p)), "{suite:02x?} after a foreign policy");
             a.bind_policy(p, &legacy.encode()).unwrap();
-            check(&a, p).unwrap_or_else(|e| panic!("{suite:02x?}: {e}"));
+            let c6 = a.verify(p, index, ek, &ct, &ctx, &claim, c6_proof());
+            match suite[1] {
+                0xC5 => {
+                    check(&a, p).unwrap_or_else(|e| panic!("{suite:02x?}: {e}"));
+                    assert!(refused(c6), "{suite:02x?}: a 0xC6 complaint");
+                }
+                _ => {
+                    assert!(refused(check(&a, p)), "{suite:02x?}: a 0xC5 complaint");
+                    c6.unwrap_or_else(|e| panic!("{suite:02x?}: {e}"));
+                }
+            }
             // The same election id with other signed rules is unbound.
             let mut other = p.clone();
             other.ballot_rules = current.wardens.ballot_rules;
@@ -427,7 +447,7 @@ mod tests {
         let legacy = policy_under(LEGACY_PROOF_SUITES[1]);
         a.bind_policy(&legacy.wardens, &legacy.encode()).unwrap();
         let res = a.verify(&legacy.wardens, INDEX, &ek, &ct, &CTX, &claim, &proof);
-        assert!(refused(res), "a 0xC6 complaint in a 0xC5 election");
+        assert!(refused(res), "a current complaint in a 0xC5 election");
     }
 
     /// Through `wardens_protocol::complaint`, an unbound `0xC5` complaint is no verdict on the
