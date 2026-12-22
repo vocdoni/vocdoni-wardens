@@ -88,6 +88,9 @@ pub struct HubArgs {
     /// Envelopes that form a batch without waiting (default --max-batch).
     #[arg(long)]
     pub batch_fill: Option<u32>,
+    /// Least milliseconds between two batches that do not fill (default 2000; 0: off).
+    #[arg(long)]
+    pub batch_interval_ms: Option<u64>,
     /// After the close, how long queued envelopes are still offered, in seconds (default 45, at
     /// most 50).
     #[arg(long)]
@@ -323,6 +326,9 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
         cfg.batch_linger = Duration::from_millis(ms);
     }
     cfg.batch_fill = args.batch_fill;
+    if let Some(ms) = args.batch_interval_ms {
+        cfg.batch_interval = Duration::from_millis(ms);
+    }
     if let Some(s) = args.close_drain_secs {
         cfg.close_drain = Duration::from_secs(s);
     }

@@ -319,6 +319,7 @@ impl Cluster {
         hub_config.allow_any_organizer = true;
         hub_config.max_batch = cfg.max_batch;
         hub_config.batch_linger = cfg.batch_linger;
+        hub_config.batch_interval = Duration::ZERO;
         hub_config.hooks = cfg.hub_hooks.clone();
         hub_config.alter_offered_ct = cfg.alter_offered_ct;
         hub_config.alter_offered_cd = cfg.alter_offered_cd;

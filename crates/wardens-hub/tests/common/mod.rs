@@ -228,6 +228,7 @@ pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
     c.allow_any_organizer = true;
     // A lone test ballot forms its batch soon; tests of the linger set their own.
     c.batch_linger = Duration::from_millis(20);
+    c.batch_interval = Duration::ZERO;
     c
 }
 
