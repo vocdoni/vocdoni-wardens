@@ -21,7 +21,7 @@ use rand::rngs::StdRng;
 
 use super::{Pcs, PcsError, Point, column_shape};
 use crate::config::{
-    Backend, Challenge, ChallengeMmcs, Challenger, Commitment, Mmcs, Profile, SALT_ELEMS, Val,
+    Backend, Challenge, ChallengeMmcs, Challenger, Commitment, Mmcs, Profile, Val,
 };
 use crate::field::{F, K};
 use crate::mle::mobius;
@@ -50,10 +50,8 @@ pub fn new_pcs(profile: Profile, mmcs_seed: [u8; 32]) -> P3Fri {
     TwoAdicFriPcs::new(Radix2DitParallel::default(), mmcs, fri)
 }
 
-/// Natural-domain evaluations of `P_v(Y) = ṽ(Y, Y², …)` from a base-field vector of length
-/// `N` (power of two). The Möbius transform turns `v` into the monomial coefficients `c` of
-/// `P_v`; a radix-2 DFT then evaluates them on `H_N` in O(N log N). The prior O(N²) Horner
-/// loop was the prover's dominant cost (STATEMENT.md "Checks").
+/// Natural-domain evaluations of `P_v(Y) = ṽ(Y, Y², …)` from `v ∈ F^N`: the Möbius
+/// transform gives the monomial coefficients, a radix-2 DFT evaluates them on `H_N`.
 pub fn commit_evals(v: &[F]) -> Vec<F> {
     let c = mobius(v);
     if c.is_empty() {
@@ -67,9 +65,6 @@ pub fn commit_evals(v: &[F]) -> Vec<F> {
 pub fn new_challenger() -> Challenger {
     Challenger::from_hasher(vec![], Blake3)
 }
-
-/// Keep `SALT_ELEMS` reachable.
-pub const _SALT_ELEMS_SANITY: usize = SALT_ELEMS;
 
 /// Prover data of one committed round.
 pub type ProverData = <Mmcs as p3_commit::Mmcs<Val>>::ProverData<RowMajorMatrix<Val>>;

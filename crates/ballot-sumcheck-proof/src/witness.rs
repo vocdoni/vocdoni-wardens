@@ -8,9 +8,8 @@
 
 use wardens_ballot::mode::{BallotError, check_ballot};
 
-// Test-only skip of the native ballot check inside `check_witness` (mirrors
-// `wardens_circuit::groups` kill-switch style). Lets a prover run on a package built from
-// out-of-mode votes so the ZC-F / ZC-P / ZC-S negative tests reach the proof body
+// Test-only skip of the native ballot check inside `check_witness`, so the ZC-F / ZC-P / ZC-S
+// negative tests can prove a package built from out-of-mode votes and reach the proof body
 // (STATEMENT.md "Tests"). Absent in non-test builds.
 #[cfg(test)]
 thread_local! {

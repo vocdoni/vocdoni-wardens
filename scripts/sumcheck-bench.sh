@@ -20,14 +20,17 @@ mkdir -p "$workdir" "$bindir"
 
 short_sha=$(git rev-parse --short HEAD)
 full_sha=$(git rev-parse HEAD)
+dirty=""
+[[ -n "$(git status --porcelain --untracked-files=no -- crates/ballot-sumcheck-proof crates/wardens-circuit)" ]] && dirty=", with uncommitted changes in the measured crates"
+target_dir=${CARGO_TARGET_DIR:-$root/target}
 
-echo "building pinned release binaries (commit $short_sha)"
-cargo build --release -q -p ballot-sumcheck-proof --example compare
-cargo build --release -q -p wardens-wasm --example fixture
+echo "building pinned release binaries (commit $short_sha$dirty)"
+cargo build --release -q --locked -p ballot-sumcheck-proof --example compare
+cargo build --release -q --locked -p wardens-wasm --example fixture
 compare_bin="$bindir/compare-$short_sha"
 fixture_bin="$bindir/fixture-$short_sha"
-cp -f "$root/target/release/examples/compare" "$compare_bin"
-cp -f "$root/target/release/examples/fixture" "$fixture_bin"
+cp -f "$target_dir/release/examples/compare" "$compare_bin"
+cp -f "$target_dir/release/examples/fixture" "$fixture_bin"
 
 build_fixture() {
     local nu=$1 theta=$2 n=$3
@@ -118,7 +121,7 @@ done
 cat <<HDR
 # Benchmark: sumcheck (four PCS backends) vs. STARK, native
 
-Measured on ${date_iso} at commit \`${short_sha}\` (\`${full_sha}\`). The sumcheck prover of
+Measured on ${date_iso} at commit \`${short_sha}\` (\`${full_sha}\`${dirty}). The sumcheck prover of
 this crate, once per PCS backend and profile (STATEMENT.md §PCS backends, §Profiles), and
 the deployed STARK of \`wardens-circuit\` prove the same ballot STATEMENT (crate STATEMENT.md
 §Statement); this table compares them on the same fixtures with the same toolchain, binary,
@@ -135,18 +138,16 @@ thread setting and harness.
 | Prove runs | ${runs} per (fixture, prover): run 1 cold, the rest warm. Table gives warm median. |
 | Verify | 7 verify calls on the last proof per (fixture, prover); table gives median |
 
-Commands (pinned binaries in \`${bindir}\`):
+Commands (\`scripts/sumcheck-bench.sh\`; the pinned binaries and fixtures live under
+\`SUMCHECK_BENCH_BIN\` and \`SUMCHECK_BENCH_DIR\`, by default under \`~/.cache/vocdoni-wardens\`):
 
 \`\`\`sh
-cargo build --release -p ballot-sumcheck-proof --example compare
-cargo build --release -p wardens-wasm --example fixture
-cp target/release/examples/compare "${bindir}/compare-${short_sha}"
-cp target/release/examples/fixture "${bindir}/fixture-${short_sha}"
-${bindir}/fixture-${short_sha} ${workdir}/fixture-5-3-8-bench  5  3 8 bench
-${bindir}/fixture-${short_sha} ${workdir}/fixture-16-9-8-bench 16 9 8 bench
+cargo build --release --locked -p ballot-sumcheck-proof --example compare
+cargo build --release --locked -p wardens-wasm --example fixture
+fixture <dir>/fixture-5-3-8-bench  5  3 8 bench
+fixture <dir>/fixture-16-9-8-bench 16 9 8 bench
 for p in ${provers[*]}; do
-  RAYON_NUM_THREADS=1 ${bindir}/compare-${short_sha} \\
-    ${workdir}/fixture-5-3-8-bench \$p ${runs}
+  RAYON_NUM_THREADS=1 compare <dir>/fixture-5-3-8-bench \$p ${runs}
 done
 # repeat for ν = 16
 \`\`\`
@@ -189,54 +190,41 @@ for p in "${provers[@]}"; do
     row_md "$(label_of "$p")" ${r16[$p]}
 done
 
+cat <<HDR
+
+## Ratios against the STARK
+
+Prove time and proof size of every profile over the STARK's, at each size (warm medians):
+
+| Prover | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof |
+|---|---|---|---|---|
+HDR
+for p in fri-b16 basefold-b16 ligero-b16 whir-b16 fri-b4 basefold-b4 ligero-b4 whir-b4; do
+    read -r sw5 _ sb5 _ _ <<<"${r5[stark]}"
+    read -r sw16 _ sb16 _ _ <<<"${r16[stark]}"
+    read -r w5 _ b5 _ _ <<<"${r5[$p]}"
+    read -r w16 _ b16 _ _ <<<"${r16[$p]}"
+    awk -v p="$p" -v w5="$w5" -v sw5="$sw5" -v b5="$b5" -v sb5="$sb5" -v w16="$w16" -v sw16="$sw16" -v b16="$b16" -v sb16="$sb16" \
+        'BEGIN { printf "| %s | %.2fx | %.2fx | %.2fx | %.2fx |\n", p, w5 / sw5, b5 / sb5, w16 / sw16, b16 / sb16 }'
+done
+
 cat <<'MD'
 
 ## Security
 
-Every prover targets the same statement and the same proximity dial. The STARK uses
-Plonky3's `P16x4` FRI profile (46 queries, log blowup 4, 16-bit query PoW): 100.18 proven
-Johnson bits at its own trace shape (log height ≈ 10). The sumcheck's `B16` profiles keep
-that rate, query count and PoW for every backend and `B4` is the low-blowup dial (log
-blowup 2, 93 queries); FRI's batched opening covers ten base columns at one point `ζ`
-and the multilinear backends open four at the collapse point, on a flat witness of length
-`N ∈ {2^15, 2^17}`. FRI's proven Johnson bits sit at ≈ 96.6
-(B16) and ≈ 97.9 (B4) at `N = 2^15` because the LDR commit-phase line count grows with
-`N`; conjectured bits are ≈ 197. Basefold, Ligero and WHIR are accounted with the same
-Johnson per-query term (`src/security.rs::bits_table_every_backend`); WHIR's later rounds
-run at better rates and draw fewer queries. STATEMENT.md §Profiles has the full table and
-the assumptions behind each backend's figure.
+Every prover runs at the same proximity dial: the STARK at Plonky3's `P16x4` (46 queries,
+log blowup 4, 16-bit query PoW), the sumcheck's `B16` profiles at that rate, query count and
+PoW for every backend, and `B4` at log blowup 2 with 93 queries. The dial is equal; the
+proven security is not. The STARK has 100.18 proven Johnson bits at its own trace shape;
+FRI on the flat witness of `N ∈ {2^15, 2^17}` has 94.6 to 97.9 proven Johnson bits, below
+the project's 100-bit bar, and Basefold, Ligero and WHIR are accounted by their query phase
+only, under a correlated-agreement assumption proven only up to unique decoding
+(STATEMENT.md §Profiles, §Security status). Read every ratio above as a comparison at equal
+dial, not at equal proven security.
 
-## Reading the numbers
-
-Proof size is the PCS's. WHIR is the smallest at both sizes (83 KB and 93 KB at `B16`,
-about seven times under the STARK; the domain halves per round, later rounds draw fewer
-queries, and queried values fold into the next sumcheck instead of being re-opened).
-Basefold sits under p3's FRI at the same rate (the same fold schedule without the
-quotient batching, and four opened columns instead of ten). Ligero is the largest
-sumcheck proof at ν = 16 (two row-length `K` vectors in the clear plus `m` symbols per
-opened column, growing with `N`), still 2.3 times under the STARK at `B4`. Every backend
-stays between 2.3 and 7 times under the STARK at either ν.
-
-Prover time and peak RSS follow the committed data: the unpadded `R` prefix keeps `N` at
-2^17 for ν = 16, `h` is one column, the multilinear backends bind the linear claims with
-one cheap sumcheck and open four columns at its point, while FRI needs the univariate
-decomposition and six more committed columns. At `B4` every backend proves faster than
-the STARK at both sizes: Ligero in under a quarter of its time, WHIR in about 40 percent,
-Basefold in about half, FRI in 75 percent, the multilinear three at half the STARK's
-memory (63 to 71 MB against 147 MB at ν = 16). At `B16` Ligero is 1.7 to 2.3 times faster
-than the STARK and WHIR is level with it (200 ms against 216 ms at ν = 5, 782 ms against
-766 ms at ν = 16); Basefold and FRI at `B16` are 1.4 to 2.1 times slower, and FRI at `B16`
-needs six times the STARK's memory. FRI is the slowest sumcheck prover at both rates.
-
-Verification stays in the milliseconds for every backend: at ν = 5 the multilinear
-backends verify in 2.0 to 3.0 ms, under the STARK's 3.1 ms, and FRI in 3.4 to 3.9 ms; at
-ν = 16 every backend is 1.25 to 2.4 times slower than the STARK's 3.6 ms, the multilinear
-ones faster than FRI (four opened columns, no round 3).
-
-Caveat. Neither prover is constant time; both are proofs of concept. The sumcheck
-prover is not wired into the protocol, the hub, the wardens, the SDK or
-`PROOF_SUITE`. Do not read these numbers as a production benchmark; the BENCHMARK.md
-at the repo root is the measured cost on the project's reference machine.
+Caveat. Neither prover is constant time; both are proofs of concept. The sumcheck prover is
+not wired into the protocol, the hub, the wardens, the SDK or `PROOF_SUITE`. The BENCHMARK.md
+at the repository root is the measured cost of the deployed proof on the reference machine.
 MD
 } > "$out.tmp"
 mv -f "$out.tmp" "$out"

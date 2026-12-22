@@ -54,11 +54,8 @@ fn regime(p: Profile) -> FriRegime {
     }
 }
 
-/// `InstanceShape` the crate uses: `K` is the challenge field with `|K| ≈ 2^128`,
-/// `collision_resistance = 128` (Blake3 truncated to 32 bytes, as the STARK).
-/// `num_batched_functions = 10` counts the base columns the single PCS batches at `ζ`:
-/// `w`, `R_0`, `R_1`, `h`, `q_0`, `q_1`, `g_0`, `g_1`, `s_0`, `s_1` (the two `s` columns
-/// pin `deg g ≤ N − 2` under the degree gate, STATEMENT.md "Checks" §U-LIN).
+/// The crate's `InstanceShape`: `|K| ≈ 2^128`, Blake3 at 128 bits, and the ten base columns
+/// FRI batches at `ζ` (`w`, `R_0`, `R_1`, `h`, `q_0`, `q_1`, `g_0`, `g_1`, `s_0`, `s_1`).
 fn shape(log_n: usize) -> InstanceShape {
     InstanceShape {
         log_trace_length: log_n,
@@ -241,10 +238,8 @@ fn sibling_profiles_share_the_fri_dial() {
     }
 }
 
-/// B16 inherits the STARK's own P16x4 FRI parameters (STATEMENT.md "Profiles"). At the
-/// STARK's shape (log trace ≈ 10 once ZK doubles the domain) the same 46 queries clear
-/// 100 proven Johnson bits; p3-security's `best_ldr_m` reports it when we restrict the
-/// shape to that size. This test pins that inherited bound.
+/// At the STARK's own shape (log trace ≈ 10) B16's 46 queries clear 100 proven Johnson
+/// bits; this pins the bound the profile inherits (STATEMENT.md "Profiles").
 #[test]
 fn b16_reaches_100_johnson_bits_at_the_stark_shape() {
     let (.., ldr, _) = bits_of(B16, 10);
@@ -254,10 +249,8 @@ fn b16_reaches_100_johnson_bits_at_the_stark_shape() {
     );
 }
 
-/// B16 and B4 at the sizes the crate proves at: proven Johnson bits are below the 100-bit
-/// target because the LDR commit-phase line count grows with `N`. We record the attained
-/// floor so a regression that drops below it is caught; STATEMENT.md carries the exact
-/// numbers next to the profile constants.
+/// At the crate's sizes the proven Johnson bits sit below the 100-bit target (the commit
+/// phase grows with `N`); the attained floor is pinned so a regression is caught.
 #[test]
 fn proven_johnson_bits_meet_the_recorded_floor() {
     for (profile, log_n, expected_floor) in [

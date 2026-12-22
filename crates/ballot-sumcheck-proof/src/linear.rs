@@ -308,11 +308,9 @@ pub fn fft_k(data: &mut [K], log_len: usize, inverse: bool) {
 /// Output of [`qg_decomposition`]: `(q, g, s, c)` coefficient vectors and the degree witness.
 pub type QgDecomposition = (Vec<K>, Vec<K>, Vec<K>, K);
 
-/// `p = Σ_y a_y · p_y`, then `q = p_hi` and `g = (r − r_0)/Y` with `r = p_lo + p_hi` and
-/// `r_0 = C/N`; also returns `s = (Y²·g) mod Z_H = Y²·g − c·Z_H` and `c = g_{N−2}`. The
-/// PCS alone bounds a committed column at deg ≤ N (p3's FRI tests the quotient, not the
-/// column), so U-LIN also checks `s(ζ) = ζ²·g(ζ) − c·(ζ^N − 1)` (STATEMENT.md "Checks"
-/// §U-LIN) to force `deg g ≤ N − 2`. Returns `None` on a length mismatch.
+/// `p = Σ_y a_y · p_y`, then `q = p_hi` and `g = (r − r_0)/Y` with `r = p_lo + p_hi`,
+/// `r_0 = C/N`, plus `s = Y²·g − c·Z_H` and `c = g_{N−2}` for the degree gate (STATEMENT.md
+/// "Checks" §U-LIN). `None` on a length mismatch.
 pub fn qg_decomposition(
     ay: &[&[K]],
     py: &[&[K]],
@@ -346,20 +344,16 @@ pub fn qg_decomposition(
             *cell = hi;
         }
     }
-    // Early mismatch between r[0] and C/N means the claimed values don't match the
-    // committed witness; the honest prover's own identity check at ζ (and the verifier's)
-    // still catches it, so we return the decomposition anyway to let callers pass bad
-    // proofs to a verifier for negative-test coverage.
+    // A mismatch between r[0] and C/N is a false claim; the decomposition is returned anyway
+    // so a negative test can hand the verifier a proof of it.
     let _ = r.first().copied().unwrap_or(K::ZERO);
     let _ = c_over_n_val;
     let mut g = vec![K::ZERO; n];
     for (i, dst) in g.iter_mut().take(n - 1).enumerate() {
         *dst = r.get(i + 1).copied().unwrap_or(K::ZERO);
     }
-    // Shifted copy s of Y²·g, reduced mod Z_H. Honest g has deg ≤ N−2 (top slot zero),
-    // so the Y^N contribution folds to the constant g_{N−2}=c and there is no Y^{N+1}
-    // term. The verifier's identity `s(ζ) = ζ²·g(ζ) − c·(ζ^N − 1)` pinned at random ζ
-    // bounds deg g at N−2 (STATEMENT.md "Checks" §U-LIN).
+    // s = Y²·g mod Z_H: with deg g ≤ N−2 the Y^N term folds into the constant c = g_{N−2}
+    // and no Y^{N+1} term exists (STATEMENT.md "Checks" §U-LIN-DEG).
     let c = g.get(n - 2).copied().unwrap_or(K::ZERO);
     let mut s = vec![K::ZERO; n];
     for i in 0..n.saturating_sub(2) {

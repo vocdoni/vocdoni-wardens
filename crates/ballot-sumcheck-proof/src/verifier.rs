@@ -2,7 +2,7 @@
 //! the prover followed (STATEMENT.md "Transcript"), verifies the five zero-checks, then
 //! binds the linear claims either through the Aurora identity at `ζ` (FRI) or through the
 //! collapse sumcheck at `r` (STATEMENT.md "Checks" §U-LIN, §U-LIN-ML) and the backend's
-//! opening. The verifier never builds a size-`N` table: ZC-L's activity indicator is the
+//! opening. The verifier never builds a size-`N` table: ZC-G's activity indicator is the
 //! closed-form prefix MLE.
 
 use p3_field::{Field, PrimeCharacteristicRing};
@@ -187,7 +187,7 @@ impl<P: Pcs> Prover<P> {
         )?;
         zc_idx += 1;
 
-        // α, then commit_h, then ZC-L and ZC-T.
+        // α, then commit_h, then ZC-G and ZC-T.
         let alpha: K = tp.sample_k();
         tp.observe_commitment(&commit_h);
 
@@ -269,12 +269,13 @@ impl<P: Pcs> Prover<P> {
             &zc_g_rec,
             &zc_t_rec,
             &sc_sum_rec,
-        );
+        )?;
         let h_claims = build_h_claims(&self.layout, &zc_g_rec, &zc_t_rec, &sc_sum_rec, lookup_sum);
         let gammas_w: Vec<K> = (0..w_claims.len()).map(|_| tp.sample_k()).collect();
         let gammas_h: Vec<K> = (0..h_claims.len()).map(|_| tp.sample_k()).collect();
         // C = γ_M·ỹ(ρ) + Σ γ_m_w·c_m + Σ γ_m_h·c_m + γ_R·δ_R.
-        let mut big_c = gamma_m * y_tilde_at(&self.params, &pv, &rho) + gamma_r * delta_r;
+        let mut big_c = crate::prover::map_value(gamma_m, y_tilde_at(&self.params, &pv, &rho))
+            + gamma_r * delta_r;
         for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
             big_c += *gi * c.value();
         }
@@ -330,15 +331,17 @@ impl<P: Pcs> Prover<P> {
                     challenges: r_point.clone(),
                     final_value: claim,
                 });
-                let mut a_w = gamma_m
-                    * m_tilde_at_closed_form(
+                let mut a_w = crate::prover::map_value(
+                    gamma_m,
+                    m_tilde_at_closed_form(
                         &self.params,
                         &self.matrix,
                         &self.layout,
                         &rho,
                         &r_point,
                         weight,
-                    );
+                    ),
+                );
                 for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
                     a_w += *gi * c.evaluate_at(&r_point);
                 }
@@ -431,7 +434,7 @@ impl<P: Pcs> Prover<P> {
         );
         let sum_m = K::from_u64(big_n as u64) * m_tilde_half;
         let e_m_z = inv_n * (one_minus_zn * sum_m + zeta_n * prod * m_tilde_zstar);
-        let mut a_w_z = gamma_m * e_m_z;
+        let mut a_w_z = crate::prover::map_value(gamma_m, e_m_z);
         for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
             let sum_c = c.sum();
             let tilde = c.evaluate_at(&z_star);
@@ -545,9 +548,12 @@ fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
     let act_at_sigma = act.at(&sigma);
     let cs = constraint(&final_evals);
     let gp = gamma_powers(gamma, m_constraints);
+    if cs.len() != gp.len() {
+        return Err(VerifyError::ZeroCheck("constraint count"));
+    }
     let mut c_sum = K::ZERO;
-    for (m, &cm) in cs.iter().enumerate() {
-        c_sum += gp.get(m).copied().unwrap_or(K::ZERO) * cm;
+    for (&g, &cm) in gp.iter().zip(cs.iter()) {
+        c_sum += g * cm;
     }
     let expected = eq_s * act_at_sigma * c_sum + lambda * g_at_sigma;
     if expected != final_value {
@@ -564,14 +570,13 @@ fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
         columns,
         mask_base_k,
         mask_s: s,
+        mask_d: d_total,
     })
 }
 
-/// Prefix indicator of `len` ones on `{0,1}^log_n`, lifted to K (STATEMENT.md "Checks" §ZC-L).
-/// Uses the O(N) table form; the closed-form `prefix_mle_at` is used only for σ evaluation.
-/// The public activity indicator of a zero-check, evaluated at `σ`: a small table for the
-/// ballot blocks, or the prefix of the `R` rows in closed form for ZC-L, so the verifier
-/// never materialises the `N`-long indicator.
+/// The public activity indicator of a zero-check, evaluated at `σ` (STATEMENT.md "Checks"
+/// §ZC-G): a small table for the ballot blocks, or the prefix of the `R` rows in closed
+/// form for ZC-G, so the verifier never materialises the `N`-long indicator.
 enum Act {
     Table(Vec<K>),
     Prefix(usize),
@@ -659,9 +664,12 @@ fn verify_zc_t<P: Pcs>(
         vec![K::ZERO]
     };
     let gp = gamma_powers(_gamma, 1);
+    if cs.len() != gp.len() {
+        return Err(VerifyError::ZeroCheck("ZC-T constraint count"));
+    }
     let mut c_sum = K::ZERO;
-    for (m, &cm) in cs.iter().enumerate() {
-        c_sum += gp.get(m).copied().unwrap_or(K::ZERO) * cm;
+    for (&g, &cm) in gp.iter().zip(cs.iter()) {
+        c_sum += g * cm;
     }
     let expected = eq_s * act_at_sigma * c_sum + lambda * g_at_sigma;
     if expected != final_value {
@@ -678,6 +686,7 @@ fn verify_zc_t<P: Pcs>(
         columns: zc_t_column_blocks(layout),
         mask_base_k,
         mask_s: s,
+        mask_d: BALLOT_ZC_DEGREE,
     })
 }
 
@@ -763,6 +772,7 @@ fn verify_sc_sum<P: Pcs>(
         columns: vec![],
         mask_base_k,
         mask_s: s,
+        mask_d: BALLOT_ZC_DEGREE,
     })
 }
 

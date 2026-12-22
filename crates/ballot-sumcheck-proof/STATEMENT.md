@@ -2,11 +2,14 @@
 
 The crate `ballot-sumcheck-proof` proves exactly the relation of
 `crates/wardens-circuit/STATEMENT.md` §Statement with a different argument system: one
-Möbius-polynomial commitment on p3's `TwoAdicFriPcs`, five Libra-masked zero-checks and one
-univariate sumcheck `U-LIN`. Public inputs, public values and native witness checks are
-identical to the STARK's (`crates/wardens-ballot/public.rs` and
+committed witness vector, five Libra-masked zero-checks and one plain sumcheck over it, the
+linear claims bound through the univariate identity `U-LIN` (with p3's FRI) or the collapse
+sumcheck `U-LIN-ML` (with Basefold, Ligero or WHIR), and a hash-based polynomial commitment
+behind the `pcs::Pcs` trait (§PCS backends). Public inputs, public values and native witness
+checks are identical to the STARK's (`crates/wardens-ballot/public.rs` and
 `witness::check_witness`). The crate is a measurement benchmark; nothing in the protocol,
-the hub, the wardens, the SDK or `PROOF_SUITE` reads this proof.
+the hub, the wardens, the SDK or `PROOF_SUITE` reads this proof. §Security status says what
+its figures do and do not establish.
 
 ## §Conventions
 
@@ -58,11 +61,13 @@ the wire, layout, PCS and policy ones plus `IdentityFailed`, `CommitDecode` and
 One `w ∈ F^N` laid out in aligned blocks (`src/layout.rs::Layout::new`). Every block
 starts at a multiple of its own power-of-two size, so its MLE is `w̃` with the block's
 prefix bits fixed. `act_X` is the public `0/1` indicator of the live rows of block `X`.
-Every block opened at a point (all but `R`) has at least one pad past its live entries;
-every pad is sampled uniformly at
-prove time (`src/prover.rs::fill_random_pads`, `fill_padw`) so revealing a block at a
-point meets a uniform coefficient and hides the live entries (STATEMENT.md §Zero
-knowledge).
+Every block opened at a point (all but `R` and `G`) has at least two pads past its live
+entries (`layout::PADS`): an opened value is one `K` element, two base-field equations, so a
+single base pad would leave one equation on the live entries, enough to pick the ballot out
+of a small candidate space. Every pad is sampled uniformly at prove time
+(`src/prover.rs::fill_random_pads`, `fill_padw`), so a block revealed at a point meets two
+uniform coefficients that span `K` over `F` and every candidate for the live entries is
+consistent with the reveal (§Zero knowledge).
 
 | Block | Live rows | Length | Comment |
 |---|---|---|---|
@@ -102,9 +107,14 @@ in the table refer to the block-shape cases of `src/layout.rs::value_bits` (`d =
 | `ZC-F` | `act_F·[p2 − v², p3 − p2·v, vlo_c(vlo_c−1), vhi_c(vhi_c−1), v − min − Σ 2^c vlo_c, max − v − Σ 2^c vhi_c]` with variants for `d = 0`, `d = 1`, vhi-absent | 4 |
 | `ZC-P` | `act_P·(dif·inv − 1)`, only when `unique_values` | 4 |
 | `ZC-S` | `act_S·s(s − 1)` on the bit rows of `S` | 4 |
-| `ZC-G` | `act_G·((h_lo + u·h_hi)·(α − w_even)·(α − w_odd) − 1)` over the `log N − 1` group variables, `act_G` the prefix of the live `R` groups | 3 |
-| `ZC-T` | `act_T·((ht_lo + u·ht_hi)·(α − T) − mu)` on the HT block of `h` | 3 |
-| `SC-SUM` | `Σ_g act_G·(h_lo + u·h_hi)·(2α − w_even − w_odd) = S`, a plain sum (weight 1, no `eq`), with `S = Σ_v ht_v` claimed on the wire and bound to `h` by a prefix claim | 2 |
+| `ZC-G` | `act_G·((h_lo + u·h_hi)·(α − w_even)·(α − w_odd) − 1)` over the `log N − 1` group variables, `act_G` the prefix of the live `R` groups | 5 |
+| `ZC-T` | `act_T·((ht_lo + u·ht_hi)·(α − T) − mu)` on the HT block of `h` | 4 |
+| `SC-SUM` | `Σ_g act_G·(h_lo + u·h_hi)·(2α − w_even − w_odd) = S`, a plain sum (weight 1, no `eq`), with `S = Σ_v ht_v` claimed on the wire and bound to `h` by a prefix claim | 4 |
+
+The degree column is the round-polynomial degree the sumcheck runs at (`BALLOT_ZC_DEGREE`
+for every check but `ZC-G`, which runs at `ZC_G_DEGREE = 5`: the degree-3 pair constraint
+times `eq` and `act`). Each check's Libra mask is drawn at that same degree, so no round
+coefficient comes from the witness alone (§Zero knowledge).
 
 `act_` tables and closures live in `src/ballot.rs`; mask coefficients come from block `G`
 and are committed alongside `w` in round 1, so the mask sums `G_S` are opened by the
@@ -370,11 +380,15 @@ Three independent masking sources cover three disjoint reveal sets.
   number `count − (2·log N + 1)`; `statement_tests::zk_mask_rank_is_full` builds the `eq`
   vectors at `N = 2^10` with 8 queries of 4 positions and checks their rank over `K` is
   exactly that.
-- Aligned pads (`PADW`, `h`'s random block, `MU`'s 256 free rows, the ballot column
-  pads) guarantee every `w̃` or `h̃` value revealed at a block point meets a uniform
-  coefficient with nonzero `eq` weight; the Vandermonde argument gives full rank on the
-  pad coefficients when the number of opened positions is ≤ the pad size (asserted by
-  `Layout`, exercised by `statement_tests::zk_every_opened_block_has_a_pad`).
+- Aligned pads (`PADW`, `h`'s random block, `MU`'s 256 free rows, the two pads of every
+  ballot column block) guarantee every `w̃` or `h̃` value revealed at a block point meets
+  uniform coefficients that span `K` over `F`: with pads `p_1, p_2` at positions `x_1, x_2`
+  the reveal is `Σ_live eq(σ,x)·w_x + eq(σ,x_1)·p_1 + eq(σ,x_2)·p_2`, two base equations in
+  two uniform base unknowns, solvable for every choice of the live entries whenever the
+  `2×2` matrix of `(eq(σ,x_1), eq(σ,x_2))` over `F` is invertible (asserted by `Layout`,
+  `statement_tests::zk_every_opened_block_has_two_pads`; the invertibility and the
+  every-candidate consistency on a real proof by
+  `statement_tests::zk_block_reveals_are_consistent_with_every_candidate`).
 
 Honest-verifier zero-knowledge is the claim: on an honest witness, the proof's reveal is
 statistically close to a simulation from the public values alone. The simulator uses the
@@ -386,8 +400,9 @@ is not constant time; see §Not constant time.
 Hedge: all prover randomness (`R`, pads, Libra masks, Merkle salts, Ligero row pads) is
 derived from OS entropy mixed with the witness secrets (the warden seeds and the Shamir
 coefficients), the package digest and the nonce through
-`h_secret("sumcheck-hedge", …)` (`wardens_protocol::tags::hash::SUMCHECK_HEDGE`), as the
-STARK's `ballot-hedge`: a weak OS RNG alone does not expose the masks. The OS seed, the
+`h_secret` under the crate-local domain `"vocdoni-wardens sumcheck hedge v1"`
+(`prover::HEDGE_DOMAIN`, not a `wardens_protocol::tags` entry: the crate stays outside the
+protocol), as the STARK's `ballot-hedge`: a weak OS RNG alone does not expose the masks. The OS seed, the
 secret input, the mix and the base-field secret columns (`w`, `R_0`, `R_1`, `h`, the LogUp
 inverse vector) are zeroized after proving, and so are the `K`-valued tables of the
 collapse sumcheck, the zero-checks and the backend sumchecks (each fold overwrites the
@@ -411,6 +426,11 @@ Every ID has at least one `neg_*` and one `kill_*` test, read from the registry 
 | `U-LIN` (honest) | `roundtrip_bench_nu5` | — (identity is the sum of its sub-claims) |
 | `U-LIN-DEG` | `neg_ulin_g_degree_shift_is_refused` | `kill_ulin_g_degree_shift_passes_with_check_off` |
 | `U-LIN-ML` | `neg_collapse_bal_min_tampered_is_refused` | `kill_collapse_check_off_passes_bal_min_tamper` |
+| `U-LIN/BAL-COST` | `neg_bal_cost_cell_tampered_is_refused` | `kill_bal_cost_off_passes_cost_cell_tamper` |
+| `U-LIN/BAL-MIN` | `neg_bal_min_cost_below_sum_tampered` | `kill_bal_min_off_passes_clo_bit_tamper` |
+| `U-LIN/BAL-MAX` | `neg_bal_max_cost_above_limit_tampered` | `kill_bal_max_off_passes_chi_bit_tamper` |
+| `U-LIN/DIF` | `neg_dif_copy_tampered` | `kill_dif_off_passes_dif_copy_tamper` |
+| `U-LIN/MAP` | `neg_map_shamir_coefficient_tampered`, `neg_map_in_range_r_coefficient_tampered` (two in-range `r` coefficients swapped: the lookup holds, `t̂0` does not), `neg_map_vote_swap_against_t1_is_refused` (two votes swapped: same cost, other lanes) | `kill_map_off_passes_in_range_r_tamper` |
 
 | `PCS/BASEFOLD` | `neg_fold_layer_is_refused_by_the_fold_check`, `neg_final_poly_shift_is_refused_by_the_final_check` | `kill_fold_check_off_passes_fold_layer`, `kill_final_check_off_passes_final_poly_shift` |
 | `PCS/LIGERO` | `neg_row_off_code_is_refused_by_the_column_check`, `neg_wrong_claim_is_refused_by_the_evaluation_check` | `kill_column_check_off_passes_row_off_code`, `kill_evaluation_check_off_passes_wrong_claim` |
@@ -420,11 +440,17 @@ The hand-written backends' negative tests use prover-side tampers (`pcs::*::Tamp
 commit Merkle-valid, transcript-consistent but off-protocol data, so each proximity check
 (`PCS-LIGERO-EVAL`, `PCS-LIGERO-COLUMN`, `PCS-BASEFOLD-FOLD`, `PCS-BASEFOLD-FINAL`,
 `PCS-WHIR-FINAL`, `PCS-WHIR-SUM`) is the one that refuses; tampers of the wire die at the
-PoW or Merkle stage and stay as extra negatives. `PCS` (p3's FRI) and the five `U-LIN`
-sub-functionals (`BAL-COST`, `BAL-MIN`, `BAL-MAX`, `DIF`, `MAP`) each have a
-`neg_*` test but no individual `kill_*` test. These are documented exceptions: p3's FRI
-has no in-crate kill switch, and the U-LIN sub-functionals share one identity, so killing
-any one kills the honest-case roundtrip. §Follow-ups notes both.
+PoW or Merkle stage and stay as extra negatives. Each `U-LIN` sub-functional sits behind its
+own switch in `claims::build_claims` (the map claim in `prover::map_value`), on the prover
+and the verifier alike, so its kill test switches that one claim off. `PCS` (p3's FRI) has
+a `neg_*` test but no kill switch: the one documented exception.
+
+Zero knowledge has its own regression tests: `zk_every_opened_block_has_two_pads` (the
+`PADS` rule of every layout), `zk_block_reveals_are_consistent_with_every_candidate` (on a
+real proof, the `V` block's reveal at `σ_F` admits every one of the `4^8` candidate ballots,
+because the two pads' `eq` weights span `K` over `F`), `zk_mask_rank_is_full` and
+`every_mask_degree_covers_its_round_degree`. `tests/wire.rs` fuzzes the decoder and
+`verify` of every backend, FRI included, with random, truncated and bit-flipped bytes.
 
 ## §Not constant time
 
@@ -433,10 +459,20 @@ Merkle-tree leaf layout and the LDE's radix-2 DFT all have secret-dependent timi
 the prover where no timing or cache observer sits. The verifier takes only public
 inputs, the proof bytes and the policy, so it is independent of any secret.
 
+## §Security status
+
+The figures of `BENCHMARK.md` compare the backends and the STARK at one proximity dial, not
+at one proven security. FRI at `N = 2^15` to `2^17` has 94.6 to 97.9 proven Johnson bits
+(§Profiles), under the project's 100-bit bar that the STARK's `P16x4` meets at its shorter
+trace; Basefold, Ligero and WHIR are accounted by their query phase only, under a
+correlated-agreement assumption proven only up to unique decoding, and have no proven figure
+beyond it. Conjectured figures above 128 are capped at 128 by the field and the hash. Closing
+the proven gap at these `N` most likely needs a larger extension field, not more queries.
+The three hand-written backends have no external reference vectors: their tests are
+self-consistency, and they are unaudited.
+
 ## §Follow-ups
 
-- Individual kill switches for the five `U-LIN` sub-functionals, so a sub-functional's
-  `kill_*` test can target it in isolation.
 - Element-wise zeroization of `h` after the opens (today the outer vector is dropped;
   per-cell `zeroize` would match the `h_secret` pattern).
 - Compile-time tabulation of the `W_h` fills for the lookup block so the prover's

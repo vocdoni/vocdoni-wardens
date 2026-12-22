@@ -21,7 +21,7 @@ pub struct Block {
     pub len: usize,
 }
 
-/// Bits per field of `v - min` and of `max - v` (STATEMENT.md "Checks" §R-BAL). `max - min ≤ 1` takes
+/// Bits per field of `v - min` and of `max - v` (STATEMENT.md "Checks" §ZC-F). `max - min ≤ 1` takes
 /// no bit column; `max - min = 2^b - 1` needs only the lower decomposition.
 pub fn value_bits(mode: &BallotMode) -> (usize, usize) {
     let d = mode.max_value.saturating_sub(mode.min_value);
@@ -33,7 +33,7 @@ pub fn value_bits(mode: &BallotMode) -> (usize, usize) {
     }
 }
 
-/// Bits of `cost - min_sum` and of `limit - cost` (STATEMENT.md "Checks" §R-BAL).
+/// Bits of `cost - min_sum` and of `limit - cost` (STATEMENT.md "Checks" §ZC-F).
 pub fn cost_bits(mode: &BallotMode, max_weight: u64) -> usize {
     let limit = if mode.cost_from_weight {
         max_weight
@@ -46,6 +46,13 @@ pub fn cost_bits(mode: &BallotMode, max_weight: u64) -> usize {
 fn bitlen(x: u64) -> usize {
     (u64::BITS - x.leading_zeros()) as usize
 }
+
+/// Uniform base entries past every block opened at a point: an opened value is one `K`
+/// element, two base equations, which two uniform pads span (STATEMENT.md "Zero knowledge").
+pub const PADS: usize = 2;
+/// The most points `w` or `h` is opened at: the PCS point, ZC-G's and SC-SUM's two pair
+/// points each, and ZC-T's for `h`.
+pub const POINT_OPENINGS: usize = 7;
 
 /// Smallest `2^k >= live`.
 pub fn pow2_ceil(live: usize) -> usize {
@@ -94,10 +101,9 @@ impl Layout {
     /// Builds the layout from a validated policy. Returns `Err` if a mode option is unsupported
     /// or the pad cannot fit the profile's queries and opening points.
     pub fn new(p: &StarkElectionParams, profile: Profile) -> Result<Self, LayoutError> {
-        // ZC-G's and SC-SUM's Libra masks have `4·(log N − 1) + 1` coefficients each, and
-        // `log N` is only known once the blocks are placed: build with a guess, rebuild with
-        // the real value when it was short (a larger G never shrinks N, so one rebuild
-        // settles it).
+        // ZC-G's and SC-SUM's Libra masks have `5·(log N − 1) + 1` and `4·(log N − 1) + 1`
+        // coefficients, and `log N` is only known once the blocks are placed: build with a
+        // guess, rebuild with the real value when it was short (a larger G never shrinks N).
         let mut l_w = 17usize;
         loop {
             let lay = Self::build(p, profile, l_w)?;
@@ -124,17 +130,17 @@ impl Layout {
         let unique = p.mode.unique_values;
         let (lo_bits, hi_bits) = value_bits(&p.mode);
         let cb = cost_bits(&p.mode, p.max_weight);
-        // Row `n_fields` is a pad in every ballot column (its block claim at σ_F is
-        // otherwise unmasked), so `bitlen(n_fields)` not `bitlen(n_fields − 1)`.
-        let fb = bitlen(n_fields as u64);
+        // Every block opened at a point needs `PADS` uniform entries past its live rows: an
+        // opened value lies in K, two base equations, so one base pad leaves one equation on
+        // the live cells (STATEMENT.md "Zero knowledge").
+        let fb = bitlen(n_fields as u64 + 1);
         let fb_len = 1usize << fb;
 
         let mut off = 0usize;
         let r_live = nu.saturating_mul(RANK).saturating_mul(D);
-        // R is a plain prefix at offset 0 with no power-of-two rounding: no claim opens the
-        // R block as a whole (ZC-G and SC-SUM use the prefix of its live groups, the
-        // linear map its 256-aligned sub-blocks), and rounding it alone would push N to
-        // 2·R at ν ∈ {9, …, 16}.
+        // R is a plain prefix at offset 0, not rounded to a power of two: no claim opens it
+        // as a whole (ZC-G and SC-SUM use its live-group prefix, the linear map its
+        // 256-aligned sub-blocks), and rounding would double N at ν ∈ {9, …, 16}.
         let r_len = r_live;
         let r = Block {
             offset: off,
@@ -144,7 +150,7 @@ impl Layout {
         off = r.offset + r.len;
 
         let a_live = lanes.saturating_mul(theta.saturating_sub(1));
-        let a_len = pow2_ceil(a_live.saturating_add(1));
+        let a_len = pow2_ceil(a_live.saturating_add(PADS));
         off = align_up(off, a_len);
         let a = Block {
             offset: off,
@@ -177,8 +183,7 @@ impl Layout {
 
         let (dif, inv) = if unique {
             let pairs = n_fields.saturating_mul(n_fields.saturating_sub(1)) / 2;
-            // Ensure one pad row past the live entries so the block's claim at σ_P is masked.
-            let plen = pow2_ceil(pairs.saturating_add(1));
+            let plen = pow2_ceil(pairs.saturating_add(PADS));
             (
                 Some(place(&mut off, pairs, plen)),
                 Some(place(&mut off, pairs, plen)),
@@ -188,7 +193,7 @@ impl Layout {
         };
 
         let s_live = 1usize.saturating_add(2usize.saturating_mul(cb));
-        let s_len = pow2_ceil(s_live.saturating_add(1));
+        let s_len = pow2_ceil(s_live.saturating_add(PADS));
         let s = Block {
             offset: {
                 off = align_up(off, s_len);
@@ -199,10 +204,9 @@ impl Layout {
         };
         off = s.offset + s.len;
 
-        // MU: 256 live multiplicities in a 512-slot block, placed on a 1024 boundary with the
-        // next 512 slots left random: `h` is indexed by pairs of `w` rows, so the HT block of
-        // `h` (256 live table entries) is the 512-group block at `mu.offset / 2` and keeps a
-        // pad past its live entries.
+        // MU: 256 live multiplicities in a 512-slot block on a 1024 boundary, the next 512
+        // slots random: `h` is indexed by pairs of `w` rows, so its HT block (256 live
+        // entries) is the 512-group block at `mu.offset / 2`, padded past its live entries.
         let mu_len = 512usize;
         let mu_live = 256usize;
         off = align_up(off, 2 * mu_len);
@@ -218,9 +222,8 @@ impl Layout {
             len: mu_len,
         };
 
-        // G: Σ_ZC (s · 4 + 1) K-elements stored as two base halves. The five ZCs have
-        // variables (fb, pb, sb, ℓ_w, 9) and degree 4; concrete sizes depend on blocks that
-        // are picked below, so the pessimistic sum uses the full extent.
+        // G: Σ_ZC (s · d + 1) K-elements stored as two base halves, each check at its round
+        // degree (ZC-G at 5, the rest at 4); the pessimistic sum uses the full extent.
         let pb = if unique {
             bitlen(n_fields.saturating_mul(n_fields.saturating_sub(1)) as u64 / 2)
         } else {
@@ -229,8 +232,9 @@ impl Layout {
         let sb = bitlen(s_len.saturating_sub(1) as u64);
         // One K-pair per Libra coefficient of the six sumchecks (`ballot::mask_widths`);
         // ZC-G and SC-SUM run over the `l_w − 1` group variables, ZC-T over 9.
-        let g_w = 4 * l_w.saturating_sub(1) + 1;
-        let g_live = 2 * (4 * fb + 1 + 4 * pb + 1 + 4 * sb + 1 + 2 * g_w + 4 * 9 + 1);
+        let zc_g_w = 5 * l_w.saturating_sub(1) + 1;
+        let sum_w = 4 * l_w.saturating_sub(1) + 1;
+        let g_live = 2 * (4 * fb + 1 + 4 * pb + 1 + 4 * sb + 1 + zc_g_w + sum_w + 4 * 9 + 1);
         // One pad row past the live mask coefficients: the block's σ claim is masked.
         let g_len = pow2_ceil(g_live.saturating_add(1));
         off = align_up(off, g_len);
@@ -242,9 +246,9 @@ impl Layout {
         off = g.offset + g.len;
 
         // PADW: aligned random block. 256 is also the h-random block size; both must cover
-        // the backend's clear reveals plus the two opened points (STATEMENT.md "Zero
-        // knowledge", `Profile::w_reveals`).
-        let pad_min = profile.w_reveals().saturating_add(2);
+        // the backend's clear reveals plus two base pads per point `w` or `h` is opened at
+        // (STATEMENT.md "Zero knowledge", `Profile::w_reveals`).
+        let pad_min = profile.w_reveals().saturating_add(PADS * POINT_OPENINGS);
         let pad_len = pow2_ceil(pad_min.max(256));
         off = align_up(off, pad_len);
         let padw = Block {
@@ -265,10 +269,10 @@ impl Layout {
         if pad_len < pad_min {
             return Err(LayoutError::PadTooSmall);
         }
-        // Every block opened at a point needs at least one pad past the live entries; R is
-        // never opened as a block.
+        // Every block opened at a point needs `PADS` pads past the live entries; R is never
+        // opened as a block, and G is read only through claims with public values.
         let opened: Vec<Block> = {
-            let mut bs = vec![a, v, s, mu, g];
+            let mut bs = vec![a, v, s, mu];
             bs.extend_from_slice(&vlo);
             bs.extend_from_slice(&vhi);
             bs.extend(p2);
@@ -278,9 +282,12 @@ impl Layout {
             bs
         };
         for b in &opened {
-            if b.len <= b.live {
+            if b.len < b.live.saturating_add(PADS) {
                 return Err(LayoutError::BlockWithoutPad);
             }
+        }
+        if g.len <= g.live {
+            return Err(LayoutError::BlockWithoutPad);
         }
         Ok(Self {
             profile,
@@ -408,7 +415,7 @@ mod tests {
         }
     }
 
-    /// "Choose exactly one of four" at ν = 16: the G block must hold ZC-L's `4·log N + 1`
+    /// "Choose exactly one of four" at ν = 16: the G block must hold ZC-G's `4·log N + 1`
     /// mask coefficients (a fixed `4·17 + 1` reservation once overflowed it at N = 2^18).
     #[test]
     fn g_block_fits_the_masks_at_nu16_small_mode() {

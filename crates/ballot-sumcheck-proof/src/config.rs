@@ -4,7 +4,7 @@
 //! salts per leaf) and draws challenges from the same `SerializingChallenger64` as the STARK.
 //! The FRI backend is p3's `TwoAdicFriPcs` minus the `HidingFriPcs` wrapper: the univariate
 //! sumcheck identity reads opened values of the original Möbius polynomial, not of a
-//! randomized copy (STATEMENT.md "PCS backends", "Why not HidingFriPcs").
+//! randomized copy (STATEMENT.md "PCS backends").
 
 use p3_blake3::Blake3;
 use p3_challenger::{HashChallenger, SerializingChallenger64};
@@ -31,12 +31,9 @@ pub type Pcs = TwoAdicFriPcs<Val, Dft, Mmcs, ChallengeMmcs>;
 /// Merkle commitment every backend puts on the wire (STATEMENT.md "Proof format").
 pub type Commitment = <Mmcs as p3_commit::Mmcs<Val>>::Commitment;
 
-/// The polynomial commitment backends (STATEMENT.md "PCS backends"). The high nibble of a
-/// profile's version byte names the backend (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7`
-/// WHIR) so proofs of one are never fed to another, and the low nibble is the profile with
-/// its high bit set for the current wire revision (`9` B16, `A` B4); the range avoids every
-/// byte the ballot STARK or the complaint proof uses or reserves (SPEC.md "Version
-/// constants").
+/// The polynomial commitment backends (STATEMENT.md "PCS backends"); the high nibble of a
+/// profile's version byte names one (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7` WHIR),
+/// so a proof of one backend is never fed to another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Fri,
@@ -57,16 +54,7 @@ impl Backend {
 }
 
 /// One PCS profile. `version` is the first byte of the proof wire format; the verifier refuses
-/// any other. The fields are read per backend (STATEMENT.md "Profiles"):
-///
-/// | field | FRI | Basefold | Ligero | WHIR |
-/// |---|---|---|---|---|
-/// | `log_blowup` | rate | rate | rate | initial rate |
-/// | `num_queries` | queries | queries | opened columns | first-round queries |
-/// | `query_pow_bits` | query PoW | query PoW | column PoW | per-round query PoW |
-/// | `log_final_poly_len` | final poly | final poly | — | final poly |
-/// | `max_log_arity` | fold arity | `k` per committed fold | — | `k` per round |
-/// | `log_first_fold` | — | `k_0` before the first committed fold | — | `k_0` of round 0 |
+/// any other. Each backend reads the fields in its own terms (STATEMENT.md "Profiles").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub name: &'static str,
@@ -86,11 +74,9 @@ impl Profile {
         format!("{}-{}", self.backend.name(), self.name.to_ascii_lowercase())
     }
 
-    /// Upper bound on the positions of one committed column that an opening reveals in the
-    /// clear; `Layout` sizes `PADW` so the pad covers them plus the two opened points
-    /// (STATEMENT.md "Zero knowledge"). FRI and Basefold open `2^arity` siblings per query on
-    /// the input codeword; WHIR adds one out-of-domain sample; Ligero's rows carry their own
-    /// random padding, so its opened columns reveal nothing of `w`.
+    /// Upper bound on the positions of one committed column an opening reveals in the clear
+    /// (`Layout` sizes `PADW` from it, STATEMENT.md "Zero knowledge"): the query siblings
+    /// for FRI and Basefold, plus one out-of-domain sample for WHIR; Ligero reveals none.
     pub fn w_reveals(&self) -> usize {
         match self.backend {
             Backend::Fri => self.num_queries << self.max_log_arity,

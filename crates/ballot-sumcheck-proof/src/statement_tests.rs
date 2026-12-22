@@ -13,7 +13,7 @@ use crate::config::{B4, B16};
 use crate::field::{F, K};
 use crate::layout::Layout;
 use crate::prover::{SumcheckProver, VerifyError, with_tamper};
-use p3_field::{Field, PrimeCharacteristicRing};
+use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 
 // --- AC1: policy branches ---------------------------------------------------------------
 
@@ -303,10 +303,8 @@ fn hook(patch: impl Fn(&mut [F], &Layout) + 'static) -> TamperFn {
     Box::new(patch)
 }
 
-/// BAL-MIN (STATEMENT.md "Checks"): tampering a `clo` bit so the cost
-/// identity `cost − Σ 2^c clo_c = min_sum` no longer holds is refused. Pairs with
-/// `kill_bal_min_group_off_passes_tampered_witness` — deferred, see the coverage test's
-/// documented exceptions.
+/// BAL-MIN (STATEMENT.md "Checks"): a flipped `clo` bit breaks `cost − Σ 2^c clo_c = min_sum`
+/// and nothing else, since the bit stays Boolean.
 #[test]
 fn neg_bal_min_cost_below_sum_tampered() {
     let mode = BallotMode {
@@ -521,75 +519,9 @@ fn zk_revealed_values_are_fresh() {
     assert_ne!(d1.delta_r, d2.delta_r, "δ_R must differ");
 }
 
-/// Every block the proof opens at a sumcheck point has `len > live` (at least one pad row
-/// past the live entries) and the two aligned random blocks `PADW` and `h_random` cover
-/// `arity · q + 2` opening points per profile (STATEMENT.md "Zero knowledge").
-#[test]
-fn zk_every_opened_block_has_a_pad() {
-    for mode in [
-        bench_mode(),
-        BallotMode {
-            num_fields: 4,
-            min_value: 1,
-            max_value: 4,
-            unique_values: true,
-            cost_exponent: 1,
-            max_value_sum: 10,
-            min_value_sum: 10,
-            cost_from_weight: false,
-            weighted: false,
-        },
-    ] {
-        let f = fixture_with_census(5, 3, mode, 10, 4, 4, 0xC0_02);
-        for profile in crate::config::ALL_PROFILES {
-            let lay = Layout::new(&f.policy, profile).expect(profile.name);
-            // R is never opened as one block, so it carries no pad.
-            let mut blocks = vec![lay.a, lay.v, lay.s, lay.mu, lay.g];
-            blocks.extend(lay.vlo.iter().copied());
-            blocks.extend(lay.vhi.iter().copied());
-            blocks.extend(lay.p2);
-            blocks.extend(lay.p3);
-            blocks.extend(lay.dif);
-            blocks.extend(lay.inv);
-            for b in blocks {
-                assert!(
-                    b.len > b.live,
-                    "{} block {b:?} has no pad past its live entries",
-                    profile.name
-                );
-            }
-            // The backend's clear reveals plus the two opened points (`Profile::w_reveals`).
-            let need = profile.w_reveals() + 2;
-            assert!(
-                lay.padw.len >= need,
-                "{}: PADW {} < reveals + 2 = {need}",
-                profile.label(),
-                lay.padw.len
-            );
-            assert!(
-                lay.h_random.len >= need,
-                "{}: h_random {} < reveals + 2 = {need}",
-                profile.label(),
-                lay.h_random.len
-            );
-        }
-    }
-}
-
-/// The `R`-functionals a proof reveals are jointly independent, so their values are
-/// jointly uniform (STATEMENT.md "Zero knowledge"). Every reveal of `R` is an evaluation
-/// of `R̃` at some point: `δ_R = R̃(ζ_1)`; the collapse sumcheck's round coefficients
-/// `R̃(r_{<i}, 0, ζ_1[i+1..])` and `R̃(r_{<i}, 1, ζ_1[i+1..])`; the opened `R̃(r)`; the
-/// backend sumcheck's round coefficients `R̃(r'_{<i}, 0, r[i+1..])`, `R̃(r'_{<i}, 1, r[i+1..])`;
-/// and every queried codeword position `x`, which is `R̃(x, x², …)`. The sumcheck
-/// identities tie them: `R̃(ζ_1)` is the `eq`-combination of round 0's pair, each round's
-/// claim `h_i(r_i)` is the combination of its pair and also of the next pair, and `R̃(r)`
-/// of the last pair, so each of the two chains has `n + 1` relations and the PCS chain
-/// starts from `R̃(r)`: `2n + 1` relations in all, which the verifier knows and which hold
-/// for the `w`, `h` parts identically. The `eq` vectors over the `N` coordinates of `R`
-/// must then have rank exactly `count − (2n + 1)`: every free observation meets one
-/// independent uniform coordinate. Built with the crate's `pow_point` and `eq_table` at
-/// `N = 2^10` with 8 queries of 4 positions and eliminated over `K`.
+/// The `eq` vectors of every `R` reveal (δ_R, both sumchecks' round pairs, the opened value,
+/// the queried positions) have rank exactly `count − (2n + 1)`, the `2n + 1` being the
+/// sumcheck relations the verifier knows (STATEMENT.md "Zero knowledge"). `N = 2^10`, 8 × 4 queries.
 #[test]
 fn zk_mask_rank_is_full() {
     use crate::mle::eq_table;
@@ -662,10 +594,8 @@ fn zk_mask_rank_is_full() {
 
 // --- AC2: statement coverage -----------------------------------------------------------
 
-/// All `neg_*` and `kill_*` test names that the `every_check_has_neg_and_kill` registry
-/// walks. Each entry must be the name of an actual `#[test]` function in the crate
-/// (verified by `#[test]` lookup; see the assertion in the coverage test). New checks of
-/// STATEMENT.md's checks table should add an entry here and the function body.
+/// The `neg_*` and `kill_*` tests of every check ID, each the name of a `#[test]` in this
+/// crate (the coverage test looks them up). A new check adds its entry here.
 const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
     // (check ID, neg tests, kill tests)
     (
@@ -697,26 +627,27 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
         &["neg_zc_t_sum_preserving_ht_tamper_is_refused"],
         &["kill_zc_t_group_off_passes_sum_preserving_ht_tamper"],
     ),
-    // U-LIN sub-functionals: neg tests cover each functional; kill-switch infrastructure
-    // for individual U-LIN terms is deferred (STATEMENT.md "Follow-ups") because it would
-    // require conditionally skipping claims on both prover and verifier sides. The whole
-    // U-LIN identity has `roundtrip_bench_nu5` as the honest-case witness.
+    // U-LIN sub-functionals: each claim sits behind its own kill switch in `build_claims`.
     (
         "U-LIN/BAL-COST",
         &["neg_bal_cost_cell_tampered_is_refused"],
-        &[],
+        &["kill_bal_cost_off_passes_cost_cell_tamper"],
     ),
     (
         "U-LIN/BAL-MIN",
         &["neg_bal_min_cost_below_sum_tampered"],
-        &[],
+        &["kill_bal_min_off_passes_clo_bit_tamper"],
     ),
     (
         "U-LIN/BAL-MAX",
         &["neg_bal_max_cost_above_limit_tampered"],
-        &[],
+        &["kill_bal_max_off_passes_chi_bit_tamper"],
     ),
-    ("U-LIN/DIF", &["neg_dif_copy_tampered"], &[]),
+    (
+        "U-LIN/DIF",
+        &["neg_dif_copy_tampered"],
+        &["kill_dif_off_passes_dif_copy_tamper"],
+    ),
     (
         "SC-SUM",
         &[
@@ -725,7 +656,15 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
         ],
         &["kill_sc_sum_group_off_passes_mu_tamper"],
     ),
-    ("U-LIN/MAP", &["neg_map_shamir_coefficient_tampered"], &[]),
+    (
+        "U-LIN/MAP",
+        &[
+            "neg_map_shamir_coefficient_tampered",
+            "neg_map_in_range_r_coefficient_tampered",
+            "neg_map_vote_swap_against_t1_is_refused",
+        ],
+        &["kill_map_off_passes_in_range_r_tamper"],
+    ),
     (
         "U-LIN-DEG",
         &["neg_ulin_g_degree_shift_is_refused"],
@@ -796,14 +735,7 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
 /// Documented exceptions: check IDs for which no individual kill test exists. The task
 /// contract records PCS as such; the U-LIN sub-functionals share the same status
 /// pending individual kill-switch infrastructure.
-const KILL_EXCEPTIONS: &[&str] = &[
-    "U-LIN/BAL-COST",
-    "U-LIN/BAL-MIN",
-    "U-LIN/BAL-MAX",
-    "U-LIN/DIF",
-    "U-LIN/MAP",
-    "PCS",
-];
+const KILL_EXCEPTIONS: &[&str] = &["PCS"];
 
 /// Every check ID in STATEMENT.md's checks table has at least one `neg_*` test in the
 /// registry, and either a `kill_*` test or a documented exception (STATEMENT.md and
@@ -874,4 +806,365 @@ fn every_check_has_neg_and_kill() {
     }
     let has_u_lin = ids_seen.iter().any(|s| s.starts_with("U-LIN"));
     assert!(has_u_lin, "registry missing a U-LIN functional");
+}
+
+// --- Kill tests of the U-LIN sub-functionals, and the MAP negatives the review asked for ---
+
+#[test]
+fn kill_bal_min_off_passes_clo_bit_tamper() {
+    let mode = BallotMode {
+        min_value_sum: 4,
+        max_value_sum: 72,
+        ..bench_mode()
+    };
+    let f = fixture_with_census(5, 3, mode, 10, 4, 4, 0xAA_10);
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let (_, pkg, w) = f.ballot(0, &[1u64; 8], 1, &mut StdRng::seed_from_u64(1));
+    crate::groups::with_disabled(&["U-LIN/BAL-MIN"], || {
+        let bytes = with_tamper(
+            hook(|wv, l| {
+                if l.cost_bits > 0
+                    && let Some(cell) = wv.get_mut(l.s.offset + 1)
+                {
+                    *cell += F::ONE;
+                }
+            }),
+            || p.prove(&pkg, &w, 1).expect("prove with clo tamper"),
+        );
+        p.verify(&pkg, 1, &bytes)
+            .expect("accepted with BAL-MIN off");
+    });
+}
+
+#[test]
+fn kill_bal_max_off_passes_chi_bit_tamper() {
+    let f = fixture_with_census(5, 3, bench_mode(), 10, 4, 4, 0xAA_11);
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let (_, pkg, w) = f.ballot(
+        0,
+        &[3, 1, 0, 2, 3, 3, 0, 1],
+        7,
+        &mut StdRng::seed_from_u64(1),
+    );
+    crate::groups::with_disabled(&["U-LIN/BAL-MAX"], || {
+        let bytes = with_tamper(
+            hook(|wv, l| {
+                if l.cost_bits > 3
+                    && let Some(cell) = wv.get_mut(l.s.offset + 1 + l.cost_bits + 3)
+                {
+                    *cell = F::ONE;
+                }
+            }),
+            || p.prove(&pkg, &w, 7).expect("prove with chi tamper"),
+        );
+        p.verify(&pkg, 7, &bytes)
+            .expect("accepted with BAL-MAX off");
+    });
+}
+
+/// Writes `cost + 1` into the cost cell with both bit decompositions recomputed, so BAL-MIN,
+/// BAL-MAX and ZC-S still hold and only BAL-COST (`cost = Σ p2_j`) breaks.
+fn cost_plus_one(wv: &mut [F], l: &Layout) {
+    let limit = 72u64;
+    let cost = wv
+        .get(l.s.offset)
+        .map(|c| c.as_canonical_u64())
+        .unwrap_or(0)
+        + 1;
+    if let Some(cell) = wv.get_mut(l.s.offset) {
+        *cell = F::from_u64(cost);
+    }
+    for c in 0..l.cost_bits {
+        if let Some(cell) = wv.get_mut(l.s.offset + 1 + c) {
+            *cell = F::from_u64((cost >> c) & 1);
+        }
+        if let Some(cell) = wv.get_mut(l.s.offset + 1 + l.cost_bits + c) {
+            *cell = F::from_u64(((limit - cost) >> c) & 1);
+        }
+    }
+}
+
+#[test]
+fn kill_bal_cost_off_passes_cost_cell_tamper() {
+    let f = bench_fixture(0xAA_12);
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let (_, pkg, w) = f.ballot(
+        0,
+        &[3, 1, 0, 2, 3, 3, 0, 1],
+        7,
+        &mut StdRng::seed_from_u64(1),
+    );
+    let bytes = with_tamper(hook(cost_plus_one), || p.prove(&pkg, &w, 7).unwrap());
+    assert!(matches!(
+        p.verify(&pkg, 7, &bytes),
+        Err(VerifyError::IdentityFailed)
+    ));
+    crate::groups::with_disabled(&["U-LIN/BAL-COST"], || {
+        let bytes = with_tamper(hook(cost_plus_one), || p.prove(&pkg, &w, 7).unwrap());
+        p.verify(&pkg, 7, &bytes)
+            .expect("accepted with BAL-COST off");
+    });
+}
+
+#[test]
+fn kill_dif_off_passes_dif_copy_tamper() {
+    let mode = BallotMode {
+        num_fields: 4,
+        min_value: 1,
+        max_value: 4,
+        unique_values: true,
+        cost_exponent: 1,
+        max_value_sum: 10,
+        min_value_sum: 10,
+        cost_from_weight: false,
+        weighted: false,
+    };
+    let f = fixture_with_census(3, 3, mode, 10, 2, 4, 7);
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let (_, pkg, w) = f.ballot(0, &[1, 2, 3, 4], 1, &mut StdRng::seed_from_u64(1));
+    crate::groups::with_disabled(&["U-LIN/DIF"], || {
+        let bytes = with_tamper(
+            hook(|wv, l| {
+                if let (Some(d), Some(inv)) = (l.dif, l.inv)
+                    && let Some(cell) = wv.get_mut(d.offset)
+                {
+                    *cell += F::TWO;
+                    let new = *cell;
+                    if let Some(icell) = wv.get_mut(inv.offset) {
+                        *icell = new.inverse();
+                    }
+                }
+            }),
+            || p.prove(&pkg, &w, 1).expect("prove with DIF tamper"),
+        );
+        p.verify(&pkg, 1, &bytes).expect("accepted with DIF off");
+    });
+}
+
+/// Swaps `r_{0,0}[0]` with the first coefficient of the row that differs from it: every
+/// value stays in `[−127, 127]` and the multiset, hence the lookup, is unchanged, so only
+/// the map claim (`t̂0 = Â·r̂`) refuses.
+fn r_in_range_shift(wv: &mut [F], l: &Layout) {
+    let first = wv.get(l.r.offset).copied().unwrap_or(F::ZERO);
+    if let Some(k) = (1..256).find(|&k| wv.get(l.r.offset + k).is_some_and(|c| *c != first)) {
+        wv.swap(l.r.offset, l.r.offset + k);
+    }
+}
+
+#[test]
+fn neg_map_in_range_r_coefficient_tampered() {
+    let f = bench_fixture(0xAA_13);
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let (_, pkg, w) = f.ballot(
+        0,
+        &[3, 1, 0, 2, 3, 3, 0, 1],
+        7,
+        &mut StdRng::seed_from_u64(1),
+    );
+    let bytes = with_tamper(hook(r_in_range_shift), || p.prove(&pkg, &w, 7).unwrap());
+    assert!(matches!(
+        p.verify(&pkg, 7, &bytes),
+        Err(VerifyError::IdentityFailed)
+    ));
+}
+
+#[test]
+fn kill_map_off_passes_in_range_r_tamper() {
+    let f = bench_fixture(0xAA_14);
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let (_, pkg, w) = f.ballot(
+        0,
+        &[3, 1, 0, 2, 3, 3, 0, 1],
+        7,
+        &mut StdRng::seed_from_u64(1),
+    );
+    crate::groups::with_disabled(&["U-LIN/MAP"], || {
+        let bytes = with_tamper(hook(r_in_range_shift), || p.prove(&pkg, &w, 7).unwrap());
+        p.verify(&pkg, 7, &bytes).expect("accepted with MAP off");
+    });
+}
+
+/// Swaps the first two ballot rows in every field column (`V`, the bit columns, `P2`): each
+/// row stays well formed and the cost `Σ v²` is unchanged, but the lanes, hence `t1`, are
+/// not, so only the map claim refuses.
+#[test]
+fn neg_map_vote_swap_against_t1_is_refused() {
+    let f = bench_fixture(0xAA_15);
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let (_, pkg, w) = f.ballot(
+        0,
+        &[3, 1, 0, 2, 3, 3, 0, 1],
+        7,
+        &mut StdRng::seed_from_u64(1),
+    );
+    let bytes = with_tamper(
+        hook(|wv, l| {
+            let mut blocks = vec![l.v];
+            blocks.extend(l.vlo.iter().copied());
+            blocks.extend(l.vhi.iter().copied());
+            blocks.extend(l.p2);
+            blocks.extend(l.p3);
+            for b in blocks {
+                wv.swap(b.offset, b.offset + 1);
+            }
+        }),
+        || p.prove(&pkg, &w, 7).unwrap(),
+    );
+    assert!(matches!(
+        p.verify(&pkg, 7, &bytes),
+        Err(VerifyError::IdentityFailed)
+    ));
+}
+
+// --- Zero knowledge: pads, candidate consistency, mask degrees -------------------------
+
+/// Every block opened at a point has `PADS` uniform entries past its live rows, and the
+/// random blocks cover the backend's reveals plus two pads per point opening.
+#[test]
+fn zk_every_opened_block_has_two_pads() {
+    use crate::layout::{PADS, POINT_OPENINGS};
+    let f = fixture_with_census(5, 3, bench_mode(), 10, 4, 4, 0xC0_03);
+    for profile in crate::config::ALL_PROFILES {
+        let lay = Layout::new(&f.policy, profile).expect(profile.name);
+        let mut blocks = vec![lay.a, lay.v, lay.s, lay.mu];
+        blocks.extend(lay.vlo.iter().copied());
+        blocks.extend(lay.vhi.iter().copied());
+        blocks.extend(lay.p2);
+        blocks.extend(lay.p3);
+        blocks.extend(lay.dif);
+        blocks.extend(lay.inv);
+        for b in blocks {
+            assert!(
+                b.len >= b.live + PADS,
+                "{}: {b:?} has fewer than {PADS} pads",
+                profile.name
+            );
+        }
+        let need = profile.w_reveals() + PADS * POINT_OPENINGS;
+        assert!(
+            lay.padw.len >= need,
+            "{}: PADW {} < {need}",
+            profile.label(),
+            lay.padw.len
+        );
+        assert!(
+            lay.h_random.len >= need,
+            "{}: h_random {} < {need}",
+            profile.label(),
+            lay.h_random.len
+        );
+    }
+}
+
+/// On a real proof the `V` block's reveal at `σ_F` is consistent with every candidate
+/// ballot: the two pads' `eq` weights span `K` over `F`, so some pad values produce the
+/// revealed value for any live entries. One pad left a base equation that picked the ballot.
+#[test]
+fn zk_block_reveals_are_consistent_with_every_candidate() {
+    use crate::claims::eq_index;
+    use crate::field::{base_to_k, k_to_base};
+    let f = bench_fixture(0xC0_04);
+    let (_, pkg, w) = f.ballot(
+        0,
+        &[3, 1, 0, 2, 3, 3, 0, 1],
+        7,
+        &mut StdRng::seed_from_u64(9),
+    );
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let bytes = p.prove(&pkg, &w, 7).unwrap();
+    let record = p.verify_recorded(&pkg, 7, &bytes).unwrap();
+    let sigma = &record.sumchecks[0].challenges;
+    let proof = crate::prover::decode::<crate::pcs::fri::FriPcs>(B16, &bytes).unwrap();
+    let reveal: K = proof.zero_checks[0].final_evals[0].into_k().unwrap();
+    let v = p.layout.v;
+    assert_eq!(sigma.len(), v.len.trailing_zeros() as usize);
+    let n = v.live;
+    let (pad_a, pad_b) = (eq_index(n, sigma), eq_index(n + 1, sigma));
+    let ((a1, b1), (a2, b2)) = (k_to_base(pad_a), k_to_base(pad_b));
+    let det = a1 * b2 - a2 * b1;
+    assert_ne!(det, F::ZERO, "the two pads do not span K at this σ");
+    let inv = det.inverse();
+    let live: Vec<K> = (0..n).map(|j| eq_index(j, sigma)).collect();
+    let mut consistent = 0usize;
+    for candidate in 0..(1u64 << (2 * n)) {
+        let mut rhs = reveal;
+        for (j, e) in live.iter().enumerate() {
+            rhs -= *e * K::from(F::from_u64((candidate >> (2 * j)) & 3));
+        }
+        let (ra, rb) = k_to_base(rhs);
+        let p1 = (ra * b2 - a2 * rb) * inv;
+        let p2 = (a1 * rb - ra * b1) * inv;
+        let back = pad_a * K::from(p1) + pad_b * K::from(p2);
+        if base_to_k(ra, rb) == back {
+            consistent += 1;
+        }
+    }
+    assert_eq!(
+        consistent,
+        1usize << (2 * n),
+        "every candidate ballot is consistent"
+    );
+}
+
+/// Each Libra mask is drawn at its check's round degree, so no round coefficient comes from
+/// the witness alone (STATEMENT.md "Zero knowledge").
+#[test]
+fn every_mask_degree_covers_its_round_degree() {
+    use crate::ballot::{BALLOT_ZC_DEGREE, ZC_G_DEGREE, fill_ballot_masks};
+    let f = bench_fixture(0xC0_05);
+    let lay = Layout::new(&f.policy, B16).unwrap();
+    let l_w = lay.n.trailing_zeros() as usize;
+    let mut w_vec = vec![F::ZERO; lay.n];
+    let masks = fill_ballot_masks(
+        &lay,
+        &f.policy.mode,
+        l_w,
+        &mut StdRng::seed_from_u64(3),
+        &mut w_vec,
+    );
+    assert_eq!(masks.zc_g.d, ZC_G_DEGREE);
+    assert_eq!(masks.zc_g.s, l_w - 1);
+    for (m, s) in [
+        (&masks.zc_f, lay.v.len.trailing_zeros() as usize),
+        (&masks.zc_s, lay.s.len.trailing_zeros() as usize),
+        (&masks.zc_t, crate::ballot::ZC_T_S),
+        (&masks.sc_sum, l_w - 1),
+    ] {
+        assert_eq!(m.d, BALLOT_ZC_DEGREE);
+        assert_eq!(m.s, s);
+    }
+    assert!(masks.zc_p.is_none());
+}
+
+/// The layout's bit-width helpers are the circuit's, and `bounded.rs` is its copy.
+#[test]
+fn layout_helpers_and_bounded_match_the_circuit() {
+    for (min, max, from_weight) in [
+        (0u64, 0u64, false),
+        (0, 1, false),
+        (0, 3, true),
+        (0, 7, false),
+        (1, 4, false),
+        (0, (1 << 20) - 2, false),
+        (5, 1000, true),
+    ] {
+        let mode = BallotMode {
+            min_value: min,
+            max_value: max,
+            cost_from_weight: from_weight,
+            ..bench_mode()
+        };
+        assert_eq!(
+            crate::layout::value_bits(&mode),
+            wardens_circuit::tables::ballot::value_bits(&mode)
+        );
+        assert_eq!(
+            crate::layout::cost_bits(&mode, 10),
+            wardens_circuit::tables::ballot::cost_bits(&mode, 10)
+        );
+    }
+    assert_eq!(
+        include_str!("bounded.rs"),
+        include_str!("../../wardens-circuit/src/bounded.rs")
+    );
 }

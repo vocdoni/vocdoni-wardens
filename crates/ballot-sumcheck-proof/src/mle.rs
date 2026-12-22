@@ -185,9 +185,8 @@ pub fn prefix_indicator(len: usize, n: usize) -> Vec<F> {
     v
 }
 
-/// Closed-form `MLE of prefix-of-`len`-ones` at `z ∈ K^n`, in `O(n)` K-ops (STATEMENT.md
-/// "Checks" §ZC-L/ZC-T). Scans the high bits of `len` once: for every set bit `k` the indices
-/// with lower bits free and that bit = 0 are inside the prefix with total `eq`-weight equal to
+/// The MLE of the prefix of `len` ones at `z ∈ K^n` in `O(n)` (STATEMENT.md "Checks"
+/// §ZC-G): for every set bit `k` of `len`, the indices below it with that bit clear weigh
 /// the accumulated prefix-eq times `(1 − z_k)`.
 pub fn prefix_mle_at(z: &[K], len: usize) -> K {
     if len == 0 {
@@ -317,10 +316,7 @@ mod tests {
         for i in 0..big_n {
             let y = K::from(root.exp_u64(i as u64));
             let p_v = horner(&cv, y);
-            // E_W is the unique polynomial of degree < N interpolating the per-basis values
-            // ⟨W, e_i⟩ over H; equivalently P_{W_lagrange} where W_lagrange_i = w_i /
-            // #{something}. The direct check below uses the closed form against the only
-            // definition that matters: inner-product via sum over H.
+            // The closed form against the definition: Σ_{Y∈H} E_W(Y)·P_v(Y) = ⟨W, v⟩.
             let p_w = horner(&cw, y);
             acc += p_v * p_w; // dummy to exercise the loop
         }

@@ -67,10 +67,9 @@ impl From<K> for WireK {
     }
 }
 
-/// One zero-check's wire payload (STATEMENT.md "Proof format"). `rounds_flat` is `s · (d +
-/// 1)` K-elements laid out round-major (`s` rounds of `d + 1` evaluations each);
-/// `final_evals` holds `ṽ_j(σ)` per column in the closure's documented order;
-/// `g_at_sigma` is the Libra mask value at `σ` (its U-LIN claim value).
+/// One zero-check's wire payload (STATEMENT.md "Proof format"): `rounds_flat` is `s · (d + 1)`
+/// K-elements, round-major; `final_evals` holds `ṽ_j(σ)` per column in the closure's
+/// documented order; `g_at_sigma` is the Libra mask value at `σ`, its U-LIN claim value.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireZeroCheck {
     pub rounds_flat: Vec<WireK>,
@@ -258,10 +257,9 @@ fn size_of_proof<P: Pcs>() -> usize {
     std::mem::size_of::<Proof<P>>()
 }
 
-/// Expected lengths of every `Vec` field in `Proof` for a given layout and mode
-/// (STATEMENT.md "Proof format"). The decoder refuses any other length before the verifier
-/// indexes into the vector. `pcs_opening` is the backend's typed opening whose shape the
-/// backend's own verify checks; it is not pinned here beyond the per-byte memory budget.
+/// Expected length of every `Vec` field in `Proof` for a layout and mode (STATEMENT.md "Proof
+/// format"); the decoder refuses any other length before the verifier indexes in. The
+/// backend's typed `pcs_opening` is checked by the backend itself, within the memory budget.
 pub struct ExpectedLengths {
     /// `3·log N` round values of the collapse sumcheck (multilinear bindings only).
     pub collapse_rounds: usize,

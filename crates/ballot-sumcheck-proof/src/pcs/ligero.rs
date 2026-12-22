@@ -126,10 +126,9 @@ pub struct Shape {
     pub log_code: usize,
 }
 
-/// Row weights `a_r` and in-row weights `b_j` of the opened functional on the coefficient
-/// rows: `ζ^{rℓ}` and `ζ^j` at a Möbius point; at a multilinear point `r` the value
-/// `ṽ(r) = Σ_i c_i·Π_{j ∈ i} r_j` weights coefficient `i` by the monomial of its bits, which
-/// splits into the monomials of `r_hi` (row index, the high `log N − log ℓ` bits) and `r_lo`.
+/// Row weights `a_r` and in-row weights `b_j` of the opened functional: `ζ^{rℓ}` and `ζ^j`
+/// at a Möbius point; at a multilinear point the monomials of `r_hi` (row) and `r_lo` (column),
+/// since `ṽ(r) = Σ_i c_i·Π_{j ∈ i} r_j`.
 fn functional(point: &Point, sh: &Shape, log_n: usize) -> Option<(Vec<K>, Vec<K>)> {
     match point {
         Point::Mobius(z) => Some((
@@ -156,10 +155,9 @@ fn monomial_table(r: &[K]) -> Vec<K> {
     tab
 }
 
-/// `ℓ = 2^log_row` minimising the proof-size estimate `32·(ℓ + t) + 40·t·⌈N/ℓ⌉` (the two
-/// `K` vectors plus the opened symbols of the five columns the multilinear binding opens),
-/// with `ℓ > t` so the padded row fits the code. A small `N` gets a single zero-padded row.
-/// `None` when `t = 0`.
+/// `ℓ = 2^log_row` minimising the proof-size estimate `32·(ℓ + t) + 40·t·⌈N/ℓ⌉`, with
+/// `ℓ > t` so the padded row fits the code; a small `N` is one zero-padded row. `None` at
+/// `t = 0`.
 pub fn shape(profile: &Profile, log_n: usize) -> Option<Shape> {
     let t = profile.num_queries;
     if t == 0 {

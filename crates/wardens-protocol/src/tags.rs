@@ -39,8 +39,6 @@ pub mod hash {
     pub const STARK_HEDGE: &str = "stark-hedge";
     /// The ballot prover's hedge input, from its witness and package (`wardens-circuit`).
     pub const BALLOT_HEDGE: &str = "ballot-hedge";
-    /// The prover-randomness hedge of the sumcheck ballot proof (`ballot-sumcheck-proof`).
-    pub const SUMCHECK_HEDGE: &str = "sumcheck-hedge";
 }
 
 /// Tags of signed messages `"vocdoni-wardens v1 " + tag || 0x00 || body`.
@@ -101,7 +99,6 @@ pub const ALL: &[&str] = &[
     hash::COMPLAINT_SEED_STATEMENT,
     hash::STARK_HEDGE,
     hash::BALLOT_HEDGE,
-    hash::SUMCHECK_HEDGE,
     sig::CREATE,
     sig::CLOSE,
     sig::CLOSE_AT,
@@ -164,6 +161,5 @@ mod tests {
         );
         assert_eq!(super::hash::STARK_HEDGE, "stark-hedge");
         assert_eq!(super::hash::BALLOT_HEDGE, "ballot-hedge");
-        assert_eq!(super::hash::SUMCHECK_HEDGE, "sumcheck-hedge");
     }
 }

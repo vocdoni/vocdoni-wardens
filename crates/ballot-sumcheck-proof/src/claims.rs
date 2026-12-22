@@ -1,5 +1,5 @@
 //! U-LIN claims on the committed witness `w` for the three ballot zero-checks (STATEMENT.md
-//! "Linear claims and U-LIN"). Each check contributes: one `Point` (BlockEval-style) claim
+//! "Checks"). Each check contributes: one `Point` (BlockEval-style) claim
 //! per column binding its `final_evals` entry to the block MLE at `σ_ZC` extended with the
 //! block's prefix bits, and two `Sparse` claims on the `G` block for `g(σ)` and the mask sum
 //! `G_S`. The ballot functionals (BAL-COST, BAL-MIN, BAL-MAX) and the DIF copies are
@@ -10,7 +10,7 @@ use p3_field::PrimeCharacteristicRing;
 use crate::ballot::{MaskWidths, ZC_T_S, ZcFShape, mask_widths};
 use crate::field::{F, K, base_to_k};
 use crate::layout::{Block, Layout};
-use crate::mle::{block_prefix_mle_at, prefix_mle_at};
+use crate::mle::block_prefix_mle_at;
 use wardens_ballot::mode::BallotMode;
 
 /// One linear claim on `w`. `Point` uses `eq(z, ·)` (sum = 1); `Sparse` is a weighted index
@@ -91,34 +91,6 @@ pub fn eq_index(idx: usize, z: &[K]) -> K {
         acc *= if bit == 1 { *zk } else { K::ONE - *zk };
     }
     acc
-}
-
-/// `eq(z, ·)` table over `x ∈ {0,1}^{log_n}`, low-bit-first; `z.len() ≤ log_n`. Extra high
-/// bits (when `z.len() < log_n`) are left free and get `K::ONE` by default.
-pub fn eq_table_up_to(z: &[K], log_n: usize) -> Vec<K> {
-    let _ = log_n;
-    // Build the base-eq table over `z.len()` bits, then repeat it to fill `2^log_n`.
-    let mut tab = vec![K::ONE];
-    for &zi in z {
-        let n = tab.len();
-        let mut next = Vec::with_capacity(n * 2);
-        for &t in &tab {
-            next.push(t - zi * t);
-        }
-        for &t in &tab {
-            next.push(zi * t);
-        }
-        tab = next;
-    }
-    let full = 1usize << log_n;
-    if tab.len() < full {
-        let base = tab.clone();
-        while tab.len() < full {
-            tab.extend_from_slice(&base);
-        }
-    }
-    tab.truncate(full);
-    tab
 }
 
 /// Concatenate `sigma` (block-local bits) with `block.offset / block.len` bits (K::ZERO /
@@ -214,10 +186,9 @@ pub fn widths_for(layout: &Layout, mode: &BallotMode) -> MaskWidths {
     mask_widths(mode, fb, pb, sb, l_w)
 }
 
-/// Per-ZC data the prover captured in the sumcheck round. `columns` are the live column
-/// `Block`s in the documented order of the closure (STATEMENT.md "Checks" §ZC-F), used to
-/// build the `BlockEval` claims on `w`. `g_at_sigma` is the Libra mask value at `σ` (the
-/// Sparse claim value on the `G` block).
+/// Per-ZC data captured in the sumcheck round: `columns` are the live column `Block`s in
+/// the closure's documented order (STATEMENT.md "Checks" §ZC-F), `g_at_sigma` the Libra
+/// mask value at `σ`, the Sparse claim value on the `G` block.
 pub struct ZcRecord {
     pub sigma: Vec<K>,
     pub final_evals: Vec<K>,
@@ -226,6 +197,8 @@ pub struct ZcRecord {
     pub columns: Vec<Block>,
     pub mask_base_k: usize,
     pub mask_s: usize,
+    /// The mask's degree per variable: the check's round degree.
+    pub mask_d: usize,
 }
 
 /// One linear claim on the `h` column (STATEMENT.md "Checks" §Lookup).
@@ -305,12 +278,6 @@ impl HClaim {
     }
 }
 
-/// Keep `prefix_mle_at` reachable in case a caller wants a non-block prefix.
-#[doc(hidden)]
-pub fn _prefix_mle_sanity(z: &[K], len: usize) -> K {
-    prefix_mle_at(z, len)
-}
-
 /// Build the ordered lists of U-LIN claims on `w` and on `h` (STATEMENT.md "Checks").
 /// `σ` with `bit` appended as the top variable: the half of the `h` column (`0` the base
 /// parts, `1` the `u` parts) at group point `σ`.
@@ -379,9 +346,16 @@ pub fn build_h_claims(
     out
 }
 
+/// Why the claim list could not be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ClaimsError {
+    #[error("the layout has no column block for the cost exponent")]
+    CostBlock,
+}
+
 /// Build the full ordered list of U-LIN claims on `w`. ZC-F / ZC-P / ZC-S contribute block
 /// evals plus the `g(σ)` and `G_S` sparse claims; BAL-COST, BAL-MIN, BAL-MAX and the DIF
-/// copies carry the ballot functionals (STATEMENT.md "Checks").
+/// copies carry the ballot functionals (STATEMENT.md "Checks"), each behind its kill switch.
 #[allow(clippy::too_many_arguments)]
 pub fn build_claims(
     layout: &Layout,
@@ -393,11 +367,10 @@ pub fn build_claims(
     zc_g: &ZcRecord,
     zc_t: &ZcRecord,
     sc_sum: &ZcRecord,
-) -> Vec<WClaim> {
+) -> Result<Vec<WClaim>, ClaimsError> {
     let log_n = layout.n.trailing_zeros() as usize;
     let g_off = layout.g.offset;
     let g_half = layout.g.len / 2;
-    let d = crate::ballot::BALLOT_ZC_DEGREE;
     let mut out = Vec::new();
     // Column BlockEvals per ZC.
     for (rec, is_zc_f) in [(zc_f, true), (zc_s, false)].into_iter() {
@@ -418,29 +391,29 @@ pub fn build_claims(
     // g(σ) and G_S Sparse claims on the G block, in order ZC-F, (ZC-P), ZC-S.
     let (f_base_k, p_base_k, s_base_k) = mask_k_offsets(layout, mode);
     out.push(WClaim::Sparse {
-        entries: g_sigma_entries(&zc_f.sigma, d, g_off, g_half, f_base_k),
+        entries: g_sigma_entries(&zc_f.sigma, zc_f.mask_d, g_off, g_half, f_base_k),
         value: zc_f.g_at_sigma,
     });
     out.push(WClaim::Sparse {
-        entries: g_sum_entries(zc_f.mask_s, d, g_off, g_half, f_base_k),
+        entries: g_sum_entries(zc_f.mask_s, zc_f.mask_d, g_off, g_half, f_base_k),
         value: zc_f.mask_sum,
     });
     if let Some(rec) = zc_p {
         out.push(WClaim::Sparse {
-            entries: g_sigma_entries(&rec.sigma, d, g_off, g_half, p_base_k),
+            entries: g_sigma_entries(&rec.sigma, rec.mask_d, g_off, g_half, p_base_k),
             value: rec.g_at_sigma,
         });
         out.push(WClaim::Sparse {
-            entries: g_sum_entries(rec.mask_s, d, g_off, g_half, p_base_k),
+            entries: g_sum_entries(rec.mask_s, rec.mask_d, g_off, g_half, p_base_k),
             value: rec.mask_sum,
         });
     }
     out.push(WClaim::Sparse {
-        entries: g_sigma_entries(&zc_s.sigma, d, g_off, g_half, s_base_k),
+        entries: g_sigma_entries(&zc_s.sigma, zc_s.mask_d, g_off, g_half, s_base_k),
         value: zc_s.g_at_sigma,
     });
     out.push(WClaim::Sparse {
-        entries: g_sum_entries(zc_s.mask_s, d, g_off, g_half, s_base_k),
+        entries: g_sum_entries(zc_s.mask_s, zc_s.mask_d, g_off, g_half, s_base_k),
         value: zc_s.mask_sum,
     });
     // ZC-G and SC-SUM: the even and odd rows of each pair at σ (columns 2 and 3), plus
@@ -454,11 +427,11 @@ pub fn build_claims(
             });
         }
         out.push(WClaim::Sparse {
-            entries: g_sigma_entries(&rec.sigma, d, g_off, g_half, base_k),
+            entries: g_sigma_entries(&rec.sigma, rec.mask_d, g_off, g_half, base_k),
             value: rec.g_at_sigma,
         });
         out.push(WClaim::Sparse {
-            entries: g_sum_entries(rec.mask_s, d, g_off, g_half, base_k),
+            entries: g_sum_entries(rec.mask_s, rec.mask_d, g_off, g_half, base_k),
             value: rec.mask_sum,
         });
     }
@@ -468,11 +441,11 @@ pub fn build_claims(
         value: zc_t.final_evals.get(2).copied().unwrap_or(K::ZERO),
     });
     out.push(WClaim::Sparse {
-        entries: g_sigma_entries(&zc_t.sigma, d, g_off, g_half, widths.t_off),
+        entries: g_sigma_entries(&zc_t.sigma, zc_t.mask_d, g_off, g_half, widths.t_off),
         value: zc_t.g_at_sigma,
     });
     out.push(WClaim::Sparse {
-        entries: g_sum_entries(ZC_T_S, d, g_off, g_half, widths.t_off),
+        entries: g_sum_entries(ZC_T_S, zc_t.mask_d, g_off, g_half, widths.t_off),
         value: zc_t.mask_sum,
     });
     // BAL-COST: cost = Σ v_j (e = 1) / Σ p2_j (e = 2) / Σ p3_j (e = 3).
@@ -482,11 +455,12 @@ pub fn build_claims(
         layout.p2
     } else {
         Some(layout.v)
-    };
-    if let Some(block) = cost_block {
+    }
+    .ok_or(ClaimsError::CostBlock)?;
+    if crate::groups::on("U-LIN/BAL-COST") {
         let mut e: Vec<(usize, K)> = vec![(layout.s.offset, K::ONE)];
         for j in 0..layout.n_fields {
-            e.push((block.offset + j, -K::ONE));
+            e.push((cost_block.offset + j, -K::ONE));
         }
         out.push(WClaim::Sparse {
             entries: e,
@@ -494,7 +468,7 @@ pub fn build_claims(
         });
     }
     // BAL-MIN: cost − Σ 2^c clo_c = min_sum.
-    {
+    if crate::groups::on("U-LIN/BAL-MIN") {
         let mut e = vec![(layout.s.offset, K::ONE)];
         for c in 0..layout.cost_bits {
             e.push((layout.s.offset + 1 + c, -K::from_u64(1u64 << c)));
@@ -505,7 +479,7 @@ pub fn build_claims(
         });
     }
     // BAL-MAX: cost + Σ 2^c chi_c = limit.
-    {
+    if crate::groups::on("U-LIN/BAL-MAX") {
         let mut e = vec![(layout.s.offset, K::ONE)];
         for c in 0..layout.cost_bits {
             e.push((
@@ -524,7 +498,7 @@ pub fn build_claims(
         });
     }
     // DIF copies: dif_{ab} − v_a + v_b = 0, only when `unique`.
-    if let Some(dif) = layout.dif {
+    if let Some(dif) = layout.dif.filter(|_| crate::groups::on("U-LIN/DIF")) {
         let mut idx = 0usize;
         for a in 0..layout.n_fields {
             for b in (a + 1)..layout.n_fields {
@@ -540,7 +514,7 @@ pub fn build_claims(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Live-row `Block` list of the ZC-F closure's columns in documented order (STATEMENT.md
@@ -570,16 +544,6 @@ pub fn zc_p_column_blocks(layout: &Layout) -> Option<Vec<Block>> {
 
 pub fn zc_s_column_blocks(layout: &Layout) -> Vec<Block> {
     vec![layout.s]
-}
-
-/// Full-domain "block" placeholder: offset 0, length N (STATEMENT.md "Checks"), so
-/// `full_point_z` degenerates to `sigma` with no prefix bits.
-pub fn full_n_block(layout: &Layout) -> Block {
-    Block {
-        offset: 0,
-        live: layout.n,
-        len: layout.n,
-    }
 }
 
 /// ZC-T's `w` column: the MU block. The `h` halves and the public table `T` are not

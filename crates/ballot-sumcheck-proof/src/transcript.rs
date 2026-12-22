@@ -12,11 +12,9 @@ use crate::config::{Challenger, Profile};
 use crate::field::{F, K};
 use crate::sumcheck::SumcheckTrace;
 
-/// The public values the transcript binds: the two digest word blocks and the weight
-/// (`wardens_ballot::public`: `PV_PARAMS_DIGEST`, `PV_PKG_DIGEST`, then `t0`, `t1`, weight last).
-/// `t0` and `t1` are bound through `pkgDigest`, which covers the package that carries them, so
-/// they are not absorbed: an outer verifier then replays the transcript without hashing them
-/// (STATEMENT.md "Transcript").
+/// The transcript binds the two digest word blocks and the weight of `wardens_ballot::public`
+/// (STATEMENT.md "Transcript"). `t0` and `t1` are covered by `pkgDigest` and not absorbed,
+/// so an outer verifier replays the transcript without hashing them.
 const STATEMENT_DIGEST_WORDS: usize = 16;
 
 /// Labelled Fiat-Shamir transcript. Constructed with the profile; the domain string and the
@@ -86,10 +84,6 @@ impl Transcript {
         self.ch.observe(x);
     }
 
-    pub fn observe_fp_slice(&mut self, xs: &[F]) {
-        self.ch.observe_slice(xs);
-    }
-
     pub fn observe_u64(&mut self, x: u64) {
         self.ch.observe(F::from_u64(x));
     }
@@ -97,10 +91,6 @@ impl Transcript {
     /// Absorbs a `K` element as its two base components.
     pub fn observe_k(&mut self, x: K) {
         self.ch.observe_algebra_element(x);
-    }
-
-    pub fn observe_k_slice(&mut self, xs: &[K]) {
-        self.ch.observe_algebra_slice(xs);
     }
 
     /// Absorbs a byte string with a length prefix: every 7 bytes pack LE into one `F`, and a

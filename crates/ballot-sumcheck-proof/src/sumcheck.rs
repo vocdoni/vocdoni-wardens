@@ -45,6 +45,8 @@ pub enum SumcheckError {
     Shape { round: usize },
     #[error("final value does not match the claimed oracle evaluation")]
     FinalValue,
+    #[error("the constraint closure returned another number of constraints than batched")]
+    ConstraintCount,
 }
 
 /// Lagrange interpolation at `x` of a degree-`d` polynomial whose evaluations at

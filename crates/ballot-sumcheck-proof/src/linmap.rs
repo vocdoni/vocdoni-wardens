@@ -13,7 +13,9 @@ use wardens_crypto::lattice::{D, PSI, RANK, ROWS, intt};
 
 use crate::field::{F, K, fp_to_f};
 use crate::layout::Layout;
-use crate::mle::{eq_table, evaluate_f_at_k, evaluate_k_at_k};
+#[cfg(test)]
+use crate::mle::evaluate_k_at_k;
+use crate::mle::{eq_table, evaluate_f_at_k};
 
 /// `ψ^(2·bitrev8(e)+1)`, the point slot `e` of the NTT holds.
 fn omega(e: usize) -> F {
@@ -22,11 +24,8 @@ fn omega(e: usize) -> F {
     fp_to_f(PSI).exp_u64(exp)
 }
 
-/// `out[t] = Σ_e c[e]·ω_e^t` for `t < 256` with `ω_e = ψ^{2·bitrev8(e)+1}`: the transposed
-/// negacyclic NTT. Since `ω_e^t = ψ^t·(ψ²)^{bitrev8(e)·t}`, it is one size-256 DFT with root
-/// `ψ²` whose input is `c` read in bit-reversed order (a decimation-in-time pass takes exactly
-/// that order and returns natural order), then a twist by `ψ^t`. O(D log D) in place of the
-/// O(D²) product (MOrPS "factor public encodings").
+/// `out[t] = Σ_e c[e]·ω_e^t`, the transposed negacyclic NTT: one size-256 DFT with root `ψ²`
+/// on `c` in bit-reversed order (`ω_e^t = ψ^t·(ψ²)^{bitrev8(e)·t}`), then a twist by `ψ^t`.
 fn transposed_ntt(c: &[K]) -> Vec<K> {
     let mut a: Vec<K> = c.to_vec();
     a.resize(D, K::ZERO);
@@ -115,10 +114,8 @@ pub fn tabulate_m_rho(
     }
     let eq_rho_out = eq_table(rho);
 
-    // ----- R block: (i, j, t) for i < ν, j < 18, t < 256 -----
-    //
-    // T[(i, j, t)] = Σ_{k, e} eq_out(i·1280 + k·256 + e) · Â_{k,j}[e] · ω_e^t  (t̂0 part)
-    //             + Σ_l eq_out(ν·1280 + i·L + l) · sgn(l,t) · b_j[(l−t) mod 256]  (t1 part)
+    // R block, index (i, j, t): T = Σ_{k,e} eq_out(i·1280 + k·256 + e)·Â_{k,j}[e]·ω_e^t
+    // plus Σ_l eq_out(ν·1280 + i·L + l)·sgn(l,t)·b_j[(l−t) mod 256].
     let r_off = layout.r.offset;
     let a_hat_slice = matrix.a_hat();
     // Precompute `inner[i][j][e] = Σ_k eq_out(i·1280 + k·256 + e) · Â_{k,j}[e]`.
@@ -232,8 +229,8 @@ pub fn tabulate_m_rho(
     t
 }
 
-/// Verifier `M̃(ρ, u)`. Table-based evaluation; kept as the reference the closed form is
-/// tested against. Verifiers call [`m_tilde_at_closed_form`] (STATEMENT.md "Checks").
+/// Table-based `M̃(ρ, u)`, the reference the closed form is tested against.
+#[cfg(test)]
 pub fn m_tilde_at(
     params: &StarkElectionParams,
     matrix: &Arc<wardens_crypto::lattice::Matrix>,
@@ -263,11 +260,9 @@ fn block_tail_eq(u: &[K], log_len: usize, id: usize) -> K {
     p
 }
 
-/// Closed-form `M̃(ρ, u)` (STATEMENT.md "Checks"). Avoids tabulating `T[x]` across the
-/// full `w` index space: for the R block the sum over `e` is pre-aggregated with
-/// `V(e, u_lo) = Π_β((1−u_β) + u_β·ω_e^{2^β})` and the (i,j) sum carries `eq(u_mid, i·18+j)`;
-/// A and V are closed sums over their live entries with `block_tail_eq` zeroing the other
-/// blocks. About 50k K-ops at ν=5 instead of 6M.
+/// Closed-form `M̃(ρ, u)` (STATEMENT.md "Checks"): the R block through
+/// `V(e, u_lo) = Π_β((1−u_β) + u_β·ω_e^{2^β})` and `eq(u_mid, i·18+j)`, A and V as closed
+/// sums over their live entries, each block selected by `block_tail_eq`.
 pub fn m_tilde_at_closed_form(
     params: &StarkElectionParams,
     matrix: &Arc<wardens_crypto::lattice::Matrix>,

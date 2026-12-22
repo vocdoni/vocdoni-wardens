@@ -27,10 +27,9 @@ pub enum BallotFillError {
     VoteCount,
 }
 
-/// Libra masks of the five zero-checks (STATEMENT.md "Zero knowledge"). ZC-P is
-/// present only when `unique_values` holds; ZC-G and SC-SUM run over `log N − 1` group
-/// variables, ZC-T over 9
-/// (the lookup table width).
+/// Libra masks of the five zero-checks (STATEMENT.md "Zero knowledge"). ZC-P is present
+/// only when `unique_values` holds; ZC-G and SC-SUM run over `log N − 1` group variables,
+/// ZC-T over 9 (the lookup table width).
 #[derive(Clone, Debug, Default)]
 pub struct BallotMasks {
     pub zc_f: Mask,
@@ -233,10 +232,9 @@ fn prefix_ones(len: usize, live: usize) -> Vec<F> {
     out
 }
 
-/// Fills V, VLO, VHI, P2, P3, DIF, INV and S from `votes` at `weight`. Returns the
-/// `u64` cost (low 64 bits) that the S block carries; for a validated ballot it equals
-/// `check_ballot`'s result. Tampered votes are not refused; their columns break their
-/// zero-check (see STATEMENT.md "Checks").
+/// Fills V, VLO, VHI, P2, P3, DIF, INV and S from `votes` at `weight` and returns the
+/// `u64` cost the S block carries (`check_ballot`'s result for a valid ballot). Tampered
+/// votes are not refused here; their columns break their zero-check (STATEMENT.md "Checks").
 pub fn fill_ballot_blocks(
     layout: &Layout,
     mode: &BallotMode,
@@ -357,8 +355,7 @@ fn cost_of(mode: &BallotMode, votes: &[u64]) -> u64 {
 /// MU's address, live on the first 256.
 pub const ZC_T_S: usize = 9;
 
-/// Draws fresh Libra masks for all five zero-checks (STATEMENT.md "Masks and zero
-/// knowledge"). K coefficients are laid out in G in check order F, P, S, L, T; each is
+/// Draws fresh Libra masks for all five zero-checks (STATEMENT.md "Zero knowledge"). K coefficients are laid out in G in check order F, P, S, L, T; each is
 /// stored as two base entries, the first half of the G block holding the base components
 /// and the second half the `u` components, at matching local offsets. `l_w = log N`.
 pub fn fill_ballot_masks(
@@ -378,7 +375,7 @@ pub fn fill_ballot_masks(
         None
     };
     let s_mask = random_mask(sb, BALLOT_ZC_DEGREE, rng);
-    let g_mask = random_mask(l_w.saturating_sub(1), BALLOT_ZC_DEGREE, rng);
+    let g_mask = random_mask(l_w.saturating_sub(1), ZC_G_DEGREE, rng);
     let t_mask = random_mask(ZC_T_S, BALLOT_ZC_DEGREE, rng);
     let sum_mask = random_mask(l_w.saturating_sub(1), BALLOT_ZC_DEGREE, rng);
     let widths = mask_widths(mode, fb, pb, sb, l_w);
@@ -452,7 +449,7 @@ pub fn read_ballot_masks(layout: &Layout, unique: bool, l_w: usize, w_vec: &[F])
         g_half,
         widths.l_off,
         l_w.saturating_sub(1),
-        BALLOT_ZC_DEGREE,
+        ZC_G_DEGREE,
         w_vec,
     );
     let t_mask = read_mask(
@@ -496,13 +493,15 @@ pub struct MaskWidths {
 }
 
 /// K-slot widths and cumulative offsets of each sumcheck's mask in G. `l_w = log N`
-/// (ZC-G and SC-SUM run over `log N − 1` group variables), `d = BALLOT_ZC_DEGREE`.
+/// (ZC-G and SC-SUM run over `log N − 1` group variables); each mask has its check's
+/// round degree, `ZC_G_DEGREE` for ZC-G and `BALLOT_ZC_DEGREE` for the rest.
 pub fn mask_widths(mode: &BallotMode, fb: usize, pb: usize, sb: usize, l_w: usize) -> MaskWidths {
     let d = BALLOT_ZC_DEGREE;
     let f_w = d * fb + 1;
     let p_w = if mode.unique_values { d * pb + 1 } else { 1 };
     let s_w = d * sb + 1;
-    let g_w = d * l_w.saturating_sub(1) + 1;
+    let g_w = ZC_G_DEGREE * l_w.saturating_sub(1) + 1;
+    let sum_w = d * l_w.saturating_sub(1) + 1;
     let t_w = d * ZC_T_S + 1;
     let f_off = 0;
     let p_off = f_off + f_w;
@@ -517,7 +516,7 @@ pub fn mask_widths(mode: &BallotMode, fb: usize, pb: usize, sb: usize, l_w: usiz
         l_off,
         t_off,
         sum_off,
-        total: sum_off + g_w,
+        total: sum_off + sum_w,
     }
 }
 
@@ -579,14 +578,9 @@ fn log2_len(len: usize) -> usize {
     len.trailing_zeros() as usize
 }
 
-/// Fills every cell outside the live rows of the ballot blocks (and the G block's K
-/// slots we populated) with uniform random values; leaves R, A and the caller-managed
-/// PADW alone (STATEMENT.md "Witness vector": pads and gaps are the ZK pads).
-///
-/// `end` is the index past the last ballot block the caller wants padded (typically
-/// `layout.g.offset + layout.g.len`). The range `[layout.v.offset, end)` is swept, and
-/// any cell the fill left at `F::ZERO` is replaced by a fresh random `F`. This writes
-/// the per-block pad rows and the alignment gaps between blocks in one pass.
+/// Replaces every `F::ZERO` cell in `[layout.v.offset, end)` with a fresh random `F`: the
+/// per-block pad rows and the alignment gaps are the ZK pads (STATEMENT.md "Witness
+/// vector"). R, A and the caller-managed PADW lie outside the range and are left alone.
 pub fn fill_random_pads(
     layout: &Layout,
     mode: &BallotMode,
@@ -633,7 +627,7 @@ pub fn fill_random_pads(
     }
     mark_block(&mut written, layout.s.offset, 1 + 2 * layout.cost_bits);
     // G block: K-coefficients of ZC-F, ZC-P, ZC-S, ZC-G, ZC-T, SC-SUM in both halves (STATEMENT.md
-    // "Masks and zero knowledge").
+    // "Zero knowledge").
     let fb = log2_len(layout.v.len);
     let sb = log2_len(layout.s.len);
     let pb = layout.dif.map(|b| log2_len(b.len)).unwrap_or(0);
