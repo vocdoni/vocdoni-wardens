@@ -112,12 +112,18 @@ fn commit(conn: &mut Connection, batch_no: u32, rows: &[QueueIn], sums: &[u8]) {
         d_b: [2; 32],
         k: rows.len() as u32,
         batch: Arc::new(AdmittedBatch {
-            envelopes: rows.iter().map(|r| r.envelope.clone()).collect(),
+            cast_ats: rows
+                .iter()
+                .map(|r| {
+                    wardens_protocol::package::header_cast_at(&r.envelope.package).unwrap_or(0)
+                })
+                .collect(),
             digests: rows.iter().map(|r| r.digest).collect(),
             body_hashes: rows.iter().map(|r| body_hash_of(&r.envelope)).collect(),
             voter_ids: rows.iter().map(|r| r.voter_id).collect(),
             nonces: rows.iter().map(|r| r.nonce).collect(),
             cts: rows.iter().map(|r| r.cts.clone()).collect(),
+            sums: None,
         }),
         acks: Default::default(),
         nacked: Default::default(),

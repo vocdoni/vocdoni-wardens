@@ -2769,15 +2769,15 @@ pub fn commit_batch(
         let mut dequeue =
             tx.prepare("DELETE FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2")?;
         let rows = b
-            .envelopes
+            .cast_ats
             .iter()
             .zip(&b.digests)
             .zip(b.voter_ids.iter().zip(&b.nonces))
             .zip(&b.cts);
         let inflight_eid = *eid;
-        for (pos, (((env, d), (vid, nonce)), cts)) in rows.enumerate() {
+        for (pos, (((at, d), (vid, nonce)), cts)) in rows.enumerate() {
             let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
-            let cast_at = cast_at_of(&env.package);
+            let cast_at = stored_cast_at(*at);
             let latest = logged_casts.entry(*vid).or_insert(cast_at);
             *latest = (*latest).max(cast_at);
             let (eid, n) = (eid.as_slice(), inflight.batch_no);
@@ -2861,6 +2861,33 @@ pub fn running_sums(
         }
         None => Ok(CommitmentSums::new(params)),
     }
+}
+
+/// The envelopes of `digests`, each from the body of its queue row, else of its held row, and
+/// checked against its digest: what the worker reads back for a hold, a park or its sums.
+pub fn envelopes_of(
+    conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
+    eid: &ElectionId,
+    digests: &[Digest],
+) -> Result<Vec<BallotEnvelope>, HubStoreError> {
+    let mut queued = conn.prepare_cached(
+        "SELECT body_id FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    let mut held = conn.prepare_cached(
+        "SELECT body_id FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2 AND body_id IS NOT NULL",
+    )?;
+    let mut out = Vec::with_capacity(digests.len());
+    for d in digests {
+        let at = params![eid.as_slice(), d.as_slice()];
+        let id: Option<i64> = match queued.query_row(at, |r| r.get(0)).optional()? {
+            Some(id) => Some(id),
+            None => held.query_row(at, |r| r.get(0)).optional()?,
+        };
+        let id = id.ok_or(HubStoreError::Corrupt("no body for a package in custody"))?;
+        out.push(load_envelope_of(conn, bodies, id, d)?);
+    }
+    Ok(out)
 }
 
 /// Logged packages read per store call while the close subtracts them; each chunk is parsed on

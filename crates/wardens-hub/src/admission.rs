@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use wardens_protocol::admission::{check_cast_at, check_eligibility, check_proof};
 use wardens_protocol::package::{BallotEnvelope, PackageForm};
 use wardens_protocol::params::{Census, ElectionParams};
+use wardens_protocol::tally::CommitmentSums;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::AdmissionError;
 use wardens_protocol::{Digest, VoterId};
@@ -17,63 +18,70 @@ const MAX_ADMIT_THREADS: usize = wardens_protocol::validator::MAX_PROOF_THREADS;
 /// The smallest envelope count worth a thread.
 const MIN_CHUNK: usize = 8;
 
-/// An admitted batch, in submission order. Each envelope holds the public form of its package,
-/// without its proof, which stays in the body at its `body_hashes` entry; `cts` holds that
-/// package's ciphertexts `ct_1..ct_ν`, which only the hub keeps (SPEC.md "Custody").
-/// `digests`, `body_hashes`, `voter_ids`, `nonces` and `cts` follow the envelopes' order.
+/// A batch in custody, in submission order: per package its voter-signed `cast_at`, digest,
+/// body address, voter, nonce and ciphertexts `ct_1..ct_ν`, which only the hub keeps (SPEC.md
+/// "Custody"). The envelopes stay in their bodies; `sums` is their commitment sums if known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedBatch {
-    pub envelopes: Vec<BallotEnvelope>,
+    pub cast_ats: Vec<u64>,
     pub digests: Vec<Digest>,
     pub body_hashes: Vec<Digest>,
     pub voter_ids: Vec<VoterId>,
     pub nonces: Vec<[u8; 32]>,
     pub cts: Vec<Vec<Vec<u8>>>,
+    /// The commitment sums of exactly these packages; `None` once one is removed or added
+    /// unsummed, and the commit then sums the packages again from their bodies.
+    pub sums: Option<CommitmentSums>,
 }
 
 impl AdmittedBatch {
     pub fn with_capacity(n: usize) -> AdmittedBatch {
         AdmittedBatch {
-            envelopes: Vec::with_capacity(n),
+            cast_ats: Vec::with_capacity(n),
             digests: Vec::with_capacity(n),
             body_hashes: Vec::with_capacity(n),
             voter_ids: Vec::with_capacity(n),
             nonces: Vec::with_capacity(n),
             cts: Vec::with_capacity(n),
+            sums: None,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.envelopes.len()
+        self.digests.len()
     }
 
-    /// Keeps the envelopes for which `keep(digest)` holds, in order.
+    /// Keeps the packages for which `keep(digest)` holds, in order; a removal drops `sums`.
     pub fn retain(&mut self, keep: impl Fn(&Digest) -> bool) {
         let n = self.len();
         let old = std::mem::replace(self, AdmittedBatch::with_capacity(n));
         let rows = old
-            .envelopes
+            .cast_ats
             .into_iter()
             .zip(old.digests.into_iter().zip(old.body_hashes))
             .zip(old.voter_ids.into_iter().zip(old.nonces))
             .zip(old.cts);
-        for (((env, (d, h)), (vid, nonce)), cts) in rows {
+        for (((at, (d, h)), (vid, nonce)), cts) in rows {
             if keep(&d) {
-                self.push(env, d, h, vid, nonce, cts);
+                self.push(at, d, h, vid, nonce, cts);
             }
+        }
+        if self.len() == n {
+            self.sums = old.sums;
         }
     }
 
+    /// Appends one package; `sums` is left as it is, so the caller sets or drops it.
     pub fn push(
         &mut self,
-        env: BallotEnvelope,
+        cast_at: u64,
         digest: Digest,
         body_hash: Digest,
         voter_id: VoterId,
         nonce: [u8; 32],
         cts: Vec<Vec<u8>>,
     ) {
-        self.envelopes.push(env);
+        self.cast_ats.push(cast_at);
         self.digests.push(digest);
         self.body_hashes.push(body_hash);
         self.voter_ids.push(voter_id);
@@ -81,59 +89,43 @@ impl AdmittedBatch {
         self.cts.push(cts);
     }
 
-    /// Test hook of a dishonest hub that skips admission: nothing is checked, and each envelope
-    /// is queued as [`Self::push_unchecked`] reads it.
+    /// Test hook of a dishonest hub that skips admission: each envelope is queued unchecked, its
+    /// full-form package split into the public form and its ciphertexts; one that does not parse
+    /// is kept as is, under the digest of its raw bytes, with no ciphertext.
     #[cfg(feature = "test-hooks")]
     pub fn unchecked(params: &ElectionParams, envelopes: Vec<BallotEnvelope>) -> Vec<QueueIn> {
-        let mut b = AdmittedBatch::with_capacity(envelopes.len());
-        for env in envelopes {
-            b.push_unchecked(params, env);
-        }
-        let rows = b
-            .envelopes
+        envelopes
             .into_iter()
-            .zip(b.digests)
-            .zip(b.voter_ids.into_iter().zip(b.nonces))
-            .zip(b.cts);
-        rows.map(|(((envelope, digest), (voter_id, nonce)), cts)| QueueIn {
-            cast_at: wardens_protocol::package::header_cast_at(&envelope.package).unwrap_or(0),
-            digest,
-            voter_id,
-            nonce,
-            envelope,
-            cts,
-        })
-        .collect()
-    }
-
-    /// Test hook: appends `env` with its digest, voter id and nonce read from its bytes, its
-    /// full-form package split into the public form and its ciphertexts. A package that does not
-    /// parse is kept as is, with the digest of its raw bytes and no ciphertext.
-    #[cfg(feature = "test-hooks")]
-    pub fn push_unchecked(&mut self, params: &ElectionParams, mut env: BallotEnvelope) {
-        let field = |at: usize| {
-            env.package
-                .get(at..at + 32)
-                .and_then(|s| s.try_into().ok())
-                .unwrap_or([0; 32])
-        };
-        let (vid, nonce) = (field(33), field(65));
-        let (digest, cts) =
-            match wardens_protocol::package::parse_full_package(params, &env.package) {
-                Ok(full) => {
-                    env.package = full.package.to_bytes();
-                    let cts = full.cts.iter().map(|c| c.as_bytes().to_vec()).collect();
-                    (full.package.digest(), cts)
+            .map(|mut env| {
+                let field = |at: usize| {
+                    env.package
+                        .get(at..at + 32)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 32])
+                };
+                let (voter_id, nonce) = (field(33), field(65));
+                let (digest, cts) =
+                    match wardens_protocol::package::parse_full_package(params, &env.package) {
+                        Ok(full) => {
+                            env.package = full.package.to_bytes();
+                            let cts = full.cts.iter().map(|c| c.as_bytes().to_vec()).collect();
+                            (full.package.digest(), cts)
+                        }
+                        Err(_) => (
+                            wardens_protocol::package::pkg_digest(&env.package),
+                            Vec::new(),
+                        ),
+                    };
+                QueueIn {
+                    cast_at: wardens_protocol::package::header_cast_at(&env.package).unwrap_or(0),
+                    digest,
+                    voter_id,
+                    nonce,
+                    envelope: env,
+                    cts,
                 }
-                Err(_) => (
-                    wardens_protocol::package::pkg_digest(&env.package),
-                    Vec::new(),
-                ),
-            };
-        let body_hash = wardens_protocol::body::body_bytes(&env)
-            .map(|b| wardens_protocol::body::body_hash(&b))
-            .unwrap_or_default();
-        self.push(env, digest, body_hash, vid, nonce, cts);
+            })
+            .collect()
     }
 }
 

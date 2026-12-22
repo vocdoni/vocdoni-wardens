@@ -129,23 +129,51 @@ fn envelope(d: &[u8; 32], v: &[u8; 32], proof: Option<Vec<u8>>) -> BallotEnvelop
     }
 }
 
+thread_local! {
+    /// The envelope of each digest a test's batch carries: a batch in custody keeps none, so
+    /// [`stage`] writes its bodies from here.
+    static ENVELOPES: std::cell::RefCell<std::collections::HashMap<[u8; 32], BallotEnvelope>> =
+        Default::default();
+}
+
+fn envelope_of(d: &[u8; 32]) -> BallotEnvelope {
+    ENVELOPES.with(|m| m.borrow().get(d).cloned().unwrap())
+}
+
+/// Package `pos` of `inf` becomes `env`: its `cast_at` in the batch, its body when staged.
+fn set_envelope(inf: &mut InFlight, pos: usize, env: BallotEnvelope) {
+    let batch = Arc::get_mut(&mut inf.batch).unwrap();
+    batch.cast_ats[pos] = wardens_protocol::package::header_cast_at(&env.package).unwrap_or(0);
+    let d = batch.digests[pos];
+    ENVELOPES.with(|m| m.borrow_mut().insert(d, env));
+}
+
 fn inflight(
     batch_no: u32,
     prev_head: [u8; 32],
     rows: &[([u8; 32], [u8; 32], [u8; 32])],
 ) -> InFlight {
+    for (d, v, _) in rows {
+        ENVELOPES.with(|m| m.borrow_mut().insert(*d, envelope(d, v, None)));
+    }
     InFlight {
         batch_no,
         prev_head,
         d_b: [batch_no as u8 + 100; 32],
         k: rows.len() as u32,
         batch: Arc::new(AdmittedBatch {
-            envelopes: rows.iter().map(|(d, v, _)| envelope(d, v, None)).collect(),
+            cast_ats: (rows.iter())
+                .map(|(d, v, _)| {
+                    wardens_protocol::package::header_cast_at(&envelope(d, v, None).package)
+                        .unwrap_or(0)
+                })
+                .collect(),
             digests: rows.iter().map(|(d, _, _)| *d).collect(),
             body_hashes: rows.iter().map(|(d, _, _)| *d).collect(),
             voter_ids: rows.iter().map(|(_, v, _)| *v).collect(),
             nonces: rows.iter().map(|(_, _, n)| *n).collect(),
             cts: rows.iter().map(|_| Vec::new()).collect(),
+            sums: None,
         }),
         acks: Default::default(),
         nacked: Default::default(),
@@ -174,13 +202,8 @@ fn stage(conn: &rusqlite::Connection, eid: [u8; 32], inf: &InFlight) -> Vec<[u8;
         .unwrap();
     let b = &inf.batch;
     let mut staged = Vec::new();
-    for (((env, d), v), n) in b
-        .envelopes
-        .iter()
-        .zip(&b.digests)
-        .zip(&b.voter_ids)
-        .zip(&b.nonces)
-    {
+    for ((d, v), n) in b.digests.iter().zip(&b.voter_ids).zip(&b.nonces) {
+        let env = &envelope_of(d);
         let known: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2)
@@ -1156,9 +1179,12 @@ fn package_batch(batch_no: u32, prev_head: [u8; 32], packages: &[Vec<u8>]) -> In
         })
         .collect();
     let mut inf = inflight(batch_no, prev_head, &headers);
-    let batch = Arc::get_mut(&mut inf.batch).unwrap();
-    for (env, p) in batch.envelopes.iter_mut().zip(packages) {
-        env.package = p.clone();
+    for (pos, p) in packages.iter().enumerate() {
+        let env = BallotEnvelope {
+            package: p.clone(),
+            ..envelope_of(&inf.batch.digests[pos])
+        };
+        set_envelope(&mut inf, pos, env);
     }
     inf
 }
@@ -1314,8 +1340,7 @@ fn a_voter_keeps_at_most_one_held_package() {
     // it was taken out of, keeps it.
     assert_eq!(hold(&mut conn, 5, 2, 300), kept);
     let mut b0 = inflight(0, [4; 32], &[([6; 32], [2; 32], [6; 32])]);
-    let batch = Arc::get_mut(&mut b0.batch).unwrap();
-    batch.envelopes[0] = envelope_cast_at(6, 2, 250);
+    set_envelope(&mut b0, 0, envelope_cast_at(6, 2, 250));
     let dropped = commit_batch(
         &mut conn,
         &eid,
@@ -1334,8 +1359,7 @@ fn a_voter_keeps_at_most_one_held_package() {
     assert_eq!((log[0].digest, log[0].cast_at), ([6; 32], 250));
     // Logging package 7 of voter 2, cast at 300, drops it.
     let mut b1 = inflight(1, [50; 32], &[([7; 32], [2; 32], [7; 32])]);
-    let batch = Arc::get_mut(&mut b1.batch).unwrap();
-    batch.envelopes[0] = envelope_cast_at(7, 2, 300);
+    set_envelope(&mut b1, 0, envelope_cast_at(7, 2, 300));
     let dropped = commit_batch(
         &mut conn,
         &eid,
@@ -1364,7 +1388,7 @@ fn a_package_cast_before_its_voters_logged_or_held_one_is_refused() {
     let behind = |min| AdmissionError::CastAtBehind { min };
     // Voter 1 has package 1 logged at 200; voter 2 has package 2 held at 300.
     let mut b0 = inflight(0, [4; 32], &[([1; 32], [1; 32], [1; 32])]);
-    Arc::get_mut(&mut b0.batch).unwrap().envelopes[0] = envelope_cast_at(1, 1, 200);
+    set_envelope(&mut b0, 0, envelope_cast_at(1, 1, 200));
     commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 9, &[]).unwrap();
     let e = envelope_cast_at(2, 2, 300);
     let q = QuarantineIn {
@@ -1404,7 +1428,7 @@ fn a_package_cast_before_its_voters_logged_or_held_one_is_refused() {
     );
     // The commit refuses a package its voter's logged one outranks, and logs nothing.
     let mut b1 = inflight(1, [50; 32], &[([3; 32], [1; 32], [3; 32])]);
-    Arc::get_mut(&mut b1.batch).unwrap().envelopes[0] = envelope_cast_at(3, 1, 150);
+    set_envelope(&mut b1, 0, envelope_cast_at(3, 1, 150));
     let r = commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 9, &[]);
     assert!(
         matches!(r, Err(HubStoreError::CastAtBehind { digest, min: 200 }) if digest == [3; 32]),
