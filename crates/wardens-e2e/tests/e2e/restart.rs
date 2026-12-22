@@ -135,9 +135,9 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
         .await;
     }
 
-    // AC13: a warden crash with a batch in flight. Warden 1 stores the packages and dies before
-    // acking, so custody fails and the batch stays queued; after its restart the batch is logged
-    // with no client sending anything again.
+    // AC13: a warden crash with a batch in flight. Warden 1 stores the packages and its ack and
+    // dies before sending it, so custody fails and the batch stays queued; after its restart the
+    // batch is logged with no client sending anything again.
     c.kill_warden(1).await;
     c.restart_warden_with(
         1,

@@ -144,3 +144,28 @@ async fn a_log_over_the_voter_cap_gets_no_ready() {
     assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }
+
+/// The voter cap is checked in the store transaction, after the ack is signed alongside the
+/// open: the refused offer stores no ack and sends none.
+#[tokio::test]
+async fn a_refusal_in_the_store_leaves_no_ack() {
+    let mut h = Harness::new("cap_no_ack", csp_election(&[0, 1, 2], 4, 43, 1));
+    h.ready().await;
+    let b = vec![h.ballot(0, &[1])];
+    h.commit(b).await;
+    let acks = h.count("SELECT COUNT(*) FROM acks");
+    let new = h.ballot(1, &[1]);
+    let (code, detail) = refusal(h.node.handle_push(h.offer(1, h.head, &[new])).await);
+    assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
+    assert!(detail.contains("voter cap"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM acks"), acks);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 0"),
+        0
+    );
+    assert_eq!(
+        h.node.metrics().acks_signed,
+        2,
+        "signed, then dropped unsent"
+    );
+}

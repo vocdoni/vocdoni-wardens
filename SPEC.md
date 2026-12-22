@@ -449,7 +449,9 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   (5) On the stored bytes: the batch's public bytes against `MAX_BATCH_BYTES`, a digest or
   `(voter_id, nonce)` repeated in the batch or the stored log, `cast_at` against the clock, every
   `pkgDigest` and `D_b` recomputed, then the open, the voter cap and the head chain in the store
-  transaction, and the ack.
+  transaction, and the ack. With no ack stored for `(n, D_b)` the ack is signed alongside the
+  open and stored in that same transaction; it is sent only after the commit, and a NACK or a
+  refusal drops it unsent.
 - **The late rule.** A package is acked only if its body was verified by `end + CLOSE_SKEW`
   (`verified_at`), whenever the offer was read: an offer read before that instant whose fetch
   ends after it is refused `InvalidState`, as its re-offer is, and after it the warden fetches

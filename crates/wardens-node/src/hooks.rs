@@ -8,8 +8,10 @@ use wardens_protocol::ElectionId;
 pub enum NodeCrashPoint {
     /// After the tally output is committed and before it is sent (AC-E13(b)).
     AfterOutputCommit,
-    /// After the offered packages are stored and before the ack is signed (AC-E8).
+    /// After the offered packages and their ack are stored and before the ack is sent (AC-E8).
     AfterPackagesStored,
+    /// After the custody ack is signed and before the packages and the ack are stored.
+    AfterAckSigned,
     /// After a group of verified bodies is recorded and before it is reported.
     AfterBodiesRecorded,
 }
