@@ -35,7 +35,8 @@ pub struct Snapshot {
     pub bodies_fetched: [u64; FetchSource::ALL.len()],
     /// `body_fetch_failures_total{source,reason}`, indexed by [`FetchSource`], [`FetchFailure`].
     pub body_fetch_failures: [[u64; FetchFailure::ALL.len()]; FetchSource::ALL.len()],
-    /// Rows of the verified set (`validated`), all elections.
+    /// Rows of the verified set (`validated`), all elections, as counted on the last
+    /// `BODIES_LOG_EVERY` tick.
     pub verified_set_entries: u64,
     pub verified_set_evictions_total: u64,
 }

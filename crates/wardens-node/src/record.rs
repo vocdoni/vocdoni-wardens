@@ -248,14 +248,11 @@ impl RecordSink {
                     outs.push(store::record_verified(&tx, eid, rows, *first_seq)?);
                 }
                 tx.commit()?;
-                Ok((outs, store::verified_entries(c)?))
+                Ok(outs)
             })
             .await;
         let outs = match written {
-            Ok((outs, entries)) => {
-                core.metrics.set_verified_entries(entries);
-                outs
-            }
+            Ok(outs) => outs,
             Err(e) => {
                 tracing::warn!(error = %e, bodies = items.iter().map(|(_, v)| v.len()).sum::<usize>(),
                     "verified bodies not recorded");
