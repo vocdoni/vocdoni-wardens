@@ -39,7 +39,7 @@ runs without TLS and must not be used for a real election.
 | `packages/wardens-sdk-js`, `packages/wardens-ui`, `apps/explorer`, `apps/votingapp` | The TypeScript SDK (README, `guides/`, `llms.txt`, `pnpm docs:check`), the UI code both apps share (theme, components, hub and trust handling, the lint and TypeScript base config), the web explorer and the demo voting app (creates verified elections and casts proven ballots on a test network), a pnpm workspace. The explorer API is [SPEC.md §13.5](SPEC.md#135-explorer-api) |
 | `docker/` | Images and compose files of the test network |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 minus its Poseidon files (`UPSTREAM.md`) |
-| `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` and the quotient-LDE deadlock fix of its `UPSTREAM.md` (`upstream-src.diff`) |
+| `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md`, and the quotient-LDE deadlock fix and the compact openings of `0xB7` ballot proofs of its `UPSTREAM.md` (`upstream-src.diff`) |
 | `scripts/` | `wasm-kat.sh`, `wasm-bench.sh`, `fields-bench.sh`, `check-vendor.sh`, `sdk-wasm-build.sh`, `no-test-hooks.sh` |
 
 `docs/` (git-ignored) and `.delivery/` (excluded in `.git/info/exclude`) hold local notes and
