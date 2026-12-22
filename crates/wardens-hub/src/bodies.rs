@@ -55,7 +55,13 @@ pub fn open_store(config: &HubConfig, db: &Db) -> Result<Arc<dyn BodyStore>, Hub
     let files = Arc::new(files);
     db.attach_files(files.clone())?;
     db.write_now(|c| startup_sweep(c, &files))?;
-    background_check(config.db_path(), files.clone(), db.dead_flag());
+    background_check(
+        config.db_path(),
+        files.clone(),
+        db.dead_flag(),
+        config.body_check_rate,
+        config.body_check_period,
+    );
     #[cfg(feature = "test-hooks")]
     if let Some(b) = &config.bodies_override {
         return Ok(b.clone());
@@ -339,6 +345,11 @@ impl FileBodies {
         Ok(out)
     }
 
+    /// The elections that have a body directory.
+    pub fn election_ids(&self) -> std::io::Result<Vec<ElectionId>> {
+        Ok(self.elections()?.into_iter().map(|(e, _)| e).collect())
+    }
+
     /// Every body and envelope file of `eid` (all elections with `None`): `(election, hash,
     /// is_env, size)`; a file of any other name is listed with no hash.
     pub fn files(&self, eid: Option<&ElectionId>) -> std::io::Result<Vec<FileEntry>> {
@@ -492,29 +503,52 @@ pub fn startup_sweep(
     Ok(())
 }
 
-/// The full comparison of the body directory and the table, after start, off the serving path:
-/// every problem is logged at `error` and counted in `body_corrupt_total`.
-fn background_check(db_path: PathBuf, files: Arc<FileBodies>, dead: Arc<AtomicBool>) {
+/// The full comparison of the body directory and the table, after start and then every
+/// `period` (0: at start only), off the serving path and paced at `rate` bytes a second: every
+/// problem is logged at `error` and counted in `body_corrupt_total`.
+fn background_check(
+    db_path: PathBuf,
+    files: Arc<FileBodies>,
+    dead: Arc<AtomicBool>,
+    rate: u64,
+    period: std::time::Duration,
+) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    handle.spawn_blocking(move || {
-        let conn = match store::open_reader(&db_path) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "body check not started");
+    // The wait between passes is async, so a dropped runtime never waits a period for it.
+    handle.spawn(async move {
+        loop {
+            let (path, f, d) = (db_path.clone(), files.clone(), dead.clone());
+            let pass = tokio::task::spawn_blocking(move || match store::open_reader(&path) {
+                Ok(conn) => check_once(&conn, &f, rate, &|| d.load(Ordering::SeqCst)),
+                Err(e) => tracing::warn!(error = %e, "body check not started"),
+            });
+            let _ = pass.await;
+            if period.is_zero() || dead.load(Ordering::SeqCst) {
                 return;
             }
-        };
-        match store::check_files(&conn, &files, None, true, &|| dead.load(Ordering::SeqCst)) {
-            Ok(problems) => {
-                for p in &problems {
-                    store::BODY_CORRUPT.fetch_add(1, Ordering::Relaxed);
-                    tracing::error!(problem = %p, "ballot body check");
-                }
-                tracing::info!(problems = problems.len(), "ballot body check done");
-            }
-            Err(e) => tracing::warn!(error = %e, "body check failed"),
+            tokio::time::sleep(period).await;
         }
     });
+}
+
+fn check_once(conn: &rusqlite::Connection, files: &FileBodies, rate: u64, stop: &dyn Fn() -> bool) {
+    let started = std::time::Instant::now();
+    match store::check_paced(conn, files, rate, stop) {
+        Ok(found) => {
+            let problems: Vec<&String> = found.iter().flat_map(|(_, p)| p).collect();
+            for p in &problems {
+                store::BODY_CORRUPT.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(problem = %p, "ballot body check");
+            }
+            tracing::info!(
+                elections = found.len(),
+                problems = problems.len(),
+                secs = started.elapsed().as_secs(),
+                "ballot body check done"
+            );
+        }
+        Err(e) => tracing::warn!(error = %e, "body check failed"),
+    }
 }

@@ -1349,7 +1349,12 @@ then the file itself; drains `body_unlinks`; and checks that the file of every q
 row exists with its `len`: a row that fails is logged at `error`, counted in
 `body_corrupt_total` and refused `CustodyRefused` (a held one is dropped). After it serves, a
 background task compares the body directory with the table, as `--check-bodies` does, logging
-and counting what differs. The writer never runs SQLite's automatic checkpoint
+and counting what differs: one election at a time (live ones first, then terminal archives, then
+body directories of no election), so its memory is one election's rows, its reads paced at
+`--body-check-rate` (64 MiB/s, 0 unpaced) so a restart does not take the disk from ingest, the
+pages of a terminal election's files dropped from the page cache after reading, and repeated every
+`--body-check-period-secs` (86,400; 0: at start only), so a hub that never restarts still
+checks. The writer never runs SQLite's automatic checkpoint
 (`wal_autocheckpoint = 0`, a WAL hook): a checkpoint task with its own connection, polling every
 100 ms, runs a `PASSIVE` checkpoint once the WAL holds 64 MiB not yet checkpointed; under steady
 writes `PASSIVE` never lets the WAL start over, so once it holds 256 MiB the task follows its

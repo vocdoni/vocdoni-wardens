@@ -181,6 +181,11 @@ pub struct HubConfig {
     /// Queued bytes of every election together; `None` (default): 80 % of the data directory's
     /// free bytes plus the bytes queued, recomputed every 5 s.
     pub max_queue_bytes_total: Option<u64>,
+    /// Bytes per second the background body check reads (default 64 MiB/s; 0 does not pace).
+    pub body_check_rate: u64,
+    /// The background body check runs at start and then this often (default 24 h; 0: at start
+    /// only).
+    pub body_check_period: Duration,
     /// Envelopes one voter may have queued at once (default 2); beyond it `VoterQueueFull`.
     pub max_queued_per_voter: u64,
     /// Packages one voter key may queue at once before the refill paces it (default 10; 0 turns
@@ -368,6 +373,8 @@ impl fmt::Debug for HubConfig {
             .field("max_queued_bytes", &self.max_queued_bytes)
             .field("max_queue_bytes_total", &self.max_queue_bytes_total)
             .field("max_queued_per_voter", &self.max_queued_per_voter)
+            .field("body_check_rate", &self.body_check_rate)
+            .field("body_check_period", &self.body_check_period)
             .field("voter_burst", &self.voter_burst)
             .field("voter_refill", &self.voter_refill)
             .field("batch_linger", &self.batch_linger)
@@ -447,6 +454,8 @@ impl HubConfig {
             max_queued_bytes: 64 << 30,
             max_queue_bytes_total: None,
             max_queued_per_voter: 2,
+            body_check_rate: 64 << 20,
+            body_check_period: Duration::from_secs(24 * 3600),
             voter_burst: 10,
             voter_refill: Duration::from_secs(60),
             batch_linger: Duration::from_millis(250),
