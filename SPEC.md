@@ -4222,8 +4222,15 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   between its up to 16 attempts. `RetryPolicy::backoff` is the base of that exponential wait, not
   a fixed wait between attempts, so a policy of many short attempts ends on the 60 s budget.
   The SDK also retries a 502, 503 or 504 whose body is not a hub error, as from a proxy. Request
-  bodies being read or admitted share a hub-wide budget of 256 MiB (four 64 MiB bodies); a body
-  that finds no room within `--admission-wait-ms` (5 s) gets `Busy`. A body not complete within
+  bodies being read or admitted share a hub-wide budget of `--body-budget-mib` (256 MiB, four
+  64 MiB bodies, never below one); a body that finds no room within `--admission-wait-ms` (5 s)
+  gets `Busy`. The budget counts declared lengths: the hub's memory for them is up to about twice
+  the budget while a body is decoded, plus the 16 staging threads' body copies (at most 4 MiB
+  each). The budget bounds the uploads in flight, not their speed, so `Sequencer::enqueue_batches`
+  cuts its requests at `DEFAULT_REQUEST_BYTES` (16 MiB, about 31 proved ballots;
+  `with_request_bytes` sets another size up to `MAX_BODY_BYTES`): sixteen slow bulk uploads then
+  share the default budget instead of four. One client still sends its requests one after the
+  other. A body not complete within
   `body_read_timeout` (120 s) of its reservation (a batch: of its prefix check), whether no byte
   comes or it trickles in, is
   refused with `BadRequest` and its reservation freed, so stalled uploads hold the budget for at
