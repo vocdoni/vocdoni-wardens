@@ -1019,13 +1019,17 @@ pub struct Node<A: HubApi> {
     notify: record::Notify,
 }
 
-/// Every [`BODIES_LOG_EVERY`] the body counters at `info` (`bodies:`), while the node lives.
+/// Every [`BODIES_LOG_EVERY`] the body counters at `info` (`bodies:`), while the node lives. The
+/// verified set's gauge is counted here, not after each record commit.
 async fn log_bodies(core: Weak<Core>) {
     loop {
         tokio::time::sleep(BODIES_LOG_EVERY).await;
         let Some(core) = core.upgrade().filter(|c| !c.is_dead()) else {
             return;
         };
+        if let Ok(n) = core.db(|c| store::verified_entries(c)).await {
+            core.metrics.set_verified_entries(n);
+        }
         let m = core.metrics.snapshot();
         tracing::info!(
             fetched = m.bodies_fetched_total,
