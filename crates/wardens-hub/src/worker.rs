@@ -182,6 +182,10 @@ const ISOLATE_AFTER: u32 = 3;
 /// own copy (SPEC.md "Batches").
 const OWN_CHECK_AFTER: u32 = 3;
 
+/// Least wait past a first offer's quorum for a late-marked member: below it a warden on a
+/// slower link would be marked and its NACKs miss the commit (SPEC.md "Admission-time complaints").
+const LATE_AFTER_FLOOR: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A queue row as offered: `seq`, package digest, `body_hash` and body length.
 type OfferedRow = (u64, Digest, Digest, u32);
 
@@ -393,6 +397,12 @@ struct Worker {
     solo_queue: std::collections::VecDeque<Digest>,
     /// Per index: committed batches in a row it did not answer before commit.
     silent: BTreeMap<u8, u32>,
+    /// Per index: first offers in a row it answered more than `late_after` after their quorum.
+    /// At `silent_batches` it is marked late: waited for only `late_after`, never muted.
+    late: BTreeMap<u8, u32>,
+    /// First offers a late-marked member had not answered at their commit, with the end of
+    /// `nack_grace` after their quorum: still unanswered then, each counts as silence.
+    owed: Vec<(u8, u32, Digest, Instant)>,
     /// A complaint just rejected this held package (it may be in the offer).
     just_rejected: Option<Digest>,
     /// Offers of the last `nack_grace` (batch number, `D_b`, when a first offer reached q or a
@@ -536,6 +546,8 @@ impl Worker {
             readmit_queue: Default::default(),
             solo_queue: Default::default(),
             silent: BTreeMap::new(),
+            late: BTreeMap::new(),
+            owed: Vec::new(),
             just_rejected: None,
             recent: Default::default(),
             solo_turn: false,
@@ -2048,12 +2060,71 @@ impl Worker {
     /// within `nack_grace`: had the hub waited for it, it would have counted.
     fn late_candidate(&self, from: &WardenId, index: u8, batch_no: u32, d_b: &Digest) -> bool {
         let grace = self.app.config.timeouts.nack_grace;
+        let now = Instant::now();
+        let owed =
+            (self.owed.iter()).any(|o| (o.0, o.1, o.2) == (index, batch_no, *d_b) && now < o.3);
         self.params.member(index) == Some(from)
-            && self.silent.contains_key(&index)
-            && self
-                .recent
-                .iter()
-                .any(|(n, d, at)| (*n, *d) == (batch_no, *d_b) && at.elapsed() < grace)
+            && (owed
+                || (self.silent.contains_key(&index)
+                    && (self.recent.iter())
+                        .any(|(n, d, at)| (*n, *d) == (batch_no, *d_b) && at.elapsed() < grace)))
+    }
+
+    /// A verified answer to a recent offer after its commit: no silence, and one more late
+    /// answer if the offer was owed.
+    fn answered_late(&mut self, index: u8, batch_no: u32, d_b: &Digest) {
+        self.silent.remove(&index);
+        let before = self.owed.len();
+        self.owed
+            .retain(|o| (o.0, o.1, o.2) != (index, batch_no, *d_b));
+        if self.owed.len() < before {
+            self.note_late(index);
+        }
+    }
+
+    /// Member `i` answered first offers late `silent_batches` times in a row.
+    fn is_late(&self, i: u8) -> bool {
+        (self.late.get(&i)).is_some_and(|n| *n >= self.app.config.silent_batches)
+    }
+
+    fn note_late(&mut self, i: u8) {
+        let max = self.app.config.silent_batches;
+        let n = self.late.entry(i).or_insert(0);
+        *n = n.saturating_add(1);
+        if *n == max {
+            tracing::warn!(election = %hex32(&self.eid), index = i, batches = *n, "warden answers first offers late; waited for only late_after past the quorum");
+        }
+    }
+
+    /// How long after a first offer's quorum a late-marked member is waited for: twice the time
+    /// from the offer to the quorum, within [`LATE_AFTER_FLOOR`] and `nack_grace`.
+    fn late_after(&self, offered: Instant, quorum: Instant) -> std::time::Duration {
+        let grace = self.app.config.timeouts.nack_grace;
+        (quorum.saturating_duration_since(offered) * 2)
+            .max(LATE_AFTER_FLOOR)
+            .min(grace)
+    }
+
+    fn add_silence(&mut self, i: u8) {
+        let n = self.silent.entry(i).or_insert(0);
+        *n += 1;
+        // Once per spell: from here on the member is not waited for.
+        if *n == self.app.config.silent_batches {
+            tracing::warn!(election = %hex32(&self.eid), index = i, batches = *n, "connected warden missing from certificates in a row; no longer waited for");
+        }
+    }
+
+    /// Owed answers whose grace ended count as silence.
+    fn settle_owed(&mut self) {
+        let now = Instant::now();
+        let due: Vec<u8> = (self.owed.iter())
+            .filter(|o| o.3 <= now)
+            .map(|o| o.0)
+            .collect();
+        self.owed.retain(|o| o.3 > now);
+        for i in due {
+            self.add_silence(i);
+        }
     }
 
     /// A late ack: once its signature checks, its warden's silent count is cleared.
@@ -2065,7 +2136,7 @@ impl Worker {
         let ok =
             tokio::task::spawn_blocking(move || a.verify(&params, &app.registry.trusted).is_ok());
         if matches!(ok.await, Ok(true)) {
-            self.silent.remove(&ack.index);
+            self.answered_late(ack.index, ack.batch_no, &ack.d_b);
         }
     }
 
@@ -2078,30 +2149,46 @@ impl Worker {
         let ok =
             tokio::task::spawn_blocking(move || n.verify(&params, &app.registry.trusted).is_ok());
         if matches!(ok.await, Ok(true)) {
-            self.silent.remove(&nack.index);
+            self.answered_late(nack.index, nack.batch_no, &nack.d_b);
         }
     }
 
-    /// At a commit: members that answered reset their silent count, connected ones that did not
-    /// (and whose NACKs count) add one.
-    fn count_silence(&mut self) {
-        let Some(inf) = self.inflight.as_ref() else {
+    /// At a first offer's commit: an answer (`answered`: when) clears silence, and lateness unless
+    /// more than `late_after` past the quorum `q`, which adds one. A connected member that did not
+    /// answer adds silence; a late-marked one only once `nack_grace` ends unanswered (`owed`).
+    fn count_silence(
+        &mut self,
+        answered: &BTreeMap<u8, Instant>,
+        q: Instant,
+        late_after: std::time::Duration,
+    ) {
+        self.settle_owed();
+        let Some((batch_no, d_b)) = self.inflight.as_ref().map(|i| (i.batch_no, i.d_b)) else {
             return;
         };
-        for (pos, m) in self.params.committee.iter().enumerate() {
-            let i = u8::try_from(pos + 1).unwrap_or(0);
+        let due = q + self.app.config.timeouts.nack_grace;
+        let members: Vec<(u8, bool)> = (self.params.committee.iter().enumerate())
+            .map(|(pos, m)| {
+                let i = u8::try_from(pos + 1).unwrap_or(0);
+                (i, self.app.sessions.is_connected(m))
+            })
+            .collect();
+        for (i, connected) in members {
             // A `BodiesMissing` answer is an answer: a delivery fault, not silence.
-            if inf.acks.contains_key(&i)
-                || inf.nacked.contains(&i)
-                || self.offer_missing.contains_key(&i)
-            {
+            if let Some(at) = answered.get(&i) {
                 self.silent.remove(&i);
-            } else if self.app.sessions.is_connected(m) && !self.nacks_ignored(i) {
-                let n = self.silent.entry(i).or_insert(0);
-                *n += 1;
-                // Once per spell: from here on the member is not waited for.
-                if *n == self.app.config.silent_batches {
-                    tracing::warn!(election = %hex32(&self.eid), index = i, batches = *n, "connected warden missing from certificates in a row; no longer waited for");
+                if *at > q + late_after {
+                    self.note_late(i);
+                } else {
+                    // In time: what it still owes for older offers no longer marks it late.
+                    self.late.remove(&i);
+                    self.owed.retain(|o| o.0 != i);
+                }
+            } else if connected && !self.nacks_ignored(i) {
+                if self.is_late(i) {
+                    self.owed.push((i, batch_no, d_b, due));
+                } else {
+                    self.add_silence(i);
                 }
             }
         }
@@ -2113,6 +2200,9 @@ impl Worker {
     /// "Admission-time complaints").
     async fn await_quorum(&mut self) -> Result<BatchEnd, Stop> {
         let mut quorum_at: Option<Instant> = None;
+        // When each member answered, and how long after the quorum a late one is waited for.
+        let mut answered: BTreeMap<u8, Instant> = BTreeMap::new();
+        let mut late_after = std::time::Duration::ZERO;
         self.just_rejected = None;
         let silent_max = self.app.config.silent_batches;
         let queued = self.handle.queued.clone();
@@ -2124,7 +2214,18 @@ impl Worker {
             let Some(deadline) = self.inflight.as_ref().map(|i| i.deadline) else {
                 return Ok(BatchEnd::Failed);
             };
+            if let Some(inf) = self.inflight.as_ref() {
+                for i in 1..=self.params.nu {
+                    if inf.acks.contains_key(&i)
+                        || inf.nacked.contains(&i)
+                        || self.offer_missing.contains_key(&i)
+                    {
+                        answered.entry(i).or_insert_with(Instant::now);
+                    }
+                }
+            }
             if let Some(q) = quorum_at {
+                let now = Instant::now();
                 let all = self.inflight.as_ref().is_some_and(|inf| {
                     self.params.committee.iter().enumerate().all(|(pos, m)| {
                         let i = u8::try_from(pos + 1).unwrap_or(0);
@@ -2133,10 +2234,11 @@ impl Worker {
                             || self.offer_missing.contains_key(&i)
                             || self.nacks_ignored(i)
                             || self.silent.get(&i).is_some_and(|n| *n >= silent_max)
+                            || (self.is_late(i) && now >= q + late_after)
                             || !self.app.sessions.is_connected(m)
                     })
                 });
-                if all || Instant::now() >= q + grace {
+                if all || now >= q + grace {
                     // A re-admission offer has no grace: its commit says nothing of silence.
                     if let Some((n, d)) = self
                         .inflight
@@ -2145,13 +2247,14 @@ impl Worker {
                         .map(|i| (i.batch_no, i.d_b))
                     {
                         self.note_offer(n, d, q);
-                        self.count_silence();
+                        self.count_silence(&answered, q, late_after);
                     }
                     return Ok(BatchEnd::Quorum);
                 }
             }
             // After the quorum only the grace counts: a passed deadline would spin the loop.
             let wake = match quorum_at {
+                Some(q) if Instant::now() < q + late_after => q + late_after,
                 Some(q) => q + grace,
                 None => deadline,
             };
@@ -2184,7 +2287,11 @@ impl Worker {
                             Ok((inf, outcome)) => {
                                 self.inflight = Some(inf);
                                 if outcome == AckOutcome::QuorumReached && quorum_at.is_none() {
-                                    quorum_at = Some(Instant::now());
+                                    let q = Instant::now();
+                                    quorum_at = Some(q);
+                                    late_after = (self.inflight.as_ref())
+                                        .map_or(grace, |i| self.late_after(i.offered_at, q))
+                                        .min(grace);
                                 }
                             }
                             Err(_) => return Ok(BatchEnd::Failed),

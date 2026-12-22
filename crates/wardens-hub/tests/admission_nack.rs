@@ -982,11 +982,12 @@ async fn readmission_commits_do_not_flag_a_slow_warden_silent() {
         cfg.silent_batches = 2;
     })
     .await;
-    // It never answers the re-admission offers, so no late answer clears anything.
+    // It never answers the re-admission offers, so no late answer clears anything. Its answers
+    // come after the quorum but inside `late_after`, so it is slow without being marked late.
     let held: Vec<BallotEnvelope> = (0..2).map(|v| s.ballot(v)).collect();
     let digests: Vec<Digest> = held.iter().map(|e| s.d(e)).collect();
     s.c.wardens[3].set_behavior(|b| {
-        b.ack_delay = sc(Duration::from_secs(3));
+        b.ack_delay = sc(Duration::from_secs(1));
         b.silent_for = digests;
     });
     s.nack(0, &held.iter().collect::<Vec<_>>());
@@ -1003,6 +1004,72 @@ async fn readmission_commits_do_not_flag_a_slow_warden_silent() {
     s.nack(3, &[&bad]);
     let r = s.submit(&[bad.clone(), h]).await.expect("commits");
     assert_eq!(r.quarantined, vec![s.d(&bad)], "warden 4 was waited for");
+    s.c.kill().await;
+}
+
+/// F3, ARCH-8: a warden that answers first offers long after the quorum, inside the grace, is
+/// waited for in full until `silent_batches` such answers mark it late; then a batch commits
+/// `late_after` past its quorum. One answer in time clears the mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_warden_is_waited_for_only_late_after_until_it_answers_in_time() {
+    let mut s = Setup::new("late-mark", |cfg| {
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(40));
+        cfg.silent_batches = 1;
+    })
+    .await;
+    let delay = sc(Duration::from_secs(20));
+    s.c.wardens[3].set_behavior(|b| b.ack_delay = delay);
+    let mut took = Vec::new();
+    for v in 0..2 {
+        let e = s.ballot(v);
+        let t = Instant::now();
+        s.submit(std::slice::from_ref(&e)).await.expect("commits");
+        took.push(t.elapsed());
+    }
+    assert!(took[0] >= delay, "waited for in full: {took:?}");
+    assert!(
+        took[1] < delay * 3 / 4,
+        "waited for late_after only: {took:?}"
+    );
+    s.c.wardens[3].set_behavior(|b| b.ack_delay = Duration::ZERO);
+    // The fake answers offers in order: let it send its late ack before the next offer.
+    tokio::time::sleep(delay).await;
+    let e = s.ballot(2);
+    s.submit(std::slice::from_ref(&e)).await.expect("commits");
+    s.c.wardens[3].set_behavior(|b| b.ack_delay = delay);
+    let e = s.ballot(3);
+    let t = Instant::now();
+    s.submit(std::slice::from_ref(&e)).await.expect("commits");
+    assert!(
+        t.elapsed() >= delay,
+        "waited for in full again: {:?}",
+        t.elapsed()
+    );
+    s.c.kill().await;
+}
+
+/// ARCH-8: a late-marked warden is never muted. Its late answers come within the grace, so it
+/// gains no silence, and a re-admission offer that needs its slow ack still reaches q.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_but_honest_warden_still_counts_on_readmission() {
+    let mut s = Setup::new("late-readmit", |cfg| {
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(40));
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(5));
+        cfg.silent_batches = 1;
+    })
+    .await;
+    let delay = sc(Duration::from_secs(12));
+    s.c.wardens[3].set_behavior(|b| b.ack_delay = delay);
+    let e = s.ballot(0);
+    s.submit(std::slice::from_ref(&e)).await.expect("commits");
+    // Marked late now. Warden 1 holds a package; offered again, q = 3 needs warden 4's ack.
+    let (held, h) = (s.ballot(1), s.ballot(2));
+    s.nack(0, &[&held]);
+    let r = s.submit(&[held.clone(), h]).await.expect("commits");
+    assert_eq!(r.quarantined, vec![s.d(&held)]);
+    s.nack(0, &[]);
+    s.wait_status(&held, "re-admitted with warden 4's late ack", logged)
+        .await;
     s.c.kill().await;
 }
 
