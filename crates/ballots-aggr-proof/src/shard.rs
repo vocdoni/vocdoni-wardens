@@ -212,8 +212,23 @@ impl<P: Pcs + Sync> ShardProver<P> {
         &self.airs
     }
 
+    /// The STARK config of the shard proofs (public: nothing in it is secret).
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// The common data of the shard proofs: lookups, preprocessed commitment, quotient cache.
+    pub fn common(&self) -> &p3_batch_stark::CommonData<Config> {
+        &self.pd.common
+    }
+
+    /// Decodes a shard proof without verifying it (the root proof reads its openings).
+    pub fn decode(&self, bytes: &[u8]) -> Result<p3_batch_stark::BatchProof<Config>, ShardError> {
+        Ok(wire::decode(bytes)?)
+    }
+
     /// One public-value vector per table: the fold table's public words, none for io.
-    fn public_values(&self) -> Vec<Vec<Val>> {
+    pub fn public_values(&self) -> Vec<Vec<Val>> {
         let words = public_words(
             self.source.profile.version,
             self.k,
