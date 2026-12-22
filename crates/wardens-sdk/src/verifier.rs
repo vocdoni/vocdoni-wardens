@@ -321,7 +321,8 @@ fn served<'a>(data: &'a ElectionData, log: &'a [LogLine]) -> Served<'a> {
 }
 
 /// One valid held complaint for each of `prove`, checked in parallel; the error is the last
-/// listing's of the first package (in log order) that none proves.
+/// listing's of the first package (in log order) that none proves while every listing holds its
+/// signed blob. One with a listing not held as signed is `unserved`.
 fn prove_held(
     s: &mut Stream<'_>,
     prove: Vec<(Digest, Package)>,
@@ -330,28 +331,33 @@ fn prove_held(
     if prove.is_empty() {
         return Ok(());
     }
-    {
+    let proven = {
         let cs = s.complaints();
         let items: Vec<_> = prove
             .iter()
             .map(|(d, pkg)| (d, pkg, s.listings(d)))
             .collect();
-        parallel::first_failure(&items, s.threads, |(d, pkg, listings)| {
-            let mut last = unproven(**d);
+        let outcomes = parallel::map(&items, s.threads, |(d, pkg, listings)| {
+            let (mut last, mut unserved) = (unproven(**d), false);
             for (i, e) in listings {
-                if let Some(proof) = held.get(&(*i, **d)) {
-                    match cs.check(*i, e, pkg, proof) {
-                        Ok(()) => return Ok(()),
-                        Err(err) => last = err,
-                    }
+                match held
+                    .get(&(*i, **d))
+                    .and_then(|p| cs.check_served(*i, e, pkg, p))
+                {
+                    Some(Ok(())) => return Ok(true),
+                    Some(Err(err)) => last = err,
+                    None => unserved = true,
                 }
             }
-            Err(last)
-        })
-        .map_err(|(_, e)| VerifyError::Tally(e))?;
-    }
-    for (d, _) in prove {
-        s.proven(d);
+            if unserved { Ok(false) } else { Err(last) }
+        });
+        outcomes
+            .into_iter()
+            .collect::<Result<Vec<bool>, _>>()
+            .map_err(VerifyError::Tally)?
+    };
+    for ((d, _), p) in prove.into_iter().zip(proven) {
+        if p { s.proven(d) } else { s.unserved(d) }
     }
     Ok(())
 }
@@ -769,11 +775,13 @@ fn verdict(e: SdkError) -> Stop {
 /// Complaint proofs fetched and checked at once.
 const COMPLAINT_WINDOW: usize = 8;
 
-/// An excluded package and the Ready listings left to try for it.
-type Pending = (Digest, Package, Vec<(u8, ReadyEntry)>);
+/// An excluded package, the Ready listings left to try for it, and whether a listing tried did
+/// not serve its signed blob.
+type Pending = (Digest, Package, Vec<(u8, ReadyEntry)>, bool);
 
 /// One valid complaint for each of `prove`: fetched (the next listing Ready if one fails),
-/// checked and dropped.
+/// checked and dropped. A package one of whose listings serves no signed blob is `unserved`
+/// unless another proves it; only one whose every listing fails its check is refuted.
 async fn prove_online(
     client: &HubClient,
     id: &ElectionId,
@@ -784,47 +792,53 @@ async fn prove_online(
         .into_iter()
         .map(|(d, pkg)| {
             let listings = s.listings(&d);
-            (d, pkg, listings)
+            (d, pkg, listings, false)
         })
         .collect();
-    let mut proven = Vec::new();
+    let (mut proven, mut missing) = (Vec::new(), Vec::new());
     while !pending.is_empty() {
         let take = pending.len().min(COMPLAINT_WINDOW);
         let window: Vec<_> = pending.drain(..take).collect();
-        let fetched = futures_util::future::join_all(window.iter().map(|(d, _, l)| async move {
-            match l.first() {
-                Some((i, _)) => served_proof(client.complaint(id, *i, d).await),
-                None => Ok(None),
-            }
-        }))
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
+        let fetched =
+            futures_util::future::join_all(window.iter().map(|(d, _, l, _)| async move {
+                match l.first() {
+                    Some((i, _)) => served_proof(client.complaint(id, *i, d).await),
+                    None => Ok(None),
+                }
+            }))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         let results = {
             let cs = s.complaints();
             let items: Vec<_> = window.iter().zip(&fetched).collect();
             cpu(|| {
-                parallel::map(&items, s.threads, |((d, pkg, l), proof)| {
-                    let (Some((i, e)), Some(proof)) = (l.first(), proof) else {
-                        return Err(unproven(*d));
+                parallel::map(&items, s.threads, |((d, pkg, l, _), proof)| {
+                    let Some((i, e)) = l.first() else {
+                        return Some(Err(unproven(*d)));
                     };
-                    cs.check(*i, e, pkg, proof)
+                    cs.check_served(*i, e, pkg, proof.as_deref()?)
                 })
             })
         };
-        for ((d, pkg, mut l), r) in window.into_iter().zip(results) {
+        for ((d, pkg, mut l, unserved), r) in window.into_iter().zip(results) {
             match r {
-                Ok(()) => proven.push(d),
-                Err(_) if l.len() > 1 => {
+                Some(Ok(())) => proven.push(d),
+                r if l.len() > 1 => {
                     l.remove(0);
-                    pending.push((d, pkg, l));
+                    pending.push((d, pkg, l, unserved || r.is_none()));
                 }
-                Err(e) => return Err(VerifyError::Tally(e).into()),
+                None => missing.push(d),
+                Some(Err(_)) if unserved => missing.push(d),
+                Some(Err(e)) => return Err(VerifyError::Tally(e).into()),
             }
         }
     }
     for d in proven {
         s.proven(d);
+    }
+    for d in missing {
+        s.unserved(d);
     }
     Ok(())
 }

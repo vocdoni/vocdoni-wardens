@@ -158,7 +158,8 @@ export interface Report {
   bytesReceived: number;
   error: string | null;
   errorCode:
-    | "receipt_params_mismatch" | "no_ballot_policy" | "body_missing" | "substituted" | null;
+    | "receipt_params_mismatch" | "no_ballot_policy" | "body_missing" | "substituted"
+    | "complaint_missing" | null;
 }
 export interface Progress {
   /** In `proofs`, `batchesDone` and `batchesTotal` count counted bodies. */

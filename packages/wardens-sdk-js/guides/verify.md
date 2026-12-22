@@ -34,7 +34,7 @@ console.log(report.verdict, report.state, report.tally);
 | `receipt` | The fate of the package you asked about; read it only when the verdict is `verified` |
 | `trustSource`, `trustListSha256` | Which list the check used, and its fingerprint |
 | `bytesReceived`, `error` | The download size, and a message for `refuted` and `incomplete` |
-| `errorCode` | `receipt_params_mismatch` when the receipt's params are not the election's (below); `body_missing` when the hub serves no body for a counted package, `substituted` when it serves a body other than the one counted; otherwise `null` |
+| `errorCode` | `receipt_params_mismatch` when the receipt's params are not the election's (below); `body_missing` when the hub serves no body for a counted package, `complaint_missing` (`incomplete`) when no listing of an excluded package serves its signed complaint, `substituted` when it serves a body other than the one counted; otherwise `null` |
 
 A report belongs to the run that produced it. Do not show it next to another hub, election, trusted list or proof option.
 

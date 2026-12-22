@@ -53,6 +53,9 @@ pub enum ReportCode {
     /// `refuted`: the hub lists another body for a counted package than the freeze bound, with a
     /// valid proof (`VerifyError::Substituted`).
     Substituted,
+    /// `incomplete`: no listing of an excluded package serves its signed complaint
+    /// (`VerifyError::ComplaintMissing`).
+    ComplaintMissing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -220,6 +223,9 @@ impl Report {
         match e {
             VerifyError::BodyMissing { .. } => self.error_code = Some(ReportCode::BodyMissing),
             VerifyError::Substituted { .. } => self.error_code = Some(ReportCode::Substituted),
+            VerifyError::ComplaintMissing { .. } => {
+                self.error_code = Some(ReportCode::ComplaintMissing)
+            }
             _ => {}
         }
         let (verdict, error) = verify_verdict(e);
@@ -297,7 +303,9 @@ pub(crate) fn verify_verdict(e: VerifyError) -> (Verdict, String) {
     let verdict = match e {
         VerifyError::NotVerifiable(s) if !s.is_terminal() => Verdict::NotClosed,
         // No verdict on a proof the hub does not serve.
-        VerifyError::NotVerifiable(_) | VerifyError::BodyMissing { .. } => Verdict::Incomplete,
+        VerifyError::NotVerifiable(_)
+        | VerifyError::BodyMissing { .. }
+        | VerifyError::ComplaintMissing { .. } => Verdict::Incomplete,
         _ if awaits_tally(&e) => Verdict::Incomplete,
         _ => Verdict::Refuted,
     };
@@ -362,5 +370,16 @@ mod tests {
             reason: "unsupported version".into(),
         };
         assert_eq!(verify_verdict(VerifyError::Tally(bad)).0, Verdict::Refuted);
+    }
+
+    /// F2: an excluded package whose complaint is not served is no verdict, with its code.
+    #[test]
+    fn an_unserved_complaint_is_incomplete() {
+        let mut r = Report::new(None, "00", "", "user", CheckKind::Full);
+        r.refuted(VerifyError::ComplaintMissing { digest: [1; 32] });
+        assert_eq!(r.verdict, Verdict::Incomplete);
+        assert_eq!(r.error_code, Some(ReportCode::ComplaintMissing));
+        let json: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+        assert_eq!(json["errorCode"], "complaint_missing");
     }
 }

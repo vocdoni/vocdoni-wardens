@@ -76,6 +76,10 @@ pub enum VerifyError {
     /// No body is served for a counted package: no verdict on its proof (`incomplete`).
     #[error("body of counted package {} not served", hex::encode(.digest))]
     BodyMissing { digest: [u8; 32] },
+    /// No listing of an excluded package has its complaint served as signed (not found, or
+    /// other bytes): no verdict on the exclusion (`incomplete`).
+    #[error("complaint of excluded package {} not served", hex::encode(.digest))]
+    ComplaintMissing { digest: [u8; 32] },
     /// The hub lists a body for a counted package other than the one the freeze bound, and that
     /// body's proof verifies.
     #[error("counted package {} listed with a body other than the frozen one", hex::encode(.digest))]
