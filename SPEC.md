@@ -311,7 +311,9 @@ sequenceDiagram
    number, the previous log head and the batch digest `D_b`. The *quorum* q is the number of acks
    the hub needs before it appends the batch to the log. Every ack the hub holds when it appends
    (at least q, usually all ν, since it waits for the connected members after the quorum) forms the
-   batch's *certificate*: with the batch's package digests anyone can check that a ballot is stored. After
+   batch's *certificate*: with the batch's package digests anyone can check that a ballot is stored.
+   A certificate of more than ν acks is refused before any signature is checked, and only the first
+   ack of each committee position is checked and counted; at least q positions must verify. After
    acking, each warden tries to open its share of every package and notes which ones fail. A voter
    may vote again; its package with the highest signed `cast_at` wins ([Ballot order](#64-ballot-order)).
 
