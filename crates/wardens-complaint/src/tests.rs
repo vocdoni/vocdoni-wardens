@@ -720,10 +720,11 @@ fn terminals_are_masked() {
     }
 }
 
-/// The complaint profile is P32x4 at 36 queries and PoW 20 / 8 / 20: every commitment is a cap of
-/// 32 digests, and the legacy profile stays P16 at 45 queries, 14-bit batch PoW, cap 0.
+/// The complaint profile is P64x4 at 30 queries and PoW 20 / 9 / 21: every commitment is a cap of
+/// 32 digests, and the legacy profiles stay P16 at 45 queries, 14-bit batch PoW, cap 0 (`0xC5`)
+/// and P32x4 at 36 queries and PoW 20 / 8 / 20 (`0xC6`).
 #[test]
-fn complaint_profile_is_p32x4() {
+fn complaint_profile_is_p64x4() {
     let shape = |c: &ComplaintProfile| {
         let f = c.fri;
         let p = (
@@ -743,7 +744,7 @@ fn complaint_profile_is_p32x4() {
     };
     assert_eq!(
         (shape(&COMPLAINT), COMPLAINT.fri.cap_height),
-        ((0xC7, "P32x4", (5, 2, 4, 36), 20, 8, 20), 5)
+        ((0xC7, "P64x4", (6, 2, 4, 30), 20, 9, 21), 5)
     );
     let legacy = LEGACY_COMPLAINTS.map(|c| (shape(&c), c.fri.cap_height));
     assert_eq!(
@@ -835,7 +836,7 @@ fn complaint_keeps_100_bits() {
         let i = measured_instance_at(&st.tables, &st.heights, &lookups, lb);
         let (_, p3, ..) = bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
         // Pinned: every batched column more lowers the batch term.
-        assert_eq!(i.shape.num_batched_functions, 11_977, "{label}");
+        assert_eq!(i.shape.num_batched_functions, 12_361, "{label}");
         assert!(
             (b.proven[0].weakest - p3).abs() < 1e-9,
             "{label}: DKT26 {p3}"
@@ -861,7 +862,7 @@ fn complaint_keeps_100_bits() {
         "queries, query, commit and batch PoW a step lower"
     );
     // SPEC §11's figures, weakest round and union bound, under DKT26 and both BCHKS25 readings.
-    let pinned = [(105.05, 103.05), (101.99, 100.69), (100.20, 97.94)];
+    let pinned = [(104.90, 102.91), (101.95, 99.81), (100.14, 97.86)];
     for (mca, (w, p)) in MCAS.iter().zip(worst.iter().zip(pinned)) {
         assert!(
             (w.0 - p.0).abs() < 0.01 && (w.1 - p.1).abs() < 0.01,

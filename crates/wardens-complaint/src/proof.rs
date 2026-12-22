@@ -42,15 +42,24 @@ impl ComplaintProfile {
     }
 }
 
-/// The complaint proof: blowup 32, 4-to-1 folding to 16 coefficients, caps of 32 digests, 36
-/// queries and PoW of 20 (query), 8 (commit) and 20 (batch) bits, the cheapest P32x4 setting with
+/// The complaint proof: blowup 64, 4-to-1 folding to 16 coefficients, caps of 32 digests, 30
+/// queries and PoW of 20 (query), 9 (commit) and 21 (batch) bits, the cheapest P64x4 setting with
 /// 100 proven bits under DKT26 and both BCHKS25 readings (`complaint_keeps_100_bits`).
 pub const COMPLAINT: ComplaintProfile = ComplaintProfile {
     version: COMPLAINT_PROOF_VERSION,
-    fri: P32X4,
-    batch_pow_bits: 20,
+    fri: FriProfile {
+        name: "P64x4",
+        log_blowup: 6,
+        num_queries: 30,
+        query_pow_bits: 20,
+        commit_pow_bits: 9,
+        cap_height: 5,
+        log_final_poly_len: 4,
+        max_log_arity: 2,
+    },
+    batch_pow_bits: 21,
 };
-/// The P32x4 complaint profile, of `0xC6` complaints too.
+/// The P32x4 complaint profile of `0xC6` complaints.
 const P32X4: FriProfile = FriProfile {
     name: "P32x4",
     log_blowup: 5,
@@ -101,7 +110,8 @@ const _: () = {
 };
 /// What `verify_complaint` takes: the current profile only.
 pub const CURRENT: &[ComplaintProfile] = &[COMPLAINT];
-/// A complaint proof is about 2.0 MB, 2.44 MB at `0xC5` (README §Measurements); the blob cap is
+/// A complaint proof is about 1.7 MB, 2.0 MB at `0xC6` and 2.44 MB at `0xC5` (README
+/// §Measurements); the blob cap is
 /// this plus the claim.
 pub const MAX_COMPLAINT_PROOF_BYTES: usize = 4 << 20;
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
