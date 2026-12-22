@@ -7,7 +7,7 @@ use p3_batch_stark::{BatchCommitments, BatchProof};
 use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE};
 
 use crate::bounded::{self, BoundedError};
-use crate::config::{BALLOT_PROFILE, Config, LEGACY_BALLOT_PROFILE};
+use crate::config::{Config, ballot_profile};
 
 /// The lattice ballot statement under the P64x4 profile. The bytes `0x01` to `0x06`,
 /// `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused; a proof with any other version
@@ -49,10 +49,9 @@ pub enum WireError {
 
 /// Digests in every commitment of a proof of `version`: `2^cap_height` of its profile.
 const fn cap_digests(version: u8) -> Option<usize> {
-    match version {
-        PROOF_VERSION => Some(1 << BALLOT_PROFILE.cap_height),
-        LEGACY_PROOF_VERSION => Some(1 << LEGACY_BALLOT_PROFILE.cap_height),
-        _ => None,
+    match ballot_profile(version) {
+        Some(p) => Some(1 << p.fri.cap_height),
+        None => None,
     }
 }
 

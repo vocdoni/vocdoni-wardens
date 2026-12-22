@@ -85,6 +85,43 @@ pub const P16: FriProfile = FriProfile {
 
 pub const BALLOT_PROFILE: FriProfile = P64X4;
 pub const LEGACY_BALLOT_PROFILE: FriProfile = P16X4;
+
+/// A ballot proof version with the FRI profile and batch PoW it fixes; the statement's layout
+/// is `wardens_ballot::layout`'s for the same suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BallotProfile {
+    pub version: u8,
+    pub fri: FriProfile,
+    pub batch_pow_bits: usize,
+}
+
+/// The ballot proofs this build makes.
+pub const BALLOT: BallotProfile = BallotProfile {
+    version: crate::wire::PROOF_VERSION,
+    fri: BALLOT_PROFILE,
+    batch_pow_bits: BALLOT_BATCH_POW_BITS,
+};
+/// The ballot proofs of earlier elections: verified, never made.
+pub const LEGACY_BALLOTS: [BallotProfile; 1] = [BallotProfile {
+    version: crate::wire::LEGACY_PROOF_VERSION,
+    fri: LEGACY_BALLOT_PROFILE,
+    batch_pow_bits: LEGACY_BALLOT_BATCH_POW_BITS,
+}];
+
+/// The profile of ballot proof `version`; `None` for any other byte.
+pub const fn ballot_profile(version: u8) -> Option<BallotProfile> {
+    if version == BALLOT.version {
+        return Some(BALLOT);
+    }
+    let mut k = 0;
+    while k < LEGACY_BALLOTS.len() {
+        if LEGACY_BALLOTS[k].version == version {
+            return Some(LEGACY_BALLOTS[k]);
+        }
+        k += 1;
+    }
+    None
+}
 /// Name, blowup and query count of P16, the profile of the `*_with_batch_pow` configs.
 pub const PROFILE: &str = P16.name;
 pub const LOG_BLOWUP: usize = P16.log_blowup;
@@ -328,6 +365,11 @@ impl PublicConfig {
     /// The legacy ballot profile's public config, which verifies earlier elections' proofs.
     pub fn legacy_ballot() -> Self {
         Self::of(LEGACY_BALLOT_PROFILE, LEGACY_BALLOT_BATCH_POW_BITS)
+    }
+
+    /// The public config of ballot proofs of `p`.
+    pub fn ballot(p: BallotProfile) -> Self {
+        Self::of(p.fri, p.batch_pow_bits)
     }
 
     /// The public config of a statement proved with `ProverConfig::from_os_with_batch_pow::<B>`.

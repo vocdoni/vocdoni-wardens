@@ -8,16 +8,6 @@ use wardens_crypto::lattice::{D, Matrix, Poly, RANK, ZETAS, intt};
 
 use crate::config::Val;
 
-/// NTT stages in the AIR: T_ntt holds the input and the output of the first as columns and sends
-/// the last as linear expressions of its input.
-pub const STAGES: usize = 2;
-/// `log2` of the chunk width: T_prod has one row per warden and `CHUNK` NTT positions.
-pub const CHUNK_LOG: usize = 4;
-pub const CHUNK: usize = 1 << CHUNK_LOG;
-/// T_prod rows per warden.
-pub const CHUNKS: usize = D >> CHUNK_LOG;
-/// LogUp packing budget of T_ntt: its 256 range lookups share aux columns.
-pub const PACK: usize = 4;
 const LOG_D: usize = D.trailing_zeros() as usize;
 
 /// `x` as a circuit field element (both hold the canonical value).

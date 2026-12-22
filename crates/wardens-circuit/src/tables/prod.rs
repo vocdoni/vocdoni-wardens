@@ -8,6 +8,7 @@ use p3_air::{AirBuilder, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
+use wardens_ballot::layout::Layout;
 use wardens_ballot::public::{PV_T0, num_public_values, pv_t1, pv_weight};
 use wardens_crypto::Fp;
 use wardens_crypto::lattice::{D, Matrix, RANK, ROWS};
@@ -18,7 +19,7 @@ use crate::blind::RING_MAIN;
 use crate::bus::{BALLOT_OUT_BUS, TAG_BALLOT, TAG_XFER, XFER_BUS};
 use crate::config::Val;
 use crate::groups;
-use crate::ring::{CHUNK, CHUNKS, b_hat, b0_hat, inverse_rows, val};
+use crate::ring::{b_hat, b0_hat, inverse_rows, val};
 
 pub const PROD_RECV: &str = "PROD-RECV";
 pub const PROD_T0: &str = "PROD-T0";
@@ -41,6 +42,9 @@ pub struct ProdAir {
     pub nu: usize,
     pub theta: usize,
     pub lanes: usize,
+    /// NTT positions per row and rows per warden.
+    pub chunk: usize,
+    pub chunks: usize,
     consts: Arc<ProdConsts>,
 }
 
@@ -50,6 +54,7 @@ impl core::fmt::Debug for ProdAir {
             .field("nu", &self.nu)
             .field("theta", &self.theta)
             .field("lanes", &self.lanes)
+            .field("chunk", &self.chunk)
             .finish()
     }
 }
@@ -62,12 +67,13 @@ pub struct ProdLayout {
     pub weight: usize,
     pub width: usize,
     theta: usize,
+    chunk: usize,
 }
 
 impl ProdLayout {
     /// `R[j][t]`: position `c·w + t` of `r̂_{i,j}`.
     pub fn r(&self, j: usize, t: usize) -> usize {
-        j * CHUNK + t
+        j * self.chunk + t
     }
 
     /// `a[l][k]`: coefficient `k` of lane `l`'s Shamir polynomial.
@@ -82,30 +88,23 @@ fn wb_at(wb: &[Val], l: usize, j: usize, e: usize) -> Val {
 
 /// Periodic, period `C`: `csel_c` (`C`), `Â[k][j][c·w + t]` (`n·m·w`) and
 /// `wb[l][j][c·w + t]` (`L·m·w`).
-fn periodic_columns(mat: &Matrix, wb: &[Val], lanes: usize) -> Vec<Vec<Val>> {
-    let mut cols: Vec<Vec<Val>> = Vec::with_capacity(CHUNKS + (ROWS + lanes) * RANK * CHUNK);
-    for c in 0..CHUNKS {
-        cols.push((0..CHUNKS).map(|x| Val::from_bool(x == c)).collect());
+fn periodic_columns(mat: &Matrix, wb: &[Val], lanes: usize, l: Layout) -> Vec<Vec<Val>> {
+    let (w, chunks) = (l.chunk(), l.chunks());
+    let mut cols: Vec<Vec<Val>> = Vec::with_capacity(chunks + (ROWS + lanes) * RANK * w);
+    for c in 0..chunks {
+        cols.push((0..chunks).map(|x| Val::from_bool(x == c)).collect());
     }
     for k in 0..ROWS {
         for j in 0..RANK {
-            for t in 0..CHUNK {
-                cols.push(
-                    (0..CHUNKS)
-                        .map(|c| b0_hat(mat, k, j, c * CHUNK + t))
-                        .collect(),
-                );
+            for t in 0..w {
+                cols.push((0..chunks).map(|c| b0_hat(mat, k, j, c * w + t)).collect());
             }
         }
     }
-    for l in 0..lanes {
+    for ln in 0..lanes {
         for j in 0..RANK {
-            for t in 0..CHUNK {
-                cols.push(
-                    (0..CHUNKS)
-                        .map(|c| wb_at(wb, l, j, c * CHUNK + t))
-                        .collect(),
-                );
+            for t in 0..w {
+                cols.push((0..chunks).map(|c| wb_at(wb, ln, j, c * w + t)).collect());
             }
         }
     }
@@ -113,7 +112,7 @@ fn periodic_columns(mat: &Matrix, wb: &[Val], lanes: usize) -> Vec<Vec<Val>> {
 }
 
 impl ProdAir {
-    pub fn new(nu: usize, theta: usize, lanes: usize, matrix: Arc<Matrix>) -> Self {
+    pub fn new(nu: usize, theta: usize, lanes: usize, matrix: Arc<Matrix>, l: Layout) -> Self {
         let vinv = inverse_rows(lanes);
         let mut wb = Val::zero_vec(lanes * RANK * D);
         for (l, row) in vinv.iter().enumerate() {
@@ -123,11 +122,13 @@ impl ProdAir {
                 }
             }
         }
-        let periodic = periodic_columns(&matrix, &wb, lanes);
+        let periodic = periodic_columns(&matrix, &wb, lanes, l);
         Self {
             nu,
             theta,
             lanes,
+            chunk: l.chunk(),
+            chunks: l.chunks(),
             consts: Arc::new(ProdConsts {
                 matrix,
                 wb,
@@ -147,7 +148,7 @@ impl ProdAir {
 
     /// Rows holding a chunk of a warden.
     pub fn used(&self) -> usize {
-        self.nu * CHUNKS
+        self.nu * self.chunks
     }
 
     pub fn height(&self) -> usize {
@@ -155,7 +156,7 @@ impl ProdAir {
     }
 
     pub fn layout(&self) -> ProdLayout {
-        let acc1 = RANK * CHUNK;
+        let acc1 = RANK * self.chunk;
         let a = acc1 + self.lanes;
         let weight = a + self.lanes * self.theta;
         ProdLayout {
@@ -164,6 +165,7 @@ impl ProdAir {
             weight,
             width: weight + 1,
             theta: self.theta,
+            chunk: self.chunk,
         }
     }
 
@@ -181,21 +183,21 @@ impl ProdAir {
         let w = self.pre_width();
         let mut m = RowMajorMatrix::new(Val::zero_vec(self.height() * w), w);
         for (r, row) in m.values.chunks_exact_mut(w).enumerate() {
-            let i = r / CHUNKS;
+            let i = r / self.chunks;
             if i < self.nu {
                 row[i] = Val::ONE;
                 row[self.nu] = Val::from_usize(i);
                 row[self.nu + 1] = Val::ONE;
             }
             row[self.nu + 2] = Val::from_bool(r == 0);
-            row[self.nu + 3] = Val::from_usize(r % CHUNKS);
+            row[self.nu + 3] = Val::from_usize(r % self.chunks);
         }
         m
     }
 
     /// The count of [`periodic_columns`].
     pub fn num_periodic(&self) -> usize {
-        CHUNKS + (ROWS + self.lanes) * RANK * CHUNK
+        self.chunks + (ROWS + self.lanes) * RANK * self.chunk
     }
 
     pub(crate) fn periodic(&self) -> &[Vec<Val>] {
@@ -205,6 +207,7 @@ impl ProdAir {
     pub(crate) fn eval<AB: InteractionBuilder<F = Val>>(&self, b: &mut AB) {
         let l = self.layout();
         let (nu, lanes, theta) = (self.nu, self.lanes, self.theta);
+        let (w, chunks) = (self.chunk, self.chunks);
         let main = b.main();
         let local: Vec<AB::Var> = main.current_slice().to_vec();
         let next: Vec<AB::Var> = main.next_slice().to_vec();
@@ -223,17 +226,17 @@ impl ProdAir {
         }
         let (widx, active, ballot_row, cidx) = (pre[nu], pre[nu + 1], pre[nu + 2], pre[nu + 3]);
         let csel = |c: usize| -> AB::Expr { per[c].into() };
-        let a_hat = |k: usize, j: usize, t: usize| per[CHUNKS + (k * RANK + j) * CHUNK + t];
+        let a_hat = |k: usize, j: usize, t: usize| per[chunks + (k * RANK + j) * w + t];
         let wbp =
-            |ln: usize, j: usize, t: usize| per[CHUNKS + (ROWS * RANK + ln * RANK + j) * CHUNK + t];
-        let lastc = csel(CHUNKS - 1);
+            |ln: usize, j: usize, t: usize| per[chunks + (ROWS * RANK + ln * RANK + j) * w + t];
+        let lastc = csel(chunks - 1);
         let cont = AB::Expr::ONE - lastc.clone();
         if groups::on(PROD_RECV) {
             for j in 0..RANK {
                 let poly = widx.into() * Val::from_usize(RANK) + AB::Expr::from_usize(j);
                 let fields: Vec<AB::Expr> = [AB::Expr::from_u32(TAG_XFER) + cidx.into(), poly]
                     .into_iter()
-                    .chain((0..CHUNK).map(|t| local[l.r(j, t)].into()))
+                    .chain((0..w).map(|t| local[l.r(j, t)].into()))
                     .collect();
                 b.push_interaction(XFER_BUS, fields, -Count::bounded(active.into(), 1));
             }
@@ -241,16 +244,15 @@ impl ProdAir {
         // `t0̂_i[k][c·w + t] = Σ_j Â[k][j][c·w + t]·r̂_{i,j}[c·w + t]`, each public value once.
         if groups::on(PROD_T0) {
             for k in 0..ROWS {
-                for t in 0..CHUNK {
+                for t in 0..w {
                     let y: AB::Expr = (0..RANK)
                         .map(|j| a_hat(k, j, t).into() * local[l.r(j, t)].into())
                         .sum();
                     let public: AB::Expr = (0..nu)
                         .map(|i| {
                             let at = PV_T0 + (i * ROWS + k) * D + t;
-                            let v: AB::Expr = (0..CHUNKS)
-                                .map(|c| csel(c) * pv[at + c * CHUNK].into())
-                                .sum();
+                            let v: AB::Expr =
+                                (0..chunks).map(|c| csel(c) * pv[at + c * w].into()).sum();
                             pre[i].into() * v
                         })
                         .sum();
@@ -277,7 +279,7 @@ impl ProdAir {
         for lane in 0..lanes {
             let at = l.acc1 + lane;
             let inner: AB::Expr = (0..RANK)
-                .flat_map(|j| (0..CHUNK).map(move |t| (j, t)))
+                .flat_map(|j| (0..w).map(move |t| (j, t)))
                 .map(|(j, t)| wbp(lane, j, t).into() * local[l.r(j, t)].into())
                 .sum();
             let z = local[at].into() + inner;
@@ -330,13 +332,14 @@ pub fn prod_trace(
     let l = air.layout();
     let width = l.width + RING_MAIN;
     let mut tr = RowMajorMatrix::new(Val::zero_vec(air.height() * width), width);
+    let (w, chunks) = (air.chunk, air.chunks);
     let mut acc1 = Val::zero_vec(air.lanes);
     for (row, cells) in tr.values.chunks_exact_mut(width).enumerate() {
-        let (i, c) = (row / CHUNKS, row % CHUNKS);
+        let (i, c) = (row / chunks, row % chunks);
         if i < air.nu {
             for j in 0..RANK {
                 if let Some(hat) = hats.get(i * RANK + j) {
-                    cells[l.r(j, 0)..][..CHUNK].copy_from_slice(&hat[c * CHUNK..][..CHUNK]);
+                    cells[l.r(j, 0)..][..w].copy_from_slice(&hat[c * w..][..w]);
                 }
             }
         }
@@ -347,13 +350,13 @@ pub fn prod_trace(
             }
         }
         cells[l.weight] = Val::from_u64(weight);
-        if c + 1 == CHUNKS {
+        if c + 1 == chunks {
             acc1.fill(Val::ZERO);
         } else {
             for (lane, acc) in acc1.iter_mut().enumerate() {
                 for j in 0..RANK {
-                    *acc += (0..CHUNK)
-                        .map(|t| air.wb(lane, j, c * CHUNK + t) * cells[l.r(j, t)])
+                    *acc += (0..w)
+                        .map(|t| air.wb(lane, j, c * w + t) * cells[l.r(j, t)])
                         .sum::<Val>();
                 }
             }

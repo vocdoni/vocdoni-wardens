@@ -13,6 +13,7 @@ use p3_matrix::Matrix as _;
 use p3_matrix::dense::RowMajorMatrix;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use wardens_ballot::layout::{LAYOUT_B6, layout};
 use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::LayoutError;
@@ -32,7 +33,7 @@ use crate::config::{
     fri_parameters,
 };
 use crate::groups::with_disabled;
-use crate::ring::{CHUNK, CHUNKS, Ntt, STAGES, b_hat, b0_hat, inverse_rows, lift, stage_cuts, val};
+use crate::ring::{Ntt, b_hat, b0_hat, inverse_rows, lift, stage_cuts, val};
 use crate::security::{Mca, bounds, measured_instance_at, proven};
 use crate::stark::{self, StarkError};
 use crate::tables::ballot::{BAL_RANGE, BAL_UNIQ, BUS_BALLOT, ballot_trace, fill_trace};
@@ -646,7 +647,7 @@ fn ntt_is_wardens_crypto() {
         assert_eq!(val(*z), psi.exp_u64(u64::from(e)), "zeta {k}");
     }
     let mut rng = StdRng::seed_from_u64(1);
-    for stages in [1, STAGES, 3] {
+    for stages in [1, 2, 3] {
         let mut a: lat::Poly = [Fp::ZERO; D];
         for x in a.iter_mut() {
             *x = Fp::from_u64_reduced(rng.random());
@@ -665,7 +666,7 @@ fn stage_maps_compose_to_the_ntt() {
     let a: Vec<Val> = (0..D)
         .map(|_| Val::from_u64(rng.random::<u64>() >> 1))
         .collect();
-    for stages in [1, STAGES, 3, 8] {
+    for stages in [1, 2, 3, 8] {
         let ntt = Ntt::new(stages);
         let snaps = ntt.forward_stages(&a);
         let mut full = a.clone();
@@ -679,16 +680,16 @@ fn stage_maps_compose_to_the_ntt() {
             assert_eq!(&cur, snap, "stages {stages}");
         }
     }
-    assert_eq!(stage_cuts(8, STAGES), [(0, 4), (4, 8)]);
+    assert_eq!(stage_cuts(8, LAYOUT_B6.stages), [(0, 4), (4, 8)]);
 }
 
 /// The last stage stays inside aligned blocks of `2^last_layers = w` positions: each chunk
 /// T_ntt sends reads only the chunk's own first-stage outputs.
 #[test]
 fn last_stage_is_block_local() {
-    let ntt = Ntt::new(STAGES);
+    let ntt = Ntt::new(LAYOUT_B6.stages);
     let block = 1 << ntt.last_layers();
-    assert_eq!(block, CHUNK);
+    assert_eq!(block, LAYOUT_B6.chunk());
     let maps = ntt.stage_maps();
     for (x, terms) in maps.last().unwrap().iter().enumerate() {
         assert_eq!(terms.len(), block);
@@ -704,7 +705,8 @@ fn lane_functional_matches_the_commitment() {
     let (m, lanes) = (&*f.matrix, 6);
     let r = lat::expand_r(&[9; 32]);
     let c = lat::commit(m, &[Fp::ZERO; 6], &r).unwrap();
-    let ntt = Ntt::new(STAGES);
+    let l = layout(&f.policy);
+    let ntt = Ntt::new(l.stages);
     let hats: Vec<Vec<Val>> = (r.as_chunks::<D>().0.iter())
         .map(|rj| {
             let mut h: Vec<Val> = rj.iter().map(|&x| lift(x)).collect();
@@ -713,7 +715,7 @@ fn lane_functional_matches_the_commitment() {
         })
         .collect();
     let vinv = inverse_rows(lanes);
-    let prod = ProdAir::new(3, 2, lanes, f.matrix.clone());
+    let prod = ProdAir::new(3, 2, lanes, f.matrix.clone(), l);
     for (l, row) in vinv.iter().enumerate() {
         let mut sum = Val::ZERO;
         for (j, h) in hats.iter().enumerate() {
@@ -926,7 +928,7 @@ fn ring_has_all_four_tables() {
         let pvs = circuit.instance_pvs(&s.statement, &c.pkg, WEIGHT).unwrap();
         let tables = &s.statement.tables;
         for i in 0..tables.len() {
-            let public = public_config(circuit.params());
+            let public = public_config(circuit.params()).unwrap();
             let unmasked =
                 unmasked_terminal(&public, tables, i, &traces.0, &pvs, &proof, &s.pd.common);
             assert!(unmasked.is_some(), "table {i} has no data bus");
@@ -1110,7 +1112,7 @@ fn kill_range_table_entry_outside_the_bound_verifies() {
 fn transferred_value_differs(c: &Case) -> Cheat {
     let r = c.lifted();
     let (_, mut hats) = ntt_trace(c.ntt(), &r);
-    hats[RANK + 1][CHUNK + 2] += Val::ONE;
+    hats[RANK + 1][c.prod().chunk + 2] += Val::ONE;
     let pkg = c.package_of(&hats, &c.w.coeffs);
     (
         c.traces(&r, Some(&hats), &c.w.coeffs, WEIGHT),
@@ -1134,9 +1136,10 @@ fn kill_ntt_send_transferred_value_differs_verifies() {
 fn received_chunk_differs(c: &Case) -> Cheat {
     let r = c.lifted();
     let (_, mut hats) = ntt_trace(c.ntt(), &r);
+    let w = c.prod().chunk;
     for j in 0..RANK {
-        let from = hats[j][3 * CHUNK..][..CHUNK].to_vec();
-        hats[RANK + j][3 * CHUNK..][..CHUNK].copy_from_slice(&from);
+        let from = hats[j][3 * w..][..w].to_vec();
+        hats[RANK + j][3 * w..][..w].copy_from_slice(&from);
     }
     let pkg = c.package_of(&hats, &c.w.coeffs);
     (
@@ -1201,15 +1204,15 @@ fn kill_prod_t1_wrong_t1_verifies() {
 fn accumulator_skips_a_chunk(c: &Case) -> Cheat {
     let (mut traces, _) = honest(c);
     let (prod, l) = (c.prod(), c.prod().layout());
-    let (w, base, skip) = (traces[2].width, CHUNKS, 5);
+    let (w, base, skip) = (traces[2].width, prod.chunks, 5);
     let mut pkg = c.pkg.clone();
     for lane in 0..c.lanes() {
         let row = &traces[2].values[(base + skip) * w..][..w];
         let d: Val = (0..RANK)
-            .flat_map(|j| (0..CHUNK).map(move |t| (j, t)))
-            .map(|(j, t)| prod.wb(lane, j, skip * CHUNK + t) * row[l.r(j, t)])
+            .flat_map(|j| (0..prod.chunk).map(move |t| (j, t)))
+            .map(|(j, t)| prod.wb(lane, j, skip * prod.chunk + t) * row[l.r(j, t)])
             .sum();
-        for r in base + skip + 1..base + CHUNKS {
+        for r in base + skip + 1..base + prod.chunks {
             traces[2].values[r * w + l.acc1 + lane] -= d;
         }
         pkg.commitments[1].t1[lane] -= fp(d);
@@ -1239,7 +1242,7 @@ fn shares_not_on_one_polynomial(c: &Case) -> Cheat {
     }
     let (mut traces, _) = honest(c);
     let (col, w) = (c.prod().layout().a(0, 1), traces[2].width);
-    for row in CHUNKS..traces[2].height() {
+    for row in c.prod().chunks..traces[2].height() {
         traces[2].values[row * w + col] += delta;
     }
     (traces, c.pvs(&pkg, WEIGHT))
@@ -1540,7 +1543,7 @@ fn kill_prod_t1_commitments_of_two_wardens_swapped_verifies() {
 fn t0_slots_swapped_between_chunks(c: &Case) -> Cheat {
     let mut pkg = c.pkg.clone();
     let t0 = &mut pkg.commitments[1].t0;
-    let (a, b) = (2 * D + 5, 2 * D + 5 + CHUNK);
+    let (a, b) = (2 * D + 5, 2 * D + 5 + c.prod().chunk);
     assert_ne!(t0[a], t0[b]);
     t0.swap(a, b);
     (honest(c).0, c.pvs(&pkg, WEIGHT))
@@ -1562,8 +1565,9 @@ fn kill_prod_t0_slots_swapped_between_chunks_verifies() {
 fn chunks_swapped_within_a_polynomial(c: &Case) -> Cheat {
     let r = c.lifted();
     let (_, mut hats) = ntt_trace(c.ntt(), &r);
-    let (lo, hi) = hats[RANK + 4].split_at_mut(4 * CHUNK);
-    lo[3 * CHUNK..].swap_with_slice(&mut hi[..CHUNK]);
+    let w = c.prod().chunk;
+    let (lo, hi) = hats[RANK + 4].split_at_mut(4 * w);
+    lo[3 * w..].swap_with_slice(&mut hi[..w]);
     let pkg = c.package_of(&hats, &c.w.coeffs);
     let traces = c.traces(&r, Some(&hats), &c.w.coeffs, WEIGHT);
     (traces, c.pvs(&pkg, WEIGHT))
@@ -1669,7 +1673,7 @@ fn accumulator_starts_nonzero(c: &Case) -> Cheat {
     let delta = Val::from_u64(77);
     let mut pkg = c.pkg.clone();
     for lane in 0..c.lanes() {
-        for row in 0..CHUNKS {
+        for row in 0..c.prod().chunks {
             traces[2].values[row * w + l.acc1 + lane] += delta;
         }
         pkg.commitments[0].t1[lane] += fp(delta);

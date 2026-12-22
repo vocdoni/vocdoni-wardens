@@ -1,7 +1,11 @@
 //! The voter prover's memory for a policy, estimated from the low-degree extensions (LDE) of its
 //! four tables (SPEC.md "Ballot policy"). The table shapes mirror `wardens-circuit` under the
-//! current suite; that crate tests them against its statement and the estimate against WASM runs.
+//! policy's suite and layout; that crate tests them against its statement and the estimate
+//! against WASM runs.
 
+use wardens_crypto::lattice::{D, RANK};
+
+use crate::layout::{Layout, layout};
 use crate::mode::BallotMode;
 use crate::params::StarkElectionParams;
 
@@ -9,18 +13,10 @@ use crate::params::StarkElectionParams;
 /// is above it, and the voter SDK refuses to prove one.
 pub const WASM_PROVER_BUDGET_BYTES: u64 = 1 << 30;
 
-/// Log2 of the FRI blowup of the current ballot profile (P64x4).
-pub const LOG_BLOWUP: usize = 6;
-
-// Circuit constants: blind-ring columns, the smallest table height, rows per warden of T_ntt
-// (the rank) and of T_prod (the chunks), T_ntt's width (two stages of 256) and T_prod's `R`.
+// Circuit constants: blind-ring columns and the smallest table height.
 const RING_MAIN: usize = 4;
 const RING_PRE: usize = 2;
 const MIN_HEIGHT: usize = 128;
-const NTT_ROWS: usize = 18;
-const PROD_ROWS: usize = 16;
-const NTT_WIDTH: usize = 512;
-const PROD_R_WIDTH: usize = 288;
 
 /// LDE bytes times this ratio, plus `BASE_BYTES`: calibrated to stay above the WASM runs that
 /// `wardens-circuit` pins (`estimate_covers_the_measured_wasm_shapes`).
@@ -49,9 +45,9 @@ impl TableShape {
         (self.main + self.preprocessed + 2 * ext) as u64
     }
 
-    /// Bytes of this table's LDEs: ZK doubles the trace domain, then the blowup.
-    fn lde_bytes(&self) -> u64 {
-        self.columns() * (2 * self.height as u64) * (1 << LOG_BLOWUP) * 8
+    /// Bytes of this table's LDEs at blowup `2^log_blowup`: ZK doubles the trace domain first.
+    fn lde_bytes(&self, log_blowup: usize) -> u64 {
+        self.columns() * (2 * self.height as u64) * (1 << log_blowup) * 8
     }
 }
 
@@ -88,8 +84,23 @@ fn ballot_width(mode: &BallotMode, max_weight: u64, lanes: usize) -> usize {
     n + n * bits + inv + p2 + 1 + 2 * cost_bits + 1 + lanes
 }
 
+/// Log2 of the FRI blowup of the policy's ballot profile: P16x4 at `0xB5`, P64x4 after.
+pub fn log_blowup(p: &StarkElectionParams) -> usize {
+    if p.suite()[0] == 0xB5 { 4 } else { 6 }
+}
+
+/// T_ntt's LogUp columns after packing at budget `pack`: a column holds `pack - 1` fractions of
+/// one bus (the range lookups, then the chunk sends), and one blind-ring column.
+fn ntt_lookups(l: Layout) -> usize {
+    D.div_ceil(l.pack - 1) + l.chunks().div_ceil(l.pack - 1) + 1
+}
+
 /// T_ballot, T_ntt, T_prod and T_range of the policy, in instance order.
 pub fn table_shapes(p: &StarkElectionParams) -> [TableShape; 4] {
+    table_shapes_at(p, layout(p))
+}
+
+fn table_shapes_at(p: &StarkElectionParams, l: Layout) -> [TableShape; 4] {
     let nu = usize::from(p.wardens.nu);
     let theta = usize::from(p.wardens.theta);
     let lanes = usize::from(p.packing().lanes);
@@ -102,18 +113,18 @@ pub fn table_shapes(p: &StarkElectionParams) -> [TableShape; 4] {
             height: MIN_HEIGHT,
         },
         TableShape {
-            main: NTT_WIDTH + RING_MAIN,
+            main: l.stages * D + RING_MAIN,
             preprocessed: 2 + RING_PRE,
-            lookups: 93,
-            log_quotient: 2,
-            height: height(nu * NTT_ROWS),
+            lookups: ntt_lookups(l),
+            log_quotient: bitlen(l.pack as u64 - 2),
+            height: height(nu * RANK),
         },
         TableShape {
-            main: PROD_R_WIDTH + lanes + lanes * theta + 1 + RING_MAIN,
+            main: RANK * l.chunk() + lanes + lanes * theta + 1 + RING_MAIN,
             preprocessed: nu + 4 + RING_PRE,
             lookups: 8,
             log_quotient: 2,
-            height: height(nu * PROD_ROWS),
+            height: height(nu * l.chunks()),
         },
         TableShape {
             main: 1 + RING_MAIN,
@@ -128,7 +139,14 @@ pub fn table_shapes(p: &StarkElectionParams) -> [TableShape; 4] {
 /// Estimated peak memory, in bytes, of one ballot proof for `p` on the single-threaded prover
 /// (the WASM linear memory), from the LDE sizes of [`table_shapes`].
 pub fn prover_memory_estimate(p: &StarkElectionParams) -> u64 {
-    let lde: u64 = table_shapes(p).iter().map(TableShape::lde_bytes).sum();
+    estimate_at(p, layout(p))
+}
+
+fn estimate_at(p: &StarkElectionParams, l: Layout) -> u64 {
+    let lb = log_blowup(p);
+    let lde: u64 = (table_shapes_at(p, l).iter())
+        .map(|t| t.lde_bytes(lb))
+        .sum();
     lde * OVERHEAD.0 / OVERHEAD.1 + BASE_BYTES
 }
 
