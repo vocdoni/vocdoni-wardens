@@ -719,9 +719,9 @@ mod shapes {
     }
 }
 
-/// Earlier elections' proofs: P16x4 (`tests/fixtures/p16x4.*`, `0xB5`) and P64x4
-/// (`tests/fixtures/b6c6.*`, `0xB6`), each a ν = 5, 8-field ballot recorded before the next
-/// profile. Only the auditing validator takes their suites, and no prover makes one.
+/// Earlier elections' ν = 5, 8-field ballots, each recorded before the next suite: `p16x4.*`
+/// (`0xB5`), `b6c6.*` (`0xB6`) and `b7c7.*` (`0xB7` under `0xB7 0xC7`) in `tests/fixtures`. Only
+/// the auditing validator takes their suites, and no prover makes one.
 mod legacy {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
@@ -929,13 +929,62 @@ mod legacy {
             let res = legacy.prove(&cfg, &pkg, &w, 1);
             assert!(matches!(res, Err(ProveError::LegacySuite)), "{res:?}");
             let res = legacy.verify(&pkg, 1, &bytes);
-            assert!(
-                matches!(
-                    res,
-                    Err(VerifyError::Wire(WireError::Version(PROOF_VERSION)))
-                ),
-                "{res:?}"
-            );
+            if suite[0] == PROOF_VERSION {
+                // Same statement and profile: the rules in the statement refuse it.
+                assert!(res.is_err(), "{suite:02x?}");
+            } else {
+                assert!(
+                    matches!(
+                        res,
+                        Err(VerifyError::Wire(WireError::Version(PROOF_VERSION)))
+                    ),
+                    "{res:?}"
+                );
+            }
         }
+    }
+
+    /// The `0xB7 0xC7` recording shares the current ballot version, so only its signed rules tell
+    /// the suites apart: the auditor verifies it under its own suite, a daemon refuses the suite,
+    /// and the election under the current suite refuses the proof, its rules being in the digest.
+    #[test]
+    fn the_b7c7_fixture_verifies_under_its_own_suite_only() {
+        let r = recorded_of(
+            [
+                include_bytes!("fixtures/b7c7.params"),
+                include_bytes!("fixtures/b7c7.policy"),
+                include_bytes!("fixtures/b7c7.package"),
+                include_bytes!("fixtures/b7c7.proof"),
+            ],
+            16,
+        );
+        assert_eq!(r.policy.suite(), LEGACY_PROOF_SUITES[3]);
+        assert_eq!(r.proof[0], PROOF_VERSION);
+        let auditor = StarkValidator::auditing();
+        auditor.register(r.policy.clone()).unwrap();
+        let check =
+            |p: &ElectionParams, proof: &[u8]| auditor.check(p, &r.package, WEIGHT, Some(proof));
+        assert_eq!(check(&r.policy.wardens, r.proof), Ok(()));
+        let mut tampered = r.proof.to_vec();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 1;
+        let res = check(&r.policy.wardens, &tampered);
+        assert!(matches!(res, Err(ValidityError::Invalid(_))), "{res:?}");
+        ElectionCircuit::new(r.policy.clone())
+            .unwrap()
+            .verify(&r.package, WEIGHT, r.proof)
+            .unwrap();
+
+        let daemon = StarkValidator::new();
+        let res = daemon.register(r.policy.clone());
+        assert!(matches!(res, Err(CircuitError::Suite)), "{res:?}");
+        let current = under(&r.policy, PROOF_SUITE);
+        let res = ElectionCircuit::new(current.clone())
+            .unwrap()
+            .verify(&r.package, WEIGHT, r.proof);
+        assert!(res.is_err(), "the current suite's election took it");
+        daemon.register(current.clone()).unwrap();
+        let res = daemon.check(&current.wardens, &r.package, WEIGHT, Some(r.proof));
+        assert!(matches!(res, Err(ValidityError::Invalid(_))), "{res:?}");
     }
 }

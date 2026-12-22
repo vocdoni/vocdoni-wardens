@@ -521,9 +521,9 @@ fn wire_is_strict() {
     verify_public(p, proof).unwrap();
     // The ballot versions, the reserved complaint bytes and the legacy complaint version.
     use wardens_circuit::wire::{LEGACY_PROOF_VERSIONS, PROOF_VERSION};
-    let [c5, c6] = LEGACY_COMPLAINT_PROOF_VERSIONS;
+    let [c5, c7] = LEGACY_COMPLAINT_PROOF_VERSIONS;
     let [b5, b6] = LEGACY_PROOF_VERSIONS;
-    for version in [PROOF_VERSION, b5, b6, 0x16, 0x63, 0x64, 0xC4, c5, c6] {
+    for version in [PROOF_VERSION, b5, b6, 0x16, 0x63, 0x64, 0xC4, c5, c7] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -620,9 +620,9 @@ fn old_complaint_proof_version_is_refused() {
         ),
         "{res:?}"
     );
-    // At `0xC6`, with the same profile, the version is bound in the statement digest.
+    // At `0xC7`, P64x4 with the same caps, the version is bound in the statement digest.
     old[0] = LEGACY_COMPLAINT_PROOF_VERSIONS[1];
-    let suite = wardens_ballot::params::LEGACY_PROOF_SUITES[2];
+    let suite = wardens_ballot::params::LEGACY_PROOF_SUITES[3];
     let res = verify_complaint_of_suite(suite, ek, ct, p.index, &p.ctx, &p.claim, &old);
     assert!(res.is_err(), "{res:?}");
 }
@@ -720,11 +720,11 @@ fn terminals_are_masked() {
     }
 }
 
-/// The complaint profile is P64x4 at 30 queries and PoW 20 / 9 / 21: every commitment is a cap of
+/// The complaint profile is P32x4 at 36 queries and PoW 20 / 8 / 20: every commitment is a cap of
 /// 32 digests, and the legacy profiles stay P16 at 45 queries, 14-bit batch PoW, cap 0 (`0xC5`)
-/// and P32x4 at 36 queries and PoW 20 / 8 / 20 (`0xC6`).
+/// and P64x4 at 30 queries and PoW 20 / 9 / 21 (`0xC7`).
 #[test]
-fn complaint_profile_is_p64x4() {
+fn complaint_profile_is_p32x4() {
     let shape = |c: &ComplaintProfile| {
         let f = c.fri;
         let p = (
@@ -744,14 +744,14 @@ fn complaint_profile_is_p64x4() {
     };
     assert_eq!(
         (shape(&COMPLAINT), COMPLAINT.fri.cap_height),
-        ((0xC7, "P64x4", (6, 2, 4, 30), 20, 9, 21), 5)
+        ((0xC6, "P32x4", (5, 2, 4, 36), 20, 8, 20), 5)
     );
     let legacy = LEGACY_COMPLAINTS.map(|c| (shape(&c), c.fri.cap_height));
     assert_eq!(
         legacy,
         [
             ((0xC5, "P16", (4, 1, 0, 45), 16, 0, 14), 0),
-            ((0xC6, "P32x4", (5, 2, 4, 36), 20, 8, 20), 5)
+            ((0xC7, "P64x4", (6, 2, 4, 30), 20, 9, 21), 5)
         ]
     );
     let fri = public_config().profile();
@@ -795,7 +795,8 @@ fn supported_statements() -> Vec<(String, Statement, Vec<p3_lookup::Lookups<Val>
 
 /// At every supported shape the complaint profile keeps conjectured >= 100 bits and proven >= 100
 /// under DKT26 and both BCHKS25 readings (weakest round), DKT26 equal to Plonky3's figure; a query
-/// fewer, or a bit less PoW at any site, fails. The legacy profile clears DKT26 only.
+/// fewer, or a bit less PoW at any site, fails. The legacy `0xC5` profile clears DKT26 only, the
+/// `0xC7` one all three.
 #[test]
 fn complaint_keeps_100_bits() {
     use wardens_circuit::config::fri_parameters_of;
@@ -836,7 +837,7 @@ fn complaint_keeps_100_bits() {
         let i = measured_instance_at(&st.tables, &st.heights, &lookups, lb);
         let (_, p3, ..) = bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
         // Pinned: every batched column more lowers the batch term.
-        assert_eq!(i.shape.num_batched_functions, 12_361, "{label}");
+        assert_eq!(i.shape.num_batched_functions, 11_977, "{label}");
         assert!(
             (b.proven[0].weakest - p3).abs() < 1e-9,
             "{label}: DKT26 {p3}"
@@ -849,6 +850,8 @@ fn complaint_keeps_100_bits() {
             "{label}: {legacy}"
         );
         assert!(!legacy.meets_thresholds(), "{label}: {legacy}");
+        let c7 = bits_with(&st, &lookups, &LEGACY_COMPLAINTS[1]);
+        assert!(c7.meets_thresholds(), "{label} 0xC7: {c7}");
         for (f, p) in fails.iter_mut().zip(&short) {
             *f |= !bits_with(&st, &lookups, p).meets_thresholds();
         }
@@ -862,7 +865,7 @@ fn complaint_keeps_100_bits() {
         "queries, query, commit and batch PoW a step lower"
     );
     // SPEC §11's figures, weakest round and union bound, under DKT26 and both BCHKS25 readings.
-    let pinned = [(104.90, 102.91), (101.95, 99.81), (100.14, 97.86)];
+    let pinned = [(105.05, 103.05), (101.99, 100.69), (100.20, 97.94)];
     for (mca, (w, p)) in MCAS.iter().zip(worst.iter().zip(pinned)) {
         assert!(
             (w.0 - p.0).abs() < 0.01 && (w.1 - p.1).abs() < 0.01,

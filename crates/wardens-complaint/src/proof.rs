@@ -42,24 +42,15 @@ impl ComplaintProfile {
     }
 }
 
-/// The complaint proof: blowup 64, 4-to-1 folding to 16 coefficients, caps of 32 digests, 30
-/// queries and PoW of 20 (query), 9 (commit) and 21 (batch) bits, the cheapest P64x4 setting with
+/// The complaint proof: blowup 32, 4-to-1 folding to 16 coefficients, caps of 32 digests, 36
+/// queries and PoW of 20 (query), 8 (commit) and 20 (batch) bits, the cheapest P32x4 setting with
 /// 100 proven bits under DKT26 and both BCHKS25 readings (`complaint_keeps_100_bits`).
 pub const COMPLAINT: ComplaintProfile = ComplaintProfile {
     version: COMPLAINT_PROOF_VERSION,
-    fri: FriProfile {
-        name: "P64x4",
-        log_blowup: 6,
-        num_queries: 30,
-        query_pow_bits: 20,
-        commit_pow_bits: 9,
-        cap_height: 5,
-        log_final_poly_len: 4,
-        max_log_arity: 2,
-    },
-    batch_pow_bits: 21,
+    fri: P32X4,
+    batch_pow_bits: 20,
 };
-/// The P32x4 complaint profile of `0xC6` complaints.
+/// The P32x4 complaint profile, of `0xB6 0xC6` elections too.
 const P32X4: FriProfile = FriProfile {
     name: "P32x4",
     log_blowup: 5,
@@ -71,8 +62,8 @@ const P32X4: FriProfile = FriProfile {
     max_log_arity: 2,
 };
 /// Complaints of earlier elections, in `LEGACY_COMPLAINT_PROOF_VERSIONS` order: P16 with 45
-/// queries and a 14-bit batch PoW at `0xC5` (100.48 proven bits under DKT26 only), and P32x4 at
-/// `0xC6`. Verified by auditors, never made.
+/// queries and a 14-bit batch PoW at `0xC5` (100.48 proven bits under DKT26 only), and P64x4 with
+/// 30 queries and PoW 20 / 9 / 21 at `0xC7`. Verified by auditors, never made.
 pub const LEGACY_COMPLAINTS: [ComplaintProfile; 2] = [
     ComplaintProfile {
         version: LEGACY_COMPLAINT_PROOF_VERSIONS[0],
@@ -84,19 +75,32 @@ pub const LEGACY_COMPLAINTS: [ComplaintProfile; 2] = [
     },
     ComplaintProfile {
         version: LEGACY_COMPLAINT_PROOF_VERSIONS[1],
-        fri: P32X4,
-        batch_pow_bits: 20,
+        fri: FriProfile {
+            name: "P64x4",
+            log_blowup: 6,
+            num_queries: 30,
+            query_pow_bits: 20,
+            commit_pow_bits: 9,
+            cap_height: 5,
+            log_final_poly_len: 4,
+            max_log_arity: 2,
+        },
+        batch_pow_bits: 21,
     },
 ];
 /// Never a ballot (`0x0x`, `0x1x`, `0xBx`) version. `0x63`, `0x64` and `0xC4` are reserved,
 /// never reused.
-pub const COMPLAINT_PROOF_VERSION: u8 = 0xC7;
-pub const LEGACY_COMPLAINT_PROOF_VERSIONS: [u8; 2] = [0xC5, 0xC6];
-// The ballot rules digest names this version; earlier elections' rules the legacy ones.
-const _: () = assert!(COMPLAINT_PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[1]);
+pub const COMPLAINT_PROOF_VERSION: u8 = 0xC6;
+pub const LEGACY_COMPLAINT_PROOF_VERSIONS: [u8; 2] = [0xC5, 0xC7];
+// The ballot rules digest names these versions; earlier elections' rules the legacy ones, and
+// `0xB6 0xC6` elections the current one.
+const _: () = assert!(
+    COMPLAINT_PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[1]
+        && COMPLAINT_PROOF_VERSION == wardens_ballot::params::LEGACY_PROOF_SUITES[2][1]
+);
 const _: () = assert!(
     LEGACY_COMPLAINT_PROOF_VERSIONS[0] == wardens_ballot::params::LEGACY_PROOF_SUITES[1][1]
-        && LEGACY_COMPLAINT_PROOF_VERSIONS[1] == wardens_ballot::params::LEGACY_PROOF_SUITES[2][1]
+        && LEGACY_COMPLAINT_PROOF_VERSIONS[1] == wardens_ballot::params::LEGACY_PROOF_SUITES[3][1]
 );
 // p3-challenger asserts `bits < usize::BITS`, which is 32 in the browser (wasm32).
 const _: () = {
@@ -110,9 +114,8 @@ const _: () = {
 };
 /// What `verify_complaint` takes: the current profile only.
 pub const CURRENT: &[ComplaintProfile] = &[COMPLAINT];
-/// A complaint proof is about 1.7 MB, 2.0 MB at `0xC6` and 2.44 MB at `0xC5` (README
-/// §Measurements); the blob cap is
-/// this plus the claim.
+/// A complaint proof is about 2.0 MB, 1.7 MB at `0xC7` and 2.44 MB at `0xC5` (README
+/// §Measurements); the blob cap is this plus the claim.
 pub const MAX_COMPLAINT_PROOF_BYTES: usize = 4 << 20;
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
 const PROVE_ATTEMPTS: usize = 3;
@@ -472,7 +475,7 @@ pub fn verify_complaint(
 
 /// [`verify_complaint`] for an election of proof suite `suite`, read from its policy bound to its
 /// signed `ballot_rules` (`StarkElectionParams::suite`): only the complaint profile the suite
-/// names, so an earlier election's `0xC5` or `0xC6` complaints verify and a new election refuses
+/// names, so an earlier election's `0xC5` or `0xC7` complaints verify and a new election refuses
 /// them.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_complaint_of_suite(

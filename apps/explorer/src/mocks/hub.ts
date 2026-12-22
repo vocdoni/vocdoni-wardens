@@ -190,7 +190,7 @@ const detailOf = (hub: MockHub, e: MockElection): ElectionDetail => {
     complaintCount: e.complaints.length,
     ...(hub.schema === 17 ? { timeline: timelineOf(e) } : {}),
     // As a hub of this protocol reports it; the older hub has neither this nor a proofs root.
-    ...(hub.schema === 17 ? { proofSuite: e.policy === null ? null : e.legacyFreeze ? { suite: 'b6c5', legacy: true } : { suite: 'b7c7', legacy: false } } : {}),
+    ...(hub.schema === 17 ? { proofSuite: e.policy === null ? null : e.legacyFreeze ? { suite: 'b6c5', legacy: true } : { suite: 'b7c6', legacy: false } } : {}),
   }
 }
 

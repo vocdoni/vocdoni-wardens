@@ -15,5 +15,5 @@ export const PROTOCOL_VERSIONS: Readonly<ProtocolVersions> = Object.freeze({
   package: 8,
   envelope: 2,
   policy: 3,
-  proofSuite: Object.freeze([0xb7, 0xc7]) as readonly [number, number],
+  proofSuite: Object.freeze([0xb7, 0xc6]) as readonly [number, number],
 });
