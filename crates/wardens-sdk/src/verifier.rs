@@ -167,6 +167,7 @@ pub async fn verify_ballot_counted_online(
     let tally = Online {
         complaints,
         validator,
+        keep: KEEP_EXCLUDED,
     };
     let pins = Pins {
         expected: Some(expected),
@@ -383,6 +384,7 @@ pub async fn verify_verified_election(
     let tally = Online {
         complaints,
         validator,
+        keep: KEEP_EXCLUDED,
     };
     Ok(
         verify_online(client, id, trusted, tally, Pins::default(), None)
@@ -395,6 +397,8 @@ pub async fn verify_verified_election(
 struct Online<'a> {
     complaints: &'a dyn ComplaintVerifier,
     validator: Option<&'a dyn BallotValidator>,
+    /// Bytes of excluded packages kept from the pass (`TallyCheck::keep`).
+    keep: usize,
 }
 
 /// Why an online check stopped: a fetch that failed, or a verdict on what was served.
@@ -547,6 +551,7 @@ pub async fn verify_election_with(
     let tally = Online {
         complaints: opts.complaints,
         validator: opts.validator,
+        keep: KEEP_EXCLUDED,
     };
     let pins = Pins {
         expected: opts.expected,
@@ -669,7 +674,7 @@ async fn verify_online(
         certificate: certificate.as_ref(),
         complaints: tally.complaints,
         validator: tally.validator,
-        keep: KEEP_EXCLUDED,
+        keep: tally.keep,
     };
     let ballot_proofs = check.validator.is_some();
     let max_body = max_body_len(params);
