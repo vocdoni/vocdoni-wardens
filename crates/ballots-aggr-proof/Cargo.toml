@@ -25,12 +25,22 @@ p3-fri = { workspace = true }
 p3-goldilocks = { workspace = true }
 p3-lookup = { workspace = true }
 p3-matrix = { workspace = true }
+p3-maybe-rayon = "=0.8.0"
 p3-merkle-tree = { workspace = true }
 p3-symmetric = { workspace = true }
 p3-uni-stark = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+rayon = { version = "1.12", optional = true }
+
+[features]
+# Multithreaded Plonky3 and re-verification. Not default: the kill switches are thread-local.
+parallel = ["p3-maybe-rayon/parallel", "dep:rayon"]
+
+[[example]]
+name = "bench"
+required-features = ["parallel"]
 
 [dev-dependencies]
 wardens-ballot = { workspace = true, features = ["testing"] }

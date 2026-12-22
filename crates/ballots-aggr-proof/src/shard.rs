@@ -85,7 +85,7 @@ pub struct ShardProver<P: Pcs> {
     pd: ProverData<Config>,
 }
 
-impl<P: Pcs> ShardProver<P> {
+impl<P: Pcs + Sync> ShardProver<P> {
     /// Sets up the tables for shards of `k` ballots under the shard profile `P16X4`.
     pub fn new(source: Prover<P>, k: usize) -> Result<Self, ShardError> {
         Self::with_profile(source, k, P16X4)
@@ -137,21 +137,44 @@ impl<P: Pcs> ShardProver<P> {
     }
 
     /// Verifies every ballot proof natively, records its sumchecks and proves the shard.
-    /// Fewer than `k` ballots leave the remaining rows zero.
+    /// Fewer than `k` ballots leave the remaining rows zero. `records` then `prove_records`
+    /// lets a caller drop the proof bytes before the STARK.
     pub fn prove(&self, ballots: &[ShardBallot<'_>]) -> Result<Vec<u8>, ShardError> {
+        let records = self.records(ballots)?;
+        self.prove_records(&records)
+    }
+
+    /// The verification records of `ballots`: every source proof is verified natively (in
+    /// parallel with the `parallel` feature) and checked against the schedule.
+    pub fn records(&self, ballots: &[ShardBallot<'_>]) -> Result<Vec<VerifyRecord>, ShardError> {
         if ballots.is_empty() || ballots.len() > self.k {
             return Err(ShardError::Count);
         }
-        let mut records: Vec<VerifyRecord> = Vec::with_capacity(ballots.len());
-        for (index, b) in ballots.iter().enumerate() {
+        let one = |(index, b): (usize, &ShardBallot<'_>)| -> Result<VerifyRecord, ShardError> {
             let rec = self
                 .source
                 .verify_recorded(b.package, b.weight, b.proof)
                 .map_err(|source| ShardError::Source { index, source })?;
             self.schedule.check(&rec)?;
-            records.push(rec);
+            Ok(rec)
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            ballots.par_iter().enumerate().map(one).collect()
         }
-        let mut traces = self.traces(&records)?;
+        #[cfg(not(feature = "parallel"))]
+        {
+            ballots.iter().enumerate().map(one).collect()
+        }
+    }
+
+    /// Proves the shard from records of `records`: the STARK alone.
+    pub fn prove_records(&self, records: &[VerifyRecord]) -> Result<Vec<u8>, ShardError> {
+        if records.is_empty() || records.len() > self.k {
+            return Err(ShardError::Count);
+        }
+        let mut traces = self.traces(records)?;
         apply_tamper(&mut traces);
         let pvs = self.public_values();
         let proof = stark::prove(&self.cfg, &self.pd, &self.airs, &traces, &pvs)?;
