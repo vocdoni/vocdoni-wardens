@@ -2209,3 +2209,29 @@ fn the_opening_flow_follows_the_verifiers_setup() {
     let res = verify(&upstream, &old.common, &new_proof);
     assert!(matches!(res, Err(StarkError::Verify(_))), "{res:?}");
 }
+
+/// Compact openings skip the preprocessed round, so the vendored verifier checks its metadata
+/// itself: a proof claiming another height for a table with preprocessed columns is refused
+/// before its openings are checked, without the caller's own height check (`stark::verify`).
+#[test]
+fn a_compact_proof_with_another_preprocessed_height_is_refused() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    let pvs = c.pvs(&c.pkg, WEIGHT);
+    let common = &c.circuit.cached.pd.common;
+    let public = PublicConfig::new();
+    let verify = |p: &BatchProof<Config>| {
+        p3_batch_stark::verify_batch(public.inner(), c.tables(), p, &pvs, common)
+            .map_err(|e| format!("{e:?}"))
+    };
+    let proof = decode_proof(&bytes).unwrap();
+    verify(&proof).unwrap();
+    let mut taller = decode_proof(&bytes).unwrap();
+    taller.degree_bits[3] += 1;
+    let res = verify(&taller);
+    assert!(
+        matches!(res, Err(ref e) if e.contains("PreprocessedMetadataMismatch { air: 3 }")),
+        "{res:?}"
+    );
+}

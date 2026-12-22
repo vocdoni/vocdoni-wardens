@@ -111,7 +111,8 @@ and complaint proofs need. The verifier's setup decides, never the proof.
 - The preprocessed traces are not opened. Their commitment is still absorbed in the transcript;
   the verifier keeps the public traces from its setup and evaluates at `zeta` (and its next
   point) the polynomial the hiding PCS commits, of degree `< 2h` with zero rows interleaved, and
-  refuses a `zeta` inside that domain.
+  refuses a `zeta` inside that domain. It checks each preprocessed trace's degree bits against the
+  proof's, as the skipped round does, and that domain against twice the trace's height.
 
 The hunks below are the difference from the vendored tree before this change (upstream plus the
 patch and the fix above); `scripts/check-vendor.sh` undoes them before comparing the rest.
@@ -295,7 +296,26 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
  use p3_lookup::logup::LogUpGadget;
  use p3_lookup::{
      InteractionSymbolicBuilder, LookupError, LookupProtocol, check_multiplicity_height_bound,
-@@ -236,6 +238,17 @@
+@@ -119,6 +121,18 @@
+     let is_zk = config.is_zk();
+     let mut coms_to_verify = vec![];
+ 
++    // Compact openings skip the preprocessed round, so they check its metadata here.
++    if let (Some(_), Some(global)) = (&common.compact, &common.preprocessed) {
++        for (i, meta) in global.instances.iter().enumerate() {
++            if meta
++                .as_ref()
++                .is_some_and(|m| degree_bits.get(i) != Some(&m.degree_bits))
++            {
++                return Err(InvalidProofShapeError::PreprocessedMetadataMismatch { air: i }.into());
++            }
++        }
++    }
++
+     // Trace round: per instance, open at zeta and zeta_next.
+     //
+     // The extended domain size is `1 << degree_bits[i]`, gated by `validate_degree_bits` so
+@@ -236,6 +250,17 @@
          let inst_qcs = &opened_values.instances[i]
              .base_opened_values
              .quotient_chunks;
@@ -313,7 +333,7 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
          for (d, vals) in zip_eq(
              domains.iter(),
              inst_qcs,
-@@ -250,8 +263,13 @@
+@@ -250,8 +275,13 @@
  
      // Preprocessed rounds: a single global commitment with one matrix per
      // instance that has preprocessed columns.
@@ -329,7 +349,7 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
          let mut pre_round = Vec::new();
  
          for (matrix_index, &inst_idx) in global.matrix_to_instance.iter().enumerate() {
-@@ -518,7 +536,20 @@
+@@ -518,7 +548,20 @@
  
          // Validate quotient chunks structure
          let n_chunks = num_quotient_chunks[i];
@@ -351,7 +371,7 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
              return Err(InvalidProofShapeError::QuotientChunksCountMismatch {
                  air: i,
                  expected: n_chunks,
-@@ -527,7 +558,9 @@
+@@ -527,7 +570,9 @@
              .into());
          }
  
@@ -362,7 +382,7 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
              if chunk.len() != Challenge::<SC>::DIMENSION {
                  return Err(
                      InvalidProofShapeError::QuotientChunkDimensionMismatch { air: i }.into(),
-@@ -556,6 +589,12 @@
+@@ -556,6 +601,12 @@
          let pre_w = preprocessed_widths[i];
          let pre_next_used = !airs[i].preprocessed_next_row_columns().is_empty();
          match &inst_base_opened_vals.preprocessed {
@@ -375,7 +395,7 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
              Some(_) if pre_w == 0 => {
                  return Err(
                      InvalidProofShapeError::UnexpectedPreprocessedValues { air: Some(i) }.into(),
-@@ -729,13 +768,21 @@
+@@ -729,13 +780,21 @@
          let qc_domains = &quotient_domains[i];
  
          // Recompose quotient(zeta) from chunks using utility function.
@@ -404,7 +424,7 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
  
          // Recompose permutation openings into extension-field columns.
          //
-@@ -784,11 +831,37 @@
+@@ -784,11 +843,37 @@
                  &trace_next_zeros
              }
          };
@@ -414,14 +434,14 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
 +            (Some(c), Some(global)) => match (&c.preprocessed[i], &global.instances[i]) {
 +                (Some(trace), Some(meta)) => {
 +                    let dom = pcs.natural_domain_for_degree(1 << meta.degree_bits);
-+                    let local = interleaved_at::<SC>(trace, dom, zeta)?;
++                    let local = interleaved_at::<SC>(trace, dom, zeta, i)?;
 +                    let next = match airs[i].preprocessed_next_row_columns().is_empty() {
 +                        true => None,
 +                        false => {
 +                            let zeta_next = trace_domains[i]
 +                                .next_point(zeta)
 +                                .ok_or(VerificationError::NextPointUnavailable)?;
-+                            Some(interleaved_at::<SC>(trace, dom, zeta_next)?)
++                            Some(interleaved_at::<SC>(trace, dom, zeta_next, i)?)
 +                        }
 +                    };
 +                    Some((local, next))
@@ -446,7 +466,7 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
              Some(v) => v,
              None => {
                  pre_next_zeros = SC::Challenge::zero_vec(preprocessed_widths[i]);
-@@ -806,10 +879,14 @@
+@@ -806,10 +891,14 @@
          let verifier_data = VerifierData {
              trace_local: &opened_values.instances[i].base_opened_values.trace_local,
              trace_next: trace_next_ref,
@@ -465,17 +485,19 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
              preprocessed_next: pre_next_ref,
              permutation_local: &perm_local_ext,
              permutation_next: &perm_next_ext,
-@@ -847,3 +924,38 @@
+@@ -847,3 +936,43 @@
  
      Ok(())
  }
 +
-+/// The polynomial the hiding PCS commits for `trace` on `dom` (size `2h`, trace rows on the even
-+/// points, zeros on the odd ones), at `point`: barycentric over `dom`, `point` outside it.
++/// The polynomial the hiding PCS commits for instance `air`'s `trace` on `dom` (size `2h`, trace
++/// rows on the even points, zeros on the odd ones), at `point`: barycentric over `dom`, `point`
++/// outside it.
 +fn interleaved_at<SC: SGC>(
 +    trace: &p3_matrix::dense::RowMajorMatrix<Val<SC>>,
 +    dom: Domain<SC>,
 +    point: Challenge<SC>,
++    air: usize,
 +) -> Result<Vec<Challenge<SC>>, VerificationError<PcsError<SC>>> {
 +    let z = dom.vanishing_poly_at_point(point);
 +    if z == Challenge::<SC>::ZERO {
@@ -490,6 +512,9 @@ diff -ru base/src/verifier/mod.rs vendored/src/verifier/mod.rs
 +        return Ok(vec![]);
 +    }
 +    let h = trace.values.len() / width;
++    if dom.size() != 2 * h {
++        return Err(InvalidProofShapeError::PreprocessedMetadataMismatch { air }.into());
++    }
 +    // `x_i = g^(2i)` holds row `i`; its weight is `z·x_i / (2h·(point − x_i))`.
 +    let xs: Vec<Challenge<SC>> = g2.powers().take(h).collect();
 +    let dens: Vec<Challenge<SC>> = xs.iter().map(|&x| point - x).collect();
