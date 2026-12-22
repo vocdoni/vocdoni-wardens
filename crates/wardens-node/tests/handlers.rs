@@ -190,6 +190,20 @@ async fn custody_stores_then_acks_then_opens() {
     }
 }
 
+/// A package that does not open here gets a NACK: the ack signed alongside the open is
+/// dropped, and neither it nor the packages are stored.
+#[tokio::test]
+async fn a_nacked_offer_stores_no_ack() {
+    let mut h = Harness::new("custody_nack_no_ack", election(&[0, 1, 2], 2, 2, 1, 2, 35));
+    h.ready().await;
+    let batch = vec![h.bad_ballot(0, &[1], 1), h.ballot(1, &[1])];
+    let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyNack(_))), "{r:?}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+}
+
 #[tokio::test]
 async fn custody_refuses_conflicting_committed_batch() {
     let mut h = Harness::new("custody_conflict", election(&[0, 1, 2], 2, 2, 1, 4, 6));
@@ -1149,8 +1163,10 @@ mod hooks {
         assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
     }
 
+    /// The packages and the ack commit together: a crash before the send leaves both stored,
+    /// and the restarted node re-sends that ack unchanged.
     #[tokio::test]
-    async fn crash_after_packages_stored_leaves_packages_without_ack() {
+    async fn crash_after_packages_stored_leaves_the_ack_stored_and_unsent() {
         let mut h = Harness::new("hook_crash_stored", election(&[0, 1, 2], 2, 2, 1, 2, 32));
         h.ready().await;
         let mut h = with_hooks(
@@ -1164,15 +1180,47 @@ mod hooks {
         assert_eq!(h.node.handle_push(h.offer(0, h.head, &batch)).await, None);
         assert!(h.node.is_dead());
         assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 1);
-        assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 1);
+        let stored: Vec<u8> = h
+            .db()
+            .query_row("SELECT ack FROM acks", [], |r| r.get(0))
+            .unwrap();
         // Dead: nothing more is answered or stored.
         assert_eq!(h.node.handle_push(h.offer(0, h.head, &batch)).await, None);
-        // After a restart without the crash point, the same offer is acked.
+        // After a restart without the crash point, the same offer gets the stored ack.
         let h = with_hooks(h, NodeHooks::default());
-        assert!(matches!(
-            h.node.handle_push(h.offer(0, h.head, &batch)).await,
-            Some(WardenToHub::CustodyAck(_))
-        ));
+        let Some(WardenToHub::CustodyAck(ack)) =
+            h.node.handle_push(h.offer(0, h.head, &batch)).await
+        else {
+            panic!("expected CustodyAck");
+        };
+        assert_eq!(encode(&ack).unwrap(), stored);
+        assert_eq!(h.node.metrics().acks_signed, 0, "re-sent, not re-signed");
+    }
+
+    /// A crash between the ack's signature and the store commit leaves neither the packages nor
+    /// the ack, and nothing was sent; after a restart the same offer is acked.
+    #[tokio::test]
+    async fn crash_after_ack_signed_stores_nothing() {
+        let mut h = Harness::new("hook_crash_signed", election(&[0, 1, 2], 2, 2, 1, 2, 34));
+        h.ready().await;
+        let mut h = with_hooks(
+            h,
+            NodeHooks {
+                crash_at: Some(NodeCrashPoint::AfterAckSigned),
+                ..NodeHooks::default()
+            },
+        );
+        let batch = vec![h.ballot(0, &[1])];
+        assert_eq!(h.node.handle_push(h.offer(0, h.head, &batch)).await, None);
+        assert!(h.node.is_dead());
+        assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0);
+        let h = with_hooks(h, NodeHooks::default());
+        let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
+        assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 1);
     }
 
     /// The close and the freeze over the committed log, acked by the node; returns the request.

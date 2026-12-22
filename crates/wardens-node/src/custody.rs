@@ -718,10 +718,10 @@ impl<A: HubApi> Node<A> {
                     "batch is over MAX_BATCH_BYTES",
                 ));
             }
-            let envelopes: Vec<BallotEnvelope> = (packages.iter())
-                .map(|p| BallotEnvelope {
+            let envelopes: Vec<BallotEnvelope> = (packages.into_iter())
+                .map(|package| BallotEnvelope {
                     version: ENVELOPE_VERSION,
-                    package: p.clone(),
+                    package,
                     voter_pk: Vec::new(),
                     voter_sig: Vec::new(),
                     validity_proof: None,
@@ -735,7 +735,7 @@ impl<A: HubApi> Node<A> {
                     core.metrics.batch_refused();
                     refused(ErrorCode::BatchRejected, &e.to_string())
                 })?;
-            drop(envelopes);
+            let packages = envelopes.into_iter().map(|e| e.package).collect();
             let (recomputed, rows) =
                 package_rows(packages, cts, &body_hashes).ok_or_else(|| {
                     refused(
@@ -755,16 +755,33 @@ impl<A: HubApi> Node<A> {
                     "D_b does not recompute from the packages",
                 ));
             }
-            Ok(rows)
+            Ok(Arc::new(rows))
         })
         .await?;
         // A replay of a stored package is refused before anything is opened, NACKed or queued
         // for a complaint (SPEC.md "Admission-time complaints").
-        let rows2 = rows.clone();
-        self.core
-            .db(move |c| store::check_offer_replay(c, &eid, n, &rows2))
+        let r = rows.clone();
+        let stored = self
+            .core
+            .db(move |c| {
+                store::check_offer_replay(c, &eid, n, &r)?;
+                store::ack_for(c, &eid, n, &d_b)
+            })
             .await
             .inspect_err(|e| self.core.count_refusal(e))?;
+        // D6.5.5.5: with no ack stored for `(n, D_b)` (a stored one is re-sent, F13), it is signed
+        // while the packages open and sent only after the store below commits it; a NACK or a
+        // refusal drops it unsent.
+        let signing = stored.is_none().then(|| {
+            let (core, index) = (self.core.clone(), row.my_index);
+            tokio::task::spawn_blocking(move || {
+                let t = Instant::now();
+                let ack =
+                    CustodyAck::create(eid, n, prev_head, d_b, k, index, &core.sk, &mut os_rng());
+                core.metrics.ack_signed(t.elapsed());
+                ack
+            })
+        });
         // Every package must open here before anything is acked; the ones that do not are
         // NACKed, kept to prove their complaint, and nothing is stored.
         let (core, r2, rows2) = (self.core.clone(), row.clone(), rows.clone());
@@ -776,27 +793,39 @@ impl<A: HubApi> Node<A> {
                 Opened::All => true,
                 Opened::Unchecked => false,
             };
-        // D6.5.5.4: durable store (one transaction, synchronous=FULL) before any ack; the voter
-        // cap is checked in that transaction.
+        let ack = match signing {
+            Some(s) => Some(s.await.map_err(|e| NodeError::Join(e.to_string()))??),
+            None => None,
+        };
+        #[cfg(feature = "test-hooks")]
+        if ack.is_some()
+            && self
+                .core
+                .crash_at(crate::hooks::NodeCrashPoint::AfterAckSigned)
+        {
+            return Ok((Outcome::Silent, None));
+        }
+        // D6.5.5.4: one durable transaction (synchronous=FULL) stores the packages, their
+        // statuses and the ack before any ack is sent; the voter cap is checked in it.
         let cap = row.params.voter_cap();
-        self.core
+        let ack = self
+            .core
             .db(move |c| {
-                if store::pending(c, &eid, n)? != Some((prev_head, d_b)) {
-                    let statuses: Vec<_> = rows
-                        .iter()
-                        .enumerate()
-                        .map(|(pos, r)| (n, pos as u32, r.digest, store::Status::Ok))
-                        .collect();
-                    store::store_pending(c, &eid, n, &prev_head, &d_b, &rows, cap)?;
-                    // Already opened above: the background open has nothing left to do.
-                    if opened {
-                        store::set_statuses(c, &eid, &statuses)?;
-                    }
-                }
-                Ok(())
+                store::store_custody(
+                    c,
+                    &eid,
+                    n,
+                    &prev_head,
+                    &d_b,
+                    &rows,
+                    cap,
+                    opened,
+                    ack.as_ref(),
+                )
             })
             .await
-            .inspect_err(|e| self.core.count_refusal(e))?;
+            .inspect_err(|e| self.core.count_refusal(e))?
+            .ok_or(NodeError::Store(store::StoreError::Corrupt("custody ack")))?;
         #[cfg(feature = "test-hooks")]
         if self
             .core
@@ -804,29 +833,11 @@ impl<A: HubApi> Node<A> {
         {
             return Ok((Outcome::Silent, None));
         }
-        let after = Some(After { eid, batch: n });
-        // Preflight F13: a repeated offer re-sends the stored ack; no new signature.
-        if let Some(ack) = self
-            .core
-            .db(move |c| store::ack_for(c, &eid, n, &d_b))
-            .await?
-        {
-            return Ok((Outcome::Reply(WardenToHub::CustodyAck(ack)), after));
-        }
-        // D6.5.5.5: sign and store the ack; the reply is sent by the caller, then we open.
-        let core = self.core.clone();
-        let index = row.my_index;
-        let ack = blocking(move || {
-            let t = Instant::now();
-            let ack =
-                CustodyAck::create(eid, n, prev_head, d_b, k, index, &core.sk, &mut os_rng())?;
-            core.metrics.ack_signed(t.elapsed());
-            core.with_db(|c| store::store_ack(c, &ack))?;
-            Ok(ack)
-        })
-        .await?;
         tracing::debug!(election = %hex32(&eid), batch = n, k, "custody ack");
-        Ok((Outcome::Reply(WardenToHub::CustodyAck(ack)), after))
+        Ok((
+            Outcome::Reply(WardenToHub::CustodyAck(ack)),
+            Some(After { eid, batch: n }),
+        ))
     }
 
     pub(crate) async fn on_batch_committed(

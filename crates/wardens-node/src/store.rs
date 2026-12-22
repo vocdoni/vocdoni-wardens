@@ -2261,22 +2261,69 @@ pub fn store_pending(
 ) -> Result<(), StoreError> {
     refuse_low_disk(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    refuse_destroyed(&tx, eid)?;
-    if committed_d_b(&tx, eid, n)?.is_some() {
+    insert_pending(&tx, eid, n, prev_head, d_b, packages, cap)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_pending(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+    prev_head: &Digest,
+    d_b: &Digest,
+    packages: &[PackageRow],
+    cap: u32,
+) -> Result<(), StoreError> {
+    refuse_destroyed(tx, eid)?;
+    if committed_d_b(tx, eid, n)?.is_some() {
         return Err(StoreError::CommittedBatch(n));
     }
-    check_unique(&tx, eid, n, packages)?;
-    let voters = check_cap(&tx, eid, n, packages, cap)?;
-    let replaced = pending_bodies(&tx, eid, n, None)?;
+    check_unique(tx, eid, n, packages)?;
+    let voters = check_cap(tx, eid, n, packages, cap)?;
+    let replaced = pending_bodies(tx, eid, n, None)?;
     tx.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
         params![eid.as_slice(), n],
     )?;
-    insert_batch(&tx, eid, n, prev_head, d_b, None, packages, voters)?;
-    free_bodies(&tx, &replaced)?;
-    refresh_validated(&tx, eid, packages)?;
-    tx.commit()?;
+    insert_batch(tx, eid, n, prev_head, d_b, None, packages, voters)?;
+    free_bodies(tx, &replaced)?;
+    refresh_validated(tx, eid, packages)?;
     Ok(())
+}
+
+/// D6.5.4 and D6.5.5.5 in one transaction (`synchronous=FULL`): [`store_pending`] unless
+/// `(n, prev_head, D_b)` is pending already, `ok` statuses when the packages `opened`, and
+/// `ack` (a stored one is kept). Returns the ack stored for `(n, D_b)`, the one to send.
+#[allow(clippy::too_many_arguments)]
+pub fn store_custody(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    n: u32,
+    prev_head: &Digest,
+    d_b: &Digest,
+    packages: &[PackageRow],
+    cap: u32,
+    opened: bool,
+    ack: Option<&CustodyAck>,
+) -> Result<Option<CustodyAck>, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if pending(&tx, eid, n)? != Some((*prev_head, *d_b)) {
+        refuse_low_disk(&tx)?;
+        insert_pending(&tx, eid, n, prev_head, d_b, packages, cap)?;
+        if opened {
+            let statuses: Vec<_> = (packages.iter().enumerate())
+                .map(|(pos, r)| (n, pos as u32, r.digest, Status::Ok))
+                .collect();
+            update_statuses(&tx, eid, &statuses)?;
+        }
+    }
+    if let Some(ack) = ack {
+        store_ack(&tx, ack)?;
+    }
+    let stored = ack_for(&tx, eid, n, d_b)?;
+    tx.commit()?;
+    Ok(stored)
 }
 
 pub fn store_ack(conn: &Connection, ack: &CustodyAck) -> Result<(), StoreError> {
@@ -2410,22 +2457,29 @@ pub fn set_statuses(
     results: &[(u32, u32, Digest, Status)],
 ) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    {
-        let mut stmt = tx.prepare_cached(
-            "UPDATE packages SET status = ?5
-             WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3 AND pkg_digest = ?4",
-        )?;
-        for (n, pos, digest, st) in results {
-            stmt.execute(params![
-                eid.as_slice(),
-                n,
-                pos,
-                digest.as_slice(),
-                st.as_str()
-            ])?;
-        }
-    }
+    update_statuses(&tx, eid, results)?;
     tx.commit()?;
+    Ok(())
+}
+
+fn update_statuses(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    results: &[(u32, u32, Digest, Status)],
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare_cached(
+        "UPDATE packages SET status = ?5
+         WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3 AND pkg_digest = ?4",
+    )?;
+    for (n, pos, digest, st) in results {
+        stmt.execute(params![
+            eid.as_slice(),
+            n,
+            pos,
+            digest.as_slice(),
+            st.as_str()
+        ])?;
+    }
     Ok(())
 }
 
