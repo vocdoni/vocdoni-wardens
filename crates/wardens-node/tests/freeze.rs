@@ -668,6 +668,25 @@ async fn missing_uploads_are_the_ready_listings_the_hub_lacks_once_each() {
     assert_eq!(todo, vec![listed[1], listed[0]]);
 }
 
+/// A complaint upload is signed once: a retry re-sends the same signature, which verifies over
+/// the stored proof.
+#[tokio::test]
+async fn a_retried_complaint_upload_reuses_its_signature() {
+    use wardens_protocol::complaint::verify_upload;
+    let (h, own) = closed("freeze_upload_sig", 3, 3, &[(1, 1)]).await;
+    let d = *own.digests().next().unwrap();
+    let upload = |m: Option<WardenToHub>| match m {
+        Some(WardenToHub::Complaint {
+            index, proof, sig, ..
+        }) => (index, proof, sig),
+        other => panic!("expected a Complaint, got {other:?}"),
+    };
+    let (index, proof, first) = upload(h.node.complaint_message(&h.e.eid(), d).await.unwrap());
+    let (_, _, again) = upload(h.node.complaint_message(&h.e.eid(), d).await.unwrap());
+    assert_eq!(first, again, "signed again on a retry");
+    verify_upload(&h.e.params, &trusted_all(), index, &d, &proof, &again).unwrap();
+}
+
 /// AC5, warden half: the freeze binds the bodies this warden checked. A `proofs_root` that does
 /// not recompute from the stored body addresses of the counted set gets no ack and binds
 /// nothing; the honest one is acked.

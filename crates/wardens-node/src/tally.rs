@@ -716,8 +716,9 @@ impl<A: HubApi> Node<A> {
             .await
     }
 
-    /// The upload of this warden's stored complaint against `digest`.
-    pub(crate) async fn complaint_message(
+    /// The upload of this warden's stored complaint against `digest`. Signed once per upload
+    /// in progress: retries re-send the signature kept until [`Node::upload_settled`].
+    pub async fn complaint_message(
         &self,
         eid: &ElectionId,
         digest: Digest,
@@ -733,10 +734,18 @@ impl<A: HubApi> Node<A> {
         let (Some(index), Some(proof)) = found else {
             return Ok(None);
         };
+        let kept = locked(&self.core.upload_sigs).get(&(id, digest)).cloned();
         // Signed, so the hub refuses this warden only on its own word (ADV-05).
         let core = self.core.clone();
         blocking(move || {
-            let sig = sign_upload(&id, index, &digest, &proof, &core.sk, &mut os_rng())?;
+            let sig = match kept {
+                Some(sig) => sig,
+                None => {
+                    let sig = sign_upload(&id, index, &digest, &proof, &core.sk, &mut os_rng())?;
+                    locked(&core.upload_sigs).insert((id, digest), sig.clone());
+                    sig
+                }
+            };
             Ok(Some(WardenToHub::Complaint {
                 election_id: id,
                 index,
@@ -746,6 +755,11 @@ impl<A: HubApi> Node<A> {
             }))
         })
         .await
+    }
+
+    /// The upload against `digest` got a final answer: its kept signature is dropped.
+    pub(crate) fn upload_settled(&self, eid: &ElectionId, digest: &Digest) {
+        locked(&self.core.upload_sigs).remove(&(*eid, *digest));
     }
 
     /// The hub's freeze request: its summary and each Ready fetched on its own, once the
