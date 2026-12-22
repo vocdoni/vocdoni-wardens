@@ -10,12 +10,13 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use p3_air::Air;
 use p3_air::symbolic::{AirLayout, SymbolicExpressionExt};
+use p3_air::{Air, BaseAir};
 use p3_commit::{Pcs, PolynomialSpace, UnivariateStarkPcs};
 use p3_field::{Algebra, BasedVectorSpace};
 use p3_lookup::{InteractionSymbolicBuilder, LogUpGadget, Lookups};
 use p3_matrix::Matrix;
+use p3_matrix::dense::RowMajorMatrix;
 use p3_uni_stark::Val;
 use p3_util::log2_strict_usize;
 
@@ -77,6 +78,17 @@ pub struct CommonData<SC: SGC> {
     /// `(base degree bits, log quotient chunks)` per instance, inferred once at setup. Prover
     /// and verifier use it for an instance at that degree instead of inferring it per proof.
     pub log_quotient_chunks: Vec<Option<(usize, usize)>>,
+    /// Compact openings ([`CompactOpenings`]) when set; upstream's otherwise.
+    pub compact: Option<CompactOpenings<Val<SC>>>,
+}
+
+/// A batch whose prover commits each instance's quotient chunks as one matrix and opens no
+/// preprocessed trace: the verifier evaluates the public traces it keeps here at the OOD point.
+pub struct CompactOpenings<F> {
+    /// Instance `i`'s preprocessed trace, `None` where it has none.
+    pub preprocessed: Vec<Option<RowMajorMatrix<F>>>,
+    /// Random columns the hiding PCS adds to every quotient chunk.
+    pub random_codewords: usize,
 }
 
 /// Prover-exclusive data not shared with the verifier.
@@ -111,7 +123,30 @@ impl<SC: SGC> CommonData<SC> {
             preprocessed,
             lookups,
             log_quotient_chunks: Vec::new(),
+            compact: None,
         }
+    }
+
+    /// Switches this batch to compact openings, keeping each AIR's preprocessed trace for the
+    /// verifier. The preprocessed commitment is still absorbed into the transcript.
+    pub fn enable_compact_openings<A: BaseAir<Val<SC>>>(
+        &mut self,
+        airs: &[A],
+        random_codewords: usize,
+    ) {
+        let preprocessed = (airs.iter().enumerate())
+            .map(|(i, air)| {
+                let meta = self
+                    .preprocessed
+                    .as_ref()
+                    .and_then(|g| g.instances[i].as_ref());
+                meta.and(air.preprocessed_trace())
+            })
+            .collect();
+        self.compact = Some(CompactOpenings {
+            preprocessed,
+            random_codewords,
+        });
     }
 
     /// The setup's log quotient chunk count of instance `i`, if it was set up at `base_db`.
@@ -131,6 +166,7 @@ impl<SC: SGC> CommonData<SC> {
             preprocessed: None,
             lookups,
             log_quotient_chunks: Vec::new(),
+            compact: None,
         }
     }
 }
@@ -447,6 +483,7 @@ where
                 preprocessed,
                 lookups,
                 log_quotient_chunks,
+                compact: None,
             },
             prover_only: ProverOnlyData {
                 preprocessed_prover_data,

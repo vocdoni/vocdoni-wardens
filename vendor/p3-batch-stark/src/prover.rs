@@ -499,6 +499,7 @@ where
         .collect();
 
     // Concatenate in instance order so the commit layout stays deterministic.
+    let compact = common.compact.is_some();
     let mut quotient_chunk_domains = Vec::new();
     let mut quotient_chunk_mats = Vec::new();
     let mut quotient_chunk_ranges = Vec::with_capacity(n_instances);
@@ -515,6 +516,12 @@ where
             })?;
         let start = quotient_chunk_domains.len();
         quotient_chunk_domains.extend(chunk_domains);
+        if compact {
+            // One matrix per instance: its chunks' LDEs side by side, random columns included.
+            quotient_chunk_mats.push(hconcat(ldes));
+            quotient_chunk_ranges.push((i, i + 1));
+            continue;
+        }
         quotient_chunk_mats.extend(ldes);
         let end = quotient_chunk_domains.len();
         quotient_chunk_ranges.push((start, end));
@@ -602,7 +609,8 @@ where
 
         // Round 3 (optional): preprocessed columns. Open at zeta, and also
         // at the next-row point if the AIR reads preprocessed next-row columns.
-        if let Some(global) = &common.preprocessed {
+        // Compact openings leave them to the verifier, which holds the public traces.
+        if let Some(global) = common.preprocessed.as_ref().filter(|_| !compact) {
             let preprocessed_prover_data = prover_data
                 .prover_only
                 .preprocessed_prover_data
@@ -653,6 +661,7 @@ where
                 common
                     .preprocessed
                     .as_ref()
+                    .filter(|_| !compact)
                     .map(|_| opening_layout.preprocessed),
             )
         })
@@ -669,7 +678,7 @@ where
     // Parse opened values into per-instance structures
 
     // Permutation round follows preprocessed (if present), else takes its slot.
-    let permutation_idx = if common.preprocessed.is_some() {
+    let permutation_idx = if common.preprocessed.is_some() && !compact {
         opening_layout.preprocessed + 1
     } else {
         opening_layout.preprocessed
@@ -685,6 +694,7 @@ where
     let preprocessed_openings = common
         .preprocessed
         .as_ref()
+        .filter(|_| !compact)
         .map(|_| &opened_values[opening_layout.preprocessed]);
 
     // Iterator over permutation opened values (one per instance with lookups).
@@ -1079,4 +1089,20 @@ where
         );
 
     result
+}
+
+/// The rows of `mats`, all of one height, side by side. Each input is dropped once copied, so the
+/// peak is the output and one input.
+fn hconcat<F: Clone + Default + Send + Sync>(mats: Vec<RowMajorMatrix<F>>) -> RowMajorMatrix<F> {
+    let width = mats.iter().map(|m| m.width).sum();
+    let height = mats.first().map_or(0, |m| m.height());
+    let mut values = vec![F::default(); width * height];
+    let mut at = 0;
+    for m in mats {
+        for (out, row) in values.chunks_exact_mut(width).zip(m.values.chunks_exact(m.width)) {
+            out[at..at + m.width].clone_from_slice(row);
+        }
+        at += m.width;
+    }
+    RowMajorMatrix::new(values, width)
 }

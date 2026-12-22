@@ -104,6 +104,9 @@ pub struct BallotProfile {
     pub version: u8,
     pub fri: FriProfile,
     pub batch_pow_bits: usize,
+    /// One quotient matrix per table and no preprocessed opening
+    /// (`CommonData::enable_compact_openings`).
+    pub compact: bool,
 }
 
 /// The ballot proofs this build makes.
@@ -111,6 +114,7 @@ pub const BALLOT: BallotProfile = BallotProfile {
     version: crate::wire::PROOF_VERSION,
     fri: BALLOT_PROFILE,
     batch_pow_bits: BALLOT_BATCH_POW_BITS,
+    compact: true,
 };
 /// The ballot proofs of earlier elections, in `LEGACY_PROOF_VERSIONS` order: verified, never
 /// made.
@@ -119,11 +123,13 @@ pub const LEGACY_BALLOTS: [BallotProfile; 2] = [
         version: crate::wire::LEGACY_PROOF_VERSIONS[0],
         fri: P16X4,
         batch_pow_bits: 16,
+        compact: false,
     },
     BallotProfile {
         version: crate::wire::LEGACY_PROOF_VERSIONS[1],
         fri: P64X4,
         batch_pow_bits: 19,
+        compact: false,
     },
 ];
 
@@ -264,7 +270,7 @@ pub struct ProverConfig {
 
 /// Config for committing the public preprocessed traces and for verifying. Its seeds are public,
 /// so proving with it would break zero knowledge; the type keeps it out of `stark::prove`.
-pub struct PublicConfig(Config, FriProfile);
+pub struct PublicConfig(Config, FriProfile, bool);
 
 /// Two independent seeds, one for the Merkle salts and one for the PCS codewords, from OS
 /// randomness or, with `mix`, hedged: BLAKE3 of fresh OS bytes and `mix`.
@@ -369,7 +375,7 @@ impl ProverConfig {
 }
 
 impl PublicConfig {
-    fn of(profile: FriProfile, batch_pow: usize) -> Self {
+    fn of(profile: FriProfile, batch_pow: usize, compact: bool) -> Self {
         let cfg = config_from_seeds(
             profile,
             PUBLIC_SETUP_SEED,
@@ -377,28 +383,28 @@ impl PublicConfig {
             NUM_RANDOM_CODEWORDS,
             batch_pow,
         );
-        Self(cfg, profile)
+        Self(cfg, profile, compact)
     }
 
     /// The ballot profile's public config.
     pub fn new() -> Self {
-        Self::of(BALLOT_PROFILE, BALLOT_BATCH_POW_BITS)
+        Self::ballot(BALLOT)
     }
 
     /// The public config of ballot proofs of `p`.
     pub fn ballot(p: BallotProfile) -> Self {
-        Self::of(p.fri, p.batch_pow_bits)
+        Self::of(p.fri, p.batch_pow_bits, p.compact)
     }
 
     /// The public config of a statement proved with `ProverConfig::from_os_with_batch_pow::<B>`.
     pub fn with_batch_pow<const B: usize>() -> Self {
         const { assert!(B < 32) };
-        Self::of(P16, B)
+        Self::of(P16, B, false)
     }
 
     /// The public config of a statement proved with `ProverConfig::hedged_with_fri`.
     pub fn with_fri(profile: FriProfile, batch_pow: usize) -> Self {
-        Self::of(profile, batch_pow)
+        Self::of(profile, batch_pow, false)
     }
 
     pub(crate) const fn inner(&self) -> &Config {
@@ -412,6 +418,11 @@ impl PublicConfig {
 
     pub const fn profile(&self) -> FriProfile {
         self.1
+    }
+
+    /// Whether its setups take compact openings (`CommonData::enable_compact_openings`).
+    pub const fn compact(&self) -> bool {
+        self.2
     }
 }
 

@@ -177,7 +177,7 @@ describe('report presentation', () => {
 
   it('estimates what checking the ballot proofs costs before it runs', () => {
     // The SDK's figures, so the explorer and the SDK guides quote one number.
-    expect(proofCost(10)).toEqual({ bytes: 4_500_000, ms: 10 * PROOF_MS_PER_BALLOT })
+    expect(proofCost(10)).toEqual({ bytes: 3_400_000, ms: 10 * PROOF_MS_PER_BALLOT })
     expect(PROOF_MS_PER_BALLOT).toBe(9)
     expect(roughly(proofCost(10).ms)).toBe('under a second')
     expect(roughly(proofCost(2_000).ms)).toBe('about 18 seconds')
