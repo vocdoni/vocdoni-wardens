@@ -3265,6 +3265,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "js-sys",
+ "p3-blake3",
  "rand 0.10.4",
  "rand_core 0.10.1",
  "serde",
