@@ -92,14 +92,10 @@ async fn a_check_reports_progress_params_and_receipt_fates() {
             .iter()
             .map(|p| (p.phase, p.batches_done, p.batches_total, p.proofs_checked))
             .collect();
-        // Two batches, newest first, then batch 0 again for voter 2's excluded package.
+        // Two batches, newest first; voter 2's excluded package is kept from the pass.
         assert_eq!(
             phases,
-            vec![
-                (Phase::Batches, 1, 2, 0),
-                (Phase::Batches, 2, 2, 0),
-                (Phase::Revisit, 1, 1, 0)
-            ]
+            vec![(Phase::Batches, 1, 2, 0), (Phase::Batches, 2, 2, 0)]
         );
     }
 }

@@ -39,7 +39,16 @@ pub(super) struct TallyCheck<'a> {
     pub certificate: Option<&'a FreezeCertificate>,
     pub complaints: &'a dyn ComplaintVerifier,
     pub validator: Option<&'a dyn BallotValidator>,
+    /// Bytes of excluded packages kept from the pass for their complaints ([`KEEP_EXCLUDED`]).
+    pub keep: usize,
 }
+
+/// Excluded packages kept from the pass, in package bytes; the batches holding the rest are read
+/// again. A residual of excluded packages is unbounded, so the stream's memory must not be.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const KEEP_EXCLUDED: usize = 64 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const KEEP_EXCLUDED: usize = 16 << 20;
 
 /// What the checks after the log need of one checked entry: its certificate is not kept, so a
 /// streamed log costs about 72 bytes a batch.
@@ -252,6 +261,9 @@ pub(super) struct Stream<'a> {
     added: Vec<bool>,
     /// Per voter, the highest rank met so far.
     marks: BTreeMap<VoterId, (u64, u32, u32)>,
+    /// Excluded packages kept for their complaints, by index in `log`, and their bytes.
+    kept: Vec<(usize, Digest, Package)>,
+    kept_bytes: usize,
     sums: RunningSums,
     counted: Vec<LoggedPackage>,
     /// `counted`'s digest, checked by `settle`.
@@ -311,6 +323,8 @@ impl<'a> Stream<'a> {
             listed: Vec::new(),
             added: Vec::new(),
             marks: BTreeMap::new(),
+            kept: Vec::new(),
+            kept_bytes: 0,
             sums: RunningSums::new(params),
             counted: Vec::new(),
             counted_digest: [0; 32],
@@ -403,13 +417,21 @@ impl<'a> Stream<'a> {
             if newer {
                 self.marks.insert(p.voter_id, p.rank());
             }
-            let add = newer && !self.excluded.contains(&digest);
+            let excluded = self.excluded.contains(&digest);
+            let add = newer && !excluded;
             if add {
                 self.sums.apply(&pkg, true)?;
             }
             self.added.push(add);
             self.log.push(p);
             self.nonces.push(pkg.nonce);
+            let len = (usize::try_from(position).ok())
+                .and_then(|i| envelopes.get(i))
+                .map_or(usize::MAX, |e| e.package.len());
+            if excluded && len <= self.tally.keep.saturating_sub(self.kept_bytes) {
+                self.kept_bytes += len;
+                self.kept.push((self.log.len() - 1, digest, pkg));
+            }
         }
         Ok(())
     }
@@ -431,6 +453,11 @@ impl<'a> Stream<'a> {
         self.listed.reverse();
         self.added.reverse();
         self.marks = BTreeMap::new();
+        let last = self.log.len().saturating_sub(1);
+        self.kept.reverse();
+        for (at, _, _) in &mut self.kept {
+            *at = last - *at;
+        }
         // A package digest or `(voter_id, nonce)` appears once in the whole log; a replayed
         // earlier package would otherwise become its voter's last (SPEC.md "Admission rules").
         if let Some(p) = first_repeat(&self.log, &self.nonces) {
@@ -474,6 +501,7 @@ impl<'a> Stream<'a> {
         let mut plan: Plan = Vec::new();
         let mut counted_at = Vec::with_capacity(counted.len());
         let mut rest = counted.iter().peekable();
+        let mut kept = self.kept.iter().map(|(at, _, _)| *at).peekable();
         for (at, p) in self.log.iter().enumerate() {
             let added = self.added.get(at).copied().unwrap_or(false);
             if rest
@@ -488,7 +516,7 @@ impl<'a> Stream<'a> {
                 continue;
             }
             let prove = self.excluded.contains(&p.digest);
-            if !prove && !added {
+            if (!prove && !added) || kept.next_if_eq(&at).is_some() {
                 continue;
             }
             let r = Revisit {
@@ -506,6 +534,16 @@ impl<'a> Stream<'a> {
         self.counted_digest = requested.counted_set_digest;
         self.counted_at = counted_at;
         Ok(plan)
+    }
+
+    /// After [`Self::settle`]: the excluded packages kept from the pass, in log order, for their
+    /// complaints; the plan holds the others.
+    pub fn take_kept(&mut self) -> Vec<(Digest, Package)> {
+        self.kept_bytes = 0;
+        std::mem::take(&mut self.kept)
+            .into_iter()
+            .map(|(_, d, p)| (d, p))
+            .collect()
     }
 
     /// After [`Self::settle`]: each counted package, in log order, with the body address the

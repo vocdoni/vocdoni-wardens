@@ -729,10 +729,15 @@ fn all_cases() -> &'static [Case] {
     C.get_or_init(cases)
 }
 
-fn offline(c: &Case, proofs: bool, legacy: bool) -> Verdict {
+/// The offline check of `c`: the oracle's, or the shipped one keeping `keep` bytes of excluded
+/// packages.
+fn offline(c: &Case, proofs: bool, legacy: bool, keep: usize) -> Verdict {
     let b = base();
     let v: Option<&dyn BallotValidator> = proofs.then_some(validator() as &dyn BallotValidator);
-    let check = evidence(&c.data.evidence, &b.complaints, v);
+    let check = TallyCheck {
+        keep,
+        ..evidence(&c.data.evidence, &b.complaints, v)
+    };
     let id = b.params.election_id;
     verdict(if legacy {
         check::legacy::verify_data(&c.data.data, &id, &b.trusted, check, &c.data.evidence)
@@ -787,9 +792,12 @@ fn the_audit_agrees_with_the_two_pass_oracle() {
     let (mut valid, mut out_of_order, mut excluding) = (0, 0, 0);
     for c in cases {
         for proofs in [false, true] {
-            let oracle = offline(c, proofs, true);
-            let got = offline(c, proofs, false);
+            let oracle = offline(c, proofs, true, 0);
+            let got = offline(c, proofs, false, KEEP_EXCLUDED);
             assert_eq!(got, oracle, "{} (proofs {proofs})", c.name);
+            // Every excluded package's batch read again, as past the bound.
+            let reread = offline(c, proofs, false, 0);
+            assert_eq!(reread, oracle, "{} (proofs {proofs}, nothing kept)", c.name);
             if !c.name.starts_with("random") {
                 assert_eq!(got.as_ref().err(), c.want.as_ref(), "{}", c.name);
             } else if let (Ok((_, log, excluded, ..)), false) = (&got, proofs) {
@@ -822,7 +830,7 @@ fn the_online_audit_agrees_with_the_oracle() {
     for c in all_cases().iter().filter(|c| c.online) {
         let client = HubClient::replay(transcript(&c.data));
         for proofs in [false, true] {
-            let oracle = offline(c, proofs, true);
+            let oracle = offline(c, proofs, true, 0);
             let got = rt.block_on(online(&client, proofs));
             assert_eq!(got, oracle, "{} (proofs {proofs})", c.name);
         }
@@ -892,12 +900,13 @@ impl Served {
 }
 
 /// 200 voters vote once in batches of 10, then 20 of them again (10 %), spread over the
-/// later batches in log order, as an honest hub logs them; two final packages are excluded.
-fn revote_plan() -> Vec<Vec<Slot>> {
+/// later batches in log order, as an honest hub logs them; the first package of each voter in
+/// `broken` has a broken share.
+fn revote_plan(broken_voters: &[usize]) -> Vec<Vec<Slot>> {
     let mut x = Xs(0xB17E5);
     let mut slots: Vec<Slot> = (0..CENSUS)
         .map(|v| match v {
-            7 | 111 => broken(v, v as u64, 1 + (v % 3) as u8),
+            v if broken_voters.contains(&v) => broken(v, v as u64, 1 + (v % 3) as u8),
             v => cast(v, v as u64),
         })
         .collect();
@@ -967,18 +976,17 @@ fn served_to(d: &VerifiedElectionData, kind: &str) -> Served {
     *seen.lock().unwrap()
 }
 
-/// Batches are read again only for the excluded packages and for corrections: an excluded
-/// final package marks its voter, so an older package of its met later is not added.
+/// Batches are read again only for corrections: excluded packages are kept from the pass, and
+/// an excluded final package marks its voter, so an older package of its met later is not added.
 #[test]
-fn batches_are_read_again_for_exclusions_and_corrections_only() {
+fn batches_are_read_again_for_corrections_only() {
     let case = |name: &str| &all_cases().iter().find(|c| c.name == name).unwrap().data;
-    // 4 batches, read again: 0 (voter 2 excluded) and 3 (voter 0's final excluded).
-    assert_eq!(served_to(case("in order"), "no proofs").batch_reads, 4 + 2);
-    // 3 batches, read again: 0 (voter 3 excluded), 1 (voter 3's older one, met first) and 2
+    // 4 batches with two exclusions, revotes in order: each read once.
+    assert_eq!(served_to(case("in order"), "no proofs").batch_reads, 4);
+    // 3 batches, read again: 1 (voter 3's older one, met before its excluded final) and 2
     // (voter 0's older one, logged after its final).
     let out_of_order = case("older cast_at logged later");
-    assert_eq!(served_to(out_of_order, "no proofs").batch_reads, 3 + 3);
-    // 6 batches, no exclusion, revotes in order: each read once.
+    assert_eq!(served_to(out_of_order, "no proofs").batch_reads, 3 + 2);
     assert_eq!(served_to(case("gaps"), "no proofs").batch_reads, 6);
 }
 
@@ -988,7 +996,12 @@ fn batches_are_read_again_for_exclusions_and_corrections_only() {
 #[test]
 #[ignore = "measurement"]
 fn audit_bytes() {
-    let d = build(&revote_plan(), Lie::None, Serve::Honest, 7);
+    let spread: Vec<usize> = (0..CENSUS).filter(|v| v % 20 == 7).collect();
+    audit_bytes_of(&build(&revote_plan(&[7, 111]), Lie::None, Serve::Honest, 7));
+    audit_bytes_of(&build(&revote_plan(&spread), Lie::None, Serve::Honest, 7));
+}
+
+fn audit_bytes_of(d: &VerifiedElectionData) {
     let logged: usize = d.data.batches.iter().map(Vec::len).sum();
     let excluded = d
         .data
@@ -1001,7 +1014,7 @@ fn audit_bytes() {
         d.data.log.len()
     );
     for kind in ["no proofs", "proofs", "receipt"] {
-        let s = served_to(&d, kind);
+        let s = served_to(d, kind);
         println!(
             "{kind:>9}: {:>10} B total, batches {:>9} B in {} reads, bodies {:>9} B, complaints {} B, rest {} B",
             s.total(),
@@ -1070,7 +1083,7 @@ impl BallotValidator for Timed {
 /// The revote plan's election, built once.
 fn revote_election() -> &'static VerifiedElectionData {
     static D: OnceLock<VerifiedElectionData> = OnceLock::new();
-    D.get_or_init(|| build(&revote_plan(), Lie::None, Serve::Honest, 7))
+    D.get_or_init(|| build(&revote_plan(&[7, 111]), Lie::None, Serve::Honest, 7))
 }
 
 /// A hub serving `d` on a runtime of its own whose body reads each take `delay`, and the

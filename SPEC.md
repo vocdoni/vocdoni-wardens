@@ -1934,13 +1934,14 @@ every custody certificate, the freeze request with its Ready indices (distinct, 
 certificate, every Ready list and every partial and abstain signature. Complaint proofs are fetched
 only after the Ready lists pass. The second pass streams the batches newest first, each from its
 last position, checks each against its log entry and `D_b` before it keeps anything, and keeps
-about 150 bytes per ballot plus up to 4 batches in flight (about 256 MiB at most). It adds a
+about 150 bytes per ballot plus up to 4 batches in flight (about 256 MiB at most) and up to
+64 MiB of excluded packages (16 MiB in WASM), kept for their complaints. It adds a
 package to the commitment sums when it outranks every package of its voter met so far
 ([Ballot order](#64-ballot-order)) and is not excluded; an excluded one still marks its voter. An
 honest hub logs each voter's packages in rank order, so what it adds is the counted set. After the
 counted set is known, the batches that hold an added package outside it (a log out of rank order)
-are read again to subtract it, and those that hold an excluded package to check its complaints;
-the added packages must then be the counted set, compared by log index. A
+are read again to subtract it, and those that hold an excluded package past the 64 MiB to check
+its complaints; the added packages must then be the counted set, compared by log index. A
 complaint that cannot be fetched is a fetch error, not a verification failure. A complaint the hub
 does not serve (404, undecodable, too large) or serves with bytes that do not hash to the signed
 `proof_digest` is bad serving, evidence against no signer: an excluded package that no listing
@@ -2016,8 +2017,8 @@ trusted, expected_params, receipt_digest, complaints, validator)` compares the s
 `expected_params` right after it reads the election, then fetches the rest and checks each
 complaint proof as it arrives, holding none; `fetch_verified_election_data` keeps every listed
 proof, for offline archives. The receipt check still downloads every logged envelope (about
-62 KB per ballot at ν = 5, more with the ballot proofs of an audit, plus the batches read again
-for exclusions), since the counted set and the commitment sums need every package; the log is read in pages ([Limits](#155-limits)), so its
+62 KB per ballot at ν = 5, more with the ballot proofs of an audit), since the counted set and
+the commitment sums need every package; the log is read in pages ([Limits](#155-limits)), so its
 size bounds no check (the [light receipt check](#light-receipt-check) below needs neither). The online
 verifiers run their CPU-heavy steps under `block_in_place` on a multi-thread Tokio runtime; on a
 current-thread runtime they block it.
@@ -4404,9 +4405,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - `verify_verified_election` streams the batches: they keep about 150 bytes
   per ballot plus up to 4 batches in flight (at most about 256 MiB), and download every logged
   envelope, about 62 KB per logged package at ν = 5 and 189 KB at ν = 16 (62 GB and 189 GB at
-  10^6 packages), more with the ballot proofs of an audit. Batches that hold an excluded package,
-  or a package a log out of rank order lists before an older one of its voter, are downloaded
-  twice.
+  10^6 packages), more with the ballot proofs of an audit. Excluded packages are kept for their
+  complaints up to 64 MiB (16 MiB in WASM); batches holding one past that, or a package a log out
+  of rank order lists before an older one of its voter, are downloaded twice.
 - The hub queues at most 64 pushes per warden session. A warden that falls further behind is
   disconnected, then reconnects and catches up.
 - The hub checks the 16 KiB size limit of the `SessionAuth` frame only after it has received it,

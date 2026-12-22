@@ -8,8 +8,9 @@
 //! freeze certificate, and every partial and abstain signature. The second takes the batches
 //! newest first, each checked against its verified log entry as it arrives and then dropped,
 //! keeping about 150 bytes per ballot. The commitment sums add each voter's highest-ranked
-//! package met so far, unless excluded; batches are read again only to subtract one added but not
-//! counted (a log out of rank order) and for the excluded packages' complaints. With a validator,
+//! package met so far, unless excluded; excluded packages are kept, up to a bound, for their
+//! complaints. Batches are read again only to subtract one added but not counted (a log out of
+//! rank order) and for the excluded packages past the bound. With a validator,
 //! the counted packages' bodies come last: each proof is checked, and the bodies' addresses
 //! against the freeze's `proofs_root` (SPEC.md "Verification").
 mod check;
@@ -37,8 +38,9 @@ use wardens_protocol::{Digest, ElectionId, VoterId};
 
 pub(crate) use check::check_key_set;
 use check::{
-    CountedBody, LogLine, Served, Stream, TallyCheck, check_batch, check_chain, check_log,
-    check_log_end, check_log_part, election_matrix, held_body_hash, proofs_root_of, unproven,
+    CountedBody, KEEP_EXCLUDED, LogLine, Served, Stream, TallyCheck, check_batch, check_chain,
+    check_log, check_log_end, check_log_part, election_matrix, held_body_hash, proofs_root_of,
+    unproven,
 };
 pub use light::{
     LightEvidence, LightReceipt, fetch_light_evidence, verify_ballot_counted_light,
@@ -229,6 +231,7 @@ fn evidence<'a>(
         certificate: ev.certificate.as_ref(),
         complaints,
         validator,
+        keep: KEEP_EXCLUDED,
     }
 }
 
@@ -254,7 +257,10 @@ fn verify_data(
     for envelopes in data.batches.iter().rev() {
         s.batch(envelopes, None)?;
     }
-    for (n, needs) in s.settle()? {
+    let plan = s.settle()?;
+    let kept = s.take_kept();
+    prove_held(&mut s, kept, &held.complaints)?;
+    for (n, needs) in plan {
         let envelopes = usize::try_from(n)
             .ok()
             .and_then(|i| data.batches.get(i))
@@ -663,6 +669,7 @@ async fn verify_online(
         certificate: certificate.as_ref(),
         complaints: tally.complaints,
         validator: tally.validator,
+        keep: KEEP_EXCLUDED,
     };
     let ballot_proofs = check.validator.is_some();
     let max_body = max_body_len(params);
@@ -691,6 +698,8 @@ async fn verify_online(
         }
     }
     let plan = cpu(|| s.settle())?;
+    let kept = s.take_kept();
+    prove_online(client, id, &mut s, kept).await?;
     let numbers = plan.iter().map(|(n, _)| *n).collect();
     let mut again = Prefetch::new(client, id, false, numbers);
     done.phase = Phase::Revisit;
