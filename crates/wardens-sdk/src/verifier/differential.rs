@@ -756,11 +756,13 @@ fn transcript(d: &VerifiedElectionData) -> Transcript {
     t
 }
 
-async fn online(client: &HubClient, proofs: bool) -> Verdict {
+/// The online check against `client`, keeping `keep` bytes of excluded packages.
+async fn online(client: &HubClient, proofs: bool, keep: usize) -> Verdict {
     let b = base();
     let tally = Online {
         complaints: &b.complaints,
         validator: proofs.then_some(validator() as &dyn BallotValidator),
+        keep,
     };
     let id = b.params.election_id;
     match verify_online(client, &id, &b.trusted, tally, Pins::default(), None).await {
@@ -831,26 +833,20 @@ fn the_online_audit_agrees_with_the_oracle() {
         let client = HubClient::replay(transcript(&c.data));
         for proofs in [false, true] {
             let oracle = offline(c, proofs, true, 0);
-            let got = rt.block_on(online(&client, proofs));
+            let got = rt.block_on(online(&client, proofs, KEEP_EXCLUDED));
             assert_eq!(got, oracle, "{} (proofs {proofs})", c.name);
         }
     }
 }
 
-/// A hub that serves a batch read again for a correction with other bytes is refused by the
-/// second `D_b` check, as the oracle's read again is.
-#[test]
-fn a_batch_served_differently_when_read_again_is_refused() {
-    let rt = runtime();
-    let c = all_cases()
-        .iter()
-        .find(|c| c.name == "older cast_at logged later")
-        .unwrap();
+/// The online check of case `name` keeping `keep` bytes, against a hub that serves batch `n`
+/// with two envelopes swapped on any read after the first.
+fn served_differently_when_read_again(name: &str, n: usize, keep: usize) -> Verdict {
+    let c = all_cases().iter().find(|c| c.name == name).unwrap();
     let id = base().params.election_id;
     let routes_map = election_routes(&c.data.data, Some(&c.data.evidence));
-    // Batch 2 holds voter 0's older package, logged after its final one.
-    let entry = c.data.data.log[2].clone();
-    let mut swapped = c.data.data.batches[2].clone();
+    let entry = c.data.data.log[n].clone();
+    let mut swapped = c.data.data.batches[n].clone();
     swapped.swap(0, 1);
     let second = encode(&BatchPackagesResponse {
         entry,
@@ -863,7 +859,7 @@ fn a_batch_served_differently_when_read_again_is_refused() {
         body_hashes: swapped.iter().map(|e| common::body_of(e).0).collect(),
     })
     .unwrap();
-    let path = routes::batch_packages(&id, 2);
+    let path = routes::batch_packages(&id, n as u32);
     let seen = Arc::new(AtomicUsize::new(0));
     let routes_map = Arc::new(Mutex::new(routes_map));
     let handler: common::Handler = Arc::new(move |m, p, _| {
@@ -875,12 +871,173 @@ fn a_batch_served_differently_when_read_again_is_refused() {
             .cloned()
             .unwrap_or((404, b"not found".to_vec()))
     });
-    let got = rt.block_on(async move {
+    runtime().block_on(async move {
         let url = serve(handler).await;
         let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
-        online(&client, false).await
+        online(&client, false, keep).await
+    })
+}
+
+/// A hub that serves a batch read again with other bytes is refused by the second `D_b` check,
+/// as the oracle's read again is: for a correction (batch 2 holds voter 0's older package,
+/// logged after its final one), and for an excluded package past the bound (batch 0, voter 2).
+#[test]
+fn a_batch_served_differently_when_read_again_is_refused() {
+    let mismatch = Some(class(&VerifyError::BatchDataMismatch(0)));
+    let got = served_differently_when_read_again("older cast_at logged later", 2, KEEP_EXCLUDED);
+    assert_eq!(got.err(), mismatch);
+    let got = served_differently_when_read_again("in order", 0, 0);
+    assert_eq!(got.err(), mismatch);
+    // Kept from the pass, the excluded package's batch is not read again.
+    assert!(served_differently_when_read_again("in order", 0, KEEP_EXCLUDED).is_ok());
+}
+
+/// Seven excluded packages spread over four batches, a final one excluded after older ones,
+/// a revote logged out of rank order.
+fn mixed() -> &'static Case {
+    static D: OnceLock<Case> = OnceLock::new();
+    D.get_or_init(|| {
+        let plan = vec![
+            vec![broken(0, 1, 1), cast(1, 2), broken(2, 3, 2), cast(3, 50)],
+            vec![cast(3, 4), broken(4, 5, 3), cast(1, 1)],
+            vec![broken(5, 6, 1), cast(6, 7), broken(7, 8, 2)],
+            vec![broken(1, 9, 3), broken(8, 10, 1)],
+        ];
+        Case {
+            name: "mixed".into(),
+            data: build(&plan, Lie::None, Serve::Honest, 4242),
+            online: true,
+            want: None,
+        }
+    })
+}
+
+/// Batch reads of the online check of `d` keeping `keep` bytes.
+fn batch_reads(d: &VerifiedElectionData, keep: usize) -> (Verdict, usize) {
+    let id = base().params.election_id;
+    let routes_map = election_routes(&d.data, Some(&d.evidence));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let batches = format!("{}/batches/", routes::election(&id));
+    let handler: common::Handler = Arc::new(move |m, p, _| {
+        if p.starts_with(&batches) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        (routes_map.get(&format!("{m} {p}")).cloned()).unwrap_or((404, b"not found".to_vec()))
     });
-    assert_eq!(got.err(), Some(class(&VerifyError::BatchDataMismatch(0))));
+    let got = runtime().block_on(async move {
+        let url = serve(handler).await;
+        let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+        online(&client, false, keep).await
+    });
+    (got, reads.load(Ordering::Relaxed))
+}
+
+/// Bounds that keep some excluded packages and read the batches of the others again give the
+/// oracle's verdict, offline on every transcript and online on the mixed one; fewer are read
+/// again as the bound grows.
+#[test]
+fn partly_kept_checks_agree_with_the_oracle() {
+    let m = mixed();
+    assert_eq!(
+        m.data.data.exclusions.set.as_ref().unwrap().excluded.len(),
+        7
+    );
+    let l = m.data.data.batches[0][0].package.len();
+    let keeps = [
+        0,
+        l - 1,
+        l,
+        l + 1,
+        2 * l,
+        3 * l,
+        4 * l + 7,
+        6 * l,
+        usize::MAX,
+    ];
+    for c in std::iter::once(m).chain(all_cases()) {
+        for proofs in [false, true] {
+            let oracle = offline(c, proofs, true, 0);
+            for k in keeps {
+                let got = offline(c, proofs, false, k);
+                assert_eq!(got, oracle, "{} (proofs {proofs}, keep {k})", c.name);
+            }
+        }
+    }
+    let rt = runtime();
+    let client = HubClient::replay(transcript(&m.data));
+    for k in [0, l, 2 * l, 3 * l, 5 * l, usize::MAX] {
+        for proofs in [false, true] {
+            let oracle = offline(m, proofs, true, 0);
+            assert!(oracle.is_ok());
+            let got = rt.block_on(online(&client, proofs, k));
+            assert_eq!(got, oracle, "online (proofs {proofs}, keep {k})");
+        }
+    }
+    // 4 batches; the exclusions sit in all of them, voter 3's older package needs batch 1.
+    let reads: Vec<usize> = [0, l, 3 * l, usize::MAX]
+        .iter()
+        .map(|&k| batch_reads(&m.data, k))
+        .map(|(v, n)| {
+            assert!(v.is_ok());
+            n
+        })
+        .collect();
+    assert_eq!(reads.first(), Some(&(4 + 4)), "{reads:?}");
+    assert_eq!(reads.last(), Some(&(4 + 1)), "{reads:?}");
+    assert!(reads.windows(2).all(|w| w[0] >= w[1]), "{reads:?}");
+}
+
+/// `finish` compares the sums' packages with the counted set by log index: a stream whose
+/// bookkeeping swapped a counted package for another, with the count and the (certified) sums
+/// unchanged, is refused. No served log reaches this, so the stream is driven by hand.
+#[test]
+fn the_sums_must_hold_the_counted_set_by_log_index() {
+    let c = all_cases().iter().find(|c| c.name == "in order").unwrap();
+    let (d, held) = (&c.data.data, &c.data.evidence);
+    let b = base();
+    let run = |flip: bool| {
+        let id = b.params.election_id;
+        let vks = check_key_set(&d.key_set, &d.organizer_sig, &b.trusted, &id).unwrap();
+        let lines: Vec<LogLine> = d.log.iter().map(LogLine::from).collect();
+        let check = evidence(held, &b.complaints, None);
+        let mut s = Stream::begin(&vks, &b.trusted, served(d, &lines), check).unwrap();
+        for envelopes in d.batches.iter().rev() {
+            s.batch(envelopes, None).unwrap();
+        }
+        let plan = s.settle().unwrap();
+        let kept = s.take_kept();
+        prove_held(&mut s, kept, &held.complaints).unwrap();
+        for (n, needs) in plan {
+            let prove = s.revisit(n, &needs, &d.batches[n as usize]).unwrap();
+            prove_held(&mut s, prove, &held.complaints).unwrap();
+        }
+        let counted: Vec<(u32, u32)> = (s.counted_bodies().iter())
+            .map(|c| (c.batch_no, c.position))
+            .collect();
+        let at = |n: u32, k: u32| {
+            d.batches[..n as usize].iter().map(Vec::len).sum::<usize>() + k as usize
+        };
+        // Voter 1's first package (batch 0, position 1) is superseded, its revote (batch 2,
+        // position 1) counted.
+        assert!(
+            !counted.contains(&(0, 1)) && counted.contains(&(2, 1)),
+            "{counted:?}"
+        );
+        if flip {
+            s.flip_added(at(0, 1));
+            s.flip_added(at(2, 1));
+        }
+        s.finish().map(|_| ())
+    };
+    assert_eq!(run(false), Ok(()));
+    assert_eq!(
+        run(true).err().map(|e| class(&e)),
+        Some(class(&VerifyError::BadAggregate {
+            index: 0,
+            reason: String::new()
+        }))
+    );
 }
 
 /// Bytes a hub serves a check, by route: batches, bodies, complaints, everything else.

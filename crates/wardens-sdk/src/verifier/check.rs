@@ -546,6 +546,15 @@ impl<'a> Stream<'a> {
             .collect()
     }
 
+    /// Test hook: flips whether the package at log index `at` is in the sums, as a bookkeeping
+    /// bug would, without touching the sums or their count.
+    #[cfg(test)]
+    pub fn flip_added(&mut self, at: usize) {
+        if let Some(a) = self.added.get_mut(at) {
+            *a = !*a;
+        }
+    }
+
     /// After [`Self::settle`]: each counted package, in log order, with the body address the
     /// hub lists for it.
     pub fn counted_bodies(&self) -> Vec<CountedBody> {
@@ -672,7 +681,8 @@ impl<'a> Stream<'a> {
         if let Some(d) = self.excluded.iter().find(|d| !settled(d)) {
             return Err(unproven(*d).into());
         }
-        // The packages in the sums are the counted ones, compared by log index, not by count.
+        // The packages in the sums are the counted ones, by log index, not by count. No served log
+        // reaches a difference (settle fails a counted package not added); it guards the bookkeeping.
         let mut want = self.counted_at.iter().peekable();
         let same = self.added.len() == self.log.len()
             && (self.added.iter().enumerate()).all(|(at, &a)| a == want.next_if_eq(&&at).is_some())
