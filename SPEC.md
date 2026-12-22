@@ -1965,7 +1965,8 @@ credential of the election's CSP key, and carry that voter's key and signature, 
 Ballot validity is checked from the bodies of the counted set only: the hub deletes the other
 proofs at the terminal step, and the report says "proofs checked for the counted set only". After
 the batches, the complaints and the sums, the verification reads each counted package's body from
-`GET /bodies/{body_hash}` by the address its batch lists, up to 32 at a time. Bytes over the
+`GET /bodies/{body_hash}` by the address its batch lists, up to 8 at a time (4 in WASM), the
+hub's default public seats. Bytes over the
 election's largest body, or that do not hash to that address, are refused before anything is
 decoded, and a body must hold that package signed by an eligible voter (`BadBody`); its proof must
 pass a `BallotValidator` built from the election's policy, with the voter's weight
@@ -2009,7 +2010,9 @@ trusted, expected_params, receipt_digest, complaints, validator)` compares the s
 `expected_params` right after it reads the election, then fetches the rest and checks each
 complaint proof as it arrives, holding none; `fetch_verified_election_data` keeps every listed
 proof, for offline archives. The receipt check still downloads every logged envelope (about
-62 KB per ballot at ν = 5, more with the ballot proofs of an audit), since the counted set and
+62 KB per ballot at ν = 5, more with the ballot proofs of an audit, and about twice that once
+voters vote again: each batch holding a superseded package is read again, and revotes spread
+over the log leave few batches without one, 0.24 % of batches of 600 at 1 % revotes), since the counted set and
 the commitment sums need every package; the log is read in pages ([Limits](#155-limits)), so its
 size bounds no check (the [light receipt check](#light-receipt-check) below needs neither). The online
 verifiers run their CPU-heavy steps under `block_in_place` on a multi-thread Tokio runtime; on a
@@ -3699,8 +3702,9 @@ What that means:
   signature (0.08 ms) and the parse, the hub's admission check runs at 400 envelopes per second on
   one thread and about 5,800 on 32 threads (BENCHMARK.md). At a warden the custody check adds
   0.73 ms per package.
-- Proving a ballot of 8 fields takes 161 ms natively and about 275 ms in WASM at ν = 5, and 513 ms
-  and about 0.9 s at ν = 16 (one thread, warm).
+- Proving a ballot under the shipped P64x4 profile takes about 450 ms natively and 0.8 s in WASM
+  at ν = 5 with 8 fields, and 1.2 s and 2.3 to 2.4 s at ν = 16 with 16 fields (one thread, warm,
+  [Measured numbers](#143-measured-numbers)).
 - SLH-DSA signing (about 100 ms) is slow by design: a warden signs once per batch, whatever the
   batch size, and the hub handles the batches of one election one at a time, so the throughput of
   one election is roughly the batch size divided by the ack latency.
@@ -3778,7 +3782,8 @@ The same test then checks one receipt both ways on the finished election, over l
 | 16 / 9 | 664,812 bytes, 8 to 10 ms | 192,648,714 bytes, 240 to 284 ms |
 
 At 20,000 ballots (ν = 5) the light check downloads 220,487 bytes in 4 ms and the full check 1.28 GB
-in 2.8 s. The full check grows by about 64 KB per ballot at ν = 5 (about 64 GB at 10^6 ballots); the
+in 2.8 s. The full check grows by about 64 KB per ballot at ν = 5 (about 64 GB at 10^6 ballots)
+with no revote, as here, and by about twice that when revotes spread over the log; the
 light check grows only by its Merkle path, 32 bytes per doubling (20 digests at 10^6, about 221 KB
 in all). Most of it is the partials, the r acks and the ν commitment sums. Building the counted-set
 tree over 10^6 digests takes 245 ms on one thread, and a path is built and checked in under 10 µs
