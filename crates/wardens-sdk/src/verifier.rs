@@ -13,6 +13,8 @@
 //! come last: each proof is checked, and the bodies' addresses against the freeze's
 //! `proofs_root` (SPEC.md "Verification").
 mod check;
+#[cfg(test)]
+mod differential;
 mod light;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

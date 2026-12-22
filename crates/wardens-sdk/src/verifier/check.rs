@@ -29,6 +29,9 @@ use wardens_protocol::{Digest, ElectionId};
 use super::{CountedView, VerifiedOutcome};
 use crate::error::VerifyError;
 
+#[cfg(test)]
+pub(super) mod legacy;
+
 /// What an election is checked with besides its plain data: its freeze evidence, the complaint
 /// verifier and, unless the caller skips them, the ballot proof validator.
 pub(super) struct TallyCheck<'a> {
