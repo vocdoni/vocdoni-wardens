@@ -1138,7 +1138,8 @@ async fn verified_malformed_ciphertext_is_excluded() {
             (r, _) => panic!("{r:?}"),
         }
     }
-    // The malformed claim's proof moved to the other excluded package fails.
+    // The malformed claim's proof moved to the other excluded package fails: it is not the blob
+    // signed for that listing, so the evidence is missing.
     let [da, db] = [0, 1].map(|k| receipt(&e, &bad[k].package));
     let mut held = data.clone();
     held.evidence
@@ -1153,7 +1154,10 @@ async fn verified_malformed_ciphertext_is_excluded() {
         None,
     );
     assert!(
-        matches!(check, Err(ReceiptError::Verify(VerifyError::Tally(_)))),
+        matches!(
+            check,
+            Err(ReceiptError::Verify(VerifyError::ComplaintMissing { .. }))
+        ),
         "{check:?}"
     );
     assert_ne!(da, db);
