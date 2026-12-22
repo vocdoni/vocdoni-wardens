@@ -1,0 +1,1001 @@
+//! Differential test of the full audit: the shipped stream against the two-pass one kept as the
+//! oracle (`check::legacy`), on the same honest and malicious transcripts, with and without the
+//! ballot proofs. Both must give the same verdict and error class; online runs must agree too.
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::{Discriminant, discriminant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use common::{
+    MAX_VALUE, NF, NU, THETA, digests_of, election_routes, opening_sum, rng, serve, trusted_all,
+    voter_sk, warden_sk,
+};
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::testing::{DigestBoundProof, fake_proof_of, test_policy};
+use wardens_ballot::validator::PolicyValidator;
+use wardens_crypto::lattice::Matrix;
+use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
+use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, log_head_next};
+use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::complaint::{Ready, complaint_digest, prove_complaint};
+use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
+use wardens_protocol::freeze::{Freeze, FreezeAck, counted_set_digest};
+use wardens_protocol::package::{
+    FullPackage, PackageLayout, build_package, check_full_share, parse_full_package, public_form,
+};
+use wardens_protocol::params::{
+    Eligibility, FLAG_VERIFIED, PARAMS_VERSION, census_root, compute_election_id, sign_create,
+    voter_id, warden_id,
+};
+use wardens_protocol::proofs::ProofsTree;
+use wardens_protocol::tally::{
+    Abstain, CommitmentSums, ElectionResult, ExclusionSet, PartialResult, TallyOutcome,
+    counted_set, final_digests, tally_partials,
+};
+use wardens_protocol::wire::{BatchPackagesResponse, encode, routes};
+
+use super::*;
+use crate::transcript::Transcript;
+
+/// Census voters; voter `CENSUS` is outside the census. The plans use the first `VOTERS`.
+const CENSUS: usize = 200;
+const VOTERS: usize = 6;
+
+/// What every transcript shares: one election's committee, key set and census.
+struct Base {
+    params: ElectionParams,
+    organizer_sig: Vec<u8>,
+    census: Vec<CensusEntry>,
+    voters: Vec<UserSigningKey>,
+    voter_ids: Vec<VoterId>,
+    wardens: Vec<WardenSigningKey>,
+    seeds: Vec<KemSeed>,
+    key_set: ElectionKeySet,
+    verified: VerifiedKeySet,
+    matrix: Matrix,
+    trusted: TrustedWardens,
+    policy: StarkElectionParams,
+    complaints: DecapsComplaintVerifier,
+}
+
+fn base() -> &'static Base {
+    static B: OnceLock<Base> = OnceLock::new();
+    B.get_or_init(|| {
+        let mut r = rng(0xD1FF);
+        let organizer = UserSigningKey::generate(&mut r);
+        let voters: Vec<UserSigningKey> = (0..=CENSUS).map(voter_sk).collect();
+        let voter_ids: Vec<VoterId> = (voters.iter())
+            .map(|v| voter_id(v.public_key().as_bytes()))
+            .collect();
+        let mut census: Vec<CensusEntry> = voter_ids[..CENSUS]
+            .iter()
+            .map(|v| CensusEntry::unit(*v))
+            .collect();
+        census.sort_unstable();
+        let organizer_pk = organizer.public_key().as_bytes().to_vec();
+        let nonce = [0xD1; 32];
+        let mut params = ElectionParams {
+            version: PARAMS_VERSION,
+            election_id: compute_election_id(&organizer_pk, &nonce),
+            organizer_nonce: nonce,
+            nu: NU,
+            theta: THETA,
+            quorum_q: 2,
+            num_fields: NF,
+            max_value: MAX_VALUE,
+            start: 1_000,
+            end: 2_000,
+            flags: FLAG_VERIFIED,
+            organizer_pk,
+            eligibility: Eligibility::Census {
+                root: census_root(&census).unwrap(),
+                size: census.len() as u32,
+            },
+            ballot_rules: [0x52; 32],
+            committee: (0..usize::from(NU))
+                .map(|i| warden_id(&warden_sk(i).public_key()))
+                .collect(),
+        };
+        let policy = test_policy(&mut params);
+        let organizer_sig = sign_create(&params, &organizer, &mut r).unwrap();
+        let wardens: Vec<WardenSigningKey> = (0..usize::from(NU)).map(warden_sk).collect();
+        let seeds: Vec<KemSeed> = (0..NU).map(|_| KemSeed::generate(&mut r)).collect();
+        let keys = (1..=NU)
+            .map(|i| {
+                let k = usize::from(i - 1);
+                WardenElectionKey::create(&params, i, &seeds[k], &wardens[k], &mut r).unwrap()
+            })
+            .collect();
+        let key_set = ElectionKeySet {
+            params: params.clone(),
+            keys,
+        };
+        let trusted = trusted_all();
+        let verified = key_set.verify(&trusted, None).unwrap();
+        let complaints =
+            DecapsComplaintVerifier::new(lookup_in(seeds.iter().map(|s| *s.as_bytes()).collect()));
+        Base {
+            matrix: Matrix::for_election(&params.election_id).unwrap(),
+            params,
+            organizer_sig,
+            census,
+            voters,
+            voter_ids,
+            wardens,
+            seeds,
+            key_set,
+            verified,
+            trusted,
+            policy,
+            complaints,
+        }
+    })
+}
+
+/// One logged package of a plan.
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    /// `voter`'s package cast `at` seconds after the start with first field `vote`; warden
+    /// `bad`'s share is broken, so it is excluded when it is the voter's final package.
+    Cast {
+        voter: usize,
+        at: u64,
+        vote: u64,
+        bad: Option<u8>,
+    },
+    /// The package at `(batch, position)` of the plan logged again.
+    Again(usize, usize),
+}
+
+fn cast(voter: usize, at: u64) -> Slot {
+    Slot::Cast {
+        voter,
+        at,
+        vote: 1,
+        bad: None,
+    }
+}
+
+fn broken(voter: usize, at: u64, warden: u8) -> Slot {
+    Slot::Cast {
+        voter,
+        at,
+        vote: 2,
+        bad: Some(warden),
+    }
+}
+
+/// What the wardens sign besides their honest Ready lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lie {
+    None,
+    /// A counted set of the same size with this voter's previous package in place of its final.
+    OlderOf(usize),
+    /// The sums (and partials) of each voter's last-logged package in place of its final one.
+    LastLogged,
+}
+
+/// A change to the served data after everything is signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Serve {
+    Honest,
+    SwapBatches(usize, usize),
+    SwapInBatch(usize, usize, usize),
+    DropEnvelope(usize),
+    DropLastBatch,
+}
+
+/// The election a plan logs, every signature made by the test committee, as `serve` serves it.
+fn build(plan: &[Vec<Slot>], lie: Lie, serve: Serve, seed: u64) -> VerifiedElectionData {
+    let b = base();
+    let params = &b.params;
+    let eid = params.election_id;
+    let mut r = rng(seed);
+    let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
+    for slots in plan {
+        let mut pkgs: Vec<Vec<u8>> = Vec::new();
+        for s in slots {
+            let p = match *s {
+                Slot::Cast {
+                    voter,
+                    at,
+                    vote,
+                    bad,
+                } => {
+                    let vid = b.voter_ids[voter];
+                    let at = params.start + at;
+                    let mut p =
+                        build_package(&b.verified, &b.matrix, &vid, 1, at, &[vote, 1], &mut r)
+                            .unwrap();
+                    if let Some(i) = bad {
+                        p[PackageLayout::new(params).ct_range(i).unwrap().start] ^= 1;
+                    }
+                    p
+                }
+                Slot::Again(n, k) if n == batches.len() => pkgs[k].clone(),
+                Slot::Again(n, k) => batches[n][k].clone(),
+            };
+            pkgs.push(p);
+        }
+        batches.push(pkgs);
+    }
+    let mut log = Vec::new();
+    let mut head = b.verified.genesis;
+    for (n, pkgs) in batches.iter().enumerate() {
+        let n = n as u32;
+        let d_b = batch_digest(&eid, &digests_of(params, pkgs));
+        let k = pkgs.len() as u32;
+        let acks = [1u8, 2]
+            .iter()
+            .map(|&i| {
+                let sk = &b.wardens[usize::from(i - 1)];
+                CustodyAck::create(eid, n, head, d_b, k, i, sk, &mut r).unwrap()
+            })
+            .collect();
+        let log_head = log_head_next(&head, n, &d_b);
+        let cert = CustodyCertificate {
+            election_id: eid,
+            batch_no: n,
+            prev_head: head,
+            d_b,
+            k,
+            acks,
+        };
+        log.push(LogEntryInfo {
+            batch_no: n,
+            prev_head: head,
+            d_b,
+            k,
+            cert,
+            log_head,
+        });
+        head = log_head;
+    }
+    let manifest = FinalManifest {
+        election_id: eid,
+        batch_count: log.len() as u32,
+        manifest_head: head,
+    };
+    let mut logged = Vec::new();
+    let mut parsed = Vec::new();
+    for (n, pkgs) in batches.iter().enumerate() {
+        for (pos, p) in pkgs.iter().enumerate() {
+            let pkg = parse_full_package(params, p).unwrap();
+            logged.push(LoggedPackage {
+                batch_no: n as u32,
+                position: pos as u32,
+                voter_id: pkg.voter_id,
+                digest: pkg.digest(),
+                cast_at: pkg.cast_at,
+            });
+            parsed.push(pkg);
+        }
+    }
+    // The fixture signs whatever the plan logs; the verifier is what checks it.
+    let mut uncapped = params.clone();
+    uncapped.eligibility = Eligibility::Census {
+        root: [0; 32],
+        size: u32::MAX,
+    };
+    let finals = final_digests(&uncapped, &logged).unwrap();
+    let dks: Vec<KemDecapsKey> = b.seeds.iter().map(KemDecapsKey::from_seed).collect();
+    let mut complaints = BTreeMap::new();
+    let readys: Vec<Ready> = (1..=NU)
+        .map(|i| {
+            let k = usize::from(i - 1);
+            let mut listed = BTreeSet::new();
+            let entries = (logged.iter().zip(&parsed))
+                .filter(|(l, pkg)| {
+                    finals.contains(&l.digest)
+                        && check_full_share(params, &b.matrix, i, &dks[k], pkg).is_err()
+                        && listed.insert(l.digest)
+                })
+                .map(|(l, pkg)| {
+                    let ek = &b.key_set.keys[k].ek;
+                    let ct = pkg.ct(i).unwrap();
+                    let proof = prove_complaint(
+                        &TagComplaintProver,
+                        params,
+                        &b.matrix,
+                        i,
+                        &b.seeds[k],
+                        ek,
+                        pkg,
+                        ct,
+                    )
+                    .unwrap();
+                    complaints.insert((i, l.digest), proof.clone());
+                    ReadyEntry {
+                        digest: l.digest,
+                        proof_digest: complaint_digest(&proof),
+                    }
+                })
+                .collect();
+            Ready::create(&manifest, i, entries, &b.wardens[k], &mut r).unwrap()
+        })
+        .collect();
+    let set =
+        ExclusionSet::from_digests(eid, head, readys.iter().flat_map(|r| r.digests().copied()));
+    let excluded = set.as_set();
+    let counted = counted_set(&uncapped, &logged, &excluded).unwrap();
+    let signed: Vec<LoggedPackage> = match lie {
+        Lie::None => counted.clone(),
+        Lie::OlderOf(v) => {
+            let vid = b.voter_ids[v];
+            let fin = counted.iter().find(|c| c.voter_id == vid).unwrap();
+            let older = (logged.iter())
+                .filter(|p| p.voter_id == vid && p.rank() < fin.rank())
+                .max_by_key(|p| p.rank())
+                .unwrap();
+            let mut s: Vec<LoggedPackage> = (counted.iter())
+                .map(|c| if c == fin { *older } else { *c })
+                .collect();
+            s.sort_by_key(|p| (p.batch_no, p.position));
+            s
+        }
+        Lie::LastLogged => {
+            let mut last: BTreeMap<VoterId, LoggedPackage> = BTreeMap::new();
+            for p in &logged {
+                last.insert(p.voter_id, *p);
+            }
+            let mut s: Vec<LoggedPackage> = (last.into_values())
+                .filter(|p| !excluded.contains(&p.digest))
+                .collect();
+            s.sort_by_key(|p| (p.batch_no, p.position));
+            s
+        }
+    };
+    // The counted set the freeze names: the lie's, unless only the sums lie.
+    let named = if lie == Lie::LastLogged {
+        &counted
+    } else {
+        &signed
+    };
+    let csd = counted_set_digest(&eid, named);
+    let full = |lp: &LoggedPackage| -> FullPackage {
+        parse_full_package(params, &batches[lp.batch_no as usize][lp.position as usize]).unwrap()
+    };
+    let pkgs: Vec<FullPackage> = signed.iter().map(full).collect();
+    let mut sums = CommitmentSums::new(params);
+    for p in &pkgs {
+        sums.add(p).unwrap();
+    }
+    let mut sr = rng(seed ^ 0x5EED);
+    let mut envelopes: Vec<Vec<BallotEnvelope>> = (batches.iter())
+        .map(|pkgs| {
+            pkgs.iter()
+                .map(|p| {
+                    let at = b.voter_ids.iter().position(|v| v.as_slice() == &p[33..65]);
+                    let v = &b.voters[at.unwrap()];
+                    let mut env = BallotEnvelope::sign(params, p.clone(), v, &mut sr).unwrap();
+                    env.validity_proof = fake_proof_of(params, p);
+                    env.package = public_form(params, p).unwrap();
+                    env
+                })
+                .collect()
+        })
+        .collect();
+    let proofs_root = ProofsTree::new(named.iter().map(|lp| {
+        let env = &envelopes[lp.batch_no as usize][lp.position as usize];
+        (lp.digest, common::body_of(env).0)
+    }))
+    .root();
+    let freeze = Freeze {
+        election_id: eid,
+        batch_count: log.len() as u32,
+        manifest_head: head,
+        exclusion_digest: set.exclusion_digest,
+        counted_set_digest: csd,
+        sums_digest: sums.digest(&eid),
+        proofs_root: Some(proofs_root),
+    };
+    let acks = (1..=NU)
+        .map(|i| FreezeAck::create(freeze.clone(), i, &b.wardens[usize::from(i - 1)], &mut r))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let partials: Vec<PartialResult> = (1..=NU)
+        .filter(|_| !pkgs.is_empty())
+        .map(|i| {
+            let k = usize::from(i - 1);
+            let sum = opening_sum(params, &b.matrix, &b.seeds[k], i, &pkgs);
+            let ed = set.exclusion_digest;
+            PartialResult::create(eid, i, head, ed, csd, &sum, &b.wardens[k], &mut r).unwrap()
+        })
+        .collect();
+    let outcome = if partials.is_empty() {
+        TallyOutcome {
+            tally: vec![0; usize::from(NF)],
+            consistency: Consistency::Consistent,
+        }
+    } else {
+        tally_partials(params, &partials).unwrap()
+    };
+    let request = FreezeRequest {
+        manifest: manifest.clone(),
+        set: set.clone(),
+        readys,
+        counted_set_digest: csd,
+        sums_digest: freeze.sums_digest,
+        proofs_root,
+    };
+    match serve {
+        Serve::Honest => {}
+        Serve::SwapBatches(i, j) => envelopes.swap(i, j),
+        Serve::SwapInBatch(n, i, j) => envelopes[n].swap(i, j),
+        Serve::DropEnvelope(n) => {
+            envelopes[n].pop();
+        }
+        Serve::DropLastBatch => {
+            envelopes.pop();
+        }
+    }
+    let data = ElectionData {
+        key_set: b.key_set.clone(),
+        organizer_sig: b.organizer_sig.clone(),
+        census: b.census.clone(),
+        log,
+        batches: envelopes,
+        manifest,
+        exclusions: ExclusionsResponse { set: Some(set) },
+        result: ResultResponse {
+            state: ElectionState::Finished,
+            result: Some(ElectionResult {
+                election_id: eid,
+                tally: outcome.tally,
+                consistency: outcome.consistency,
+            }),
+            partials,
+            abstains: Vec::<Abstain>::new(),
+        },
+    };
+    VerifiedElectionData {
+        data,
+        evidence: TallyEvidence {
+            request: Some(request),
+            complaints,
+            certificate: Some(FreezeCertificate { freeze, acks }),
+        },
+    }
+}
+
+/// A transcript, whether a hub can serve it as is (a missing batch is a failed fetch online,
+/// not a verdict), and the error class both checks must give (`None` for a valid election).
+struct Case {
+    name: String,
+    data: VerifiedElectionData,
+    online: bool,
+    want: Option<Class>,
+}
+
+/// The kind of a verdict: the error variant, and the tally error's inside `Tally`.
+type Class = (Discriminant<VerifyError>, Option<Discriminant<TallyError>>);
+
+/// A transcript to build: name, plan, lie, serving and expected class (`None`: not checked).
+type Job = (String, Vec<Vec<Slot>>, Lie, Serve, Option<Option<Class>>);
+
+fn class(e: &VerifyError) -> Class {
+    match e {
+        VerifyError::Tally(t) => (discriminant(e), Some(discriminant(t))),
+        e => (discriminant(e), None),
+    }
+}
+
+/// Outcome and verified log of a check, or the class of its error.
+type Verdict = Result<
+    (
+        VerifiedOutcome,
+        Vec<LoggedPackage>,
+        BTreeSet<Digest>,
+        Digest,
+        u64,
+    ),
+    Class,
+>;
+
+fn verdict(r: Result<(VerifiedOutcome, CountedView), VerifyError>) -> Verdict {
+    r.map(|(o, v)| (o, v.log, v.excluded, v.counted_digest, v.counted))
+        .map_err(|e| class(&e))
+}
+
+fn validator() -> &'static DigestBoundProof {
+    static V: OnceLock<DigestBoundProof> = OnceLock::new();
+    V.get_or_init(|| {
+        let v = DigestBoundProof::new();
+        v.register(&base().policy).unwrap();
+        v
+    })
+}
+
+/// A small xorshift, so the random plans are the same on every run.
+struct Xs(u64);
+
+impl Xs {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Batches of one to four packages from the census voters, revotes with `cast_at` ties and
+/// out of order, a broken share now and then and, rarely, a package logged again.
+fn random_plan(seed: u64) -> Vec<Vec<Slot>> {
+    let mut x = Xs(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let batches = 2 + x.below(4) as usize;
+    let mut plan: Vec<Vec<Slot>> = Vec::new();
+    for n in 0..batches {
+        let mut slots = Vec::new();
+        for _ in 0..1 + x.below(4) {
+            if x.below(20) == 0 && n > 0 {
+                let m = x.below(n as u64) as usize;
+                let k = x.below(plan[m].len() as u64) as usize;
+                slots.push(Slot::Again(m, k));
+                continue;
+            }
+            slots.push(Slot::Cast {
+                voter: x.below(VOTERS as u64) as usize,
+                at: x.below(8),
+                vote: x.below(3),
+                bad: (x.below(6) == 0).then(|| 1 + x.below(u64::from(NU)) as u8),
+            });
+        }
+        plan.push(slots);
+    }
+    plan
+}
+
+fn cases() -> Vec<Case> {
+    use VerifyError as V;
+    let ok = None;
+    let v = |e: VerifyError| Some(class(&e));
+    let t = |e: TallyError| Some(class(&VerifyError::Tally(e)));
+    // In log order: revotes in order, an excluded package, and voter 0's final package excluded
+    // in a later batch than its earlier ones.
+    let in_order = vec![
+        vec![cast(0, 10), cast(1, 11), broken(2, 12, 3)],
+        vec![cast(3, 20), cast(0, 21)],
+        vec![cast(4, 30), cast(1, 31), cast(5, 32)],
+        vec![broken(0, 40, 2)],
+    ];
+    // Voter 0's final package (cast at 50) is logged before an older one (cast at 20), and
+    // voter 3's excluded final package before its older one.
+    let out_of_order = vec![
+        vec![cast(0, 50), broken(3, 60, 1)],
+        vec![cast(1, 10), cast(3, 5)],
+        vec![cast(0, 20), cast(2, 30)],
+    ];
+    let ties = vec![
+        vec![cast(0, 10), cast(1, 10), cast(1, 10)],
+        vec![cast(0, 10), cast(2, 3)],
+        vec![cast(2, 3)],
+    ];
+    // Voter 1's packages far apart, batches between that hold none of its.
+    let gaps = vec![
+        vec![cast(1, 1)],
+        vec![cast(2, 2)],
+        vec![cast(3, 3)],
+        vec![cast(4, 4)],
+        vec![cast(5, 5)],
+        vec![cast(1, 6), cast(0, 6)],
+    ];
+    let again_later = vec![
+        vec![cast(0, 10), cast(1, 11)],
+        vec![cast(2, 12), Slot::Again(0, 1)],
+    ];
+    let again_same = vec![vec![cast(0, 10), cast(1, 11), Slot::Again(0, 0)]];
+    let all_out = vec![
+        vec![broken(0, 1, 1), broken(1, 2, 2)],
+        vec![broken(2, 3, 3)],
+    ];
+    let outsider = vec![vec![cast(0, 1)], vec![cast(1, 2), cast(CENSUS, 3)]];
+    let named: Vec<(&str, &Vec<Vec<Slot>>, Lie, Serve, _)> = vec![
+        ("in order", &in_order, Lie::None, Serve::Honest, ok),
+        (
+            "older cast_at logged later",
+            &out_of_order,
+            Lie::None,
+            Serve::Honest,
+            ok,
+        ),
+        ("cast_at ties", &ties, Lie::None, Serve::Honest, ok),
+        ("gaps", &gaps, Lie::None, Serve::Honest, ok),
+        (
+            "every final excluded",
+            &all_out,
+            Lie::None,
+            Serve::Honest,
+            ok,
+        ),
+        (
+            "batches served reordered",
+            &in_order,
+            Lie::None,
+            Serve::SwapBatches(0, 2),
+            v(V::BatchDataMismatch(0)),
+        ),
+        (
+            "a batch served reordered inside",
+            &out_of_order,
+            Lie::None,
+            Serve::SwapInBatch(2, 0, 1),
+            v(V::BatchDataMismatch(0)),
+        ),
+        (
+            "a batch served short",
+            &gaps,
+            Lie::None,
+            Serve::DropEnvelope(5),
+            v(V::BatchDataMismatch(0)),
+        ),
+        (
+            "the last batch not served",
+            &gaps,
+            Lie::None,
+            Serve::DropLastBatch,
+            v(V::BatchCountMismatch {
+                got: 0,
+                expected: 0,
+            }),
+        ),
+        (
+            "counted set of the same size, other content",
+            &in_order,
+            Lie::OlderOf(1),
+            Serve::Honest,
+            t(TallyError::CountedSetMismatch),
+        ),
+        (
+            "counted set of the same size, out of order",
+            &out_of_order,
+            Lie::OlderOf(0),
+            Serve::Honest,
+            t(TallyError::CountedSetMismatch),
+        ),
+        (
+            "sums of the last-logged packages",
+            &out_of_order,
+            Lie::LastLogged,
+            Serve::Honest,
+            t(TallyError::SumsMismatch),
+        ),
+        (
+            "a package logged twice",
+            &again_later,
+            Lie::None,
+            Serve::Honest,
+            v(V::RepeatedPackage {
+                batch_no: 0,
+                position: 0,
+            }),
+        ),
+        (
+            "a package twice in one batch",
+            &again_same,
+            Lie::None,
+            Serve::Honest,
+            v(V::RepeatedPackage {
+                batch_no: 0,
+                position: 0,
+            }),
+        ),
+        (
+            "a voter outside the census",
+            &outsider,
+            Lie::None,
+            Serve::Honest,
+            v(V::Ineligible {
+                batch_no: 0,
+                position: 0,
+                error: wardens_protocol::wire::AdmissionError::Malformed,
+            }),
+        ),
+    ];
+    let mut jobs: Vec<Job> = named
+        .into_iter()
+        .map(|(n, p, l, s, w)| (n.to_string(), p.clone(), l, s, Some(w)))
+        .collect();
+    for seed in 1..=16u64 {
+        let plan = random_plan(seed);
+        jobs.push((
+            format!("random {seed}"),
+            plan,
+            Lie::None,
+            Serve::Honest,
+            None,
+        ));
+    }
+    // Built in parallel: each transcript signs about twenty SLH-DSA messages.
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (jobs.iter().enumerate())
+            .map(|(i, (name, plan, lie, serve, want))| {
+                s.spawn(move || Case {
+                    name: name.clone(),
+                    data: build(plan, *lie, *serve, 100 + i as u64),
+                    online: *serve != Serve::DropLastBatch,
+                    want: want.unwrap_or(None),
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn all_cases() -> &'static [Case] {
+    static C: OnceLock<Vec<Case>> = OnceLock::new();
+    C.get_or_init(cases)
+}
+
+fn offline(c: &Case, proofs: bool, legacy: bool) -> Verdict {
+    let b = base();
+    let v: Option<&dyn BallotValidator> = proofs.then_some(validator() as &dyn BallotValidator);
+    let check = evidence(&c.data.evidence, &b.complaints, v);
+    let id = b.params.election_id;
+    verdict(if legacy {
+        check::legacy::verify_data(&c.data.data, &id, &b.trusted, check, &c.data.evidence)
+    } else {
+        verify_data(&c.data.data, &id, &b.trusted, check, &c.data.evidence)
+    })
+}
+
+/// The hub routes of `d`, as a replayable transcript.
+fn transcript(d: &VerifiedElectionData) -> Transcript {
+    let mut t = Transcript::new();
+    for (k, v) in election_routes(&d.data, Some(&d.evidence)) {
+        t.responses
+            .insert(k.strip_prefix("GET ").unwrap().to_string(), v);
+    }
+    t
+}
+
+async fn online(client: &HubClient, proofs: bool) -> Verdict {
+    let b = base();
+    let tally = Online {
+        complaints: &b.complaints,
+        validator: proofs.then_some(validator() as &dyn BallotValidator),
+    };
+    let id = b.params.election_id;
+    match verify_online(client, &id, &b.trusted, tally, Pins::default(), None).await {
+        Ok(p) => Ok((
+            p.outcome,
+            p.view.log,
+            p.view.excluded,
+            p.view.counted_digest,
+            p.view.counted,
+        )),
+        Err(Stop::Verify(e)) => Err(class(&e)),
+        Err(Stop::Fetch(e)) => panic!("failed fetch: {e}"),
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Every transcript gives the oracle's verdict and error class, with and without the proofs;
+/// a valid one the same outcome and verified log. The named ones give the class they name.
+#[test]
+fn the_audit_agrees_with_the_two_pass_oracle() {
+    let cases = all_cases();
+    let (mut valid, mut out_of_order, mut excluding) = (0, 0, 0);
+    for c in cases {
+        for proofs in [false, true] {
+            let oracle = offline(c, proofs, true);
+            let got = offline(c, proofs, false);
+            assert_eq!(got, oracle, "{} (proofs {proofs})", c.name);
+            if !c.name.starts_with("random") {
+                assert_eq!(got.as_ref().err(), c.want.as_ref(), "{}", c.name);
+            } else if let (Ok((_, log, excluded, ..)), false) = (&got, proofs) {
+                valid += 1;
+                out_of_order += usize::from(older_logged_later(log));
+                excluding += usize::from(!excluded.is_empty());
+            }
+        }
+    }
+    // Most random plans are valid, some with a revote logged before an older package.
+    assert!(
+        valid >= 8 && out_of_order > 0 && excluding > 0,
+        "{valid} {out_of_order} {excluding}"
+    );
+}
+
+/// A voter's package is logged after one of its with a later `cast_at`.
+fn older_logged_later(log: &[LoggedPackage]) -> bool {
+    log.iter().enumerate().any(|(i, p)| {
+        log[i + 1..]
+            .iter()
+            .any(|q| q.voter_id == p.voter_id && q.cast_at < p.cast_at)
+    })
+}
+
+/// The online check of each transcript a hub can serve gives the offline oracle's verdict.
+#[test]
+fn the_online_audit_agrees_with_the_oracle() {
+    let rt = runtime();
+    for c in all_cases().iter().filter(|c| c.online) {
+        let client = HubClient::replay(transcript(&c.data));
+        for proofs in [false, true] {
+            let oracle = offline(c, proofs, true);
+            let got = rt.block_on(online(&client, proofs));
+            assert_eq!(got, oracle, "{} (proofs {proofs})", c.name);
+        }
+    }
+}
+
+/// A hub that serves a batch read again for a correction with other bytes is refused by the
+/// second `D_b` check, as the oracle's read again is.
+#[test]
+fn a_batch_served_differently_when_read_again_is_refused() {
+    let rt = runtime();
+    let c = all_cases()
+        .iter()
+        .find(|c| c.name == "older cast_at logged later")
+        .unwrap();
+    let id = base().params.election_id;
+    let routes_map = election_routes(&c.data.data, Some(&c.data.evidence));
+    // Batch 2 holds voter 0's older package, logged after its final one.
+    let entry = c.data.data.log[2].clone();
+    let mut swapped = c.data.data.batches[2].clone();
+    swapped.swap(0, 1);
+    let second = encode(&BatchPackagesResponse {
+        entry,
+        envelopes: (swapped.iter())
+            .map(|e| BallotEnvelope {
+                validity_proof: None,
+                ..e.clone()
+            })
+            .collect(),
+        body_hashes: swapped.iter().map(|e| common::body_of(e).0).collect(),
+    })
+    .unwrap();
+    let path = routes::batch_packages(&id, 2);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let routes_map = Arc::new(Mutex::new(routes_map));
+    let handler: common::Handler = Arc::new(move |m, p, _| {
+        if p == path && seen.fetch_add(1, Ordering::Relaxed) > 0 {
+            return (200, second.clone());
+        }
+        let r = routes_map.lock().unwrap();
+        r.get(&format!("{m} {p}"))
+            .cloned()
+            .unwrap_or((404, b"not found".to_vec()))
+    });
+    let got = rt.block_on(async move {
+        let url = serve(handler).await;
+        let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+        online(&client, false).await
+    });
+    assert_eq!(got.err(), Some(class(&VerifyError::BatchDataMismatch(0))));
+}
+
+/// Bytes a hub serves a check, by route: batches, bodies, complaints, everything else.
+#[derive(Clone, Copy, Debug, Default)]
+struct Served {
+    batch_reads: usize,
+    batches: usize,
+    bodies: usize,
+    complaints: usize,
+    rest: usize,
+}
+
+impl Served {
+    fn total(&self) -> usize {
+        self.batches + self.bodies + self.complaints + self.rest
+    }
+}
+
+/// 200 voters vote once in batches of 10, then 20 of them again (10 %), spread over the
+/// later batches in log order, as an honest hub logs them; two final packages are excluded.
+fn revote_plan() -> Vec<Vec<Slot>> {
+    let mut x = Xs(0xB17E5);
+    let mut slots: Vec<Slot> = (0..CENSUS)
+        .map(|v| match v {
+            7 | 111 => broken(v, v as u64, 1 + (v % 3) as u8),
+            v => cast(v, v as u64),
+        })
+        .collect();
+    for i in 0..20usize {
+        let at = 10 * (i + 2) + x.below(10) as usize;
+        // A voter logged before, so the revote comes later in the log and in `cast_at`.
+        let v = x.below(at as u64) as usize;
+        slots.insert(at, cast(v, (CENSUS + i) as u64));
+    }
+    slots.chunks(10).map(<[Slot]>::to_vec).collect()
+}
+
+/// Download of the audit without and with the ballot proofs and of the full receipt check, on
+/// the revote plan; `cargo test --release -p wardens-sdk --lib audit_bytes -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "measurement"]
+fn audit_bytes() {
+    let d = build(&revote_plan(), Lie::None, Serve::Honest, 7);
+    let rt = runtime();
+    let id = base().params.election_id;
+    let routes_map = Arc::new(election_routes(&d.data, Some(&d.evidence)));
+    let receipt = d.data.log.last().map(|_| {
+        let env = &d.data.batches[d.data.batches.len() - 1][0];
+        pkg_digest(&env.package)
+    });
+    let run = |kind: &str| -> Served {
+        let seen = Arc::new(Mutex::new(Served::default()));
+        let count = seen.clone();
+        let routes_map = routes_map.clone();
+        let election = routes::election(&id);
+        let handler: common::Handler = Arc::new(move |m, p, _| {
+            let r = (routes_map.get(&format!("{m} {p}")).cloned())
+                .unwrap_or((404, b"not found".to_vec()));
+            let mut c = count.lock().unwrap();
+            let n = r.1.len();
+            let rest = p.strip_prefix(&election).unwrap_or(p);
+            if rest.starts_with("/batches/") {
+                c.batch_reads += 1;
+                c.batches += n;
+            } else if rest.starts_with("/bodies/") {
+                c.bodies += n;
+            } else if rest.starts_with("/complaints/") {
+                c.complaints += n;
+            } else {
+                c.rest += n;
+            }
+            r
+        });
+        let b = base();
+        rt.block_on(async {
+            let url = serve(handler).await;
+            let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+            match kind {
+                "receipt" => {
+                    let r = verify_ballot_counted_online(
+                        &client,
+                        &id,
+                        &b.trusted,
+                        &b.params,
+                        &receipt.unwrap(),
+                        &b.complaints,
+                        None,
+                    )
+                    .await;
+                    r.unwrap().unwrap();
+                }
+                kind => {
+                    let v = (kind == "proofs").then_some(validator() as &dyn BallotValidator);
+                    verify_verified_election(&client, &id, &b.trusted, &b.complaints, v)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        *seen.lock().unwrap()
+    };
+    let logged: usize = d.data.batches.iter().map(Vec::len).sum();
+    let excluded = d
+        .data
+        .exclusions
+        .set
+        .as_ref()
+        .map_or(0, |s| s.excluded.len());
+    println!(
+        "{} batches, {logged} logged, {excluded} excluded",
+        d.data.log.len()
+    );
+    for kind in ["no proofs", "proofs", "receipt"] {
+        let s = run(kind);
+        println!(
+            "{kind:>9}: {:>10} B total, batches {:>9} B in {} reads, bodies {:>9} B, complaints {} B, rest {} B",
+            s.total(),
+            s.batches,
+            s.batch_reads,
+            s.bodies,
+            s.complaints,
+            s.rest
+        );
+    }
+}

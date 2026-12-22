@@ -17,6 +17,10 @@
     )
 )]
 
+// The differential test reuses the integration tests' fixtures, which name the crate.
+#[cfg(test)]
+extern crate self as wardens_sdk;
+
 pub mod client;
 pub mod error;
 pub mod flow;
