@@ -147,6 +147,7 @@ export const refusalText = (reason: string): string =>
     QuarantineFull: 'the service had no room to hold it for a check',
     CastAtBehind: 'a newer vote of yours was already stored',
     VoterQueueFull: 'too many of your votes were waiting at once',
+    VoterRateLimited: 'you voted many times in a short while; try again in a minute',
     rejected: 'a warden showed that it was not valid',
   })[reason] ?? 'the service refused it'
 

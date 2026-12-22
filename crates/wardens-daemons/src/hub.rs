@@ -82,6 +82,13 @@ pub struct HubArgs {
     /// Envelopes one voter may have queued at once (default 2).
     #[arg(long)]
     pub max_queued_per_voter: Option<u64>,
+    /// Packages one voter key may queue at once before --voter-refill-secs paces it (default 10;
+    /// 0 turns the limit off). Keep it generous: revoting is the voter's answer to coercion.
+    #[arg(long)]
+    pub voter_burst: Option<u32>,
+    /// One more package per voter key per this many seconds once its burst is spent (default 60).
+    #[arg(long)]
+    pub voter_refill_secs: Option<u64>,
     /// How long a batch below --batch-fill waits for more envelopes, in milliseconds (default 250).
     #[arg(long)]
     pub batch_linger_ms: Option<u64>,
@@ -326,6 +333,10 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     if let Some(n) = args.max_queued_per_voter {
         cfg.max_queued_per_voter = n;
     }
+    if let Some(n) = args.voter_burst {
+        cfg.voter_burst = n;
+    }
+    secs(args.voter_refill_secs, &mut cfg.voter_refill);
     if let Some(ms) = args.batch_linger_ms {
         cfg.batch_linger = Duration::from_millis(ms);
     }

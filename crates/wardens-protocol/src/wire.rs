@@ -462,6 +462,11 @@ pub enum AdmissionError {
     CustodyRefused,
     /// This voter already has `max_queued_per_voter` ballots queued: wait for one to settle.
     VoterQueueFull,
+    /// This voter key spent its burst of queued packages (`--voter-burst`): it may cast again
+    /// in `retry_after_ms` (SPEC.md "Ingest queue"). The rest of the request is judged as usual.
+    VoterRateLimited {
+        retry_after_ms: u64,
+    },
 }
 
 /// Body of every non-2xx HTTP response.

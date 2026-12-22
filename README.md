@@ -202,6 +202,8 @@ rows have their own flags:
 | `--body-reads N` | Body reads served at once to requests without a member's fetch token, and to a member's beyond its 16 seats per election (default 8) |
 | `--body-read-rate BYTES` | Bytes per second of those reads, for the whole hub, while an election takes ballots or drains and custody needs the link: ballots queued or a member read in the last 5 s (default 16 MiB/s) |
 | `--body-read-rate-idle BYTES` | The same rate at other times (default: unlimited) |
+| `--voter-burst N` | Packages one voter key may queue at once (default 10, 0: no limit); past it that key's envelope alone is refused `VoterRateLimited` with the wait until its next token. Keep it generous: revoting is the voter's answer to coercion |
+| `--voter-refill-secs N` | One more package per voter key per this many seconds once its burst is spent (default 60) |
 
 ### Retention, disk space and metrics
 

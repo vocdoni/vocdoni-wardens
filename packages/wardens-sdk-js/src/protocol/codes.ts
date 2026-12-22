@@ -51,6 +51,7 @@ export const ADMISSION_ERROR_CODES = [
   'ElectionClosed',
   'CustodyRefused',
   'VoterQueueFull',
+  'VoterRateLimited',
 ] as const;
 
 /** Why the hub refused one package of a batch. */

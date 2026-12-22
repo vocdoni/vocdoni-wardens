@@ -1424,7 +1424,18 @@ repeats the lookups above against the log, the quarantine and the queue, refuses
 `max_rejected_per_voter` rejected packages (`TooManyRejected`), a `cast_at`
 below the voter's latest held or queued one (`CastAtBehind`), a voter with
 `--max-queued-per-voter` (2) envelopes queued (`VoterQueueFull`), and near the voter cap a new
-voter once the voters logged or held plus the new voters queued reach `N` (`VoterCapReached`); once
+voter once the voters logged or held plus the new voters queued reach `N` (`VoterCapReached`). A
+per-key limiter bounds how many packages one voter key can get into the log: a token bucket per
+voter key and election of `--voter-burst` (10) tokens, refilled one per `--voter-refill-secs` (60),
+each queued row taking one, refused rows none. An envelope whose key has no token left is refused
+alone, `VoterRateLimited { retry_after_ms }` with the wait for that key's next token, and the
+request's other envelopes are judged as usual, so a flooding key never holds back the honest
+voters a sequencer batches with it. `VoterRateLimited` is the last `AdmissionError` variant, so
+the indices of the others are unchanged; a client built before it fails to decode only an
+answer that holds it. The default lets a voter override a coerced
+ballot ten times at once and once a minute after that, while one key cannot fill the disk; the
+buckets live in the writer's memory only, so a restart refills them, and `--voter-burst 0` turns
+the limiter off. Once
 the election stopped taking ballots it stores nothing and answers the whole request `NotOpen`,
 unless an envelope of it is already logged or queued: then each envelope gets that outcome or
 `Refused { ElectionClosed }`, so a resend still learns where its ballot is. It answers `Busy` if
@@ -3101,7 +3112,7 @@ exits non-zero with its own error, its data directory unlocked. The hub's timeou
 timers of [Binaries and the ballot policy](#133-binaries-and-the-ballot-policy). The ingest queue has `--max-batch`, `--batch-fill`,
 `--batch-linger-ms`, `--batch-interval-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
 `--admission-wait-ms`, `--max-queued-ballots`,
-`--max-queued-bytes`, `--max-queue-bytes-total` and `--max-queued-per-voter` ([Ingest
+`--max-queued-bytes`, `--max-queue-bytes-total`, `--max-queued-per-voter`, `--voter-burst` and `--voter-refill-secs` ([Ingest
 queue](#65-ingest-queue)); `--max-queued-batches`, `--batch-queue-wait-ms` and
 `--max-batch-waiters` are accepted and ignored with a warning, for one release. Protocol 14
 fixes the body announcements' bounds (`wardens_protocol::wire`): the hub announces at most

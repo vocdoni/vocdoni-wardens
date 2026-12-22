@@ -183,6 +183,11 @@ pub struct HubConfig {
     pub max_queue_bytes_total: Option<u64>,
     /// Envelopes one voter may have queued at once (default 2); beyond it `VoterQueueFull`.
     pub max_queued_per_voter: u64,
+    /// Packages one voter key may queue at once before the refill paces it (default 10; 0 turns
+    /// the limiter off). Generous on purpose: revoting is the voter's answer to coercion.
+    pub voter_burst: u32,
+    /// One more package of a voter key per this long once its burst is spent (default 60 s).
+    pub voter_refill: Duration,
     /// A batch smaller than `batch_fill` waits until its oldest envelope is this old (default
     /// 250 ms), so lone ballots share a custody round.
     pub batch_linger: Duration,
@@ -363,6 +368,8 @@ impl fmt::Debug for HubConfig {
             .field("max_queued_bytes", &self.max_queued_bytes)
             .field("max_queue_bytes_total", &self.max_queue_bytes_total)
             .field("max_queued_per_voter", &self.max_queued_per_voter)
+            .field("voter_burst", &self.voter_burst)
+            .field("voter_refill", &self.voter_refill)
             .field("batch_linger", &self.batch_linger)
             .field("batch_fill", &self.batch_fill)
             .field("batch_interval", &self.batch_interval)
@@ -440,6 +447,8 @@ impl HubConfig {
             max_queued_bytes: 64 << 30,
             max_queue_bytes_total: None,
             max_queued_per_voter: 2,
+            voter_burst: 10,
+            voter_refill: Duration::from_secs(60),
             batch_linger: Duration::from_millis(250),
             batch_fill: None,
             batch_interval: DEFAULT_BATCH_INTERVAL,

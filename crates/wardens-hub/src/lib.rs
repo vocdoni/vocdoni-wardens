@@ -371,6 +371,11 @@ pub async fn start(config: HubConfig) -> Result<Starting, HubError> {
             "max_queued_per_voter must be at least 1".into(),
         ));
     }
+    if config.voter_burst > 0 && config.voter_refill.is_zero() {
+        return Err(HubError::Config(
+            "voter_refill must be above 0 while voter_burst is".into(),
+        ));
+    }
     let cors = api::cors_layer(&config.cors_origins).map_err(HubError::Config)?;
     let write_cors = api::cors_write_layer(&config.cors_write_origins).map_err(HubError::Config)?;
     let organizers = organizers(&config)?;

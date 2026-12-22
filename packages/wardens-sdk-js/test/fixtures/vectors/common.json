@@ -189,7 +189,8 @@
       "CastAtBehind",
       "ElectionClosed",
       "CustodyRefused",
-      "VoterQueueFull"
+      "VoterQueueFull",
+      "VoterRateLimited"
     ],
     "caps": {
       "credentialLen": 3381,

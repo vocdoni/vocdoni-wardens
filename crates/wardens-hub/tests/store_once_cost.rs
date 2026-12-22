@@ -84,6 +84,8 @@ const LIMITS: QueueLimits = QueueLimits {
     bytes: u64::MAX,
     total_bytes: u64::MAX,
     per_voter: 2,
+    voter_burst: 0,
+    voter_refill_ms: 0,
 };
 
 fn enqueue(conn: &mut Connection, rows: Vec<QueueIn>) {
