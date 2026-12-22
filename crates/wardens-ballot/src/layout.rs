@@ -45,16 +45,14 @@ pub const fn layout_b7(chunk_log: usize) -> Layout {
     }
 }
 
-/// The layout of `p`'s statement, fixed by its suite (`validate` admits no other than these).
-/// At `0xB7` T_prod takes chunks of 8 when [`b7_rule_bytes`] is within 1 GiB, else chunks of 16.
-pub fn layout(p: &StarkElectionParams) -> Layout {
+/// The layout of `p`'s statement, fixed by its suite; `None` for a ballot version this build does
+/// not know. At `0xB7` T_prod takes chunks of 8 when [`b7_rule_bytes`] is within 1 GiB, else 16.
+pub fn layout(p: &StarkElectionParams) -> Option<Layout> {
     match p.suite()[0] {
-        0xB7 => layout_b7(if b7_rule_bytes(p) <= B7_RULE_BUDGET {
-            3
-        } else {
-            4
-        }),
-        _ => LAYOUT_B6,
+        0xB5 | 0xB6 => Some(LAYOUT_B6),
+        0xB7 if b7_rule_bytes(p) <= B7_RULE_BUDGET => Some(layout_b7(3)),
+        0xB7 => Some(layout_b7(4)),
+        _ => None,
     }
 }
 

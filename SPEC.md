@@ -2751,7 +2751,7 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   (`security_bound_holds_on_supported_shapes`) fails below 100 conjectured bits or below 100
   proven bits under any of the three, at 27 shapes up to 16 wardens, 24 lanes and 64 fields, and
   fails if one query fewer still passes. The `0xB7` ballot proof has 104.88 to 106.46 proven bits
-  under DKT26 (bound by the LogUp or the FRI query term; union bound 103.61 to 104.89), 102.97 to
+  under DKT26 (bound by the LogUp or the FRI query term; union bound 103.59 to 104.89), 102.97 to
   104.07 under BCHKS25 at its proof's `m` (bound by the batch, FRI query or FRI commit term; union
   bound 101.72 to 102.69) and 101.37 to 101.49 under BCHKS25 read literally (bound by the FRI query
   or commit term; union bound 99.53 to 100.67), and 104.88 to 107.11 conjectured (bound by the
