@@ -748,6 +748,11 @@ fn certificate_and_packages_must_match_the_log() {
     let mut swapped = f.data.clone();
     swapped.data.batches[0].swap(0, 1);
     assert_eq!(check(&swapped), Err(VerifyError::BatchDataMismatch(0)));
+    // A package changed after signing fails `D_b` and its voter's signature: `D_b` comes first.
+    let mut altered = f.data.clone();
+    let pkg = &mut altered.data.batches[0][0].package;
+    *pkg.last_mut().unwrap() ^= 1;
+    assert_eq!(check(&altered), Err(VerifyError::BatchDataMismatch(0)));
     let mut none = f.data.clone();
     none.evidence.certificate = None;
     assert_eq!(check(&none), Err(VerifyError::MissingFreezeCertificate));

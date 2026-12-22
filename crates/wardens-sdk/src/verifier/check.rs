@@ -12,9 +12,7 @@ use wardens_protocol::body::{body_bytes, body_hash};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, key_set_digest};
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry, complaint_digest};
 use wardens_protocol::error::{CustodyError, TallyError};
-use wardens_protocol::freeze::{
-    Freeze, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
-};
+use wardens_protocol::freeze::{Freeze, FreezeCertificate, FreezeContext, FreezeRequest};
 use wardens_protocol::package::{BallotEnvelope, Package, PackageForm, parse_package, pkg_digest};
 use wardens_protocol::parallel;
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens};
@@ -245,6 +243,8 @@ pub(super) struct Stream<'a> {
     listed: Vec<Digest>,
     sums: RunningSums,
     counted: Vec<LoggedPackage>,
+    /// `counted`'s digest, checked by `settle`.
+    counted_digest: Digest,
     /// The position in `log` of each counted package.
     counted_at: Vec<usize>,
     proven: BTreeSet<Digest>,
@@ -300,6 +300,7 @@ impl<'a> Stream<'a> {
             listed: Vec::new(),
             sums: RunningSums::new(params),
             counted: Vec::new(),
+            counted_digest: [0; 32],
             counted_at: Vec::new(),
             proven: BTreeSet::new(),
             unserved: BTreeSet::new(),
@@ -325,18 +326,30 @@ impl<'a> Stream<'a> {
             })?;
         self.next += 1;
         let batch_no = entry.batch_no;
-        check_batch(params, entry, envelopes, self.threads)?;
+        if u32::try_from(envelopes.len()).ok() != Some(entry.k) {
+            return Err(VerifyError::BatchDataMismatch(batch_no));
+        }
+        // The hub's and the wardens' admission check, on every logged package. `D_b` is checked
+        // over the digests it took (a refused package's hashed apart) before any of its errors.
+        let census = self.census.as_ref();
+        let checked = parallel::map(envelopes, self.threads, |env| {
+            check_eligibility(params, census, env, PackageForm::Public)
+        });
+        let digests: Vec<Digest> = (checked.iter().zip(envelopes))
+            .map(|(r, env)| {
+                r.as_ref()
+                    .map_or_else(|_| pkg_digest(&env.package), |e| e.digest)
+            })
+            .collect();
+        if batch_digest(&params.election_id, &digests) != entry.d_b {
+            return Err(VerifyError::BatchDataMismatch(batch_no));
+        }
         if let Some(listed) = listed {
             if listed.len() != envelopes.len() {
                 return Err(VerifyError::BatchDataMismatch(batch_no));
             }
             self.listed.extend_from_slice(listed);
         }
-        // The hub's and the wardens' admission check, on every logged package.
-        let census = self.census.as_ref();
-        let checked = parallel::map(envelopes, self.threads, |env| {
-            check_eligibility(params, census, env, PackageForm::Public)
-        });
         for (pos, r) in checked.into_iter().enumerate() {
             let position =
                 u32::try_from(pos).map_err(|_| VerifyError::BatchDataMismatch(batch_no))?;
@@ -389,19 +402,21 @@ impl<'a> Stream<'a> {
             });
         }
         self.nonces = Vec::new();
-        // Over the voter cap the election is invalid: no bound on the result holds.
-        let counted = counted_set(params, &self.log, &self.excluded)?;
-        let req = self
-            .tally
-            .request
-            .ok_or(VerifyError::MissingFreezeRequest)?;
-        let cert = (self.tally.certificate).ok_or(VerifyError::MissingFreezeCertificate)?;
+        let (Some(req), Some(cert)) = (self.tally.request, self.tally.certificate) else {
+            // Over the voter cap the election is invalid: that refutes before a missing freeze.
+            counted_set(params, &self.log, &self.excluded)?;
+            return Err(match self.tally.request {
+                None => VerifyError::MissingFreezeRequest,
+                Some(_) => VerifyError::MissingFreezeCertificate,
+            });
+        };
         let cx = FreezeContext {
             params,
             trusted: self.trusted,
             log: &self.log,
         };
-        let mut requested = req.check_lists(&cx)?;
+        // The counted set and its digest as `check_lists` built and checked them.
+        let (mut requested, counted) = req.check_lists_counted(&cx)?;
         requested.proofs_root = requested_freeze(req, cert).proofs_root;
         // The sums are complete only after the batches read again: `finish` checks them.
         let want = Freeze {
@@ -409,7 +424,7 @@ impl<'a> Stream<'a> {
             batch_count: self.served.manifest.batch_count,
             manifest_head: self.served.manifest.manifest_head,
             exclusion_digest: self.set.exclusion_digest,
-            counted_set_digest: counted_set_digest(&eid, &counted),
+            counted_set_digest: requested.counted_set_digest,
             sums_digest: cert.freeze.sums_digest,
             proofs_root: requested.proofs_root,
         };
@@ -441,6 +456,7 @@ impl<'a> Stream<'a> {
             }
         }
         self.counted = counted;
+        self.counted_digest = requested.counted_set_digest;
         self.counted_at = counted_at;
         Ok(plan)
     }
@@ -563,7 +579,6 @@ impl<'a> Stream<'a> {
     /// set, the published result and its range.
     pub fn finish(self) -> Result<(VerifiedOutcome, CountedView), VerifyError> {
         let params = &self.vks.params;
-        let eid = params.election_id;
         let settled = |d: &&Digest| self.proven.contains(*d) || self.unserved.contains(*d);
         if let Some(d) = self.excluded.iter().find(|d| !settled(d)) {
             return Err(unproven(*d).into());
@@ -579,7 +594,7 @@ impl<'a> Stream<'a> {
         if let Some(cert) = self.tally.certificate {
             cert.freeze.check_sums(&self.sums.to_commitment_sums())?;
         }
-        let csd = counted_set_digest(&eid, &self.counted);
+        let csd = self.counted_digest;
         let res = self.served.result;
         for p in &res.partials {
             check_aggregate(params, &self.matrix, &csd, &self.sums, p).map_err(|e| {
