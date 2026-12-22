@@ -206,6 +206,11 @@ pub struct HubConfig {
     /// only to requests without browser headers (`Origin`, `Sec-Fetch-*`), so browsers cannot
     /// take every seat.
     pub heavy_reads: usize,
+    /// Largest `GET /log` answer without `limit` (default `MAX_LOG_BYTES`, no flag); a longer
+    /// one is refused `BodyTooLarge` before it is built, and read in pages instead.
+    pub max_log_bytes: usize,
+    /// Largest `GET /log?from=&limit=` page (default `MAX_BODY_BYTES`, no flag).
+    pub log_page_bytes: usize,
     /// Origins allowed to read the GET routes cross-origin (`*`: any); empty, no CORS headers.
     pub cors_origins: Vec<String>,
     /// Origins allowed to call the POST routes cross-origin (`*`: any); empty, no CORS headers.
@@ -354,6 +359,8 @@ impl fmt::Debug for HubConfig {
             .field("heavy_write_timeout", &self.heavy_write_timeout)
             .field("heavy_write_rate", &self.heavy_write_rate)
             .field("heavy_reads", &self.heavy_reads)
+            .field("max_log_bytes", &self.max_log_bytes)
+            .field("log_page_bytes", &self.log_page_bytes)
             .field("cors_origins", &self.cors_origins)
             .field("cors_write_origins", &self.cors_write_origins)
             .field("explorer_work_budget", &self.explorer_work_budget)
@@ -427,6 +434,8 @@ impl HubConfig {
             heavy_write_timeout: Duration::from_secs(10),
             heavy_write_rate: 1 << 20,
             heavy_reads: DEFAULT_HEAVY_READS,
+            max_log_bytes: wardens_protocol::wire::MAX_LOG_BYTES,
+            log_page_bytes: wardens_protocol::wire::MAX_BODY_BYTES,
             cors_origins: Vec::new(),
             cors_write_origins: Vec::new(),
             explorer_work_budget: crate::explorer::DEFAULT_WORK_BUDGET,

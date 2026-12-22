@@ -309,8 +309,9 @@ sequenceDiagram
    *custody ack*:
    an SLH-DSA signature that says "I hold this batch". The ack covers the election, the batch
    number, the previous log head and the batch digest `D_b`. The *quorum* q is the number of acks
-   the hub needs before it appends the batch to the log. Those q acks form the batch's
-   *certificate*: with the batch's package digests anyone can check that a ballot is stored. After
+   the hub needs before it appends the batch to the log. Every ack the hub holds when it appends
+   (at least q, usually all ν, since it waits for the connected members after the quorum) forms the
+   batch's *certificate*: with the batch's package digests anyone can check that a ballot is stored. After
    acking, each warden tries to open its share of every package and notes which ones fail. A voter
    may vote again; its package with the highest signed `cast_at` wins ([Ballot order](#64-ballot-order)).
 
@@ -1512,9 +1513,9 @@ batch, else `max_batch`), 1 to 10 s; `blocked` is `Committee` while fewer
 than q members are connected and `HeldCaps` as above. Only the worker writes `ingest_refused`, and
 only for rows that were queued.
 
-`GET /v1/elections/{id}/batches/{n}/digests` answers `BatchDigestsResponse { entry, digests }`: a
-log entry with its certificate and the package digests in position order, about 32 bytes a
-package, served with `Cache-Control: public, max-age=31536000, immutable` and outside the heavy-read
+`GET /v1/elections/{id}/batches/{n}/digests` answers `BatchDigestsResponse { entry, digests,
+body_hashes }`: a log entry with its certificate, the package digests in position order, about
+32 bytes a package, and the body hash of each package, served with `Cache-Control: public, max-age=31536000, immutable` and outside the heavy-read
 seats. A client certifies a logged ballot with it (`wardens_sdk::flow::check_logged`): the
 certificate's fields equal the entry's, `log_head` follows from `prev_head`, `batch_no` and `D_b`,
 `CustodyCertificate::verify_with_digests` holds against the local trusted list (`K` and `D_b` from
@@ -1975,8 +1976,8 @@ trusted, expected_params, receipt_digest, complaints, validator)` compares the s
 complaint proof as it arrives, holding none; `fetch_verified_election_data` keeps every listed
 proof, for offline archives. The receipt check still downloads every logged envelope (about
 62 KB per ballot at ν = 5, more with the ballot proofs of an audit), since the counted set and
-the commitment sums need every package; the 1 GiB cap on `GET /log` applies too (the [light
-receipt check](#light-receipt-check) below needs neither). The online
+the commitment sums need every package; the log is read in pages ([Limits](#155-limits)), so its
+size bounds no check (the [light receipt check](#light-receipt-check) below needs neither). The online
 verifiers run their CPU-heavy steps under `block_in_place` on a multi-thread Tokio runtime; on a
 current-thread runtime they block it.
 
@@ -4169,13 +4170,27 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   10^6 ballots); wardens check it and do not store it. The packages alone take
   about 57 GB at ν = 5 and 183 GB at ν = 16 for 10^6 single-ballot voters, at the hub and at each
   warden.
-- A full `GET /log` returns the whole batch log in one response: about 32 KB per batch at q = 4
-  and 128 KB at q = 16; a warden's catch-up asks only for the entries after its own
-  (`?from=`). A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
-  q = 16. The SDK's `GET /log` has the same 1 GiB cap, so beyond those counts no one can run the
-  full verification; the [light receipt check](#light-receipt-check) reads no log and stays
-  available, under its own trust assumption. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
-  Paginated catch-up is future work.
+- The log carries every custody certificate as held at the commit (7,963 bytes an ack, usually ν
+  acks): about 40 KB per batch at ν = 5 and 127 KB at ν = 16. `GET /log?from=k&limit=n` serves one
+  page: the entries from batch k, at most n and at most `MAX_LOG_PAGE` (1,024), cut before the page
+  would pass `MAX_BODY_BYTES` (64 MiB), so a page may hold fewer entries than asked, but never
+  none while entry k exists. A page is read in one snapshot. A malformed query, or `limit=0`, is
+  refused `BadRequest`. Without `limit` the hub serves the entries from `from` (default 0) whole
+  unless their encoding would pass `MAX_LOG_BYTES` (1 GiB, about 26,800 batches at ν = 5 and 8,400
+  at ν = 16): that request is refused `BodyTooLarge` (413), sized from the stored certificate
+  lengths before any entry is decoded, so no request makes the hub hold more than one page or
+  1 GiB of log. The SDK reads the log in pages from batch 0 up to the final manifest's
+  `batch_count` (`LogPages`). Each page must start at the batch after the previous one or the
+  check fails with `LogPosition`, so a hub cannot skip, repeat or reorder entries or keep a reader
+  in place. Entries past `batch_count` are refused before their certificates are checked, and a
+  log that ends early fails the head check. Each page is checked as it arrives: its chain from
+  the head the previous page ended at and every certificate, in log order, the same checks as on
+  the whole log. Only 72 bytes per batch are kept. A hub that answers the page query with
+  `BadRequest`, as one older than pages does, is read whole once instead, at most 1 GiB (256 MiB in
+  the browser). A warden's catch-up still asks for the entries after its own in one response
+  (`?from=`) and accepts at most 1 GiB, so a warden that lost its database cannot catch up on a
+  log over 1 GiB. Raise the warden's `--http-timeout-secs` if you expect a catch-up over a few
+  hundred MiB. Paged catch-up is future work.
 - Verified elections: a ballot proof takes at most 4 MiB (`MAX_PROOF_BYTES`), and a batch's
   envelopes without their proofs at most 60 MiB with framing (`MAX_BATCH_BYTES`); the hub refuses a
   larger batch with `BatchTooLarge` before admission. So each catch-up batch response, certificate

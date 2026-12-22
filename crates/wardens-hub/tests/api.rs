@@ -1827,6 +1827,106 @@ async fn the_log_is_served_from_a_batch_number() {
     c.kill().await;
 }
 
+/// SPEC.md "Limits": `GET /log?from=&limit=` serves at most `limit` entries from `from`, cut by
+/// bytes too but never empty while entry `from` exists; a malformed page query is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_is_served_in_pages() {
+    use wardens_protocol::wire::{LogResponse, MAX_LOG_PAGE};
+    let mut c = Cluster::start("api_log_pages", 3, |_| {}).await;
+    let mut org = Org::new(146, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let eid = org.eid();
+    for v in 0..3 {
+        let e = org.ballot(&vks, v, &[1]);
+        let d = org.digest(&e);
+        let out = c.http.submit(&org.batch(vec![e])).await;
+        assert!(matches!(out[..], [SubmitOutcome::Queued { .. }]), "{out:?}");
+        c.http.settle(&eid, &[d], sc(Duration::from_secs(60))).await;
+    }
+    let full: LogResponse = c.http.get_ok(&routes::log(&eid)).await;
+    assert_eq!(full.entries.len(), 3);
+    for from in 0..=4u32 {
+        for limit in [1, 2, 3, 4, MAX_LOG_PAGE + 1, u32::MAX] {
+            let got: LogResponse = c.http.get_ok(&routes::log_page(&eid, from, limit)).await;
+            let rest = full.entries.get(from as usize..).unwrap_or_default();
+            let want = &rest[..rest.len().min(limit as usize)];
+            assert_eq!(got.entries, want, "{from} {limit}");
+        }
+    }
+    let path = routes::log(&eid);
+    for q in [
+        "limit=0",
+        "from=1&limit=0",
+        "limit=1&limit=2",
+        "from=1&limit=x",
+        "from=+1&limit=1",
+        "from=1&limit=",
+        "from=1&limit=1&x=2",
+        "from=1&&limit=1",
+    ] {
+        let (s, b) = c.http.get(&format!("{path}?{q}")).await;
+        let code = decode::<ApiError>(&b).unwrap().code;
+        assert_eq!((s, code), (400, ErrorCode::BadRequest), "{q}");
+    }
+    // A byte budget below one entry still serves one entry a page, so a reader advances.
+    c.restart(|cfg| cfg.log_page_bytes = 1).await;
+    for from in 0..3u32 {
+        let got: LogResponse = c.http.get_ok(&routes::log_page(&eid, from, 3)).await;
+        assert_eq!(got.entries, full.entries[from as usize..][..1], "{from}");
+    }
+    let end: LogResponse = c.http.get_ok(&routes::log_page(&eid, 3, 3)).await;
+    assert!(end.entries.is_empty());
+    // Two entries fit the budget, three do not.
+    let two = encode(&LogResponse {
+        entries: full.entries[..2].to_vec(),
+    })
+    .unwrap()
+    .len();
+    c.restart(|cfg| cfg.log_page_bytes = two).await;
+    let got: LogResponse = c.http.get_ok(&routes::log_page(&eid, 0, 3)).await;
+    assert_eq!(got.entries, full.entries[..2]);
+    let (s, _) = c.http.get(&routes::log_page(&[9; 32], 0, 3)).await;
+    assert_eq!(s, 404);
+    c.kill().await;
+}
+
+/// F2 (SPEC.md "Limits"): a `GET /log` without `limit` whose answer would pass `max_log_bytes`
+/// is refused `BodyTooLarge` before it is built; one that fits, to the byte, and pages are served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_over_the_cap_is_refused_unless_paged() {
+    use wardens_protocol::wire::LogResponse;
+    let mut c = Cluster::start("api_log_cap", 3, |_| {}).await;
+    let mut org = Org::new(147, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let eid = org.eid();
+    for v in 0..2 {
+        let e = org.ballot(&vks, v, &[1]);
+        let d = org.digest(&e);
+        let out = c.http.submit(&org.batch(vec![e])).await;
+        assert!(matches!(out[..], [SubmitOutcome::Queued { .. }]), "{out:?}");
+        c.http.settle(&eid, &[d], sc(Duration::from_secs(60))).await;
+    }
+    let path = routes::log(&eid);
+    let full: LogResponse = c.http.get_ok(&path).await;
+    assert_eq!(full.entries.len(), 2);
+    let size = encode(&full).unwrap().len();
+    c.restart(|cfg| cfg.max_log_bytes = size).await;
+    let at_cap: LogResponse = c.http.get_ok(&path).await;
+    assert_eq!(at_cap, full);
+    c.restart(|cfg| cfg.max_log_bytes = size - 1).await;
+    let (s, b) = c.http.get(&path).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (413, ErrorCode::BodyTooLarge)
+    );
+    // The suffix from batch 1 is smaller and fits; pages are never refused.
+    let tail: LogResponse = c.http.get_ok(&format!("{path}?from=1")).await;
+    assert_eq!(tail.entries, full.entries[1..]);
+    let page: LogResponse = c.http.get_ok(&routes::log_page(&eid, 0, 2)).await;
+    assert_eq!(page, full);
+    c.kill().await;
+}
+
 /// AC4 (SPEC.md "Limits"): a body declaring more than `max_batch` envelopes is answered from its
 /// first bytes: a client that stalls after them gets `BatchTooLarge` at once, and one that
 /// uploads the whole body reads `BatchTooLarge`, not a reset.

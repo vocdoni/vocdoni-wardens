@@ -25,7 +25,7 @@ use wardens_protocol::wire::{
     CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse, CreateElection,
     CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse,
     ExtendTallyDeadline, FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES,
-    ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus, QueueStatus,
+    MAX_LOG_PAGE, ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus, QueueStatus,
     RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, SubmitOutcome,
     SubmitResponse, SumsResponse, WardenInfo, WardensResponse, batch_public_bytes, parse_hex32,
     peek_envelope_count, routes,
@@ -1329,22 +1329,40 @@ async fn get_census(
     ok_heavy(&app, &CensusResponse { census }, seat)
 }
 
-/// `from` of `GET /log?from=k`: none is 0; anything but one decimal `from` is refused.
-fn log_from(query: Option<&str>) -> Result<u32, ApiErr> {
-    match query.filter(|q| !q.is_empty()) {
-        None => Ok(0),
-        Some(q) => q
-            .strip_prefix("from=")
-            .and_then(|n| n.parse().ok())
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::BadRequest,
-                    "the only parameter is from=<batch number>",
-                )
-            }),
+/// `GET /log`'s query: `from` (none is 0) and, for one page, `limit`, each at most once; any
+/// other query is refused, which is how an older client's whole-log fallback is told apart.
+fn log_query(query: Option<&str>) -> Result<(u32, Option<u32>), ApiErr> {
+    let bad = || {
+        err(
+            ErrorCode::BadRequest,
+            "the parameters are from=<batch number> and limit=<1 or more>",
+        )
+    };
+    let (mut from, mut limit) = (None, None);
+    for pair in query
+        .filter(|q| !q.is_empty())
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+    {
+        let (slot, value) = match pair.split_once('=') {
+            Some(("from", v)) => (&mut from, v),
+            Some(("limit", v)) => (&mut limit, v),
+            _ => return Err(bad()),
+        };
+        // `parse` takes a leading `+`; only plain decimal digits are a number here.
+        if slot.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        *slot = Some(value.parse::<u32>().map_err(|_| bad())?);
     }
+    if limit == Some(0) {
+        return Err(bad());
+    }
+    Ok((from.unwrap_or(0), limit.map(|n| n.min(MAX_LOG_PAGE))))
 }
 
+/// The log from `from`: one page with `limit`, else all of it unless that would pass
+/// `max_log_bytes`, which is refused before it is built. Each answer is read in one snapshot.
 async fn get_log(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -1352,18 +1370,29 @@ async fn get_log(
     headers: HeaderMap,
 ) -> ApiResult {
     let eid = parse_id(&id)?;
-    let from = log_from(query.as_deref())?;
+    let (from, limit) = log_query(query.as_deref())?;
     let seat = heavy_read(&app, &headers).await?;
+    let (cap, page_bytes) = (app.config.max_log_bytes, app.config.log_page_bytes);
     let entries = app
         .db
         .query(move |c| {
-            if store::election_state(c, &eid)?.is_none() {
+            let tx = c.unchecked_transaction()?;
+            if store::election_state(&tx, &eid)?.is_none() {
                 return Ok(None);
             }
-            Ok(Some(store::log_entries_from(c, &eid, from)?))
+            Ok(Some(match limit {
+                Some(n) => Some(store::log_page(&tx, &eid, from, n, page_bytes)?),
+                None => store::log_entries_capped(&tx, &eid, from, cap)?,
+            }))
         })
         .await?
-        .ok_or_else(not_found)?;
+        .ok_or_else(not_found)?
+        .ok_or_else(|| {
+            err(
+                ErrorCode::BodyTooLarge,
+                format!("the log is over {cap} bytes; read it in pages with from= and limit="),
+            )
+        })?;
     ok_heavy(&app, &LogResponse { entries }, seat)
 }
 
