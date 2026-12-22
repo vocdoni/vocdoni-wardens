@@ -1029,6 +1029,85 @@ pub fn check_files(
     live: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<String>, HubStoreError> {
+    check_files_with(conn, files, election, live, stop, &mut Pace::new(0), false)
+}
+
+/// Paces a check's reads to `rate` bytes a second; 0 does not pace.
+pub struct Pace {
+    rate: u64,
+    start: std::time::Instant,
+    bytes: u64,
+}
+
+impl Pace {
+    pub fn new(rate: u64) -> Pace {
+        Pace {
+            rate,
+            start: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    /// Notes `n` bytes read and sleeps until they are due at the rate.
+    fn take(&mut self, n: u64) {
+        if self.rate == 0 {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(n);
+        let due = std::time::Duration::from_secs_f64(self.bytes as f64 / self.rate as f64);
+        if let Some(left) = due.checked_sub(self.start.elapsed()) {
+            std::thread::sleep(left);
+        }
+    }
+}
+
+/// The hub's background check (SPEC.md "Ingest queue", Storage): [`check_files`] of every
+/// election in turn, non-terminal ones first, then terminal ones, then body directories of no
+/// election, reads paced at `rate`. Returns each election's problems, in check order.
+pub fn check_paced(
+    conn: &Connection,
+    files: &FileBodies,
+    rate: u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<(ElectionId, Vec<String>)>, HubStoreError> {
+    let sql = format!(
+        "SELECT election_id, state NOT IN {l} FROM elections
+         ORDER BY state NOT IN {l}, created_at, election_id",
+        l = super::LIVE_STATES
+    );
+    let mut order = Vec::new();
+    let mut stmt = conn.prepare(&sql)?;
+    for r in stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)))? {
+        let (e, terminal) = r?;
+        order.push((super::d32(e)?, terminal));
+    }
+    let known: std::collections::HashSet<ElectionId> = order.iter().map(|(e, _)| *e).collect();
+    for e in files.election_ids().map_err(io)? {
+        if !known.contains(&e) {
+            order.push((e, true));
+        }
+    }
+    let mut pace = Pace::new(rate);
+    let mut out = Vec::new();
+    for (eid, terminal) in order {
+        if stop() {
+            break;
+        }
+        let found = check_files_with(conn, files, Some(&eid), true, stop, &mut pace, terminal)?;
+        out.push((eid, found));
+    }
+    Ok(out)
+}
+
+fn check_files_with(
+    conn: &Connection,
+    files: &FileBodies,
+    election: Option<&ElectionId>,
+    live: bool,
+    stop: &dyn Fn() -> bool,
+    pace: &mut Pace,
+    drop_cache: bool,
+) -> Result<Vec<String>, HubStoreError> {
     let mut out = Vec::new();
     let hex = wardens_protocol::wire::hex32;
     type Row = (i64, Vec<u8>, Vec<u8>, i64, i64, bool);
@@ -1092,7 +1171,8 @@ pub fn check_files(
                 hex(&hash)
             ));
         } else {
-            let bytes = std::fs::read(&f.path).map_err(io)?;
+            let bytes = read_once(&f.path, drop_cache).map_err(io)?;
+            pace.take(bytes.len() as u64);
             if bytes.len() as u64 != len || body::body_hash(&bytes) != hash {
                 out.push(format!(
                     "body {id} ({}): file does not hash to its address or is not {len} bytes",
@@ -1116,6 +1196,19 @@ pub fn check_files(
         }
     }
     Ok(out)
+}
+
+/// Reads a file; with `drop_cache`, asks the kernel to drop its pages after, so a check of a
+/// cold archive does not evict what the hub serves.
+fn read_once(path: &std::path::Path, drop_cache: bool) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    if drop_cache {
+        let _ = rustix::fs::fadvise(&f, 0, None, rustix::fs::Advice::DontNeed);
+    }
+    Ok(bytes)
 }
 
 /// True while a file with no row in the check's snapshot is one the writer is settling: its row

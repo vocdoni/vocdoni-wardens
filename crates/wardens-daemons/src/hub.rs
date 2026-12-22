@@ -202,6 +202,14 @@ pub struct HubArgs {
     /// The same rate at other times (default: unlimited).
     #[arg(long)]
     pub body_read_rate_idle: Option<u64>,
+    /// Bytes per second the background check of the body files reads, election by election
+    /// (default 64 MiB/s; 0 does not pace).
+    #[arg(long)]
+    pub body_check_rate: Option<u64>,
+    /// The background body check runs at start and then every this many seconds (default 86400;
+    /// 0: at start only).
+    #[arg(long)]
+    pub body_check_period_secs: Option<u64>,
 }
 
 fn secs(v: Option<u64>, target: &mut Duration) {
@@ -398,6 +406,10 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
         cfg.body_read_rate = n;
     }
     cfg.body_read_rate_idle = args.body_read_rate_idle;
+    if let Some(n) = args.body_check_rate {
+        cfg.body_check_rate = n;
+    }
+    secs(args.body_check_period_secs, &mut cfg.body_check_period);
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);
     secs(args.ceremony_timeout_secs, &mut t.ceremony_timeout);

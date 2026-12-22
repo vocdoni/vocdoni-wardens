@@ -482,3 +482,97 @@ async fn a_queued_body_that_is_not_its_package_is_refused() {
     assert!(hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) > before);
     c.kill().await;
 }
+
+/// HUB-4: the background check goes election by election, live ones first, still checks the
+/// files of a terminal election, and paces its reads at its rate.
+#[test]
+fn the_background_check_is_paced_per_election_and_keeps_terminal_archives() {
+    const DONE: [u8; 32] = [0x53; 32];
+    let (path, mut conn) = store_with("check_paced", &[DONE, EID]);
+    conn.execute(
+        "UPDATE elections SET created_at = 1 WHERE election_id = ?1",
+        [EID.as_slice()],
+    )
+    .unwrap();
+    let files = wardens_hub::bodies::FileBodies::of(&conn);
+    let big = |d: u8| {
+        let mut r = row(d, d);
+        r.envelope.validity_proof = Some(vec![d; 256 << 10]);
+        r
+    };
+    let (live, done) = (big(1), big(2));
+    hub_store::enqueue(&mut conn, &[job(EID, vec![live.clone()])], NOW, ROOMY).unwrap();
+    hub_store::enqueue(&mut conn, &[job(DONE, vec![done.clone()])], NOW, ROOMY).unwrap();
+    // The finished election's body is logged: a terminal state drops queued ones.
+    let cert = wardens_protocol::batch::CustodyCertificate {
+        election_id: DONE,
+        batch_no: 0,
+        prev_head: [1; 32],
+        d_b: [7; 32],
+        k: 1,
+        acks: vec![],
+    };
+    let inf = inflight(&done);
+    hub_store::commit_batch(&mut conn, &DONE, &inf, &cert, &[2; 32], NOW, 10, &[]).unwrap();
+    conn.execute(
+        "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
+        [DONE.as_slice()],
+    )
+    .unwrap();
+    for (eid, r) in [(EID, &live), (DONE, &done)] {
+        let at = files.address(&eid, &address(&r.envelope));
+        let mut b = std::fs::read(&at).unwrap();
+        b[0] ^= 1;
+        std::fs::write(&at, b).unwrap();
+    }
+    let reader = hub_store::open_reader(&path).unwrap();
+    let bytes: u64 = [EID, DONE]
+        .iter()
+        .zip([&live, &done])
+        .map(|(e, r)| {
+            std::fs::metadata(files.address(e, &address(&r.envelope)))
+                .unwrap()
+                .len()
+        })
+        .sum();
+    let rate = bytes * 4;
+    let t = std::time::Instant::now();
+    let found = hub_store::check_paced(&reader, &files, rate, &|| false).unwrap();
+    assert!(
+        t.elapsed() >= std::time::Duration::from_millis(240),
+        "{:?}",
+        t.elapsed()
+    );
+    let order: Vec<_> = found.iter().map(|(e, p)| (*e, p.len())).collect();
+    assert_eq!(order, [(EID, 1), (DONE, 1)], "{found:?}");
+    let unpaced = std::time::Instant::now();
+    hub_store::check_paced(&reader, &files, 0, &|| false).unwrap();
+    assert!(unpaced.elapsed() < std::time::Duration::from_millis(200));
+}
+
+/// HUB-4: the background check runs again every `body_check_period`, so a body damaged after
+/// the start is found and counted without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_background_check_repeats_on_its_period() {
+    let c = Cluster::start("check_period", 3, |cfg| {
+        cfg.body_check_period = std::time::Duration::from_millis(200);
+    })
+    .await;
+    let mut org = Org::new(502, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let b = org.ballot(&vks, 0, &[1]);
+    c.http
+        .submit_logged(&org.params, &org.batch(vec![b.clone()]))
+        .await;
+    let at = dir_files(&c.dir).address(&org.eid(), &address(&org.public(&b)));
+    let mut bytes = std::fs::read(&at).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&at, bytes).unwrap();
+    let before = hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed);
+    let found = wait_for(sc(std::time::Duration::from_secs(10)), || async {
+        (hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) > before).then_some(())
+    })
+    .await;
+    assert!(found.is_some(), "a later pass found the damaged body");
+    c.kill().await;
+}
