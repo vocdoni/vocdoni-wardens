@@ -1,7 +1,7 @@
 //! The verification itself, without IO: the first pass over everything but the batches, then a
-//! [`Stream`] fed one batch at a time in log order. The drivers in the parent module read the
+//! [`Stream`] fed one batch at a time, newest first. The drivers in the parent module read the
 //! batches from memory or from the hub.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wardens_crypto::lattice::{CommitmentSum, Matrix};
 use wardens_protocol::admission::{Eligible, check_eligibility, check_proof};
@@ -24,7 +24,7 @@ use wardens_protocol::tally::{
 };
 use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
-use wardens_protocol::{Digest, ElectionId};
+use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use super::{CountedView, VerifiedOutcome};
 use crate::error::VerifyError;
@@ -215,9 +215,11 @@ pub(super) fn check_batch(
 }
 
 /// A logged package read again after the first pass: subtracted from the commitment sums
-/// (superseded) or checked against its complaints (excluded).
+/// (added but not counted) or checked against its complaints (excluded).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Revisit {
+    /// Its index in the log.
+    pub at: usize,
     pub position: u32,
     pub digest: Digest,
     pub prove: bool,
@@ -226,9 +228,9 @@ pub(super) struct Revisit {
 /// The batches to read again, in log order, with what to do with each package.
 pub(super) type Plan = Vec<(u32, Vec<Revisit>)>;
 
-/// The second pass. It keeps the log as `LoggedPackage`s with each package's nonce and listed
-/// body address, about 150 bytes per ballot, and per warden the sum of the commitments of every
-/// package outside the exclusion set; [`Stream::settle`] names the superseded ones to subtract.
+/// The second pass, batches newest first. It keeps the log as `LoggedPackage`s with each
+/// package's nonce and listed body address, about 150 bytes per ballot, and per warden the sum of
+/// the commitments it added; [`Stream::settle`] names the added ones outside the counted set.
 pub(super) struct Stream<'a> {
     vks: &'a VerifiedKeySet,
     trusted: &'a TrustedWardens,
@@ -240,10 +242,16 @@ pub(super) struct Stream<'a> {
     matrix: Matrix,
     pub threads: usize,
     next: usize,
+    /// In arrival order until [`Self::settle`] reverses them into log order: the hub's `k`s size
+    /// nothing before the packages are served.
     log: Vec<LoggedPackage>,
     nonces: Vec<[u8; 32]>,
     /// The body address the hub lists for each logged package, when it lists them.
     listed: Vec<Digest>,
+    /// Whether each logged package's commitments are in `sums`.
+    added: Vec<bool>,
+    /// Per voter, the highest rank met so far.
+    marks: BTreeMap<VoterId, (u64, u32, u32)>,
     sums: RunningSums,
     counted: Vec<LoggedPackage>,
     /// `counted`'s digest, checked by `settle`.
@@ -301,6 +309,8 @@ impl<'a> Stream<'a> {
             log: Vec::new(),
             nonces: Vec::new(),
             listed: Vec::new(),
+            added: Vec::new(),
+            marks: BTreeMap::new(),
             sums: RunningSums::new(params),
             counted: Vec::new(),
             counted_digest: [0; 32],
@@ -310,23 +320,25 @@ impl<'a> Stream<'a> {
         })
     }
 
-    /// The next logged batch: `K` and `D_b`, every package eligible, its commitments added unless
-    /// it is excluded. `listed` is the body address the hub lists for each envelope; the proofs
-    /// are checked once the counted set is known ([`Self::check_body`]).
+    /// The next batch, newest first: `K`, `D_b` and every package eligible; from the last position,
+    /// each is added unless excluded or outranked by one of its voter met before. `listed` holds
+    /// the body addresses, whose proofs are checked once the counted set is known.
     pub fn batch(
         &mut self,
         envelopes: &[BallotEnvelope],
         listed: Option<&[Digest]>,
     ) -> Result<(), VerifyError> {
         let params: &'a ElectionParams = &self.vks.params;
-        let entry = self
+        let entry = (self
             .served
             .log
-            .get(self.next)
-            .ok_or(VerifyError::BatchCountMismatch {
-                got: self.next.saturating_add(1),
-                expected: self.served.manifest.batch_count,
-            })?;
+            .len()
+            .checked_sub(self.next.saturating_add(1)))
+        .and_then(|at| self.served.log.get(at))
+        .ok_or(VerifyError::BatchCountMismatch {
+            got: self.next.saturating_add(1),
+            expected: self.served.manifest.batch_count,
+        })?;
         self.next += 1;
         let batch_no = entry.batch_no;
         if u32::try_from(envelopes.len()).ok() != Some(entry.k) {
@@ -351,42 +363,60 @@ impl<'a> Stream<'a> {
             if listed.len() != envelopes.len() {
                 return Err(VerifyError::BatchDataMismatch(batch_no));
             }
-            self.listed.extend_from_slice(listed);
+            self.listed.extend(listed.iter().rev());
         }
+        let mut eligible = Vec::with_capacity(checked.len());
         for (pos, r) in checked.into_iter().enumerate() {
             let position =
                 u32::try_from(pos).map_err(|_| VerifyError::BatchDataMismatch(batch_no))?;
+            eligible.push((
+                position,
+                r.map_err(|e| match e {
+                    AdmissionError::Malformed | AdmissionError::WrongElection => {
+                        VerifyError::MalformedPackage { batch_no, position }
+                    }
+                    error => VerifyError::Ineligible {
+                        batch_no,
+                        position,
+                        error,
+                    },
+                })?,
+            ));
+        }
+        for (position, e) in eligible.into_iter().rev() {
             let Eligible {
                 package: pkg,
                 digest,
                 ..
-            } = r.map_err(|e| match e {
-                AdmissionError::Malformed | AdmissionError::WrongElection => {
-                    VerifyError::MalformedPackage { batch_no, position }
-                }
-                error => VerifyError::Ineligible {
-                    batch_no,
-                    position,
-                    error,
-                },
-            })?;
-            if !self.excluded.contains(&digest) {
-                self.sums.apply(&pkg, true)?;
-            }
-            self.log.push(LoggedPackage {
+            } = e;
+            let p = LoggedPackage {
                 batch_no,
                 position,
                 voter_id: pkg.voter_id,
                 digest,
                 cast_at: pkg.cast_at,
-            });
+            };
+            // An honest log orders each voter's packages by rank, so the first met is its final one;
+            // a higher one met later (a log out of order) is added too, the other subtracted at
+            // `settle`. An excluded one marks its voter: it restores no earlier package.
+            let newer = (self.marks.get(&p.voter_id)).is_none_or(|m| p.rank() > *m);
+            if newer {
+                self.marks.insert(p.voter_id, p.rank());
+            }
+            let add = newer && !self.excluded.contains(&digest);
+            if add {
+                self.sums.apply(&pkg, true)?;
+            }
+            self.added.push(add);
+            self.log.push(p);
             self.nonces.push(pkg.nonce);
         }
         Ok(())
     }
 
     /// After the last batch: no repeated package, the counted set (within the voter cap), the
-    /// Ready lists and the freeze against it. Returns the batches to read again.
+    /// Ready lists and the freeze against it. Returns the batches to read again: those holding a
+    /// package added but not counted, or an excluded one.
     pub fn settle(&mut self) -> Result<Plan, VerifyError> {
         let params = &self.vks.params;
         let eid = params.election_id;
@@ -396,6 +426,11 @@ impl<'a> Stream<'a> {
                 expected: self.served.manifest.batch_count,
             });
         }
+        self.log.reverse();
+        self.nonces.reverse();
+        self.listed.reverse();
+        self.added.reverse();
+        self.marks = BTreeMap::new();
         // A package digest or `(voter_id, nonce)` appears once in the whole log; a replayed
         // earlier package would otherwise become its voter's last (SPEC.md "Admission rules").
         if let Some(p) = first_repeat(&self.log, &self.nonces) {
@@ -434,21 +469,30 @@ impl<'a> Stream<'a> {
         if cert.freeze != want || requested != want {
             return Err(VerifyError::FreezeMismatch);
         }
-        // `counted` follows the log's order, so one walk finds the packages outside it.
+        // `counted` follows the log's order, so one walk finds the packages outside it. A counted
+        // package outranks every other of its voter, so it was added: corrections only subtract.
         let mut plan: Plan = Vec::new();
         let mut counted_at = Vec::with_capacity(counted.len());
         let mut rest = counted.iter().peekable();
         for (at, p) in self.log.iter().enumerate() {
+            let added = self.added.get(at).copied().unwrap_or(false);
             if rest
                 .peek()
                 .is_some_and(|c| (c.batch_no, c.position) == (p.batch_no, p.position))
             {
+                if !added {
+                    return Err(uncovered());
+                }
                 rest.next();
                 counted_at.push(at);
                 continue;
             }
             let prove = self.excluded.contains(&p.digest);
+            if !prove && !added {
+                continue;
+            }
             let r = Revisit {
+                at,
                 position: p.position,
                 digest: p.digest,
                 prove,
@@ -514,7 +558,8 @@ impl<'a> Stream<'a> {
     }
 
     /// Batch `batch_no` of the plan read again: its `D_b` gives the packages of the first pass,
-    /// superseded ones are subtracted. Returns the excluded ones, parsed, for their complaints.
+    /// added ones outside the counted set are subtracted. Returns the excluded ones, parsed, for
+    /// their complaints.
     pub fn revisit(
         &mut self,
         batch_no: u32,
@@ -539,6 +584,9 @@ impl<'a> Stream<'a> {
                 prove.push((r.digest, pkg));
             } else {
                 self.sums.apply(&pkg, false)?;
+                if let Some(a) = self.added.get_mut(r.at) {
+                    *a = false;
+                }
             }
         }
         Ok(prove)
@@ -586,12 +634,14 @@ impl<'a> Stream<'a> {
         if let Some(d) = self.excluded.iter().find(|d| !settled(d)) {
             return Err(unproven(*d).into());
         }
+        // The packages in the sums are the counted ones, compared by log index, not by count.
+        let mut want = self.counted_at.iter().peekable();
+        let same = self.added.len() == self.log.len()
+            && (self.added.iter().enumerate()).all(|(at, &a)| a == want.next_if_eq(&&at).is_some())
+            && want.peek().is_none();
         let count = u64::try_from(self.counted.len()).unwrap_or(u64::MAX);
-        if self.sums.count != count {
-            return Err(VerifyError::BadAggregate {
-                index: 0,
-                reason: "commitment sums do not cover the counted set".into(),
-            });
+        if !same || self.sums.count != count {
+            return Err(uncovered());
         }
         // The certified sums are the ones a light check uses: r wardens signed them.
         if let Some(cert) = self.tally.certificate {
@@ -693,6 +743,14 @@ impl Complaints<'_> {
             proof,
             Some(self.verifier),
         )
+    }
+}
+
+/// The commitment sums are not those of the counted set: no served log reaches it.
+fn uncovered() -> VerifyError {
+    VerifyError::BadAggregate {
+        index: 0,
+        reason: "commitment sums do not cover the counted set".into(),
     }
 }
 
