@@ -169,17 +169,23 @@ async fn fetch_rest(
     key_set: ElectionKeySet,
     organizer_sig: Vec<u8>,
 ) -> Result<LightEvidence, SdkError> {
-    let certificate = client
-        .freeze(id)
-        .await?
+    // Independent reads at once; their errors are taken in this order, so an unfrozen election
+    // still reports `MissingFreezeCertificate` whichever answer comes first.
+    let (freeze, sums, proof, result) = futures_util::join!(
+        client.freeze(id),
+        client.sums(id),
+        client.counted_proof(id, receipt),
+        client.result(id),
+    );
+    let certificate = freeze?
         .certificate
         .ok_or(VerifyError::MissingFreezeCertificate)?;
     Ok(LightEvidence {
         key_set,
         organizer_sig,
         certificate,
-        sums: client.sums(id).await?,
-        proof: client.counted_proof(id, receipt).await?,
-        result: client.result(id).await?,
+        sums: sums?,
+        proof: proof?,
+        result: result?,
     })
 }

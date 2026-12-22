@@ -2014,7 +2014,9 @@ current-thread runtime they block it.
 same question from a few hundred kilobytes, whatever the number of ballots. It reads `GET
 /elections/{id}`, the certificate from `GET /freeze`, `GET /sums` (the `CommitmentSums` encoding
 of the frozen counted set), `GET /counted/{digest}` (the receipt's Merkle path, or the two
-neighbouring leaves that show it absent) and `GET /result`; no log, census or batch. It checks, in
+neighbouring leaves that show it absent) and `GET /result`, the last four together after the key set
+and the params pin pass, their errors taken in that order (an unfrozen election is
+`MissingFreezeCertificate` whatever else fails); no log, census or batch. It checks, in
 order: the key set and the organizer's signature; that the authenticated params equal
 `expected_params` (a difference is `ReceiptError::ReceiptParams`: the receipt is unsigned, so it
 is not evidence against the hub) and are verified; the freeze certificate (r distinct trusted acks over one freeze); that the
