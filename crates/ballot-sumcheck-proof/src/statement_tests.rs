@@ -724,11 +724,18 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
             "neg_tampered_final_poly_rejected",
             "neg_tampered_leaf_rejected",
             "neg_wrong_pow_rejected",
+            "neg_wrong_fold_pow_rejected",
+            "neg_wrong_batch_pow_rejected",
         ],
         &[
             "kill_final_check_off_passes_last_layer",
             "kill_final_claim_check_off_passes_last_round_shift",
         ],
+    ),
+    (
+        "ZK-PADS",
+        &["zk_no_candidate_ballot_is_singled_out_at_the_leak_shapes"],
+        &["kill_single_pad_singles_out_the_ballot_at_the_leak_shapes"],
     ),
 ];
 
@@ -1167,4 +1174,161 @@ fn layout_helpers_and_bounded_match_the_circuit() {
         include_str!("bounded.rs"),
         include_str!("../../wardens-circuit/src/bounded.rs")
     );
+}
+
+// --- Zero-knowledge leak enumeration at the shapes a single pad exposed ---------------------
+
+/// The policies whose one-pad layout filled a block exactly (STATEMENT.md "Zero knowledge"):
+/// seven fields of `0..3` (V and its bit blocks), seven approval fields (the cost block holds
+/// the yes count), and ranked ballots of 3 and 6 options (DIF and INV hold the differences).
+fn leak_shapes() -> Vec<(BallotMode, u64)> {
+    let values = |n: u8, max: u64| BallotMode {
+        num_fields: n,
+        min_value: 0,
+        max_value: max,
+        unique_values: false,
+        cost_exponent: 1,
+        max_value_sum: max * u64::from(n),
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: true,
+    };
+    let ranked = |n: u8| BallotMode {
+        num_fields: n,
+        min_value: 1,
+        max_value: u64::from(n),
+        unique_values: true,
+        cost_exponent: 1,
+        max_value_sum: u64::from(n) * (u64::from(n) + 1) / 2,
+        min_value_sum: u64::from(n) * (u64::from(n) + 1) / 2,
+        cost_from_weight: false,
+        weighted: false,
+    };
+    vec![
+        (values(7, 3), 1),
+        (values(7, 1), 1),
+        (ranked(3), 1),
+        (ranked(6), 1),
+    ]
+}
+
+/// Every in-mode ballot of `mode`.
+fn candidate_ballots(mode: &BallotMode, weight: u64) -> Vec<Vec<u64>> {
+    let n = usize::from(mode.num_fields);
+    let span = mode.max_value - mode.min_value + 1;
+    let total = span.pow(n as u32);
+    (0..total)
+        .map(|mut c| {
+            (0..n)
+                .map(|_| {
+                    let v = mode.min_value + c % span;
+                    c /= span;
+                    v
+                })
+                .collect::<Vec<u64>>()
+        })
+        .filter(|votes| {
+            wardens_ballot::mode::check_ballot(mode, votes, weight, weight.max(1)).is_ok()
+        })
+        .collect()
+}
+
+/// Proves `votes` under `mode` and returns `(consistent, total)` over the candidate ballots:
+/// one is consistent when, at every block the zero-checks reveal (ZC-F, ZC-P, ZC-S), the
+/// revealed value minus its live contribution lies in the `F`-span of the pads' `eq` weights.
+fn consistent_candidates(
+    mode: BallotMode,
+    weight: u64,
+    votes: &[u64],
+    seed: u64,
+) -> (usize, usize) {
+    use crate::ballot::fill_ballot_blocks;
+    use crate::claims::{eq_index, zc_f_column_blocks, zc_p_column_blocks, zc_s_column_blocks};
+    use crate::field::k_to_base;
+    use crate::layout::Block;
+    let f = fixture_with_census(5, 3, mode, weight.max(1), 4, 4, seed);
+    let p = SumcheckProver::new(f.policy.clone()).unwrap();
+    let (_, pkg, w) = f.ballot(0, votes, weight, &mut StdRng::seed_from_u64(seed));
+    let bytes = p.prove(&pkg, &w, weight).expect("prove");
+    let record = p.verify_recorded(&pkg, weight, &bytes).expect("verify");
+    let proof = crate::prover::decode::<crate::pcs::fri::FriPcs>(p.profile, &bytes).unwrap();
+    let layout = &p.layout;
+    // Blocks and reveals, zero-check by zero-check in transcript order.
+    let mut zc_blocks: Vec<Vec<Block>> = vec![zc_f_column_blocks(layout, &mode)];
+    zc_blocks.extend(zc_p_column_blocks(layout));
+    zc_blocks.push(zc_s_column_blocks(layout));
+    let mut reveals: Vec<(Block, Vec<K>, K)> = Vec::new();
+    for (i, blocks) in zc_blocks.iter().enumerate() {
+        let sigma = &record.sumchecks[i].challenges;
+        for (j, b) in blocks.iter().enumerate() {
+            assert_eq!(sigma.len(), b.len.trailing_zeros() as usize);
+            let value = proof.zero_checks[i].final_evals[j].into_k().unwrap();
+            reveals.push((*b, sigma.clone(), value));
+        }
+    }
+    let candidates = candidate_ballots(&mode, weight);
+    let total = candidates.len();
+    let mut scratch = vec![F::ZERO; layout.n];
+    let consistent = candidates
+        .iter()
+        .filter(|cand| {
+            for c in scratch.iter_mut() {
+                *c = F::ZERO;
+            }
+            fill_ballot_blocks(layout, &mode, weight, cand, &mut scratch).expect("fill");
+            reveals.iter().all(|(b, sigma, value)| {
+                let live: K = (0..b.live)
+                    .map(|x| eq_index(x, sigma) * K::from(scratch[b.offset + x]))
+                    .sum();
+                let diff = *value - live;
+                // The pads' eq weights as F-vectors; consistent iff diff is in their span.
+                let pads: Vec<(F, F)> = (b.live..b.len)
+                    .map(|x| k_to_base(eq_index(x, sigma)))
+                    .collect();
+                let (d0, d1) = k_to_base(diff);
+                let spans_k = pads
+                    .iter()
+                    .any(|a| pads.iter().any(|c| a.0 * c.1 - a.1 * c.0 != F::ZERO));
+                spans_k
+                    || pads
+                        .iter()
+                        .any(|a| (a.0, a.1) != (F::ZERO, F::ZERO) && a.0 * d1 - a.1 * d0 == F::ZERO)
+                    || diff == K::ZERO
+            })
+        })
+        .count();
+    (consistent, total)
+}
+
+/// With two pads per opened block, a proof reveals nothing about which in-mode ballot was
+/// cast: at every leak shape, every candidate ballot is consistent with every revealed value.
+#[test]
+fn zk_no_candidate_ballot_is_singled_out_at_the_leak_shapes() {
+    for (i, (mode, weight)) in leak_shapes().into_iter().enumerate() {
+        let votes = candidate_ballots(&mode, weight)[3].clone();
+        let (consistent, total) = consistent_candidates(mode, weight, &votes, 0x1EA0 + i as u64);
+        eprintln!("shape {i}: {consistent} of {total} candidates consistent");
+        assert_eq!(
+            consistent, total,
+            "shape {i}: {consistent} of {total} candidates"
+        );
+    }
+}
+
+/// `ZK-PADS` off restores the one-pad layout: at every leak shape some block's reveal is one
+/// base equation on the live cells, and the real ballot is the only consistent candidate.
+#[test]
+fn kill_single_pad_singles_out_the_ballot_at_the_leak_shapes() {
+    crate::groups::with_disabled(&["ZK-PADS"], || {
+        for (i, (mode, weight)) in leak_shapes().into_iter().enumerate() {
+            let votes = candidate_ballots(&mode, weight)[3].clone();
+            let (consistent, total) =
+                consistent_candidates(mode, weight, &votes, 0x1EA0 + i as u64);
+            eprintln!("shape {i} (one pad): {consistent} of {total} candidates consistent");
+            assert_eq!(
+                consistent, 1,
+                "shape {i}: one pad should single out the ballot"
+            );
+        }
+    });
 }

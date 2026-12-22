@@ -238,17 +238,21 @@ column at `deg ≤ N` or better, which is what `U-LIN-DEG` needs.
 - `WHIR` (`src/pcs/whir.rs`): Basefold's commitment and sumcheck-with-folds with the
   three WHIR changes. The domain only halves per round (`L_{i+1} = L_i²`, `whir::rounds`),
   so a fold of `k` variables improves the rate by `2^{k−1}` and round `i` draws
-  `t_i = ⌈t_0·log_blowup / log2(1/ρ_i)⌉` queries (the per-query error of the Johnson
-  regime is `≈ √ρ_i`); after `β` and after every committed fold the verifier samples an
-  out-of-domain point `z_ood` and the prover answers `ĝ(z_ood)`; and a query's folded value
-  `ĝ_{i+1}(y)` with `y = x^{2^{k_i}}` is the multilinear value at `(y, y², …)`, so it is
-  not re-opened in the next layer but joins the out-of-domain claim as an `eq`-constraint
-  of the next sumcheck, weighted by powers of a fresh `γ` drawn after the folded values.
-  The weight is a list of `(coef, point)` pairs for the verifier (folded by each round's
-  challenges) and the sum of their `eq` tables for the prover; after the last round the
-  prover sends the final coefficients, the last layer's queries are checked against them
-  and the claim against `Σ_c coef_c·f̃_final(point_c)`. Round `0` folds `k_0 = 2` variables
-  (the input openings stay as wide as FRI's), later rounds `k = 4`.
+  the queries its profile schedules (`Profile::num_queries` for round 0, `query_schedule`
+  after); after `β` and after every committed fold the verifier samples `OOD_SAMPLES = 2`
+  out-of-domain points `z_ood` and the prover answers `ĝ(z_ood)` at each; and a query's
+  folded value `ĝ_{i+1}(y)` with `y = x^{2^{k_i}}` is the multilinear value at `(y, y², …)`,
+  so it is not re-opened in the next layer but joins the out-of-domain claims as an
+  `eq`-constraint of the next sumcheck, weighted by powers of a fresh `γ` drawn after the
+  folded values. The weight is a list of `(coef, point)` pairs for the verifier (folded by
+  each round's challenges) and the sum of their `eq` tables for the prover; after the last
+  round the prover sends the final coefficients, the last layer's queries are checked
+  against them and the claim against `Σ_c coef_c·f̃_final(point_c)`. Every challenge whose
+  round the §Profiles accounting charges sits behind its own grind: `batch_pow_bits` before
+  `β`, `γ_0` and each `γ_i`, `fold_pow_bits[i]` before each folding challenge of round `i`,
+  `query_pow_bits` before each round's query positions; a zero-bit grind leaves the
+  transcript untouched. Round `0` folds `k_0 = log_first_fold` variables, later rounds
+  `max_log_arity`.
 
 ## §Transcript
 
@@ -288,7 +292,11 @@ column at `deg ≤ N` or better, which is what `U-LIN-DEG` needs.
   g_top = c }` for FRI, or `Multilinear { rounds_flat }` with the `3·log N` values of the
   collapse sumcheck; the decoder refuses the other kind for the backend;
 - `pcs_opening`: the backend's typed opening (`Pcs::Proof`), decoded under the same
-  budget and re-encode check as the rest;
+  budget and re-encode check as the rest. WHIR's (`pcs::whir::WhirProof`) carries the
+  grinding witnesses before `β` and `γ_0`, the two initial out-of-domain answers, and per
+  round the fold witnesses (one per folding challenge), the round polynomials, the next
+  root with its two out-of-domain answers and its `γ` witness (absent in the last round),
+  the query witness and the opened leaves; the verifier refuses any other shape;
 
 Decoding (`src/wire.rs::decode_proof`, `src/bounded.rs`): refuse anything above
 `MAX_PROOF_BYTES`; check the version byte against the configured profile; postcard-decode
@@ -309,17 +317,30 @@ the two proofs at identical FRI isolates the sumcheck change. `B4` (version byte
 is the low-blowup profile: log blowup 2, 93 queries, 16-bit query PoW, final poly len 16,
 arity 4. The profile's version byte is the first byte of the proof; its high nibble names
 the backend (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7` WHIR) and its low nibble the
-profile (`9` B16, `A` B4; the high bit marks the current wire revision), a range outside
-every byte the ballot STARK or the complaint proof uses or reserves (SPEC.md "Version
-constants"); the verifier refuses any other
+profile (`9` B16, `A` B4; for WHIR `B` B16, `C` B4, `D` W6, `E` W5; the high bit marks the
+current wire revision), a range outside every byte the ballot STARK or the complaint proof
+uses or reserves (SPEC.md "Version constants"); the verifier refuses any other
 (`neg_wire::other_profile_version_byte_is_refused`).
 
-Every other backend has the same two profiles with the same rate, query count and PoW
+Every other backend has the same two profiles with the same rate, query count and query PoW
 (`config::ALL_PROFILES`), so the benchmark compares the schemes at one proximity dial;
 they open four base columns at the collapse point instead of ten at `ζ`:
 `BASEFOLD_B16`/`B4` (`0x59`/`0x5A`, `k_0 = k = 2` as FRI's arity 4), `LIGERO_B16`/`B4`
-(`0x69`/`0x6A`, `num_queries` opened columns), `WHIR_B16`/`B4` (`0x79`/`0x7A`, `k_0 = 2`,
-`k = 4`, `num_queries` in round 0 and fewer after).
+(`0x69`/`0x6A`, `num_queries` opened columns), `WHIR_B16`/`B4` (`0x7B`/`0x7C`, `k_0 = 2`,
+`k = 4`, `num_queries` in round 0 and `query_schedule = ⌈t_0·log_blowup / log2(1/ρ_i)⌉`
+after, no fold or batch grinding).
+
+WHIR has two more profiles, parameterised for 100 proven bits rather than for the shared
+dial (`config::WHIR_W6`, `WHIR_W5`; chosen by `security::whir_profile_search` as the
+smallest proofs whose every grind stays at or under 20 bits):
+
+| profile | byte | log blowup | `k_0`, `k` | final poly | queries per round | query PoW | fold PoW per round | batch PoW |
+|---|---|---|---|---|---|---|---|---|
+| W6 | `0x7D` | 6 | 4, 4 | 32 | 29, 19, 14 | 20 | 14, 16, 18 | 16 |
+| W5 | `0x7E` | 5 | 3, 4 | 32 | 36, 25, 17, 13 | 20 | 12, 13, 15, 17 | 14 |
+
+Both draw `OOD_SAMPLES = 2` out-of-domain points per committed layer, as every WHIR
+profile does.
 
 Security bits per profile at the crate's two operating sizes
 (`src/security.rs::bits_table_at_both_profiles_and_sizes`). `max_combo = 1` (one opening
@@ -341,28 +362,55 @@ pins. Field-arithmetic terms (sumcheck round polynomials and U-LIN batching) are
 by `terms / |K|` with `|K| ≈ 2^128` and well under 1,500 total functionals, i.e. under
 `2^−110` per term.
 
-The other backends are accounted with FRI's query-phase term only
+Basefold and Ligero are accounted with FRI's query-phase term only
 (`security::bits_table_every_backend`): each query of a Reed–Solomon proximity test at
 rate `ρ` passes a cheating prover with probability at most `α = (1 + 1/(2m))·√ρ` in the
-Johnson regime (the correlated-agreement theorem for RS codes; `m` as `best_ldr_m` picks
-for the FRI profile of the same rate) and `ρ` under the random-words conjecture, so `t`
-queries with 16 PoW bits give `16 − t·log2(α)` bits. Basefold and Ligero test one rate;
-WHIR tests round `i` at its own rate with `t_i` queries and the bound is the minimum over
-rounds. Ligero is accounted at its real rate `(ℓ + t)/(ℓ·2^{log_blowup})`, the `t` pad
+Johnson regime (`m` as `best_ldr_m` picks for the FRI profile of the same rate) and `ρ`
+under the random-words conjecture, so `t` queries with 16 PoW bits give `16 − t·log2(α)`
+bits. Ligero is accounted at its real rate `(ℓ + t)/(ℓ·2^{log_blowup})`, the `t` pad
 coefficients included (`ligero::shape` picks `ℓ = 1024` at `N = 2^15` and `2048` at
-`N = 2^17` for `B16`, `2048` and `4096` for `B4`). The commit-phase line-count term that
-caps FRI below 100 is not modelled, and Basefold's and WHIR's list-decoding soundness
-assumes mutual correlated agreement up to the Johnson bound (proven only up to unique
-decoding), so these figures are the papers' conjectured-regime bounds, not proven ones.
+`N = 2^17` for `B16`, `2048` and `4096` for `B4`). Their folding and batching terms are not
+modelled, and the mutual-correlated-agreement theorems below do not cover Basefold's
+interleaved fold or Ligero's row test beyond unique decoding, so these two columns are
+recorded figures, not proven ones.
 
-| backend-profile | N | conjectured | Johnson | queries |
+| backend-profile | N | conjectured | Johnson (query phase) | queries |
 |---|---|---|---|---|
 | basefold-b16 | 2^15, 2^17 | 200.00 | 97.77 | 46 |
 | basefold-b4 | 2^15 / 2^17 | 202.00 | 98.26 / 96.21 | 93 |
 | ligero-b16 | 2^15 / 2^17 | 197.08 / 198.53 | 96.31 / 97.03 | 46 |
 | ligero-b4 | 2^15 / 2^17 | 196.04 / 198.99 | 95.28 / 94.71 | 93 |
-| whir-b16 | 2^15, 2^17 | 200.00 | 97.77 | 46 + 37 + 23 + 17 |
-| whir-b4 | 2^15 / 2^17 | 202.00 | 98.26 / 96.21 | 93 + 62 + 31 + 21 |
+
+WHIR is accounted round by round (`security::whir_terms`), every term over `K` with
+`⌊log2 |K|⌋ = 127` and each boosted by the grind before its challenge: the `β` batching of
+the four opened columns (DKT26 line-MCA proximity gap for a degree-3 curve, and the claim
+combination `(c − 1)·L⁺/|K|`), the `γ_0` combination, and per round `i` the weaker of the
+arity-2 proximity gap and the fold-sumcheck term `L⁺/|K|` for its folding challenges
+(`fold_pow_bits[i]`), the two out-of-domain samples `L⁺²·(2^{n_i}/|K|)²` (STIR Lemma 4.5),
+the `t_i` queries `t_i·log2(1/(1 − δ_i))` (`query_pow_bits`) and the `γ_i` combination of
+the `OOD_SAMPLES + t_i` claims (`batch_pow_bits`). Two readings of the proximity theorems
+give two proven figures, each the minimum over every term: the fixed-margin Johnson reading
+(`p3-security`'s `JohnsonBound`: `δ = 1 − √ρ − η`, `η = √ρ/20`, the classical list size
+`1/(2η√ρ)` and the DKT26 count at `m = 10`) and the explicit-`m` reading (BCHKS25
+`α = (1 + 1/(2m))·√ρ` and list size `(m + ½)/√ρ`, the DKT26 count at that `m`, the best
+`m ∈ [3, 1000]`). Mutual correlated agreement for Reed–Solomon codes is proven up to the
+Johnson bound (Haböck, ePrint 2025/2110; Bordage, Chiesa, Guan, Manzur, CCC 2026), so both
+readings are theorems, not conjectures. A profile is proven at 100 bits when both clear 100
+at `N ∈ {2^15, 2^17}` (`security::whir_terms_clear_the_target_at_the_hundred_bit_profiles`);
+`security::hundred_bit_profiles_need_every_grind` shows each grinding site of W6 and W5 is
+load-bearing. The equal-dial WHIR profiles grind only before their queries, so their later
+rounds' proximity-gap term binds under 100:
+
+| backend-profile | N | conjectured | fixed margin (binding term) | explicit `m` (binding term) | queries |
+|---|---|---|---|---|---|
+| whir-b16 | 2^15 | 200.00 | 88.36 (fold 3) | 93.12, m = 3 (fold 3) | 46 + 37 + 23 + 17 |
+| whir-b16 | 2^17 | 200.00 | 86.40 (fold 3) | 91.15, m = 3 (fold 3) | 46 + 37 + 23 + 17 |
+| whir-b4 | 2^15 | 202.00 | 92.36 (fold 3) | 95.16, m = 5 (fold 3) | 93 + 62 + 31 + 21 |
+| whir-b4 | 2^17 | 202.00 | 90.40 (fold 3) | 93.20, m = 4 (queries 0) | 93 + 62 + 31 + 21 |
+| whir-w6 | 2^15 | 188.00 | 102.40 (fold 2) | 102.83, m = 9 (fold 2) | 29 + 19 + 14 |
+| whir-w6 | 2^17 | 188.00 | 100.41 (fold 2) | 102.38, m = 6 (queries 2) | 29 + 19 + 14 |
+| whir-w5 | 2^15 | 190.00 | 102.40 (fold 2) | 103.32, m = 8 (fold 2) | 36 + 25 + 17 |
+| whir-w5 | 2^17 | 189.00 | 100.39 (fold 3) | 102.66, m = 5 (queries 2) | 36 + 25 + 17 + 13 |
 
 ## §Zero knowledge
 
@@ -391,11 +439,50 @@ Three independent masking sources cover three disjoint reveal sets.
   `statement_tests::zk_block_reveals_are_consistent_with_every_candidate`).
 
 Honest-verifier zero-knowledge is the claim: on an honest witness, the proof's reveal is
-statistically close to a simulation from the public values alone. The simulator uses the
-Libra masks for the ZC transcripts, the uniform `R` for the PCS opens and the pads for
-the block-point evals; `statement_tests::zk_revealed_values_are_fresh` checks that two
-proofs of the same witness differ in every opened value, mask sum and query. The prover
-is not constant time; see §Not constant time.
+statistically close to a simulation from the public values alone. The simulator works
+reveal class by reveal class, in transcript order, drawing the verifier's challenges as the
+honest transcript would:
+
+1. Zero-check transcripts. Each round polynomial of a zero-check is the honest one plus
+   the Libra mask's round polynomial; the mask coefficients are uniform in `K` and the
+   mask has the round's degree (`every_mask_degree_covers_its_round_degree`), so the
+   simulator draws uniform round polynomials consistent with the running claim and sets
+   the mask sum `G_S` to make the first claim hold. The final evaluations are block-point
+   reveals, handled in 3.
+2. PCS reveals. Every value the opening exposes is an `R̃`-functional plus a `w̃`- or
+   `h̃`-functional at the same point: the collapse round coefficients, `δ_R`, the opened
+   values, the backend's round coefficients and every queried codeword position. The
+   `eq` vectors of the `R` observations have rank `count − (2·log N + 1)` over `K`
+   (`zk_mask_rank_is_full`), the deficit being exactly the sumcheck relations the verifier
+   recomputes, so the simulator draws the free observations uniformly in `K` and derives
+   the rest from the relations; `R` uniform makes the honest distribution identical.
+3. Block-point evaluations. A reveal of block `b` at `σ` is
+   `Σ_live eq(σ,x)·w_x + Σ_pads eq(σ,x)·p_x`; with two uniform base pads whose `eq`
+   weights are `F`-independent (asserted by `Layout`, tested at every policy shape by
+   `zk_every_opened_block_has_two_pads` and on real proofs by
+   `zk_block_reveals_are_consistent_with_every_candidate` and
+   `zk_no_candidate_ballot_is_singled_out_at_the_leak_shapes`) the reveal is uniform in
+   `K` whatever the live cells, so the simulator draws it uniformly. The `PADW` and
+   `h`-random blocks play the same role for the positions the PCS opens in the clear
+   (`Profile::w_reveals` plus two pads per opening point, `POINT_OPENINGS`).
+4. Merkle data. Leaves carry two uniform Goldilocks salts, so the paths and roots are
+   those of random leaves; the simulator commits to random columns.
+
+Each step's reveal is exactly uniform (or determined by earlier reveals through public
+relations), so the simulation is perfect up to the Merkle commitments, which hide
+computationally. `statement_tests::zk_revealed_values_are_fresh` checks that two proofs
+of the same witness differ in every opened value, mask sum and query. The prover is not
+constant time; see §Not constant time.
+
+The one-pad layout leaked: a `K` reveal is two base equations, one pad absorbs one, and the
+other was a public linear equation on the live cells. Wherever `live + 1` was a power of
+two the block was filled exactly (seven fields of `0..3`, seven approval fields whose cost
+block holds the yes count, ranked ballots of 3 or 6 options in DIF and INV) and
+enumerating the candidate ballots from the proof, the package and the policy singled out
+the real one. `zk_no_candidate_ballot_is_singled_out_at_the_leak_shapes` repeats that
+enumeration on today's proofs at those four shapes and finds every candidate consistent;
+`kill_single_pad_singles_out_the_ballot_at_the_leak_shapes` turns `ZK-PADS` off (the
+one-pad layout) and finds exactly one.
 
 Hedge: all prover randomness (`R`, pads, Libra masks, Merkle salts, Ligero row pads) is
 derived from OS entropy mixed with the witness secrets (the warden seeds and the Shamir
@@ -434,7 +521,8 @@ Every ID has at least one `neg_*` and one `kill_*` test, read from the registry 
 
 | `PCS/BASEFOLD` | `neg_fold_layer_is_refused_by_the_fold_check`, `neg_final_poly_shift_is_refused_by_the_final_check` | `kill_fold_check_off_passes_fold_layer`, `kill_final_check_off_passes_final_poly_shift` |
 | `PCS/LIGERO` | `neg_row_off_code_is_refused_by_the_column_check`, `neg_wrong_claim_is_refused_by_the_evaluation_check` | `kill_column_check_off_passes_row_off_code`, `kill_evaluation_check_off_passes_wrong_claim` |
-| `PCS/WHIR` | `neg_last_layer_is_refused_by_the_final_check`, `neg_last_round_shift_is_refused_by_the_final_claim_check` | `kill_final_check_off_passes_last_layer`, `kill_final_claim_check_off_passes_last_round_shift` |
+| `PCS/WHIR` | `neg_last_layer_is_refused_by_the_final_check`, `neg_last_round_shift_is_refused_by_the_final_claim_check`, `neg_wrong_fold_pow_rejected`, `neg_wrong_batch_pow_rejected` | `kill_final_check_off_passes_last_layer`, `kill_final_claim_check_off_passes_last_round_shift` |
+| `ZK-PADS` | `zk_no_candidate_ballot_is_singled_out_at_the_leak_shapes` | `kill_single_pad_singles_out_the_ballot_at_the_leak_shapes` |
 
 The hand-written backends' negative tests use prover-side tampers (`pcs::*::Tamper`) that
 commit Merkle-valid, transcript-consistent but off-protocol data, so each proximity check
@@ -448,9 +536,11 @@ a `neg_*` test but no kill switch: the one documented exception.
 Zero knowledge has its own regression tests: `zk_every_opened_block_has_two_pads` (the
 `PADS` rule of every layout), `zk_block_reveals_are_consistent_with_every_candidate` (on a
 real proof, the `V` block's reveal at `σ_F` admits every one of the `4^8` candidate ballots,
-because the two pads' `eq` weights span `K` over `F`), `zk_mask_rank_is_full` and
-`every_mask_degree_covers_its_round_degree`. `tests/wire.rs` fuzzes the decoder and
-`verify` of every backend, FRI included, with random, truncated and bit-flipped bytes.
+because the two pads' `eq` weights span `K` over `F`), the `ZK-PADS` pair above (the
+candidate enumeration at the four shapes the one-pad layout exposed, §Zero knowledge),
+`zk_mask_rank_is_full` and `every_mask_degree_covers_its_round_degree`. `tests/wire.rs`
+fuzzes the decoder and `verify` of every backend, FRI included, with random, truncated and
+bit-flipped bytes.
 
 ## §Not constant time
 
@@ -461,15 +551,16 @@ inputs, the proof bytes and the policy, so it is independent of any secret.
 
 ## §Security status
 
-The figures of `BENCHMARK.md` compare the backends and the STARK at one proximity dial, not
-at one proven security. FRI at `N = 2^15` to `2^17` has 94.6 to 97.9 proven Johnson bits
-(§Profiles), under the project's 100-bit bar that the STARK's `P16x4` meets at its shorter
-trace; Basefold, Ligero and WHIR are accounted by their query phase only, under a
-correlated-agreement assumption proven only up to unique decoding, and have no proven figure
-beyond it. Conjectured figures above 128 are capped at 128 by the field and the hash. Closing
-the proven gap at these `N` most likely needs a larger extension field, not more queries.
-The three hand-written backends have no external reference vectors: their tests are
-self-consistency, and they are unaudited.
+Two WHIR profiles, `W6` and `W5`, are proven at 100 bits under both readings of §Profiles
+at `N ∈ {2^15, 2^17}`, every term of the opening accounted and every challenge ground. The
+rest of the crate compares the backends and the STARK at one proximity dial, not at one
+proven security: FRI at these `N` has 94.6 to 97.9 proven Johnson bits, under the project's
+100-bit bar that the STARK's `P16x4` meets at its shorter trace; the equal-dial WHIR
+profiles 86 to 95; Basefold and Ligero are accounted by their query phase only and the
+Johnson-bound mutual-correlated-agreement theorems do not cover them, so they have no proven
+figure. Conjectured figures above 128 are capped at 128 by the field and the hash. The three
+hand-written backends have no external reference vectors: their tests are self-consistency
+plus a negative and a kill test per check, and they are unaudited.
 
 ## §Follow-ups
 
@@ -480,3 +571,5 @@ self-consistency, and they are unaudited.
 - Alignment-gap randomisation: the gaps between adjacent blocks are filled with uniform
   F today; a formal rank check against the gap coefficients would make the pad
   argument apply to the gap positions the PCS could reveal under future opening schemes.
+- Basefold and Ligero fold and batching terms in `security.rs`, or their removal if WHIR
+  stays the only backend worth carrying.

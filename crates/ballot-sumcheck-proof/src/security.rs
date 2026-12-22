@@ -5,41 +5,46 @@
 //! `log_trace_length` is `log N` on the natural domain. Field terms (sumcheck and batching)
 //! are bounded by `terms / |K|` with `|K| = p² ≈ 2^128`, so `modulus_bits = 128`.
 //!
-//! The three other backends share FRI's query-phase accounting: every query of a
-//! Reed–Solomon proximity test at rate `ρ` passes a cheating prover with probability at most
-//! `α = (1 + 1/(2m))·√ρ` in the Johnson (list-decoding) regime (`p3_security::alpha_ldr_m`,
-//! BCHKS25 §4.2) and `ρ` under the random-words conjecture, so `t` queries with `pow` bits
-//! of grinding give `pow − t·log2(α)` bits. Basefold tests one rate, Ligero its real rate
-//! `(ℓ + t)/(ℓ·2^log_blowup)` with the `t` pad coefficients counted; WHIR tests
-//! round `i` at its own rate `ρ_i` with `t_i` queries and its own PoW, and the bound is the
-//! minimum over rounds (union bound). `m` is the one `best_ldr_m` picks for the FRI profile
-//! of the same rate. These are query-phase bounds under the correlated-agreement theorems
-//! each scheme's paper relies on (Basefold and WHIR in the list-decoding regime assume
-//! mutual correlated agreement up to the Johnson bound, proven only up to unique decoding);
-//! the commit-phase line-count term that caps FRI below 100 proven bits is not modelled.
+//! WHIR is charged round by round with `p3-security`'s WHIR terms (`whir_terms`): the
+//! `β` batching of the opened columns (proximity gap and claim combination), the out-of-domain
+//! samples, every folding challenge (the weaker of the arity-2 proximity gap and the
+//! fold-sumcheck term), the queries of every layer and the `γ` combinations, each boosted by
+//! the grind that precedes its challenge (`Profile::{batch_pow_bits, fold_pow_bits,
+//! query_pow_bits}`). The proven figure is the minimum over the terms, in two readings of
+//! the Reed–Solomon proximity theorems (`Reading`); a profile is proven at 100 bits when both
+//! readings clear 100 at every operating size.
 //!
-//! What the tests assert and what they only record:
-//! - Conjectured (random-words) bits ≥ 100 at every (profile, backend, log N) we prove at:
-//!   this is the regime the measurement benchmark reports and the one the STARK's security
-//!   table reports as well.
-//! - Proven UDR and proven Johnson bits are printed and recorded in STATEMENT.md. At
-//!   `N = 2^15 / 2^17` FRI's Johnson bound caps at ~95 bits because the LDR commit-phase
-//!   line-count grows with `N`; the STARK matches `p3-security` at its own smaller trace
-//!   (log 9) where the same 46 queries clear 100 Johnson bits.
+//! Basefold and Ligero keep FRI's query-phase accounting only: `t` queries at rate `ρ` with
+//! `pow` grinding bits give `pow − t·log2(α)`, `α = (1 + 1/(2m))·√ρ` in the Johnson regime
+//! (`p3_security::alpha_ldr_m`, BCHKS25 §4.2) and `ρ` under the random-words conjecture,
+//! `m` as `best_ldr_m` picks for the FRI profile of the same rate; Ligero at its real rate
+//! `(ℓ + t)/(ℓ·2^log_blowup)` with the `t` pad coefficients counted. Their folding and
+//! batching terms are not modelled and their list-decoding soundness is not covered by the
+//! mutual-correlated-agreement theorems WHIR and FRI rely on, so those figures are recorded,
+//! not claimed (STATEMENT.md "Security status").
 
 #![cfg(test)]
 
+use p3_security::SecurityAssumption;
 use p3_security::fri::{FriRegime, best_ldr_m, conjectured_error, proven_error_udr};
-use p3_security::proximity::alpha_ldr_m;
+use p3_security::proximity::{alpha_ldr_m, list_size_ldr_m};
 use p3_security::{InstanceShape, StarkAirParams};
 
 use crate::config::{
-    ALL_PROFILES, B4, B16, BASEFOLD_B4, BASEFOLD_B16, Backend, LIGERO_B4, LIGERO_B16, Profile,
-    WHIR_B4, WHIR_B16,
+    ALL_PROFILES, B4, B16, BASEFOLD_B4, BASEFOLD_B16, Backend, LIGERO_B4, LIGERO_B16, OOD_SAMPLES,
+    Profile, WHIR_B4, WHIR_B16, WHIR_W5, WHIR_W6,
 };
 use crate::pcs::{ligero, whir};
 
+/// Proven Johnson bits every equal-dial profile must keep at the crate's sizes.
 const JOHNSON_FLOOR: f64 = 90.0;
+/// The project's bar for a proven figure (SPEC.md "Security").
+const PROVEN_TARGET: f64 = 100.0;
+/// `⌊log2 |K|⌋` for `K = F_p²`, `p = 2^64 − 2^32 + 1`: the WHIR terms round the field down.
+const K_BITS: usize = 127;
+/// Columns one WHIR opening batches with `β`: `w`, `R_0`, `R_1` of round 1 and `h` of round 2
+/// (`verifier.rs`, the multilinear binding).
+const WHIR_BATCHED_COLUMNS: usize = 4;
 
 /// `FriRegime` from one of the crate's profiles. `commit_pow_bits = 0` matches the FRI
 /// parameters the prover builds (`pcs::fri::fri_parameters`).
@@ -91,7 +96,7 @@ fn bits_of(profile: Profile, log_n: usize) -> (f64, f64, f64, usize) {
     (conj, udr, ldr, m)
 }
 
-/// The FRI profile of the same rate, whose `best_ldr_m` sets `m` for the other backends.
+/// The FRI profile of the same rate, whose `best_ldr_m` sets `m` for Basefold and Ligero.
 fn fri_twin(profile: Profile) -> Profile {
     if profile.log_blowup == B16.log_blowup {
         B16
@@ -128,7 +133,175 @@ fn ligero_rate(profile: Profile, log_n: usize) -> f64 {
     sh.padded_len as f64 / (1u64 << sh.log_code) as f64
 }
 
-/// `(conjectured, Johnson)` query-phase bits of a non-FRI backend at `N = 2^log_n`.
+/// A reading of the Reed–Solomon proximity theorems for the WHIR terms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reading {
+    /// `p3-security`'s `JohnsonBound`: `δ = 1 − √ρ − η` with `η = √ρ/20` (so `m = 10`), the
+    /// classical Johnson list size `1/(2η√ρ)` and the DKT26 line count at `m = 10`.
+    JohnsonFixed,
+    /// BCHKS25 at an explicit `m`: `α = (1 + 1/(2m))·√ρ`, list size `(m + ½)/√ρ` (Theorem
+    /// 4.2) and the DKT26 line count at that `m`.
+    JohnsonAtM(usize),
+}
+
+impl Reading {
+    /// `log2 L⁺` at degree `2^log_degree` and rate `2^−log_inv_rate`.
+    fn list_bits(self, log_degree: usize, log_inv_rate: usize) -> f64 {
+        match self {
+            Reading::JohnsonFixed => {
+                SecurityAssumption::JohnsonBound.list_size_bits(log_degree, log_inv_rate)
+            }
+            Reading::JohnsonAtM(m) => list_size_ldr_m(log_inv_rate, m).log2(),
+        }
+    }
+
+    /// Bits of the proximity-gap term for a random combination of `functions` words.
+    fn prox_gap_bits(self, log_degree: usize, log_inv_rate: usize, functions: usize) -> f64 {
+        match self {
+            Reading::JohnsonFixed => SecurityAssumption::JohnsonBound.prox_gaps_error(
+                log_degree,
+                log_inv_rate,
+                K_BITS,
+                functions,
+            ),
+            Reading::JohnsonAtM(m) => SecurityAssumption::prox_gaps_error_jb_at_m(
+                log_degree,
+                log_inv_rate,
+                K_BITS,
+                functions,
+                m,
+            ),
+        }
+    }
+
+    /// Bits one query buys at rate `2^−log_inv_rate`: `−log2(1 − δ)`.
+    fn per_query_bits(self, log_inv_rate: usize) -> f64 {
+        match self {
+            Reading::JohnsonFixed => -SecurityAssumption::JohnsonBound.log_1_delta(log_inv_rate),
+            Reading::JohnsonAtM(m) => -alpha_ldr_m(log_inv_rate, m).log2(),
+        }
+    }
+
+    /// The `OOD_SAMPLES` out-of-domain samples of one layer: `L⁺²·(2^log_degree / |K|)^s`
+    /// (STIR Lemma 4.5).
+    fn ood_bits(self, log_degree: usize, log_inv_rate: usize) -> f64 {
+        (OOD_SAMPLES * (K_BITS - log_degree)) as f64
+            - 2.0 * self.list_bits(log_degree, log_inv_rate)
+    }
+
+    /// One folding challenge of the sumcheck: `L⁺ / |K|` with the union bound over the list.
+    fn fold_sumcheck_bits(self, log_degree: usize, log_inv_rate: usize) -> f64 {
+        K_BITS as f64 - self.list_bits(log_degree, log_inv_rate) - 1.0
+    }
+
+    /// Combining `claims` claims with powers of one challenge: `(claims − 1)·L⁺ / |K|`.
+    fn claims_bits(self, log_degree: usize, log_inv_rate: usize, claims: usize) -> f64 {
+        if claims <= 1 {
+            return f64::INFINITY;
+        }
+        K_BITS as f64 - ((claims - 1) as f64).log2() - self.list_bits(log_degree, log_inv_rate)
+    }
+
+    /// The `γ_i` combination of the out-of-domain and `queries` query claims on the next
+    /// layer: `(OOD_SAMPLES + queries)·L⁺ / |K|` with the union bound.
+    fn combination_bits(self, log_degree: usize, log_inv_rate: usize, queries: usize) -> f64 {
+        K_BITS as f64
+            - ((OOD_SAMPLES + queries) as f64).log2()
+            - self.list_bits(log_degree, log_inv_rate)
+            - 1.0
+    }
+}
+
+/// One round-by-round term of a WHIR opening, grinding included.
+#[derive(Clone, Debug)]
+struct Term {
+    label: String,
+    bits: f64,
+}
+
+/// Every term of a WHIR opening of `profile` at `N = 2^log_n` under `reading` (module doc).
+fn whir_terms(profile: Profile, log_n: usize, reading: Reading) -> Vec<Term> {
+    let rounds = whir::rounds(&profile, log_n).unwrap_or_default();
+    let (Some(first), Some(_)) = (rounds.first(), rounds.last()) else {
+        return Vec::new();
+    };
+    let batch = profile.batch_pow_bits as f64;
+    let query = profile.query_pow_bits as f64;
+    let rate0 = first.log_l - first.n;
+    let mut terms = vec![
+        Term {
+            label: "beta prox-gap".into(),
+            bits: reading.prox_gap_bits(first.n, rate0, WHIR_BATCHED_COLUMNS) + batch,
+        },
+        Term {
+            label: "beta claims".into(),
+            bits: reading.claims_bits(first.n, rate0, WHIR_BATCHED_COLUMNS) + batch,
+        },
+        Term {
+            label: "ood 0".into(),
+            bits: reading.ood_bits(first.n, rate0),
+        },
+        Term {
+            label: "gamma 0".into(),
+            bits: reading.claims_bits(first.n, rate0, OOD_SAMPLES + 1) + batch,
+        },
+    ];
+    for (i, rd) in rounds.iter().enumerate() {
+        let rate = rd.log_l - rd.n;
+        let fold = reading
+            .prox_gap_bits(rd.n, rate, 2)
+            .min(reading.fold_sumcheck_bits(rd.n, rate));
+        terms.push(Term {
+            label: format!("fold {i}"),
+            bits: fold + rd.fold_pow as f64,
+        });
+        terms.push(Term {
+            label: format!("queries {i}"),
+            bits: rd.queries as f64 * reading.per_query_bits(rate) + query,
+        });
+        if let Some(next) = rounds.get(i + 1) {
+            let next_rate = next.log_l - next.n;
+            terms.push(Term {
+                label: format!("ood {}", i + 1),
+                bits: reading.ood_bits(next.n, next_rate),
+            });
+            terms.push(Term {
+                label: format!("gamma {}", i + 1),
+                bits: reading.combination_bits(next.n, next_rate, rd.queries) + batch,
+            });
+        }
+    }
+    terms
+}
+
+/// The weakest term and its bits.
+fn weakest(terms: &[Term]) -> (String, f64) {
+    terms.iter().map(|t| (t.label.clone(), t.bits)).fold(
+        ("none".into(), f64::INFINITY),
+        |acc, t| {
+            if t.1 < acc.1 { t } else { acc }
+        },
+    )
+}
+
+/// Proven WHIR bits of `profile` at `N = 2^log_n`: the fixed-margin reading, and the
+/// explicit-`m` reading at the `m ∈ [3, 1000]` that maximises its weakest term.
+fn whir_proven_bits(profile: Profile, log_n: usize) -> ((String, f64), (usize, String, f64)) {
+    let fixed = weakest(&whir_terms(profile, log_n, Reading::JohnsonFixed));
+    let at_m = (3..=1000)
+        .map(|m| {
+            let (label, bits) = weakest(&whir_terms(profile, log_n, Reading::JohnsonAtM(m)));
+            (m, label, bits)
+        })
+        .fold((0, "none".to_string(), f64::NEG_INFINITY), |acc, t| {
+            if t.2 > acc.2 { t } else { acc }
+        });
+    (fixed, at_m)
+}
+
+/// `(conjectured, Johnson)` bits of a non-FRI backend at `N = 2^log_n`: the query phase for
+/// Basefold and Ligero; for WHIR the random-words query phase as the conjectured figure and
+/// the weaker of the two proven readings over every round-by-round term.
 fn backend_bits(profile: Profile, log_n: usize) -> (f64, f64) {
     let (.., m) = bits_of(fri_twin(profile), log_n);
     let pow = profile.query_pow_bits;
@@ -145,14 +318,13 @@ fn backend_bits(profile: Profile, log_n: usize) -> (f64, f64) {
             query_bits_at_rate(ligero_rate(profile, log_n), profile.num_queries, pow, m)
         }
         Backend::Whir => {
-            let rounds = whir::rounds(&profile, log_n).unwrap_or_default();
-            rounds.iter().fold((f64::MAX, f64::MAX), |(c, j), r| {
-                let rate = r.log_l - r.n;
-                (
-                    c.min(conjectured_query_bits(rate, r.queries, pow)),
-                    j.min(johnson_query_bits(rate, r.queries, pow, m)),
-                )
-            })
+            let (fixed, at_m) = whir_proven_bits(profile, log_n);
+            let conj = whir::rounds(&profile, log_n)
+                .unwrap_or_default()
+                .iter()
+                .map(|r| conjectured_query_bits(r.log_l - r.n, r.queries, pow))
+                .fold(f64::INFINITY, f64::min);
+            (conj, fixed.1.min(at_m.2))
         }
     }
 }
@@ -179,9 +351,9 @@ fn bits_table_at_both_profiles_and_sizes() {
     }
 }
 
-/// Query-phase bits of every backend at both sizes (module doc). Conjectured bits clear 100
-/// everywhere; the Johnson figure is recorded in STATEMENT.md and must stay above the
-/// floor FRI itself attains at these sizes.
+/// Bits of every backend at both sizes (module doc): conjectured bits clear 100 everywhere,
+/// the equal-dial profiles keep their recorded floors (WHIR's lower: its fold terms carry
+/// no grinding there) and the 100-bit WHIR profiles clear the project's bar.
 #[test]
 fn bits_table_every_backend() {
     eprintln!("backend-profile  log_N  conjectured  johnson  queries");
@@ -210,10 +382,78 @@ fn bits_table_every_backend() {
                 "{} N=2^{log_n}: conjectured {c:.2} < 100",
                 profile.label()
             );
+            let floor = match (profile.backend, profile.name) {
+                (Backend::Whir, "W6" | "W5") => PROVEN_TARGET,
+                (Backend::Whir, _) => WHIR_DIAL_FLOOR,
+                _ => JOHNSON_FLOOR,
+            };
             assert!(
-                j >= JOHNSON_FLOOR,
-                "{} N=2^{log_n}: Johnson {j:.2} < floor {JOHNSON_FLOOR}",
+                j >= floor,
+                "{} N=2^{log_n}: Johnson {j:.2} < floor {floor}",
                 profile.label()
+            );
+        }
+    }
+}
+
+/// Proven floor of the equal-dial WHIR profiles at the crate's sizes: their folding
+/// challenges are not ground, so the later rounds' proximity-gap term binds below FRI's.
+const WHIR_DIAL_FLOOR: f64 = 80.0;
+
+/// Every WHIR term of every WHIR profile, printed, and the 100-bit profiles checked: both
+/// proven readings clear `PROVEN_TARGET` at `N ∈ {2^15, 2^17}` (STATEMENT.md "Profiles").
+#[test]
+fn whir_terms_clear_the_target_at_the_hundred_bit_profiles() {
+    for profile in [WHIR_B16, WHIR_B4, WHIR_W6, WHIR_W5] {
+        for log_n in [15usize, 17] {
+            let (fixed, (m, at_m_label, at_m)) = whir_proven_bits(profile, log_n);
+            eprintln!(
+                "{} N=2^{log_n}: fixed-margin {:.2} ({}), explicit m={m} {:.2} ({at_m_label})",
+                profile.label(),
+                fixed.1,
+                fixed.0,
+                at_m
+            );
+            for t in whir_terms(profile, log_n, Reading::JohnsonAtM(m)) {
+                eprintln!("    {:12} {:>8.2}", t.label, t.bits);
+            }
+            if matches!(profile.name, "W6" | "W5") {
+                assert!(
+                    fixed.1 >= PROVEN_TARGET && at_m >= PROVEN_TARGET,
+                    "{} N=2^{log_n}: {:.2} / {:.2} < {PROVEN_TARGET}",
+                    profile.label(),
+                    fixed.1,
+                    at_m
+                );
+            }
+        }
+    }
+}
+
+/// Each grinding site of the 100-bit profiles is load-bearing: removing it drops the profile
+/// under the target at `N = 2^17` (fold and batch) or the query bits by its depth (query).
+#[test]
+fn hundred_bit_profiles_need_every_grind() {
+    for profile in [WHIR_W6, WHIR_W5] {
+        let no_fold = Profile {
+            fold_pow_bits: &[],
+            ..profile
+        };
+        let no_batch = Profile {
+            batch_pow_bits: 0,
+            ..profile
+        };
+        let no_query = Profile {
+            query_pow_bits: 0,
+            ..profile
+        };
+        for (what, p) in [("fold", no_fold), ("batch", no_batch), ("query", no_query)] {
+            let (fixed, (_, _, at_m)) = whir_proven_bits(p, 17);
+            assert!(
+                fixed.1.min(at_m) < PROVEN_TARGET,
+                "{} without {what} grinding still reads {:.2} / {at_m:.2}",
+                profile.label(),
+                fixed.1
             );
         }
     }
@@ -301,4 +541,180 @@ fn field_term_bits_meet_the_floor() {
     let terms: f64 = 1500.0;
     let bits = 128.0 - terms.log2();
     assert!(bits >= 110.0, "field terms give only {bits:.2} bits");
+}
+
+/// Parameter search behind the 100-bit profiles (run by hand with `--ignored --nocapture`):
+/// for each shape, the smallest per-round query counts and grinds that clear the target in
+/// both proven readings at `N = 2^17`, and the real proof size at ν = 5 and ν = 16.
+#[test]
+#[ignore = "parameter search; prints the candidates behind WHIR_W6 and WHIR_W5"]
+fn whir_profile_search() {
+    use crate::pcs::whir::WhirPcs;
+    use crate::prover::Prover;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use wardens_ballot::mode::BallotMode;
+    use wardens_ballot::testing::fixture_with_census;
+
+    let mode = BallotMode {
+        num_fields: 8,
+        min_value: 0,
+        max_value: 3,
+        unique_values: false,
+        cost_exponent: 2,
+        max_value_sum: 72,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: true,
+    };
+    let f5 = fixture_with_census(5, 3, mode, 10, 6, 6, 0x5EA7);
+    let f16 = fixture_with_census(16, 9, mode, 10, 6, 6, 0x5EA7);
+    let votes = [3u64, 1, 0, 2, 3, 3, 0, 1];
+    let (_, pkg5, w5) = f5.ballot(0, &votes, 7, &mut StdRng::seed_from_u64(1));
+    let (_, pkg16, w16) = f16.ballot(0, &votes, 7, &mut StdRng::seed_from_u64(2));
+
+    let query_pows: Vec<usize> = std::env::var("WHIR_QUERY_POW")
+        .ok()
+        .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_else(|| vec![16, 20, 22]);
+    for log_blowup in [4usize, 5, 6, 7] {
+        for (log_first_fold, max_log_arity) in
+            [(2usize, 4usize), (3, 4), (4, 4), (5, 4), (3, 5), (5, 5)]
+        {
+            for log_final_poly_len in [4usize, 5] {
+                for &query_pow_bits in &query_pows {
+                    let Some(p) = fit_whir_profile(
+                        log_blowup,
+                        log_first_fold,
+                        max_log_arity,
+                        log_final_poly_len,
+                        query_pow_bits,
+                    ) else {
+                        continue;
+                    };
+                    let size = |f: &wardens_ballot::testing::Fixture, pkg, w| {
+                        Prover::<WhirPcs>::with_profile(f.policy.clone(), p)
+                            .ok()
+                            .and_then(|pr| pr.prove(pkg, w, 7).ok())
+                            .map(|b| b.len())
+                            .unwrap_or(0)
+                    };
+                    let s5 = size(&f5, &pkg5, &w5);
+                    let s16 = size(&f16, &pkg16, &w16);
+                    let grind: f64 = whir::rounds(&p, 17)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|r| {
+                            r.k as f64 * 2f64.powi(r.fold_pow as i32)
+                                + 2f64.powi(query_pow_bits as i32)
+                                + 2f64.powi(p.batch_pow_bits as i32)
+                        })
+                        .sum::<f64>()
+                        + 2.0 * 2f64.powi(p.batch_pow_bits as i32);
+                    eprintln!(
+                        "lb={log_blowup} k0={log_first_fold} k={max_log_arity} lfpl={log_final_poly_len} qpow={query_pow_bits} queries={:?} fold_pow={:?} batch_pow={} grind=2^{:.1} size5={s5} size16={s16}",
+                        whir::rounds(&p, 17)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|r| r.queries)
+                            .collect::<Vec<_>>(),
+                        p.fold_pow_bits,
+                        p.batch_pow_bits,
+                        grind.log2()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The smallest WHIR profile of the given shape clearing `PROVEN_TARGET` in both readings at
+/// `N ∈ {2^15, 2^17}`: per-round queries and fold grinds from the weaker reading's terms,
+/// batch grinding from the weakest batching term; `None` when a grind would exceed 24 bits.
+fn fit_whir_profile(
+    log_blowup: usize,
+    log_first_fold: usize,
+    max_log_arity: usize,
+    log_final_poly_len: usize,
+    query_pow_bits: usize,
+) -> Option<Profile> {
+    let base = Profile {
+        name: "fit",
+        backend: Backend::Whir,
+        version: 0x70,
+        log_blowup,
+        num_queries: 1,
+        query_pow_bits,
+        log_final_poly_len,
+        max_log_arity,
+        log_first_fold,
+        query_schedule: &[],
+        fold_pow_bits: &[],
+        batch_pow_bits: 0,
+    };
+    let readings = [Reading::JohnsonFixed, Reading::JohnsonAtM(3)];
+    // Per-query bits are worst at the smallest m, so m = 3 bounds the explicit-m reading.
+    let rounds = whir::rounds(&base, 17)?;
+    let mut queries = Vec::new();
+    let mut fold_pows = Vec::new();
+    for rd in &rounds {
+        let rate = rd.log_l - rd.n;
+        let per_query = readings
+            .iter()
+            .map(|r| r.per_query_bits(rate))
+            .fold(f64::INFINITY, f64::min);
+        let need = (PROVEN_TARGET - query_pow_bits as f64) / per_query;
+        queries.push(need.ceil().max(1.0) as usize);
+        let fold = readings
+            .iter()
+            .map(|r| {
+                r.prox_gap_bits(rd.n, rate, 2)
+                    .min(r.fold_sumcheck_bits(rd.n, rate))
+            })
+            .fold(f64::INFINITY, f64::min);
+        fold_pows.push((PROVEN_TARGET - fold).ceil().max(0.0) as usize);
+    }
+    let leak = |v: Vec<usize>| -> &'static [usize] { Box::leak(v.into_boxed_slice()) };
+    let (first, rest) = queries.split_first()?;
+    let mut p = Profile {
+        num_queries: *first,
+        query_schedule: leak(rest.to_vec()),
+        fold_pow_bits: leak(fold_pows),
+        ..base
+    };
+    // Batch grinding: the weakest of β, γ_0 and every γ_i under both readings.
+    let mut batch = 0usize;
+    loop {
+        p.batch_pow_bits = batch;
+        let worst = [15usize, 17]
+            .iter()
+            .flat_map(|&log_n| {
+                readings.iter().map(move |&r| {
+                    whir_terms(p, log_n, r)
+                        .into_iter()
+                        .filter(|t| t.label.starts_with("beta") || t.label.starts_with("gamma"))
+                        .map(|t| t.bits)
+                        .fold(f64::INFINITY, f64::min)
+                })
+            })
+            .fold(f64::INFINITY, f64::min);
+        if worst >= PROVEN_TARGET {
+            break;
+        }
+        batch += 1;
+        if batch > 24 {
+            return None;
+        }
+    }
+    if p.fold_pow_bits.iter().any(|&b| b > 24) || p.query_pow_bits > 24 {
+        return None;
+    }
+    // Every term, both sizes, both readings (the explicit-m reading at its best m).
+    for log_n in [15usize, 17] {
+        let (fixed, (_, _, at_m)) = whir_proven_bits(p, log_n);
+        if fixed.1 < PROVEN_TARGET || at_m < PROVEN_TARGET {
+            return None;
+        }
+    }
+    Some(p)
 }

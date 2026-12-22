@@ -132,8 +132,13 @@ impl Layout {
         let cb = cost_bits(&p.mode, p.max_weight);
         // Every block opened at a point needs `PADS` uniform entries past its live rows: an
         // opened value lies in K, two base equations, so one base pad leaves one equation on
-        // the live cells (STATEMENT.md "Zero knowledge").
-        let fb = bitlen(n_fields as u64 + 1);
+        // the live cells (STATEMENT.md "Zero knowledge"). `ZK-PADS` off is the one-pad layout.
+        let pads = if crate::groups::on("ZK-PADS") {
+            PADS
+        } else {
+            1
+        };
+        let fb = bitlen(n_fields as u64 + pads as u64 - 1);
         let fb_len = 1usize << fb;
 
         let mut off = 0usize;
@@ -150,7 +155,7 @@ impl Layout {
         off = r.offset + r.len;
 
         let a_live = lanes.saturating_mul(theta.saturating_sub(1));
-        let a_len = pow2_ceil(a_live.saturating_add(PADS));
+        let a_len = pow2_ceil(a_live.saturating_add(pads));
         off = align_up(off, a_len);
         let a = Block {
             offset: off,
@@ -183,7 +188,7 @@ impl Layout {
 
         let (dif, inv) = if unique {
             let pairs = n_fields.saturating_mul(n_fields.saturating_sub(1)) / 2;
-            let plen = pow2_ceil(pairs.saturating_add(PADS));
+            let plen = pow2_ceil(pairs.saturating_add(pads));
             (
                 Some(place(&mut off, pairs, plen)),
                 Some(place(&mut off, pairs, plen)),
@@ -193,7 +198,7 @@ impl Layout {
         };
 
         let s_live = 1usize.saturating_add(2usize.saturating_mul(cb));
-        let s_len = pow2_ceil(s_live.saturating_add(PADS));
+        let s_len = pow2_ceil(s_live.saturating_add(pads));
         let s = Block {
             offset: {
                 off = align_up(off, s_len);
@@ -248,7 +253,7 @@ impl Layout {
         // PADW: aligned random block. 256 is also the h-random block size; both must cover
         // the backend's clear reveals plus two base pads per point `w` or `h` is opened at
         // (STATEMENT.md "Zero knowledge", `Profile::w_reveals`).
-        let pad_min = profile.w_reveals().saturating_add(PADS * POINT_OPENINGS);
+        let pad_min = profile.w_reveals().saturating_add(pads * POINT_OPENINGS);
         let pad_len = pow2_ceil(pad_min.max(256));
         off = align_up(off, pad_len);
         let padw = Block {
@@ -282,7 +287,7 @@ impl Layout {
             bs
         };
         for b in &opened {
-            if b.len < b.live.saturating_add(PADS) {
+            if b.len < b.live.saturating_add(pads) {
                 return Err(LayoutError::BlockWithoutPad);
             }
         }

@@ -12,7 +12,7 @@ cd "$root"
 
 out=${1:-crates/ballot-sumcheck-proof/BENCHMARK.md}
 runs=6
-provers=(stark fri-b16 fri-b4 basefold-b16 basefold-b4 ligero-b16 ligero-b4 whir-b16 whir-b4)
+provers=(stark fri-b16 fri-b4 basefold-b16 basefold-b4 ligero-b16 ligero-b4 whir-b16 whir-b4 whir-w6 whir-w5)
 
 workdir=${SUMCHECK_BENCH_DIR:-$HOME/.cache/vocdoni-wardens/sumcheck-bench}
 bindir=${SUMCHECK_BENCH_BIN:-$HOME/.cache/vocdoni-wardens/bin}
@@ -160,7 +160,7 @@ peak RSS follow):
 | Prover | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof | ν = 16 verify |
 |---|---|---|---|---|---|
 HDR
-for p in stark fri-b16 basefold-b16 ligero-b16 whir-b16 fri-b4 basefold-b4 ligero-b4 whir-b4; do
+for p in stark fri-b16 basefold-b16 ligero-b16 whir-b16 fri-b4 basefold-b4 ligero-b4 whir-b4 whir-w6 whir-w5; do
     read -r w5 _ b5 _ _ <<<"${r5[$p]}"
     read -r w16 _ b16 _ v16 <<<"${r16[$p]}"
     label=$p
@@ -199,7 +199,7 @@ Prove time and proof size of every profile over the STARK's, at each size (warm 
 | Prover | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof |
 |---|---|---|---|---|
 HDR
-for p in fri-b16 basefold-b16 ligero-b16 whir-b16 fri-b4 basefold-b4 ligero-b4 whir-b4; do
+for p in fri-b16 basefold-b16 ligero-b16 whir-b16 fri-b4 basefold-b4 ligero-b4 whir-b4 whir-w6 whir-w5; do
     read -r sw5 _ sb5 _ _ <<<"${r5[stark]}"
     read -r sw16 _ sb16 _ _ <<<"${r16[stark]}"
     read -r w5 _ b5 _ _ <<<"${r5[$p]}"
@@ -212,15 +212,18 @@ cat <<'MD'
 
 ## Security
 
-Every prover runs at the same proximity dial: the STARK at Plonky3's `P16x4` (46 queries,
-log blowup 4, 16-bit query PoW), the sumcheck's `B16` profiles at that rate, query count and
-PoW for every backend, and `B4` at log blowup 2 with 93 queries. The dial is equal; the
-proven security is not. The STARK has 100.18 proven Johnson bits at its own trace shape;
-FRI on the flat witness of `N ∈ {2^15, 2^17}` has 94.6 to 97.9 proven Johnson bits, below
-the project's 100-bit bar, and Basefold, Ligero and WHIR are accounted by their query phase
-only, under a correlated-agreement assumption proven only up to unique decoding
-(STATEMENT.md §Profiles, §Security status). Read every ratio above as a comparison at equal
-dial, not at equal proven security.
+The `B16` and `B4` rows run at the same proximity dial: the STARK at Plonky3's `P16x4` (46
+queries, log blowup 4, 16-bit query PoW), the sumcheck's `B16` profiles at that rate, query
+count and PoW for every backend, and `B4` at log blowup 2 with 93 queries. The dial is
+equal; the proven security is not. The STARK has 100.18 proven Johnson bits at its own trace
+shape; FRI on the flat witness of `N ∈ {2^15, 2^17}` has 94.6 to 97.9 proven Johnson bits,
+the equal-dial WHIR profiles 86 to 95 with every round accounted, and Basefold and Ligero are
+accounted by their query phase only (STATEMENT.md §Profiles, §Security status). Read those
+ratios as a comparison at equal dial, not at equal proven security. The `whir-w6` and
+`whir-w5` rows are the two profiles proven at 100 bits in both readings of STATEMENT.md
+§Profiles, grinding included; their ratios are the cost of the proven bar: about 4.5 million
+single-threaded Blake3 evaluations of grinding per proof (query, fold and batch grinds of 12
+to 20 bits) and a codeword domain 4× (`W6`) or 2× (`W5`) larger than `B16`'s.
 
 Caveat. Neither prover is constant time; both are proofs of concept. The sumcheck prover is
 not wired into the protocol, the hub, the wardens, the SDK or `PROOF_SUITE`. The BENCHMARK.md
