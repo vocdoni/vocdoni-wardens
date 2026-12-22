@@ -1006,7 +1006,7 @@ async fn paced(
 
 /// ARCH-3 (SPEC.md "Batches"): ballots arriving at 5 a second form a batch at most every
 /// `batch_interval`; a full batch and the close drain do not wait for it, and `retry_after_ms`
-/// counts it per batch ahead.
+/// counts what is left of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn batches_that_do_not_fill_form_at_most_every_interval() {
     let interval = Duration::from_secs(1);
@@ -1058,7 +1058,7 @@ async fn batches_that_do_not_fill_form_at_most_every_interval() {
     c.kill().await;
 
     // The close drain does not wait: a lone ballot queued when the organizer closes is logged.
-    // Queued, it is told to come back after one interval per batch ahead, at most 10 s.
+    // Queued, it is told to come back once the interval is over, at most 10 s.
     let mut c = Cluster::start("ingest_interval_close", 3, |cfg| {
         cfg.batch_interval = Duration::from_secs(600);
     })
@@ -1092,6 +1092,48 @@ async fn batches_that_do_not_fill_form_at_most_every_interval() {
         "{s:?}"
     );
     assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+    c.kill().await;
+}
+
+/// I3 (SPEC.md "Ingest queue"): a ballot whose batch is on offer is told to ask again after
+/// about one custody round, not after `batch_interval`; one further back after more, at most 10 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_poll_hint_follows_the_batch_on_offer() {
+    use wardens_protocol::wire::QueueStatus;
+    let c = Cluster::start("ingest_poll_hint", 3, |cfg| {
+        cfg.batch_interval = Duration::from_secs(600);
+        cfg.batch_fill = Some(2);
+        cfg.timeouts.ack_timeout = Duration::from_secs(60);
+    })
+    .await;
+    let mut org = Org::new(213, &ElectionSpec::new(3, 2, 2, 1, 8));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let eid = org.eid();
+    let ballots: Vec<_> = (0..5).map(|v| org.ballot(&vks, v, &[1])).collect();
+    let digests: Vec<_> = ballots.iter().map(|e| org.digest(e)).collect();
+    assert!(queued(&c.http.submit(&org.batch(ballots)).await));
+    let http = c.http.clone();
+    let offered = wait_for(T, || {
+        let http = http.clone();
+        async move {
+            let q: QueueStatus = http.get_ok(&routes::queue(&eid)).await;
+            q.in_custody.map(|_| ())
+        }
+    })
+    .await;
+    assert!(offered.is_some(), "the first batch is on offer");
+    let mut hints = Vec::new();
+    for d in &digests {
+        match c.http.status(&eid, d).await {
+            PackageStatus::Queued { retry_after_ms, .. } => hints.push(retry_after_ms),
+            s => panic!("{s:?}"),
+        }
+    }
+    assert!(hints[0] < 1_000, "{hints:?}");
+    assert!(hints[4] > hints[0] && hints[4] <= 10_000, "{hints:?}");
     c.kill().await;
 }
 

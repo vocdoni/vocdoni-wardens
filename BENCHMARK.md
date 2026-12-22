@@ -10,7 +10,7 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 | Verified election on a LAN cluster (protocol 14) | about 120k ballots with real proofs, ν = 5: 141 ballots/s end to end while voting (3.3 times protocol 12), 207 ballots/s draining a full queue; tally exact, `Consistent`, full audit with every proof 195 s (67 GB) |
 | Verified size sweep, one machine | 11 elections, ν = 3 to 16, all four layouts from 2 to 64 entries, 1k to 22k ballots, 8 elections at once, a warden and the hub killed mid-vote: every tally exact and every audit passed |
 | Verified election on a LAN cluster (protocol 12, historical) | 100,000 voters, ~109.7k ballots, ν = 5: logged in 42 min (~43 ballots/s end to end, ~67/s while logging) because every warden received every proof |
-| What limits verified ingest | the custody round: wardens take digests and fetch each body once, so a batch of about 1,000 ballots commits in 4.3 s (p50); with one request in flight a client waits about 2.6 s per request of about 125 ballots, so throughput grows with concurrent submitters |
+| What limits verified ingest | the custody round: wardens take digests and fetch each body once, so a batch of about 1,000 ballots commits in 4.3 s (p50); with one request in flight a client waits about 2 s per request of about 125 ballots (0.8 s without the 2 s batch interval), so throughput grows with concurrent submitters |
 | Largest end-to-end election (unverified, historical) | 1,000,000 voters, 1,100,073 ballots (10 % revotes), ν = 5, unverified: 35.5 min of submission (517 ballots/s on average), result 300 s after the close, full audit of the 131 GB log in 126 s, tally correct |
 | What limited it (unverified, historical) | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
 | Distributed test network (unverified, historical) | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); the hub caps ingest at about 200 ballots/s whatever the CPU, and with the ingest queue a client waits 2 s instead of 16 s but the rate drops to about 100/s |
@@ -658,7 +658,10 @@ received about 2.8 GB/min and the 1 GbE link saturated at about 67 ballots/s whi
 14 takes the proofs off the custody push: wardens hold digests and fetch each body once, which
 tripled the end-to-end rate. What bounds it now is the custody round (fetch, check every proof,
 ack), about 4 s per batch, and how many requests are in flight: one client with one request at a
-time waits about 2.6 s per request (see the sweep below).
+time waits about 2 s per request, the default 2 s batch interval (about 1 s with `--batch-interval-ms
+0`). `wardens-sim stress`, ν = 5, 2,000 voters, one submitter, idle machine: request p50 2,482 to
+1,995 ms (p95 4,523 to 2,014) once the poll hint follows the custody round, 1,478 to 820 ms without
+the interval.
 
 ## Verified size sweep (one machine, protocol 14)
 

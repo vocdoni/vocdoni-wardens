@@ -1515,8 +1515,9 @@ held packages as before.
 [Retention](#137-retention)), all read in one snapshot, so a ballot that moves from
 the queue to the log or the quarantine meanwhile is never `Unknown`. `ahead = seq - queue_head` is an upper bound (rows
 refused in between are counted) read from two rows, so no status query scans the queue;
-`retry_after_ms` is one second, or `--batch-interval-ms` if longer, per batch ahead (counted at the size of the election's last formed
-batch, else `max_batch`), 1 to 10 s; `blocked` is `Committee` while fewer
+`retry_after_ms` is the last custody round, taken between 250 ms and 1 s (1 s while `blocked`), per
+`batch_fill` rows ahead and its own, plus what is left of `--batch-interval-ms` while its batch is not on offer and the queue
+holds fewer than `batch_fill` rows, 250 ms to 10 s: short while its batch is in custody, longer only with the queue ahead; `blocked` is `Committee` while fewer
 than q members are connected and `HeldCaps` as above. Only the worker writes `ingest_refused`, and
 only for rows that were queued.
 
@@ -1529,8 +1530,10 @@ certificate's fields equal the entry's, `log_head` follows from `prev_head`, `ba
 the digests, then q acks), and the ballot's digest is in the list. A 512-package batch costs about
 16 KiB of digests plus the certificate (7,856 bytes per ack; about 56 KiB at ν = 5) to certify
 instead of its packages. The Rust SDK's `Sequencer::wait_logged` and
-`wait_logged` poll each status from 1 s, doubling to 10 s and never sooner than `retry_after_ms`,
-until it leaves the queue, and certify every logged ballot this way (`Fate`); a package refused
+`wait_logged` poll each status after `retry_after_ms`, taken between 250 ms and 10 s (without a hint
+from 250 ms, doubling to 10 s), until it leaves the queue, and certify every logged ballot this way
+(`Fate`); while the ballot furthest back is queued they ask about it alone, so a request of many
+ballots costs one status read per poll. A package refused
 `DuplicatePackage` is one the hub held before, so its status is followed too. The caller's timeout
 ends only a queue that does not move: a poll that finds a ballot's `ahead` lower than the last one
 keeps the wait going 4 × `retry_after_ms` past it, the hint taken between 1 s and 10 s.
@@ -4444,7 +4447,8 @@ receipts. No protocol or verification logic is written in TypeScript. Its limits
 - `castBallot` returns once the hub queued the ballot (`status: 'queued'`), which certifies
   nothing; `waitForBallotStatus` follows it to `logged`, with the certificate checked from
   `GET /batches/{n}/digests`, or to `refused` with the reason ([Ingest queue](#65-ingest-queue)).
-  It polls from 1 s, doubling to 10 s and never sooner than the hub's `retryAfterMs`; its timeout
+  It polls after the hub's `retryAfterMs`, taken between `pollIntervalMs` (default 250 ms) and
+  10 s, and without a hint from `pollIntervalMs`, doubling to 10 s; its timeout
   (by default 120 s to `logged`) ends only a queue that does not move: a poll that finds `ahead`
   lower than the last one keeps the wait going 4 × `retryAfterMs` past it, taken between 1 s and
   10 s. A logged ballot is certified only from the batch its status names. Every POST carries

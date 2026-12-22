@@ -544,8 +544,8 @@ async fn wait_logged_follows_each_status_until_it_leaves_the_queue() {
         "{f:?}"
     );
     assert!(
-        start.elapsed() >= Duration::from_millis(900),
-        "polled again after 1 s"
+        start.elapsed() >= wardens_sdk::sequencer::POLL_MIN,
+        "polled again after POLL_MIN"
     );
     // A Logged claim at another position than the certified digests: not believed.
     let wrong = PackageStatus::Logged {
@@ -582,6 +582,62 @@ async fn wait_logged_follows_each_status_until_it_leaves_the_queue() {
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Timeout(_)), "{err:?}");
+}
+
+/// I3: while the last of a request's ballots is queued `wait_logged` asks about it alone, and it
+/// asks again after the hub's short hint, not after a second.
+#[tokio::test]
+async fn wait_logged_polls_the_last_queued_ballot_at_the_hubs_pace() {
+    let e = election();
+    let id = e.params.election_id;
+    let ds = digests(0);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let served = encode(&batch_digests(0)).unwrap();
+    let hub: Handler = {
+        let (asked, ds) = (asked.clone(), ds.clone());
+        Arc::new(move |_, p, _| {
+            if let Some(i) = ds.iter().position(|d| p == routes::package(&id, d)) {
+                let mut a = asked.lock().unwrap();
+                a.push(i);
+                let polls = a.iter().filter(|&&j| j == i).count();
+                let status = if i == 2 && polls <= 2 {
+                    PackageStatus::Queued {
+                        seq: 2,
+                        ahead: 2,
+                        since_ms: 0,
+                        retry_after_ms: 300,
+                        blocked: None,
+                    }
+                } else {
+                    PackageStatus::Logged {
+                        batch_no: 0,
+                        position: i as u32,
+                    }
+                };
+                return (200, encode(&status).unwrap());
+            }
+            if p == routes::batch_digests(&id, 0) {
+                return (200, served.clone());
+            }
+            (404, b"not found".to_vec())
+        })
+    };
+    let c = HubClient::new(&serve(hub).await, WAIT).unwrap();
+    let start = std::time::Instant::now();
+    let fates = Sequencer::new(c, e.trusted.clone())
+        .wait_logged(&e.params, &ds, WAIT)
+        .await
+        .unwrap();
+    let took = start.elapsed();
+    assert!(
+        fates.iter().all(|f| matches!(f, Fate::Logged { .. })),
+        "{fates:?}"
+    );
+    assert_eq!(*asked.lock().unwrap(), [2, 2, 2, 1, 0]);
+    assert!(
+        took >= Duration::from_millis(550) && took < Duration::from_millis(1_500),
+        "{took:?}"
+    );
 }
 
 /// A hub that answers batch 0's first package `Queued` with `retry_after_ms` for `queued_polls`

@@ -909,7 +909,7 @@ describe('ballot statuses', () => {
     expect((late as WaitTimeoutError).waitedMs).toBeLessThanOrEqual(lastMove + 40_000);
   });
 
-  it('polls from 1 s doubling to 10 s, never sooner than the hub asks, until refused', async () => {
+  it('polls at the hub hint, from 250 ms to 10 s, doubling without one, until refused', async () => {
     let now = 0;
     const waits = recordingSleep(ms => (now += ms));
     const queued = (retryAfterMs: number) =>
@@ -918,19 +918,21 @@ describe('ballot statuses', () => {
         queued: { seq: 1, ahead: retryAfterMs, sinceMs: 1, retryAfterMs, blocked: null },
       });
     const refused = fate({ fate: 'refused', refused: { error: 'ElectionClosed', atMs: 1 } });
-    const answers = [1, 1, 1, 1, 1, 1, 3_000, 60_000].map(queued);
+    const answers = [0, 0, 0, 0, 0, 0, 0, 1, 400, 3_000, 60_000].map(queued);
     const { voter } = setup(at([...answers, refused]), { sleep: waits.sleep, nowMs: () => now });
     const last = await voter.waitForBallotStatus(EID, FIRST);
     expect(last).toMatchObject({ status: 'refused', refused: { reason: 'ElectionClosed' } });
-    expect(waits.waits).toEqual([1_000, 2_000, 4_000, 8_000, 10_000, 10_000, 10_000, 10_000]);
+    expect(waits.waits).toEqual([
+      250, 500, 1_000, 2_000, 4_000, 8_000, 10_000, 250, 400, 3_000, 10_000,
+    ]);
 
     const hints = recordingSleep(ms => (now += ms));
     const hinted = setup(at([queued(3_000), queued(1), refused]), {
       sleep: hints.sleep,
       nowMs: () => now,
     });
-    await hinted.voter.waitForBallotStatus(EID, FIRST);
-    expect(hints.waits).toEqual([3_000, 2_000]);
+    await hinted.voter.waitForBallotStatus(EID, FIRST, { pollIntervalMs: 1_000 });
+    expect(hints.waits).toEqual([3_000, 1_000]);
   });
 });
 
