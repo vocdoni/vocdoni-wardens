@@ -116,7 +116,7 @@ column sums. The difference is the ballot proof:
 - **Implementation.** vocdoni-wardens runs the whole system. T-EVOLVE has not built encryption,
   signatures or complaints. The T-EVOLVE paper also says no efficient proof is known that a
   ciphertext fails to decrypt. The vocdoni-wardens malformed-claim complaint is such a proof:
-  about 1.7 s on one thread and 2.0 MB for ML-KEM-768.
+  about 3.1 s on one thread and 1.7 MB for ML-KEM-768.
 
 **PQKryvos makes the same key choice as vocdoni-wardens:** lattice commitments over Goldilocks
 plus an exact hash-based proof. So neither needs per-ballot tally proofs.

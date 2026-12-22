@@ -15,16 +15,18 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 | What limited it (unverified, historical) | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
 | Distributed test network (unverified, historical) | 100,000 voters, ν = 5, one hub and five wardens in 24 vCPU containers, two internet clients: 110,074 ballots in 14.5 min (126 ballots/s), result 112 s after the close, full audit 136 s (12 GB); the hub caps ingest at about 200 ballots/s whatever the CPU, and with the ingest queue a client waits 2 s instead of 16 s but the rate drops to about 100/s |
 | Largest at ν = 16 (unverified, historical) | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
-| Ballot proof, profile P64x4 (current) | ν = 5, 8 fields: 434.2 KB median (438.1 KB max), 371 ms median to prove on one thread, 1.69 ms to verify; ν = 16, 16 fields: 470.3 KB, 1.09 s, 2.17 ms (Intel i9-14900K, [Ballot STARK, profile P64x4](#ballot-stark-profile-p64x4)) |
+| Ballot proof, suite 0xB7 (current) | ν = 5, 8 fields: 318.6 KB (26.8 % under 0xB6), 1.05 s to prove on one thread, 1.4 ms to verify; ν = 16, 16 fields: 347.6 KB (26.1 % under), 2.1 s, 1.9 ms; the widest admitted policy 984.6 KB (11.4 % under); WASM 2 to 4.6 s, at most 986.7 MB; at least 104.88 / 102.97 / 101.37 proven bits ([Ballot STARK, suite 0xB7](#ballot-stark-suite-0xb7)) |
+| Ballot proof, profile P64x4 (0xB6, earlier elections) | ν = 5, 8 fields: 434.2 KB median (438.1 KB max), 371 ms median to prove on one thread, 1.69 ms to verify; ν = 16, 16 fields: 470.3 KB, 1.09 s, 2.17 ms (Intel i9-14900K, [Ballot STARK, profile P64x4](#ballot-stark-profile-p64x4)) |
 | Ballot proof, native, one thread (P16x4) | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
-| Ballot proof, WASM (Node, P64x4, current) | ν = 5, 8 fields: 0.79 to 0.85 s warm, 201.7 MB; ν = 16, 16 fields: 2.3 to 2.4 s warm, 594.8 MB; 32 ranked fields at ν = 5: 307.8 MB; near the widest policy (ν = 16, 64 fields of 20-bit values): 3.3 to 3.5 s warm, 4.0 s cold and 1,038.9 MB, 97 % of the 1 GiB gate ([Ballot STARK, WASM (Node)](#ballot-stark-wasm-node)) |
+| Ballot proof, WASM (Node, P64x4, 0xB6) | ν = 5, 8 fields: 0.79 to 0.85 s warm, 201.7 MB; ν = 16, 16 fields: 2.3 to 2.4 s warm, 594.8 MB; 32 ranked fields at ν = 5: 307.8 MB; near the widest policy (ν = 16, 64 fields of 20-bit values): 3.3 to 3.5 s warm, 4.0 s cold and 1,038.9 MB, 97 % of the 1 GiB gate ([Ballot STARK, WASM (Node)](#ballot-stark-wasm-node)) |
 | Ballot proof, WASM (Node, P16x4) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
 | Ballot proof size and verify (P16x4) | 582 to 959 KB over the grid, 2.3 to 3.7 ms to verify; the widest policy the circuit accepts (20-bit values, 62-bit cost range, ν = θ = 16) reaches 1.82 MB, under half of `MAX_PROOF_BYTES` |
 | Admission at the hub | 0.10 ms per envelope without a proof (0.14 ms with a CSP credential), 2.4 ms with one; 5,800 proved envelopes/s on 32 threads |
 | Verified, single machine | largest 20,000 voters at ν = 5; 97 proofs/s on 32 threads (about 6 per physical core), 27/s at ν = 16; verified ingest about 110 ballots/s with one batch in flight |
 | Warden tally | 1.44 ms of CPU per counted ballot per warden; 0.30 ms of wall time per counted ballot with five wardens on 32 threads (5 minutes at 10^6) |
 | Receipt check | light: 220 KB and 3 ms at ν = 5 at any size; full: about 64 KB per ballot (verified), the unverified audit 119 KB per ballot at 1.1 GB/s (unverified, historical); verified LAN audit with every proof 104 s for 76 GB |
-| Complaint proof, profile P32x4 (current) | 1.66 to 1.74 s on one thread, 0.30 to 0.32 s on 32; 2.0 MB; 1.12 to 1.16 GB peak; 28 to 32 ms cold verify, 6 ms cached (Intel i9-14900K, [Complaint proofs](#complaint-proofs)) |
+| Complaint proof, profile P64x4 (current, 0xC7) | 3.0 to 3.1 s on one thread, 0.53 s on 32; 1.70 MB; 2.20 to 2.24 GB peak; 28 to 38 ms cold verify, 6 ms cached; 104.90 / 101.95 / 100.14 proven bits ([Complaint proofs](#complaint-proofs)) |
+| Complaint proof, profile P32x4 (0xC6, earlier elections) | 1.66 to 1.74 s on one thread, 0.30 to 0.32 s on 32; 2.0 MB; 1.12 to 1.16 GB peak; 28 to 32 ms cold verify, 6 ms cached (Intel i9-14900K, [Complaint proofs](#complaint-proofs)) |
 | Complaint proof (P16, earlier elections) | 0.92 s on one thread, 0.21 s on 16; 2.44 MB; 30 ms cold verify, 7.5 ms cached (same Intel i9-14900K) |
 
 Download and disk figures were measured with version 7 packages; a version 8 public package is
@@ -103,10 +105,47 @@ A package costs `0.73·ν` ms to build (one opening and one ML-KEM encapsulation
 each warden's custody check is one `check_share`, 0.73 ms, whatever ν and the lane count. The
 aggregate check and the commitment sums are negligible next to them.
 
+## Ballot STARK, suite 0xB7
+
+New elections prove under suite `[0xB7, 0xC7]` (SPEC.md "STARK security"): T_ntt packs seven range
+lookups per LogUp column, T_prod takes chunks of 8 NTT positions when the policy's prover-memory
+estimate with them is within 1 GiB (else 16), the FRI profile P64x4q29 (29 queries, query, commit
+and batch proof of work of 22, 12 and 23 bits, a final polynomial of 128 coefficients, caps of 16
+digests) and compact openings (one quotient matrix per table, no preprocessed opening). At its 27
+shapes (`security_bound_holds_on_supported_shapes`) it keeps at least 104.88 proven bits under
+DKT26, 102.97 under BCHKS25 at its proof's proximity parameter and 101.37 read literally, weakest
+round (103.61, 101.72 and 99.53 summed over the rounds), 104.88 conjectured; at the chunk width the
+rule did not pick, 104.88, 103.02 and 101.37.
+
+Measured at each commit of the change on this machine while it was shared (times indicative; sizes
+and memory exact): `scripts/wasm-bench.sh ballot 3 <fixture>` with `WASM_BENCH_REPORT_ONLY=1`
+(three WASM calls, three native proofs), then `examples/verify` 21 times on the last proof. Proof
+is the mean of the seven proofs, native prove the warm median, verify the median.
+
+| Fixture | Step | Proof | Native prove | WASM warm (cold) | WASM memory | Verify |
+|---|---|---|---|---|---|---|
+| `5 3 8 light` | 0xB6 (P64x4) | 435,165 B | 0.65 s | 0.76 s (0.88 s) | 201.7 MB | 1.82 ms |
+| | 0xB7 layout and P64x4q29 | 350,732 B | 1.08 s | 1.71 s (2.11 s) | 209.3 MB | 1.61 ms |
+| | 0xB7 with compact openings (shipped) | 318,634 B | 1.05 s | 2.28 s (2.11 s) | 198.2 MB | 1.38 ms |
+| `16 9 16 light` | 0xB6 (P64x4) | 470,397 B | 1.23 s | 2.13 s (2.43 s) | 594.8 MB | 2.34 ms |
+| | 0xB7 layout and P64x4q29 | 383,298 B | 3.01 s | 3.54 s (3.07 s) | 612.0 MB | 2.13 ms |
+| | 0xB7 with compact openings (shipped) | 347,613 B | 2.07 s | 4.01 s (3.80 s) | 585.4 MB | 1.90 ms |
+| `16 16 48 c=4,m=1048574,w=1,e=2,u=0` (CI's widest) | 0xB6 (P64x4) | 1,111,312 B | 1.60 s | 3.06 s (3.47 s) | 961.2 MB | 4.00 ms |
+| | 0xB7 layout and P64x4q29 | 1,022,876 B | 2.41 s | 4.36 s (4.24 s) | 931.9 MB | 3.78 ms |
+| | 0xB7 with compact openings (shipped) | 984,635 B | 2.38 s | 3.59 s (4.02 s) | 909.0 MB | 3.53 ms |
+| `5 3 32 c=1000000,m=63,w=1,e=1,u=1` (ranked) | shipped | 514,937 B | 1.21 s | 2.24 s (3.11 s) | 311.1 MB | 2.00 ms |
+| `16 16 64 c=1,m=1048574,w=1,e=2,u=0` (refused at creation) | shipped | 1,139,291 B | 2.19 s | 4.57 s (4.43 s) | 986.7 MB | 3.88 ms |
+
+The proof is 26.8 % smaller at ν = 5, 26.1 % at ν = 16 and 11.4 % at the widest admitted policy,
+whose T_prod keeps chunks of 16 (the T_ballot columns dominate it). Verification is 15 to 25 %
+faster. Proving takes about twice as long, most of it the 22- and 23-bit proof of work, whose
+time is geometric: single calls ranged from 0.5 to 3 s at ν = 5. Memory stays within 2 % of
+`0xB6` and below the 1 GiB gate for every policy the hub admits.
+
 ## Ballot STARK, profile P64x4
 
-New elections prove under P64x4 (blowup 64, 4-to-1 folding, caps of 32 digests, SPEC.md "STARK
-security"); the grids below were measured with P16x4, the profile of earlier elections. The
+Elections of suite `0xB6` proved under P64x4 (blowup 64, 4-to-1 folding, caps of 32 digests); the
+grids below were measured with P16x4, the profile of earlier elections. The
 shipped profile has 31 queries and query, commit and batch proof of work of 20, 8 and 19 bits: at
 least 104.96 proven bits under DKT26, 100.78 under BCHKS25 at its proof's proximity parameter and
 100.13 under BCHKS25 read literally (weakest round, `security_bound_holds_on_supported_shapes`,
@@ -333,7 +372,7 @@ per core instead (the verified end-to-end section measures that).
 
 ## Ballot STARK, WASM (Node)
 
-Under the shipped P64x4 profile, at commit `d08b43d` on this machine while it was shared (load
+Under the `0xB6` suite's P64x4 profile, at commit `d08b43d` on this machine while it was shared (load
 average 5 to 14, so the times are indicative; memory and sizes are exact): the fixtures of
 `crates/wardens-wasm/examples/fixture.rs` with the arguments given, `run.mjs` with three calls per
 process, and `/usr/bin/time` on `examples/native`.
@@ -413,7 +452,27 @@ committee needs over 0.59 GB, and a policy near the widest about 1.04 GB (the ta
 
 ## Complaint proofs
 
-New complaints (`0xC6`) prove under P32x4: blowup 32, 4-to-1 folding, 36 queries, query, commit
+New complaints (`0xC7`) prove under P64x4: blowup 64, 4-to-1 folding, 30 queries, query, commit and
+batch proof of work of 20, 9 and 21 bits (a query fewer or a bit less at any site falls below 100),
+caps of 32 digests: at least 104.90 proven bits under DKT26, 101.95 under BCHKS25 at its proof's
+proximity parameter and 100.14 read literally (weakest round; 102.91, 99.81 and 97.86 summed),
+107.06 conjectured (`complaint_keeps_100_bits`). Measured with `complaint-bench --runs 3` on this
+machine while it was shared (times indicative):
+
+| Kind | Threads | Prove | Verify, cold | Verify, setup cached | Proof | Peak RSS |
+|---|---|---|---|---|---|---|
+| seed claim | 1 | 3.107 s | 38 ms | 6 ms | 1,704,735 B | 2.20 GB |
+| malformed claim | 1 | 3.049 s | 38 ms | 6 ms | 1,702,655 B | 2.20 GB |
+| seed claim | 32 | 0.531 s | 28 ms | 6 ms | 1,703,295 B | 2.24 GB |
+| malformed claim | 32 | 0.533 s | 28 ms | 6 ms | 1,702,047 B | 2.24 GB |
+
+The proof is 15 % smaller than P32x4's for about 1.8 times the prove time and twice the memory, so
+a warden's proving slot takes 2.5 GiB. The verification's P64x4 setting (proof of work 20 / 12 /
+23) has more margin (100.69 read literally) but is not the cheapest; the shipped one grinds about a
+third of its hashes for the same size. The P32x4 measurements below are those of the `0xC6`
+complaints of earlier elections.
+
+Complaints of `0xC6` elections prove under P32x4: blowup 32, 4-to-1 folding, 36 queries, query, commit
 and batch proof of work of 20, 8 and 20 bits, caps of 32 digests. They have at least 105.05 proven
 bits under DKT26, 101.99 under BCHKS25 at its proof's proximity parameter and 100.20 under BCHKS25
 read literally (weakest round; 103.05, 100.69 and 97.94 summed over the rounds), 107.06
@@ -457,8 +516,7 @@ columns are DKT26 / BCHKS25 at its proof's `m` / BCHKS25 read literally, weakest
 
 At blowup 16 proof of work alone reaches the floors at the old size and speed. P32x4 cuts the proof
 by 18 % at 1.8 times the one-thread prove time and twice the memory; P64x4 would cut 12 % more for
-1.9 and 1.9 times again. A warden proves about `proving_slots` / 1.7 complaints a second, and the
-default slot budget is one per 1.25 GiB of free memory (SPEC.md "Sizing").
+1.9 and 1.9 times again; `0xC7` takes it at 30 queries.
 
 ## Admission
 
