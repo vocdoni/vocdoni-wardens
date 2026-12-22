@@ -1947,7 +1947,7 @@ fn policy_under(suite: [u8; 2]) -> wardens_ballot::params::StarkElectionParams {
     StarkElectionParams::new(w, p.mode, p.max_weight).unwrap()
 }
 
-/// SPEC.md §13.2: a live election of a legacy proof suite (`0xB6 0xC5`) stops the start and
+/// SPEC.md §13.2: a live election of each legacy proof suite stops the start and
 /// `--check-upgrade`, naming it, its suite and the count, the file unchanged; once it is
 /// terminal, or for a current-suite election, the hub opens.
 #[test]
@@ -1957,8 +1957,10 @@ fn a_live_legacy_suite_election_refuses_the_start() {
         per_organizer: 8,
         total: 8,
     };
-    for (suite, refused) in [(PROOF_SUITE, false), (LEGACY_PROOF_SUITES[1], true)] {
-        let dir = tmpdir(&format!("legacy_suite_{:02x}", suite[1]));
+    let suites = (LEGACY_PROOF_SUITES.into_iter()).map(|s| (s, true));
+    for (suite, refused) in [(PROOF_SUITE, false)].into_iter().chain(suites) {
+        let name = format!("{:02x}{:02x}", suite[0], suite[1]);
+        let dir = tmpdir(&format!("legacy_suite_{name}"));
         let path = dir.join("hub.db");
         let p = policy_under(suite);
         let mut conn = hub_store::open(&path).unwrap();
@@ -1970,7 +1972,8 @@ fn a_live_legacy_suite_election_refuses_the_start() {
         match hub_store::open(&path) {
             Err(HubStoreError::Schema(m)) if refused => {
                 let id = wardens_protocol::wire::hex32(&p.wardens.election_id);
-                assert!(m.contains(&id) && m.contains("suite b6c5 (1 such)"), "{m}");
+                let named = format!("suite {name} (1 such)");
+                assert!(m.contains(&id) && m.contains(&named), "{m}");
                 assert!(check.to_string().contains("REFUSED"), "{check}");
             }
             Ok(_) if !refused => {}
