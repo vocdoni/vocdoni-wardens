@@ -259,9 +259,10 @@ async fn a_changed_ballot_proof_of_the_migrated_election_is_refuted() {
     eprintln!("PROOF: {error}");
 }
 
-/// The complaint proof with one byte changed in the hub: not the proof its warden signed.
+/// The complaint proof with one byte changed in the hub: not the proof its warden signed, so the
+/// evidence is missing (incomplete), as for an unserved complaint; never accepted as verified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_changed_complaint_proof_of_the_migrated_election_is_refuted() {
+async fn a_changed_complaint_proof_of_the_migrated_election_is_incomplete() {
     let f = fixture();
     let dir = copy("legacy-audit-complaint", |c| {
         let mut proof: Vec<u8> = c
@@ -275,7 +276,7 @@ async fn a_changed_complaint_proof_of_the_migrated_election_is_refuted() {
         });
     });
     let r = audit(dir, &f).await;
-    assert_eq!(r.verdict, Verdict::Refuted, "{r:?}");
+    assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
     let error = r.error.unwrap_or_default();
     assert!(error.contains("complaint"), "{error}");
     eprintln!("COMPLAINT: {error}");
