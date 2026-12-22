@@ -712,6 +712,21 @@ pub(super) fn load_envelope(
     decode_body(id, &read_envelope(conn, bodies, id)?, None)
 }
 
+/// [`load_envelope`] of the package `digest` names, else corrupt: the offer is digest-only, so
+/// damaged bytes would reach the hub's sums (SPEC.md "Ingest queue").
+pub(super) fn load_envelope_of(
+    conn: &Connection,
+    bodies: &dyn BodyStore,
+    id: i64,
+    digest: &Digest,
+) -> Result<BallotEnvelope, HubStoreError> {
+    let envelope = load_envelope(conn, bodies, id)?;
+    if wardens_protocol::package::pkg_digest(&envelope.package) != *digest {
+        return Err(corrupt(id, "package digest"));
+    }
+    Ok(envelope)
+}
+
 /// The package bytes of body `id`.
 pub(super) fn body_package(
     conn: &Connection,

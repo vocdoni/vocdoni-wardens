@@ -1335,7 +1335,11 @@ it from the queue and the quarantine. Measured on the hub's host (8 readers, 300
 file per body keeps the `202` at p50 7.4 ms, p99 141.7 ms and max 536.6 ms, the writer's hold
 at p99 80.5 ms, and a start-up stats 10^6 files in 0.87 s. Reads do not hash a body; one that
 does not decode fails the read that decodes it and counts in `body_corrupt_total`, and a queued
-or held one is refused like a package with damaged ciphertexts. Before the hub serves, the
+or held one is refused like a package with damaged ciphertexts. The worker hashes the package of
+each queued or held body it loads (one BLAKE3 of the public form, off the writer): one that is not
+its row's `pkg_digest` counts in `body_corrupt_total` too and is refused `CustodyRefused` (a held
+one is not offered), as the digest-only offer would otherwise put damaged commitments into the
+hub's sums and fail the freeze. Before the hub serves, the
 start-up unlinks, for each file left in a `tmp/`, the address it names unless a row holds it,
 then the file itself; drains `body_unlinks`; and checks that the file of every queued and held
 row exists with its `len`: a row that fails is logged at `error`, counted in

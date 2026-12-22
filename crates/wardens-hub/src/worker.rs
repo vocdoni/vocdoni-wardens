@@ -1522,7 +1522,7 @@ impl Worker {
         let mut bodies_of = Vec::new();
         for d in damaged {
             match d {
-                store::Damaged::Cts(seq) => refuse.push(seq),
+                store::Damaged::Cts(seq) | store::Damaged::Package(seq) => refuse.push(seq),
                 store::Damaged::Body(seq) => bodies_of.push(seq),
             }
         }

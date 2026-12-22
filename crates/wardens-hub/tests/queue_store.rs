@@ -68,6 +68,14 @@ fn row(d: u8, v: u8, n: u8, at: u64) -> QueueIn {
     }
 }
 
+/// [`row`] under its real `pkg-digest`, for the loads that check it.
+fn real(r: QueueIn) -> QueueIn {
+    QueueIn {
+        digest: wardens_protocol::package::pkg_digest(&r.envelope.package),
+        ..r
+    }
+}
+
 fn job(rows: Vec<QueueIn>) -> EnqueueJob {
     EnqueueJob {
         eid: EID,
@@ -395,10 +403,10 @@ fn the_terminal_state_empties_the_queue() {
 #[test]
 fn offers_refusals_and_the_sweep_move_rows_as_stated() {
     let mut conn = store("offer");
-    enqueue(
-        &mut conn,
-        vec![row(1, 1, 1, 10), row(2, 2, 2, 10), row(3, 3, 3, 10)],
-    );
+    let r = |d: u8| real(row(d, d, d, 10));
+    let status =
+        |conn: &Connection, d: u8| hub_store::package_status(conn, &EID, &r(d).digest).unwrap();
+    enqueue(&mut conn, vec![r(1), r(2), r(3)]);
     let window = hub_store::queue_window(&conn, &EID, 2, usize::MAX).unwrap();
     assert_eq!(window, [(0, NOW), (1, NOW)]);
     let marked = hub_store::offer(&mut conn, &EID, &[1, 0], &[], &[], NOW).unwrap();
@@ -437,10 +445,7 @@ fn offers_refusals_and_the_sweep_move_rows_as_stated() {
     assert_eq!(loaded[0].cts, row(2, 2, 2, 10).cts);
     assert_eq!(loaded[0].envelope, row(2, 2, 2, 10).envelope);
     // A refused digest may be queued again; its record goes.
-    assert_eq!(
-        enqueue(&mut conn, vec![row(3, 3, 3, 10)]),
-        [O::Queued { seq: 3 }]
-    );
+    assert_eq!(enqueue(&mut conn, vec![r(3)]), [O::Queued { seq: 3 }]);
     assert!(matches!(status(&conn, 3), PackageStatus::Queued { .. }));
     assert_eq!(
         hub_store::sweep(&mut conn, &EID, A::ElectionClosed, NOW + 1).unwrap(),
@@ -658,10 +663,11 @@ fn a_refusal_keeps_the_ciphertexts_of_a_logged_or_held_digest() {
 #[test]
 fn a_row_with_damaged_ciphertexts_is_reported_by_the_load() {
     let mut conn = store("damaged");
-    enqueue(&mut conn, vec![row(1, 1, 1, 10), row(3, 3, 3, 10)]);
+    let first = real(row(1, 1, 1, 10));
+    enqueue(&mut conn, vec![first.clone(), real(row(3, 3, 3, 10))]);
     conn.execute(
         "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 2",
-        [[1u8; 32].as_slice()],
+        [first.digest.as_slice()],
     )
     .unwrap();
     let (loaded, damaged) = hub_store::load_queued(&conn, &bs(&conn), &EID, &[0, 1], 2).unwrap();

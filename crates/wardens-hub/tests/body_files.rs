@@ -385,3 +385,62 @@ async fn the_unlogged_set_follows_the_writer() {
         .unwrap();
     assert!(!rebuilt.unlogged(&EID, &ha) && rebuilt.unlogged(&EID, &hb));
 }
+
+/// HUB-9, S3: a queued body that decodes but whose package is no longer its row's `pkg_digest`
+/// (a commitment byte changed on disk) is refused `CustodyRefused` before it is offered; the
+/// other ballot is logged and the election goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_body_that_is_not_its_package_is_refused() {
+    let mut c = Cluster::start("package_digest", 3, |cfg| {
+        cfg.ready_wait = std::time::Duration::from_millis(300);
+    })
+    .await;
+    let mut org = Org::new(502, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    for w in &mut c.wardens {
+        w.disconnect();
+        w.set_behavior(|b| {
+            b.fetch_bodies = false;
+            b.check_announced = false;
+        });
+    }
+    let (good, bad) = (org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[0]));
+    let out = c
+        .http
+        .submit(&org.batch(vec![good.clone(), bad.clone()]))
+        .await;
+    assert!(out.iter().all(|o| matches!(o, O::Queued { .. })), "{out:?}");
+    let files = dir_files(&c.dir);
+    let hash = address(&org.public(&bad));
+    for path in [
+        files.address(&org.eid(), &hash),
+        files.env_path(&org.eid(), &hash),
+    ] {
+        if let Ok(mut bytes) = std::fs::read(&path) {
+            bytes[2_000] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+        }
+    }
+    let before = hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed);
+    let addr = c.addr();
+    for w in &mut c.wardens {
+        w.reconnect(addr).await;
+    }
+    let ds = [org.digest(&good), org.digest(&bad)];
+    let s = (c.http)
+        .settle(&org.eid(), &ds, sc(std::time::Duration::from_secs(60)))
+        .await;
+    assert!(matches!(s[0], PackageStatus::Logged { .. }), "{s:?}");
+    assert!(
+        matches!(
+            s[1],
+            PackageStatus::Refused {
+                error: AdmissionError::CustodyRefused,
+                ..
+            }
+        ),
+        "{s:?}"
+    );
+    assert!(hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) > before);
+    c.kill().await;
+}

@@ -1630,7 +1630,7 @@ pub fn load_held(
         };
         // A damaged body is not offered, as damaged ciphertexts below are not.
         let (envelope, body_hash) = match body_id {
-            Some(id) => match load_envelope(conn, bodies, id) {
+            Some(id) => match load_envelope_of(conn, bodies, id, d) {
                 Ok(e) => (e, body_hash_of(conn, id)?),
                 Err(_) => continue,
             },

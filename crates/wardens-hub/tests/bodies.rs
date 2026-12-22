@@ -85,6 +85,15 @@ fn row(d: u8, v: u8) -> QueueIn {
     row_of(d, v, 10, HEADER_LEN, true)
 }
 
+/// [`row`] under its real `pkg-digest`, for the reads that check it.
+fn true_row(d: u8, v: u8) -> QueueIn {
+    let r = row(d, v);
+    QueueIn {
+        digest: wardens_protocol::package::pkg_digest(&r.envelope.package),
+        ..r
+    }
+}
+
 fn job(rows: Vec<QueueIn>) -> EnqueueJob {
     EnqueueJob {
         eid: EID,
@@ -415,13 +424,13 @@ fn a_terminal_state_frees_a_large_queue_at_once() {
 #[test]
 fn a_readmitted_package_is_logged_from_its_held_body() {
     let (_, mut conn) = store("readmit");
-    let r = row(1, 1);
+    let r = true_row(1, 1);
     enqueue(&mut conn, vec![r.clone()]);
     let id = count(&conn, "SELECT body_id FROM ingest_queue");
     assert!(matches!(hold(&mut conn, &r), hub_store::Hold::Held { .. }));
     assert_eq!(count(&conn, "SELECT body_id FROM quarantine"), id);
     assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 0);
-    let held = hub_store::load_held(&conn, &bs(&conn), &EID, &[[1; 32]], usize::MAX, 2).unwrap();
+    let held = hub_store::load_held(&conn, &bs(&conn), &EID, &[r.digest], usize::MAX, 2).unwrap();
     // Without its proof, which stays in the body at its address.
     assert_eq!(held[0].envelope, public(&r.envelope));
     assert_eq!(held[0].body_hash, body_hash_of(&r.envelope));
@@ -661,17 +670,28 @@ fn a_batch_mixing_inline_and_body_rows_reads_as_one() {
 #[test]
 fn a_damaged_body_fails_its_read_and_is_refused_when_queued() {
     let (_, mut conn) = store("damaged");
-    enqueue(&mut conn, vec![row(1, 1), row(2, 2)]);
+    enqueue(
+        &mut conn,
+        vec![true_row(1, 1), true_row(2, 2), true_row(3, 3)],
+    );
     let before = hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed);
     // The first body's file overwritten, its length kept.
     let addr = bs(&conn).address(&EID, &body_hash_of(&row(1, 1).envelope));
     let mut bytes = std::fs::read(&addr).unwrap();
     bytes[..2].copy_from_slice(&[0x02, 0xff]);
     std::fs::write(&addr, bytes).unwrap();
-    let (rows, damaged) = hub_store::load_queued(&conn, &bs(&conn), &EID, &[0, 1], 2).unwrap();
+    // HUB-9: the third still decodes, but its package is no longer the row's digest.
+    let addr = bs(&conn).address(&EID, &body_hash_of(&row(3, 3).envelope));
+    let mut bytes = std::fs::read(&addr).unwrap();
+    bytes[HEADER_LEN / 2] ^= 1;
+    std::fs::write(&addr, bytes).unwrap();
+    let (rows, damaged) = hub_store::load_queued(&conn, &bs(&conn), &EID, &[0, 1, 2], 2).unwrap();
     assert_eq!(
         (rows.len(), damaged),
-        (1, vec![hub_store::Damaged::Body(0)])
+        (
+            1,
+            vec![hub_store::Damaged::Body(0), hub_store::Damaged::Package(2)]
+        )
     );
     assert!(hub_store::BODY_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) > before);
     sound(&conn);
