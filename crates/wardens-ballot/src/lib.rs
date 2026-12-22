@@ -3,6 +3,7 @@
 
 pub mod cost;
 pub mod keccak_ref;
+pub mod layout;
 pub mod mode;
 pub mod packing;
 pub mod params;

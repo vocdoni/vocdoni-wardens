@@ -15,12 +15,11 @@ use wardens_protocol::tags::hash::BALLOT_HEDGE;
 use zeroize::Zeroizing;
 
 use crate::blind::{self, RingValues};
-use crate::config::{Config, ConfigError, ProverConfig, PublicConfig, Val};
-use crate::ring::PACK;
+use crate::config::{Config, ConfigError, ProverConfig, PublicConfig, Val, ballot_profile};
 use crate::stark::{self, StarkError};
 use crate::statement::{CircuitError, Statement};
 use crate::tables::{Table, fill_ring};
-use crate::wire::{LEGACY_PROOF_VERSION, WireError, decode_proof_for, encode_proof};
+use crate::wire::{WireError, decode_proof_for, encode_proof};
 use crate::witness::{BallotWitness, Traces, WitnessError};
 
 /// Why no proof was produced. Carries no witness data.
@@ -158,15 +157,15 @@ impl ElectionCircuit {
         &self.matrix
     }
 
-    /// Statement and setup from the policy and the matrix, public config only: LogUp packing
-    /// budget `PACK` on T_ntt, the bus widths and the multiplicity height bound.
+    /// Statement and setup from the policy and the matrix, public config only: T_ntt's LogUp
+    /// packing budget of the layout, the bus widths and the multiplicity height bound.
     pub(crate) fn setup(
         params: &StarkElectionParams,
         matrix: Arc<Matrix>,
     ) -> Result<Setup, CircuitError> {
         let statement = Statement::new(params, matrix)?;
         let pd = stark::setup_with_budgets(
-            &public_config(params),
+            &public_config(params)?,
             &statement.tables,
             &statement.heights,
             &budgets(&statement.tables),
@@ -262,7 +261,7 @@ impl ElectionCircuit {
         drop(bw);
         clock.phases.trace_ms += clock.lap();
         let mut cfg = cfg.hedged_by(&mix);
-        let public = public_config(&self.params);
+        let public = public_config(&self.params)?;
         for _ in 0..PROVE_ATTEMPTS {
             let proof = stark::prove(&cfg, &s.pd, &st.tables, &traces.0, &pvs)?;
             if blind::ring_hides(&public, &st.tables, &pvs, &proof, &s.pd.common) {
@@ -315,7 +314,7 @@ impl ElectionCircuit {
         let s = &self.cached;
         let st = &s.statement;
         // One config for both: the ring replay must follow the profile the proof was checked under.
-        let public = public_config(&self.params);
+        let public = public_config(&self.params)?;
         stark::verify(&public, &s.pd.common, &st.tables, &st.heights, proof, pvs)?;
         if !blind::ring_hides(&public, &st.tables, pvs, proof, &s.pd.common) {
             return Err(VerifyError::BaseFieldChallenge);
@@ -329,13 +328,10 @@ fn proof_version(params: &StarkElectionParams) -> u8 {
     params.suite()[0]
 }
 
-/// The public config of the policy's suite; the decoder refuses any version but the two.
-pub(crate) fn public_config(params: &StarkElectionParams) -> PublicConfig {
-    if proof_version(params) == LEGACY_PROOF_VERSION {
-        PublicConfig::legacy_ballot()
-    } else {
-        PublicConfig::new()
-    }
+/// The public config of the policy's suite; a suite without a ballot profile here fails.
+pub(crate) fn public_config(params: &StarkElectionParams) -> Result<PublicConfig, CircuitError> {
+    let profile = ballot_profile(proof_version(params)).ok_or(CircuitError::Suite)?;
+    Ok(PublicConfig::ballot(profile))
 }
 
 /// The hedge of the ballot prover's randomness: the witness (seeds and Shamir coefficients) and
@@ -353,11 +349,14 @@ fn hedge_mix(pkg: &Package, w: &PackageWitness) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(wardens_crypto::h_secret(BALLOT_HEDGE, &[&buf, &digest]))
 }
 
-/// LogUp packing budget per table: `PACK` on T_ntt, so its 256 range lookups per row share fewer
-/// aux columns; the free budget elsewhere.
+/// LogUp packing budget per table: the layout's on T_ntt, so its 256 range lookups per row share
+/// fewer aux columns; the free budget elsewhere.
 pub(crate) fn budgets(tables: &[Table]) -> Vec<usize> {
     (tables.iter())
-        .map(|t| if matches!(t, Table::Ntt(_)) { PACK } else { 0 })
+        .map(|t| match t {
+            Table::Ntt(a) => a.layout().pack,
+            _ => 0,
+        })
         .collect()
 }
 
@@ -445,6 +444,7 @@ mod prover_tests {
         use wardens_protocol::params::ElectionParams;
 
         use crate::config::LEGACY_BALLOT_PROFILE;
+        use crate::wire::LEGACY_PROOF_VERSION;
 
         let params =
             ElectionParams::decode_canonical(include_bytes!("../tests/fixtures/p16x4.params"))
@@ -454,7 +454,7 @@ mod prover_tests {
             parse_package(&params, include_bytes!("../tests/fixtures/p16x4.package")).unwrap();
         let bytes = include_bytes!("../tests/fixtures/p16x4.proof");
         let c = ElectionCircuit::new(policy).unwrap();
-        let public = public_config(c.params());
+        let public = public_config(c.params()).unwrap();
         assert_eq!(public.profile(), LEGACY_BALLOT_PROFILE);
         let (st, common) = (&c.cached.statement, &c.cached.pd.common);
         let pvs = c.instance_pvs(st, &pkg, 1).unwrap();

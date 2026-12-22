@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use p3_air::BaseAir;
 use wardens_ballot::cost::{
-    LOG_BLOWUP, TableShape, WASM_PROVER_BUDGET_BYTES, check_prover_budget, prover_memory_estimate,
+    TableShape, WASM_PROVER_BUDGET_BYTES, check_prover_budget, log_blowup, prover_memory_estimate,
     table_shapes,
 };
 use wardens_ballot::mode::BallotMode;
@@ -17,7 +17,7 @@ use wardens_protocol::params::{
 };
 
 use crate::circuit::ElectionCircuit;
-use crate::config::{BALLOT_PROFILE, Val};
+use crate::config::{Val, ballot_profile};
 
 /// A policy of this shape; only the shape is real (no census, no committee keys).
 fn policy(nu: u8, theta: u8, mode: BallotMode, max_weight: u64, cap: u32) -> StarkElectionParams {
@@ -80,7 +80,6 @@ fn real_shapes(p: &StarkElectionParams) -> Vec<TableShape> {
 /// each T_ballot group: bit decompositions, uniqueness, `e = 3`, the weight limit, 24 lanes.
 #[test]
 fn cost_model_mirrors_the_statement() {
-    assert_eq!(LOG_BLOWUP, BALLOT_PROFILE.log_blowup);
     let v20 = (1 << 20) - 2;
     let weight_limit = BallotMode {
         cost_from_weight: true,
@@ -114,6 +113,8 @@ fn cost_model_mirrors_the_statement() {
     for (k, (mode, w, cap)) in modes.into_iter().enumerate() {
         for &(nu, theta) in &committees {
             let p = policy(nu, theta, mode, w, cap);
+            let fri = ballot_profile(p.suite()[0]).unwrap().fri;
+            assert_eq!(log_blowup(&p), fri.log_blowup);
             assert_eq!(
                 table_shapes(&p).to_vec(),
                 real_shapes(&p),

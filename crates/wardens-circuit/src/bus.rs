@@ -2,7 +2,6 @@
 //! (setup runs `check_bus_widths`) and each tag is unique within its bus.
 
 pub use crate::blind::BLIND_BUS;
-use crate::ring::CHUNK;
 
 pub const BALLOT_OUT_BUS: &str = "ballot_out";
 /// `range`: `(r)` for every coefficient of every T_ntt row, against T_range.
@@ -17,7 +16,11 @@ pub const TAG_XFER: u32 = 0x2000;
 
 pub const BLIND_WIDTH: usize = 2;
 pub const RANGE_WIDTH: usize = 1;
-pub const XFER_WIDTH: usize = 2 + CHUNK;
+
+/// `xfer` tuple width for chunks of `chunk` positions; uniform within one election.
+pub const fn xfer_width(chunk: usize) -> usize {
+    2 + chunk
+}
 
 /// `ballot_out` tuple width for `lanes` lanes; uniform within one election.
 pub const fn ballot_out_width(lanes: usize) -> usize {

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use wardens_ballot::layout::layout;
 use wardens_ballot::params::{PolicyError, StarkElectionParams};
 use wardens_crypto::lattice::{LatticeError, Matrix};
 
@@ -36,17 +37,18 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// Ballot, Ntt, Prod, Range: the ring order of STATEMENT.md §Statement. `matrix` must be
-    /// `Matrix::for_election` of the policy's election.
+    /// Ballot, Ntt, Prod, Range: the ring order of STATEMENT.md §Statement, in the layout of the
+    /// policy's suite. `matrix` must be `Matrix::for_election` of the policy's election.
     pub fn new(p: &StarkElectionParams, matrix: Arc<Matrix>) -> Result<Statement, CircuitError> {
         p.validate()?;
         let nu = usize::from(p.wardens.nu);
         let theta = usize::from(p.wardens.theta);
         let lanes = usize::from(p.packing().lanes);
+        let l = layout(p);
         let tables = vec![
             Table::Ballot(BallotAir::new(p)?),
-            Table::Ntt(NttAir::new(nu)),
-            Table::Prod(ProdAir::new(nu, theta, lanes, matrix)),
+            Table::Ntt(NttAir::new(nu, l)),
+            Table::Prod(ProdAir::new(nu, theta, lanes, matrix, l)),
             Table::Range(RangeAir),
         ];
         let heights = tables.iter().map(Table::height).collect();
