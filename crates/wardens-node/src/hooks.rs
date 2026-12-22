@@ -10,6 +10,8 @@ pub enum NodeCrashPoint {
     AfterOutputCommit,
     /// After the offered packages are stored and before the ack is signed (AC-E8).
     AfterPackagesStored,
+    /// After a group of verified bodies is recorded and before it is reported.
+    AfterBodiesRecorded,
 }
 
 /// Receives `(election_id, rho_i)` once the seed file is durable (test-only).
