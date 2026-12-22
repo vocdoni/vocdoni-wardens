@@ -396,7 +396,7 @@ configured or extended, runs past it. The timers are hub flags:
 | `report_timeout` | 30 s | From the close: after it the hub freezes with r Ready messages once every missing warden is disconnected, refused or silent for this long; it bounds silence, not proving time (a proving warden reports progress), so it SHOULD stay above the wardens' `progress_interval` (10 s) and well above one complaint proof (`t_p`, see "Sizing" under [Limits](#155-limits)) |
 | `ready_deadline` | 30 min | From entering `Closing`, the latest freeze with r Ready messages while wardens still report progress. A warden clears about `proving_slots` × this / `t_p` complaints in it, counting only packages that arrived too late to be proved during voting (see "Sizing" under [Limits](#155-limits)) |
 | `quarantine_timeout` | 2 min | a package held after a custody NACK without a valid complaint for this long is offered again; one not logged backs off, doubling up to 16 times this. The close waits for held packages up to `tally_deadline` after the close request or the scheduled end |
-| `nack_grace` | 10 s | After a custody quorum, the longest wait for connected wardens that have not answered, so a slow warden's NACK counts; a batch commits as soon as all have answered, and a warden silent for `silent_batches` (3) batches in a row is not waited for until it answers in time |
+| `nack_grace` | 10 s | After a custody quorum, the longest wait for connected wardens that have not answered, so a slow warden's NACK counts; a batch commits as soon as all have answered, a warden silent for `silent_batches` (3) batches in a row is not waited for until it answers in time, and one marked late is waited for only `late_after` |
 | `reconnect_grace` | 30 s | Close: a disconnected warden counts as down this long after its last message. Admission: a warden disconnected for less than this may still ack the offer in flight |
 | `progress_stall` | 60 s | Close: progress keeps a warden waited for only if its count went down within this |
 | `partial_grace` | 60 s | After the θ-th valid partial the hub finishes as soon as every committee member has a stored partial, abstain or refused partial, or has been disconnected for longer than `reconnect_grace` (after a hub restart every member counts as connected for that long); otherwise at the θ-th's time plus the larger of `partial_grace` and twice the time from the close (`TallyStart`) to the θ-th partial, never past the tally deadline. The later partials run the cross-check behind `Inconsistent` (`Consistent` instead of `NoCrossCheck`). The θ-th's time is stored, so a restarted hub resumes the wait. The hub logs the grace used, the members waited for and the partial count |
@@ -1667,8 +1667,17 @@ are fewer than q, instead of waiting `ack_timeout`. A member away for less than 
 or `ack_timeout`, whichever comes first. After q acks the hub waits until every connected warden
 whose NACK still counts has answered, or `nack_grace` (10 s) has passed, so a warden still checking
 ballot proofs on a large batch is not missed. A connected warden that leaves `silent_batches` (3)
-first offers in a row unanswered by their commit is flagged silent and not waited for. A signed
-answer to a recent offer clears the flag: to a first offer within `nack_grace` of its quorum (before
+first offers in a row unanswered by their commit is flagged silent and not waited for. One that
+answers `silent_batches` first offers in a row more than `late_after` past their quorum is marked
+late, where `late_after` is twice the time from the offer to its quorum, at least 2 s and at most
+`nack_grace`. A late-marked warden is waited for only `late_after` past the quorum, until it answers
+a first offer within that again, which clears the mark. The mark only shortens that wait: it never
+mutes the warden on re-admission offers, and a first offer it has not answered at the commit
+counts as silence only if no signed answer to it arrives within `nack_grace` of its quorum. So a
+warden that answers every batch just inside `nack_grace` costs each batch at most `late_after`
+instead of `nack_grace`, and a Byzantine one that answers just inside `late_after` still costs up to
+about twice the round. A signed
+answer to a recent offer clears the silent flag: to a first offer within `nack_grace` of its quorum (before
 or after its commit), or to a re-admission offer within `nack_grace` of its end, committed or not,
 so a warden that recovers after the close request, when no first offer comes any more, is waited for
 again at the next re-admission. Re-admission offers have no grace and count no silence. One silent
@@ -2081,7 +2090,7 @@ logged without waiting; it costs the close nothing. What reaches the close is th
 bad final package logged without a proof of its targeted warden at the close. That is a package
 logged while the warden was offline at its admission (it proves it after catching up), one it NACKed
 when its NACKs no longer held (at `max_held_per_warden`, ignored after strikes, or after
-`nack_grace` because it was slow), and one re-admitted after `quarantine_timeout` because its
+`nack_grace` because it was slow, or after `late_after` once marked late), and one re-admitted after `quarantine_timeout` because its
 proving was behind. Only a residual larger than the targeted wardens can prove by `ready_deadline`,
 aimed at the same ν − r + 1 wardens, fails the election (see "Sizing" under [Limits](#155-limits) for
 the number). A Byzantine warden can still keep the hub waiting until `ready_deadline` by lowering
@@ -2610,8 +2619,10 @@ uploads it during voting; the hub checks it once and rejects the package for goo
 `GET /packages/{digest}` then answers `Rejected { index, proof }`, which anyone checks with
 `wardens_sdk::verify_rejection` against the verified key set. After a custody quorum the batch
 commits once every connected warden whose NACK still counts has answered, or after `nack_grace`
-(10 s); a warden that leaves `silent_batches` (3) first offers in a row unanswered by their commit
-is flagged silent and not waited for until a signed answer to a recent offer clears the flag. A
+(10 s), or `late_after` for a warden marked late ([Admission-time
+complaints](#721-admission-time-complaints)); a warden that leaves `silent_batches` (3) first offers
+in a row unanswered by their commit is flagged silent and not waited for until a signed answer to a
+recent offer clears the flag. A
 held package with no valid complaint after `quarantine_timeout` (2 min) is offered again (its
 NACKing wardens then ack nothing and q others must), one re-admission offer per worker step
 between queued batches, windows of held packages and packages offered alone in turn, and stays
@@ -2640,7 +2651,7 @@ The residual is what reaches the close: every bad final package logged without i
 warden's proof. That is a package logged while the warden was offline at its admission (it proves
 it after catching up, and its Ready lists it for exclusion at the freeze), one it NACKed when its
 NACKs no longer held (beyond `max_held_per_warden`, after `max_unproven_nacks` strikes, or later
-than `nack_grace`), and one re-admitted after `quarantine_timeout` because its proving was behind
+than `nack_grace`, or than `late_after` once it is marked late), and one re-admitted after `quarantine_timeout` because its proving was behind
 (more than about 500 bad packages aimed at it within one `quarantine_timeout` with 4 proving
 slots). Bad packages sent while every warden is online and keeping up cost the close nothing.
 
@@ -4256,7 +4267,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   nothing. The close carries only the residual: every bad final package logged without its targeted
   warden's proof. That is a package logged while the warden was offline at its admission; one it
   NACKed when its NACKs no longer held (beyond `max_held_per_warden`, after `max_unproven_nacks`
-  strikes, or later than `nack_grace` because it was busy); and one re-admitted after
+  strikes, or later than `nack_grace` because it was busy, or than `late_after`, 2 s to
+  `nack_grace`, once it is marked late); and one re-admitted after
   `quarantine_timeout` because the warden's proving was behind, which needs more than k × 120 s /
   t_p bad packages aimed at it within one `quarantine_timeout`. All but the first need only voters,
   sent in the last minutes or under sustained load. A package NACKed while the quarantine is full is
@@ -4361,7 +4373,9 @@ backup policy of warden machines.
   `quarantine_timeout` (2 min, longer after backoff), and the close waits for held packages up to
   `tally_deadline` from the close request or the scheduled end; one still held then stays out of
   the tally. A silent connected warden costs at
-  most `silent_batches` × `nack_grace` (30 s) per silent spell; a warden that lowers its progress
+  most `silent_batches` × `nack_grace` (30 s) per silent spell, and one that answers late but
+  inside the grace that much until it is marked late, then `late_after` per batch (at most twice
+  the round, at least 2 s); a warden that lowers its progress
   slowly can keep the freeze waiting until `ready_deadline`.
 
 #### TypeScript SDK
