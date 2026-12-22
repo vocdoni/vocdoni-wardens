@@ -178,14 +178,96 @@ pub enum Enqueued {
     Full,
 }
 
-/// Writes the body of every row of `job` to its election's `tmp/`, in row order: what the
-/// request does before it hands the job to the writer.
-pub fn stage_job(files: &FileBodies, job: &EnqueueJob) -> Result<StagedJob, HubStoreError> {
-    let mut out = StagedJob::default();
-    for row in &job.rows {
-        out.0.push(files.stage_envelope(&job.eid, &row.envelope)?);
+/// Threads one request stages its bodies on.
+const STAGE_THREADS: usize = 8;
+
+/// Staging threads hub-wide (SPEC.md "Limits"): each holds one body copy and waits on an fsync.
+pub const STAGE_SLOTS: usize = 16;
+
+/// A counting semaphore of [`STAGE_SLOTS`] for the blocking pool.
+struct Slots {
+    free: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+static STAGING: Slots = Slots {
+    free: std::sync::Mutex::new(STAGE_SLOTS),
+    freed: std::sync::Condvar::new(),
+};
+
+/// Slots taken from [`STAGING`], given back on drop.
+struct Taken(usize);
+
+impl Slots {
+    /// Up to `want` slots, at least one, waiting for the first.
+    fn take(&'static self, want: usize) -> Taken {
+        let mut free = self.free.lock().unwrap_or_else(|p| p.into_inner());
+        while *free == 0 {
+            free = self.freed.wait(free).unwrap_or_else(|p| p.into_inner());
+        }
+        let k = want.clamp(1, *free);
+        *free -= k;
+        Taken(k)
     }
-    Ok(out)
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut free = STAGING.free.lock().unwrap_or_else(|p| p.into_inner());
+        *free += self.0;
+        STAGING.freed.notify_all();
+    }
+}
+
+/// Writes and fsyncs the body of every row of `job` to its election's `tmp/` on up to
+/// [`STAGE_THREADS`] threads: what the request does before it hands the job to the writer.
+/// Row `i`'s file is `staged[i]`, whichever thread wrote it; an error drops the files written.
+pub fn stage_job(files: &FileBodies, job: &EnqueueJob) -> Result<StagedJob, HubStoreError> {
+    let n = job.rows.len();
+    let slots = STAGING.take(n.min(STAGE_THREADS));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let stage = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(row) = job.rows.get(i) else {
+                return done;
+            };
+            done.push((i, files.stage_envelope(&job.eid, &row.envelope)));
+        }
+    };
+    let mut results: Vec<Option<Result<Staged, HubStoreError>>> = (0..n).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (1..slots.0).map(|_| s.spawn(stage)).collect();
+        let mine = stage();
+        let theirs = workers.into_iter().flat_map(|w| match w.join() {
+            Ok(done) => done,
+            Err(p) => std::panic::resume_unwind(p),
+        });
+        for (i, r) in mine.into_iter().chain(theirs.collect::<Vec<_>>()) {
+            if let Some(slot) = results.get_mut(i) {
+                *slot = Some(r);
+            }
+        }
+    });
+    drop(slots);
+    let mut out = StagedJob::default();
+    let mut first = None;
+    for r in results {
+        match r {
+            Some(Ok(s)) => out.0.push(s),
+            Some(Err(e)) => {
+                first.get_or_insert(e);
+            }
+            None => {
+                first.get_or_insert(HubStoreError::Corrupt("a body was not staged"));
+            }
+        }
+    }
+    match first {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 /// What one enqueue transaction linked, undone if it rolls back, and the temporary files it
