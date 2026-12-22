@@ -40,12 +40,33 @@ pub(super) struct TallyCheck<'a> {
     pub validator: Option<&'a dyn BallotValidator>,
 }
 
-/// Everything served but the batches.
+/// What the checks after the log need of one checked entry: its certificate is not kept, so a
+/// streamed log costs about 72 bytes a batch.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LogLine {
+    pub batch_no: u32,
+    pub d_b: Digest,
+    pub k: u32,
+    pub log_head: Digest,
+}
+
+impl From<&LogEntryInfo> for LogLine {
+    fn from(e: &LogEntryInfo) -> Self {
+        LogLine {
+            batch_no: e.batch_no,
+            d_b: e.d_b,
+            k: e.k,
+            log_head: e.log_head,
+        }
+    }
+}
+
+/// Everything served but the batches, the log as checked lines.
 #[derive(Clone, Copy)]
 pub(super) struct Served<'a> {
     pub key_set: &'a ElectionKeySet,
     pub census: &'a [CensusEntry],
-    pub log: &'a [LogEntryInfo],
+    pub log: &'a [LogLine],
     pub manifest: &'a FinalManifest,
     pub exclusions: &'a ExclusionsResponse,
     pub result: &'a ResultResponse,
@@ -71,41 +92,64 @@ pub(crate) fn check_key_set(
 }
 
 /// The log against the manifest: positions, the head chain from the key set's genesis and every
-/// custody certificate. The chain is checked in parallel chunks, each from the head its
-/// predecessor's last entry claims, which that chunk checks: all pass exactly when the log does.
+/// custody certificate ([`check_log_part`]), then the end ([`check_log_end`]).
 pub(super) fn check_log(
     vks: &VerifiedKeySet,
     trusted: &TrustedWardens,
     manifest: &FinalManifest,
     log: &[LogEntryInfo],
 ) -> Result<(), VerifyError> {
-    let params = &vks.params;
-    if manifest.election_id != params.election_id {
+    if manifest.election_id != vks.params.election_id {
         return Err(VerifyError::WrongElection);
     }
+    let head = check_log_part(vks, trusted, 0, &vks.genesis, log)?;
+    check_log_end(manifest, &head, log.len())
+}
+
+/// `part`, the entries from position `first`, chained from the checked `head` with every
+/// certificate; returns the head after them. Parallel chunks each start from the head their
+/// predecessor's last entry claims, which that chunk checks: all pass exactly when `part` does.
+pub(super) fn check_log_part(
+    vks: &VerifiedKeySet,
+    trusted: &TrustedWardens,
+    first: u32,
+    head: &Digest,
+    part: &[LogEntryInfo],
+) -> Result<Digest, VerifyError> {
     let threads = parallel::threads(MAX_PROOF_THREADS);
-    let size = log.len().div_ceil(threads).max(1);
-    let chunks: Vec<(usize, &[LogEntryInfo])> = log
+    let size = part.len().div_ceil(threads).max(1);
+    let chunks: Vec<(usize, &[LogEntryInfo])> = part
         .chunks(size)
         .enumerate()
         .map(|(i, c)| (i * size, c))
         .collect();
-    parallel::first_failure(&chunks, threads, |&(start, part)| {
-        let head = match start.checked_sub(1) {
-            None => &vks.genesis,
-            Some(k) => &log.get(k).ok_or(CustodyError::HeadChain(0))?.log_head,
+    parallel::first_failure(&chunks, threads, |&(start, chunk)| {
+        let from = match start.checked_sub(1) {
+            None => head,
+            Some(k) => &part.get(k).ok_or(CustodyError::HeadChain(first))?.log_head,
         };
-        let first = u32::try_from(start).map_err(|_| CustodyError::LogPosition(u32::MAX))?;
-        verify_log_from(params, trusted, first, head, part).map(|_| ())
+        let at = u32::try_from(start)
+            .ok()
+            .and_then(|s| first.checked_add(s))
+            .ok_or(CustodyError::LogPosition(u32::MAX))?;
+        verify_log_from(&vks.params, trusted, at, from, chunk).map(|_| ())
     })
     .map_err(|(_, e)| VerifyError::Custody(e))?;
-    let head = log.last().map_or(vks.genesis, |e| e.log_head);
-    if head != manifest.manifest_head {
-        return Err(VerifyError::HeadMismatch { computed: head });
+    Ok(part.last().map_or(*head, |e| e.log_head))
+}
+
+/// A checked log of `len` entries ending at `head` against the manifest's head and count.
+pub(super) fn check_log_end(
+    manifest: &FinalManifest,
+    head: &Digest,
+    len: usize,
+) -> Result<(), VerifyError> {
+    if *head != manifest.manifest_head {
+        return Err(VerifyError::HeadMismatch { computed: *head });
     }
-    if u32::try_from(log.len()).ok() != Some(manifest.batch_count) {
+    if u32::try_from(len).ok() != Some(manifest.batch_count) {
         return Err(VerifyError::BatchCountMismatch {
-            got: log.len(),
+            got: len,
             expected: manifest.batch_count,
         });
     }
@@ -154,7 +198,7 @@ pub(super) fn check_chain(
 /// `envelopes` against their log entry: `K`, and `D_b` over their package digests.
 pub(super) fn check_batch(
     params: &ElectionParams,
-    entry: &LogEntryInfo,
+    entry: &LogLine,
     envelopes: &[BallotEnvelope],
     threads: usize,
 ) -> Result<(), VerifyError> {

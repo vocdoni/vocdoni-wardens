@@ -28,6 +28,12 @@ pub const PROTOCOL_VERSION: u16 = 14;
 pub const PROTOCOL_HEADER: &str = "wardens-protocol";
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Largest `GET /log` answer without `limit` a hub builds and a native client reads (1 GiB); a
+/// longer log is read in pages (SPEC.md "Limits").
+pub const MAX_LOG_BYTES: usize = 1 << 30;
+/// Most entries in one `GET /log?from=&limit=` page. A hub also cuts a page before it would pass
+/// [`MAX_BODY_BYTES`], so a page may hold fewer entries than asked.
+pub const MAX_LOG_PAGE: u32 = 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (SPEC.md
 /// "Limits"), so no WebSocket message exceeds [`MAX_WS_MESSAGE_BYTES`].
 pub const CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -145,6 +151,10 @@ pub mod routes {
     }
     pub fn log(id: &ElectionId) -> String {
         format!("{}/log", election(id))
+    }
+    /// One page of the log: at most `limit` entries from batch `from` (SPEC.md "Limits").
+    pub fn log_page(id: &ElectionId, from: u32, limit: u32) -> String {
+        format!("{}/log?from={from}&limit={limit}", election(id))
     }
     pub fn manifest(id: &ElectionId) -> String {
         format!("{}/manifest", election(id))

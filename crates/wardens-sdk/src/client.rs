@@ -6,8 +6,10 @@ use std::time::Duration;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
+use wardens_protocol::batch::LogEntryInfo;
 use wardens_protocol::complaint::Ready;
 use wardens_protocol::counted::CountedProof;
+use wardens_protocol::error::CustodyError;
 use wardens_protocol::metadata::MAX_METADATA_BYTES;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
@@ -16,26 +18,25 @@ use wardens_protocol::wire::{
     CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse,
     CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
     ExtendResponse, ExtendTallyDeadline, FreezeResponse, GroupObject, GroupObjectsResponse,
-    GroupPost, LogResponse, MAX_BODY_BYTES, ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION,
-    PackageStatus, QueueStatus, RETRY_AFTER_SECS, ReadyResponse, ResultResponse, SubmitBatch,
-    SubmitResponse, SumsResponse, WardensResponse, decode, encode, routes,
+    GroupPost, LogResponse, MAX_BODY_BYTES, MAX_LOG_PAGE, ManifestResponse, PROTOCOL_HEADER,
+    PROTOCOL_VERSION, PackageStatus, QueueStatus, RETRY_AFTER_SECS, ReadyResponse, ResultResponse,
+    SubmitBatch, SubmitResponse, SumsResponse, WardensResponse, decode, encode, routes,
 };
 
-use crate::error::SdkError;
+use crate::error::{SdkError, VerifyError};
 use crate::rt;
 use crate::transcript::Transcript;
 
 /// Longest hub error body copied into `SdkError::Http`.
 const MAX_ERR_BODY: usize = 512;
 
-/// Largest accepted `GET /log` response, the same bound the warden node uses. The log carries
-/// every custody certificate (about 32 KB per batch at q = 4, 128 KB at q = 16), so it outgrows
-/// `MAX_BODY_BYTES` long before the spec limits are reached. 1 GiB is about 33,500 batches at
-/// q = 4 and 8,400 at q = 16. Every other response is capped at `MAX_BODY_BYTES`.
+/// Largest accepted whole `GET /log` response, read only from a hub that serves no pages
+/// ([`LogPages`]); the same bound the hub and the warden node use. Every other response,
+/// a log page included, is capped at `MAX_BODY_BYTES`.
 #[cfg(not(target_arch = "wasm32"))]
-pub const MAX_LOG_BYTES: usize = 1 << 30;
+pub const MAX_LOG_BYTES: usize = wardens_protocol::wire::MAX_LOG_BYTES;
 /// On wasm32 a 4 GiB address space that never shrinks holds the log, its decoded form and the
-/// batches in flight, so the cap is 256 MiB (about 8,300 batches at q = 4).
+/// batches in flight, so the cap is 256 MiB.
 #[cfg(target_arch = "wasm32")]
 pub const MAX_LOG_BYTES: usize = 256 << 20;
 
@@ -429,7 +430,30 @@ impl HubClient {
         Ok(decode(&self.get(&routes::queue(id)).await?)?)
     }
 
+    /// The whole log, read in pages ([`LogPages`]).
     pub async fn log(&self, id: &ElectionId) -> Result<LogResponse, SdkError> {
+        let mut pages = LogPages::new(self, *id, None);
+        let mut entries = Vec::new();
+        while let Some(page) = pages.next().await? {
+            entries.extend(page);
+        }
+        Ok(LogResponse { entries })
+    }
+
+    /// One page of the log as served: at most `limit` entries from batch `from`, possibly fewer.
+    pub async fn log_page(
+        &self,
+        id: &ElectionId,
+        from: u32,
+        limit: u32,
+    ) -> Result<LogResponse, SdkError> {
+        Ok(decode(
+            &self.get(&routes::log_page(id, from, limit)).await?,
+        )?)
+    }
+
+    /// The whole log in one response, at most [`MAX_LOG_BYTES`], for a hub without pages.
+    pub async fn log_whole(&self, id: &ElectionId) -> Result<LogResponse, SdkError> {
         Ok(decode(
             &self.get_limited(&routes::log(id), MAX_LOG_BYTES).await?,
         )?)
@@ -580,5 +604,79 @@ impl HubClient {
     pub async fn groups(&self, group_id: &Digest) -> Result<Vec<GroupObject>, SdkError> {
         let r: GroupObjectsResponse = decode(&self.get(&routes::groups(group_id)).await?)?;
         Ok(r.objects)
+    }
+}
+
+/// The log page by page from batch 0; a page must start where the last one ended (`LogPosition`),
+/// so a hub cannot skip, repeat or stall. A hub refusing the page query (400, or a transcript's
+/// bare 404) is read whole, once (SPEC.md "Limits").
+pub struct LogPages<'c> {
+    client: &'c HubClient,
+    id: ElectionId,
+    next: u32,
+    /// The entry count to stop at (a manifest's `batch_count`); `None`: at the first empty page.
+    end: Option<u32>,
+    done: bool,
+}
+
+impl<'c> LogPages<'c> {
+    pub fn new(client: &'c HubClient, id: ElectionId, end: Option<u32>) -> Self {
+        LogPages {
+            client,
+            id,
+            next: 0,
+            end,
+            done: false,
+        }
+    }
+
+    /// The next page, `None` once `end` entries were read or a page came back empty. With an
+    /// `end`, entries past it are refused (`BatchCountMismatch`) before anyone checks them; a log
+    /// that ends short is left to the caller's head and count checks.
+    pub async fn next(&mut self) -> Result<Option<Vec<LogEntryInfo>>, SdkError> {
+        if self.done || self.end.is_some_and(|end| self.next >= end) {
+            return Ok(None);
+        }
+        let limit = self
+            .end
+            .map_or(MAX_LOG_PAGE, |end| (end - self.next).min(MAX_LOG_PAGE));
+        let page = match self.client.log_page(&self.id, self.next, limit).await {
+            Ok(r) => r.entries,
+            Err(e) if self.next == 0 && pages_refused(&e) => {
+                self.done = true;
+                self.client.log_whole(&self.id).await?.entries
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(first) = page.first() else {
+            self.done = true;
+            return Ok(None);
+        };
+        if first.batch_no != self.next {
+            return Err(VerifyError::Custody(CustodyError::LogPosition(first.batch_no)).into());
+        }
+        let read = u32::try_from(page.len())
+            .ok()
+            .and_then(|n| self.next.checked_add(n))
+            .ok_or(CustodyError::LogPosition(u32::MAX))
+            .map_err(VerifyError::Custody)?;
+        if let Some(end) = self.end.filter(|&end| read > end) {
+            return Err(VerifyError::BatchCountMismatch {
+                got: read as usize,
+                expected: end,
+            }
+            .into());
+        }
+        self.next = read;
+        Ok(Some(page))
+    }
+}
+
+/// The answer of a hub, or a transcript, that serves the log only whole.
+fn pages_refused(e: &SdkError) -> bool {
+    match e {
+        SdkError::Api(a) => a.code == ErrorCode::BadRequest,
+        SdkError::Http { status, .. } => *status == 404,
+        _ => false,
     }
 }

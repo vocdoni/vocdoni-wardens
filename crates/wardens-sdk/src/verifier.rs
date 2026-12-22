@@ -21,7 +21,7 @@ use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo, verify_cert_in_l
 use wardens_protocol::body::{max_body_len, open_body};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet};
 use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier, ReadyEntry};
-use wardens_protocol::error::TallyError;
+use wardens_protocol::error::{CustodyError, TallyError};
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::{BallotEnvelope, Package, parse_full_package, pkg_digest};
 use wardens_protocol::parallel;
@@ -35,15 +35,15 @@ use wardens_protocol::{Digest, ElectionId, VoterId};
 
 pub(crate) use check::check_key_set;
 use check::{
-    CountedBody, Served, Stream, TallyCheck, check_batch, check_chain, check_log, election_matrix,
-    held_body_hash, proofs_root_of, unproven,
+    CountedBody, LogLine, Served, Stream, TallyCheck, check_batch, check_chain, check_log,
+    check_log_end, check_log_part, election_matrix, held_body_hash, proofs_root_of, unproven,
 };
 pub use light::{
     LightEvidence, LightReceipt, fetch_light_evidence, verify_ballot_counted_light,
     verify_ballot_counted_light_data,
 };
 
-use crate::client::HubClient;
+use crate::client::{HubClient, LogPages};
 use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
 use crate::rt::{self, cpu};
 
@@ -247,7 +247,8 @@ fn verify_data(
             expected: data.manifest.batch_count,
         });
     }
-    let mut s = Stream::begin(&vks, trusted, served(data), check)?;
+    let lines: Vec<LogLine> = data.log.iter().map(LogLine::from).collect();
+    let mut s = Stream::begin(&vks, trusted, served(data, &lines), check)?;
     for envelopes in &data.batches {
         s.batch(envelopes, None)?;
     }
@@ -308,11 +309,11 @@ fn check_held_bodies(s: &Stream<'_>, data: &ElectionData) -> Result<Option<Diges
     Ok(None)
 }
 
-fn served(data: &ElectionData) -> Served<'_> {
+fn served<'a>(data: &'a ElectionData, log: &'a [LogLine]) -> Served<'a> {
     Served {
         key_set: &data.key_set,
         census: &data.census,
-        log: &data.log,
+        log,
         manifest: &data.manifest,
         exclusions: &data.exclusions,
         result: &data.result,
@@ -639,8 +640,7 @@ async fn verify_online(
     let vks = cpu(|| check_key_set(&key_set, &info.organizer_sig, trusted, id))?;
     let params = &vks.params;
     let manifest = client.manifest(id).await?.ok_or(SdkError::NotClosed)?;
-    let log = client.log(id).await?.entries;
-    cpu(|| check_log(&vks, trusted, &manifest, &log))?;
+    let log = stream_log(client, id, &vks, trusted, &manifest).await?;
     // A CSP election has no census: its ballots carry their credentials.
     let census = match params.csp_key() {
         Some(_) => Vec::new(),
@@ -730,6 +730,40 @@ async fn verify_online(
             .keep_census
             .then(|| census.iter().map(|e| e.voter_id).collect()),
     })
+}
+
+/// [`check_log`] on the log read page by page ([`LogPages`]): the same chain from genesis, the
+/// same certificates in the same order, each page chained from the head the previous one
+/// ended at. Keeps only each entry's [`LogLine`].
+async fn stream_log(
+    client: &HubClient,
+    id: &ElectionId,
+    vks: &VerifiedKeySet,
+    trusted: &TrustedWardens,
+    manifest: &FinalManifest,
+) -> Result<Vec<LogLine>, Stop> {
+    if manifest.election_id != vks.params.election_id {
+        return Err(VerifyError::WrongElection.into());
+    }
+    let mut pages = LogPages::new(client, *id, Some(manifest.batch_count));
+    let mut head = vks.genesis;
+    let mut lines: Vec<LogLine> = Vec::new();
+    while let Some(page) = pages.next().await.map_err(verdict)? {
+        let first = u32::try_from(lines.len()).map_err(|_| CustodyError::LogPosition(u32::MAX));
+        let first = first.map_err(VerifyError::Custody)?;
+        head = cpu(|| check_log_part(vks, trusted, first, &head, &page))?;
+        lines.extend(page.iter().map(LogLine::from));
+    }
+    check_log_end(manifest, &head, lines.len())?;
+    Ok(lines)
+}
+
+/// A fetch error that is a verdict on what was served (a page out of place) as one.
+fn verdict(e: SdkError) -> Stop {
+    match e {
+        SdkError::Verify(v) => Stop::Verify(v),
+        e => Stop::Fetch(e),
+    }
 }
 
 /// Complaint proofs fetched and checked at once.
@@ -1173,7 +1207,11 @@ async fn fetch_data(
         return Err(VerifyError::WrongElection.into());
     }
     let manifest = client.manifest(id).await?.ok_or(SdkError::NotClosed)?;
-    let log = client.log(id).await?.entries;
+    let mut pages = LogPages::new(client, *id, Some(manifest.batch_count));
+    let mut log = Vec::new();
+    while let Some(page) = pages.next().await? {
+        log.extend(page);
+    }
     check_chain(&key_set, &manifest, &log)?;
     let threads = parallel::threads(MAX_PROOF_THREADS);
     let max = max_body_len(&key_set.params);
@@ -1185,7 +1223,7 @@ async fn fetch_data(
             .next()
             .await?
             .ok_or(SdkError::InvalidInput("a logged batch was not fetched"))?;
-        cpu(|| check_batch(&key_set.params, entry, &envelopes, threads))?;
+        cpu(|| check_batch(&key_set.params, &entry.into(), &envelopes, threads))?;
         if listed.len() != envelopes.len() {
             return Err(VerifyError::BatchDataMismatch(entry.batch_no).into());
         }

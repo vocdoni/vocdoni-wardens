@@ -2913,6 +2913,90 @@ pub fn log_entries_from(
     Ok(out)
 }
 
+/// Bytes of a postcard varint holding `v`.
+fn varint_len(v: u64) -> usize {
+    (64 - v.max(1).leading_zeros() as usize).div_ceil(7)
+}
+
+/// Bytes of a [`LogEntryInfo`]'s encoding whose certificate encodes in `cert_len` bytes: two
+/// varints, three digests and the certificate, as stored.
+pub fn log_entry_wire_len(batch_no: u32, k: u32, cert_len: usize) -> usize {
+    varint_len(batch_no.into()) + varint_len(k.into()) + 3 * 32 + cert_len
+}
+
+/// The entries `GET /log?from=` without `limit` serves, or `None` when their `LogResponse`
+/// would pass `cap` bytes. Sized from the stored certificate lengths before any row is decoded;
+/// the caller holds one snapshot over both reads.
+pub fn log_entries_capped(
+    conn: &Connection,
+    eid: &ElectionId,
+    from: u32,
+    cap: usize,
+) -> Result<Option<Vec<LogEntryInfo>>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT batch_no, k, length(cert) FROM log_entries
+         WHERE election_id = ?1 AND batch_no >= ?2 ORDER BY batch_no",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), from], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, u32>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let (mut count, mut bytes) = (0u64, 0usize);
+    for r in rows {
+        let (n, k, len) = r?;
+        count += 1;
+        let len = usize::try_from(len).map_err(|_| HubStoreError::Corrupt("log cert length"))?;
+        bytes = bytes.saturating_add(log_entry_wire_len(n, k, len));
+        if bytes > cap {
+            return Ok(None);
+        }
+    }
+    if bytes.saturating_add(varint_len(count)) > cap {
+        return Ok(None);
+    }
+    log_entries_from(conn, eid, from).map(Some)
+}
+
+/// One `GET /log?from=&limit=` page: at most `limit` entries from `from`, cut before the page's
+/// `LogResponse` would pass `max_bytes`, but never empty while entry `from` exists, so a reader
+/// always advances.
+pub fn log_page(
+    conn: &Connection,
+    eid: &ElectionId,
+    from: u32,
+    limit: u32,
+    max_bytes: usize,
+) -> Result<Vec<LogEntryInfo>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries
+         WHERE election_id = ?1 AND batch_no >= ?2 ORDER BY batch_no LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), from, limit], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get::<_, u32>(3)?,
+            r.get::<_, Vec<u8>>(4)?,
+            r.get::<_, Vec<u8>>(5)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    let mut bytes = varint_len(limit.into());
+    for r in rows {
+        let (n, p, d, k, c, h) = r?;
+        bytes = bytes.saturating_add(log_entry_wire_len(n, k, c.len()));
+        if bytes > max_bytes && !out.is_empty() {
+            break;
+        }
+        out.push(entry_from_row(n, p, d, k, c, h)?);
+    }
+    Ok(out)
+}
+
 /// A log entry and its envelopes in position order.
 pub type StoredBatch = (LogEntryInfo, Vec<BallotEnvelope>);
 

@@ -454,9 +454,13 @@ async fn response_bodies_are_capped() {
         c.census(&id).await,
         Err(SdkError::ResponseTooLarge { limit }) if limit == MAX_BODY_BYTES
     ));
-    // GET /log has its own, larger cap.
+    // A log page has the usual cap; the whole log, read from a hub without pages, a larger one.
     assert!(matches!(
         c.log(&id).await,
+        Err(SdkError::ResponseTooLarge { limit }) if limit == MAX_BODY_BYTES
+    ));
+    assert!(matches!(
+        c.log_whole(&id).await,
         Err(SdkError::ResponseTooLarge { limit }) if limit == MAX_LOG_BYTES
     ));
 

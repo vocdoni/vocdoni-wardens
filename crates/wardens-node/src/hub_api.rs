@@ -119,10 +119,10 @@ pub trait HubApi: Send + Sync {
     fn notify(&self, msg: WardenToHub);
 }
 
-/// Largest accepted `GET /log` response. The log carries every custody certificate (about
-/// 32 KB per batch at q = 4, 128 KB at q = 16), so it outgrows `MAX_BODY_BYTES` long before the
-/// spec limits are reached. 1 GiB is about 33,500 batches at q = 4 and 8,400 at q = 16.
-const MAX_LOG_BYTES: usize = 1 << 30;
+/// Largest accepted `GET /log?from=` response, the hub's own cap. The log carries every custody
+/// certificate as held (about 40 KB per batch at ν = 5, 127 KB at ν = 16), so it outgrows
+/// `MAX_BODY_BYTES` long before the spec limits are reached.
+const MAX_LOG_BYTES: usize = wardens_protocol::wire::MAX_LOG_BYTES;
 
 /// `reqwest` client against the hub's `/v1` API (postcard bodies), and the session link that
 /// carries the ciphertext fetches.
