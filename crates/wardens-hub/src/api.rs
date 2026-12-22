@@ -211,7 +211,15 @@ impl IntoResponse for ApiErr {
         let status = StatusCode::from_u16(self.0.code.http_status())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = wire::encode(&self.0).unwrap_or_default();
-        let mut resp = (status, [(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response();
+        let mut resp = (
+            status,
+            [
+                (header::CONTENT_TYPE, wire::CONTENT_TYPE),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response();
         if self.0.code.is_retryable() {
             let secs = if self.0.code == ErrorCode::Busy {
                 let secs = wardens_crypto::os_rng().random_range(BUSY_RETRY_AFTER_SECS);
@@ -231,6 +239,18 @@ type ApiResult = Result<Response, ApiErr>;
 fn err(code: ErrorCode, detail: impl Into<String>) -> ApiErr {
     ApiErr(api_error(code, detail), None)
 }
+
+/// `Cache-Control` of an audit answer: immutable only if `terminal` was read in the same
+/// snapshot as the data, since a terminal election's census, log, batches and policy never
+/// change (SPEC.md "Retention"); `no-store` before, so no cache keeps a log still growing.
+fn cached_if(mut resp: Response, terminal: bool) -> Response {
+    let v = if terminal { FINAL_CACHE } else { "no-store" };
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(v));
+    resp
+}
+
+const FINAL_CACHE: &str = "public, max-age=31536000, immutable";
 
 fn ok<T: Serialize>(v: &T) -> ApiResult {
     let body = wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
@@ -1402,20 +1422,27 @@ async fn get_census(
 ) -> ApiResult {
     let eid = parse_id(&id)?;
     let seat = heavy_read(&app, &headers).await?;
-    let census = app
+    let (census, terminal) = app
         .db
         .query(move |c| {
-            let Some(e) = store::load_election(c, &eid)? else {
+            let tx = c.unchecked_transaction()?;
+            let Some(e) = store::load_election(&tx, &eid)? else {
                 return Ok(None);
             };
             if e.params.csp_key().is_some() {
                 return Ok(None);
             }
-            Ok(Some(store::census_list(c, &eid)?))
+            Ok(Some((
+                store::census_list(&tx, &eid)?,
+                e.state.is_terminal(),
+            )))
         })
         .await?
         .ok_or_else(not_found)?;
-    ok_heavy(&app, &CensusResponse { census }, seat)
+    Ok(cached_if(
+        ok_heavy(&app, &CensusResponse { census }, seat)?,
+        terminal,
+    ))
 }
 
 /// `GET /log`'s query: `from` (none is 0) and, for one page, `limit`, each at most once; any
@@ -1462,27 +1489,28 @@ async fn get_log(
     let (from, limit) = log_query(query.as_deref())?;
     let seat = heavy_read(&app, &headers).await?;
     let (cap, page_bytes) = (app.config.max_log_bytes, app.config.log_page_bytes);
-    let entries = app
+    let (entries, terminal) = app
         .db
         .query(move |c| {
-            let tx = c.unchecked_transaction()?;
-            if store::election_state(&tx, &eid)?.is_none() {
-                return Ok(None);
-            }
-            Ok(Some(match limit {
-                Some(n) => Some(store::log_page(&tx, &eid, from, n, page_bytes)?),
-                None => store::log_entries_capped(&tx, &eid, from, cap)?,
-            }))
+            store::with_state(c, &eid, |tx| {
+                Ok(match limit {
+                    Some(n) => Some(store::log_page(tx, &eid, from, n, page_bytes)?),
+                    None => store::log_entries_capped(tx, &eid, from, cap)?,
+                })
+            })
         })
         .await?
-        .ok_or_else(not_found)?
-        .ok_or_else(|| {
-            err(
-                ErrorCode::BodyTooLarge,
-                format!("the log is over {cap} bytes; read it in pages with from= and limit="),
-            )
-        })?;
-    ok_heavy(&app, &LogResponse { entries }, seat)
+        .ok_or_else(not_found)?;
+    let entries = entries.ok_or_else(|| {
+        err(
+            ErrorCode::BodyTooLarge,
+            format!("the log is over {cap} bytes; read it in pages with from= and limit="),
+        )
+    })?;
+    Ok(cached_if(
+        ok_heavy(&app, &LogResponse { entries }, seat)?,
+        terminal,
+    ))
 }
 
 async fn get_batch(
@@ -1497,12 +1525,17 @@ async fn get_batch(
     let seat = heavy_read(&app, &headers).await?;
     // The same fields as `/packages`: the envelopes without proofs and their body hashes.
     let bodies = app.bodies.clone();
-    let body = app
+    let (body, terminal) = app
         .db
-        .query(move |c| store::batch_packages_wire(c, &*bodies, &eid, n))
+        .query(move |c| {
+            store::with_state(c, &eid, |tx| {
+                store::batch_packages_wire(tx, &*bodies, &eid, n)
+            })
+        })
         .await?
+        .and_then(|(b, t)| Some((b?, t)))
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok_heavy_bytes(&app, body, seat)
+    Ok(cached_if(ok_heavy_bytes(&app, body, seat)?, terminal))
 }
 
 async fn get_batch_packages(
@@ -1517,12 +1550,17 @@ async fn get_batch_packages(
     let seat = heavy_read(&app, &headers).await?;
     // Encoded by the store: a stored envelope goes out as stored (SPEC.md "Ingest queue").
     let bodies = app.bodies.clone();
-    let body = app
+    let (body, terminal) = app
         .db
-        .query(move |c| store::batch_packages_wire(c, &*bodies, &eid, n))
+        .query(move |c| {
+            store::with_state(c, &eid, |tx| {
+                store::batch_packages_wire(tx, &*bodies, &eid, n)
+            })
+        })
         .await?
+        .and_then(|(b, t)| Some((b?, t)))
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok_heavy_bytes(&app, body, seat)
+    Ok(cached_if(ok_heavy_bytes(&app, body, seat)?, terminal))
 }
 
 /// A logged batch's entry and package digests: enough to check that a ballot is in it
@@ -1554,10 +1592,8 @@ async fn get_batch_digests(
         digests,
         body_hashes,
     })?;
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
-    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(FINAL_CACHE));
     Ok(resp)
 }
 
@@ -1915,10 +1951,11 @@ async fn extend_tally_deadline(
 /// which has none.
 async fn get_policy(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
-    let policy = app
+    let (policy, terminal) = app
         .db
-        .query(move |c| store::stored_policy(c, &eid))
+        .query(move |c| store::with_state(c, &eid, |tx| store::stored_policy(tx, &eid)))
         .await?
+        .and_then(|(p, t)| Some((p?, t)))
         .ok_or_else(|| err(ErrorCode::NotFound, "no stored policy"))?;
     if policy.len() > MAX_POLICY_BYTES {
         return Err(err(
@@ -1926,7 +1963,8 @@ async fn get_policy(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
             "registered policy over its size cap",
         ));
     }
-    Ok(([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], policy).into_response())
+    let resp = ([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], policy).into_response();
+    Ok(cached_if(resp, terminal))
 }
 
 /// `POST /metadata` (SPEC.md "Election metadata"): no auth, only the nonce's preimage passes.

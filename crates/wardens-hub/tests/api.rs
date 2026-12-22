@@ -2142,3 +2142,40 @@ async fn counted_route_carries_body_hash_and_a_verifying_proofs_path() {
     assert_eq!(r.body, None);
     c.kill().await;
 }
+
+/// ARCH-1: census, log (whole and paged), batches, packages and policy are `no-store` while the
+/// election runs and immutable once it is terminal; a 404 of these routes is never cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_answers_are_cacheable_only_once_the_election_is_terminal() {
+    let c = Cluster::start("api_cache_final", 3, |_| {}).await;
+    let mut org = Org::new(48, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let b = org.ballot(&vks, 0, &[1]);
+    c.http.submit_logged(&org.params, &org.batch(vec![b])).await;
+    let eid = org.eid();
+    let audit = [
+        routes::census(&eid),
+        routes::log(&eid),
+        format!("{}?from=0&limit=1", routes::log(&eid)),
+        routes::batch(&eid, 0),
+        routes::batch_packages(&eid, 0),
+        routes::policy(&eid),
+    ];
+    async fn expect(http: &Http, audit: &[String], eid: &wardens_protocol::ElectionId, want: &str) {
+        for path in audit {
+            let got = http.get_cache(path).await;
+            assert_eq!(got, (200, Some(want.to_string())), "{path}");
+        }
+        for path in [routes::batch(eid, 7), routes::log(&[0x5e; 32])] {
+            let got = http.get_cache(&path).await;
+            assert_eq!(got, (404, Some("no-store".into())), "{path}");
+        }
+    }
+    expect(&c.http, &audit, &eid, "no-store").await;
+    let _: CloseResponse = c.http.post_ok(&routes::close(&eid), &org.close()).await;
+    c.http
+        .wait_state(&eid, Duration::from_secs(60), |s| s.is_terminal())
+        .await;
+    expect(&c.http, &audit, &eid, "public, max-age=31536000, immutable").await;
+    c.kill().await;
+}

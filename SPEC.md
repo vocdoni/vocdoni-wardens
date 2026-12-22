@@ -4277,6 +4277,13 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   of wardens and the SDKs. The reservation is best effort: a browser's `no-cors` request to a
   plain-http hub sends none of these headers, and any client can omit them. A page can therefore
   still hold the unreserved seats, and nothing stops a script from holding all of them.
+- Caching of audit data. `GET /census`, `GET /log` (whole or a page), `GET /batches/{n}`,
+  `GET /batches/{n}/packages` and `GET /policy` answer `Cache-Control: public, max-age=31536000,
+  immutable` once the election is `Finished` or `Failed`, and `no-store` before: the state is
+  read in the same read transaction as the data, so a log page read before the close is never
+  marked final. A terminal election keeps all of it ([Retention](#137-retention)), and every
+  byte is checked by the verifier, so a CDN or mirror in front of the hub serves each object
+  once for any number of auditors. Every error answer of the hub is `no-store`.
 - Every batch, in every election, takes at most 60 MiB of envelopes without their proofs, with
   framing (`MAX_BATCH_BYTES`, `batch_public_bytes`), so its catch-up response stays under 64 MiB;
   `Sequencer::enqueue_batches` cuts a larger submission at `MAX_BODY_BYTES`. At ν = 16 and 16
