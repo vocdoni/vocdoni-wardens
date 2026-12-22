@@ -1693,10 +1693,17 @@ async fn get_package(
             if store::election_state(c, &eid)?.is_none() {
                 return Ok(None);
             }
-            Ok(Some(store::package_status(c, &eid, &digest)?))
+            let status = store::package_status(c, &eid, &digest)?;
+            let spot = match status {
+                PackageStatus::Queued { .. } => store::queue_spot(c, &eid, &digest)?,
+                _ => None,
+            };
+            Ok(Some((status, spot)))
         })
         .await?
         .ok_or_else(not_found)?;
+    let (status, spot) = status;
+    let stats = app.worker(&eid).map(|h| h.stats()).unwrap_or_default();
     let status = match status {
         PackageStatus::Queued {
             seq,
@@ -1707,32 +1714,45 @@ async fn get_package(
             seq,
             ahead,
             since_ms,
-            retry_after_ms: poll_after_ms(ahead, batch_size(&app, &eid), app.config.batch_interval),
-            blocked: app.worker(&eid).and_then(|h| h.stats().blocked),
+            retry_after_ms: poll_after_ms(ahead, spot, &app.config, &stats),
+            blocked: stats.blocked,
         },
         s => s,
     };
     ok(&status)
 }
 
-/// The soonest a client should ask again about a queued package: a second, or `interval` if
-/// longer, per batch ahead of it, from 1 s to 10 s.
-fn poll_after_ms(ahead: u64, batch: u32, interval: std::time::Duration) -> u64 {
-    let per = u64::try_from(interval.as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1000);
-    (1 + ahead / u64::from(batch.max(1)))
+/// The soonest a client should ask again about a queued package (SPEC.md "Ingest queue"): the
+/// last custody round (250 ms to 1 s, 1 s while blocked) per `fill` rows ahead and its own, plus
+/// the rest of `batch_interval` if its batch is not on offer and will not fill; at most 10 s.
+fn poll_after_ms(
+    ahead: u64,
+    spot: Option<store::QueueSpot>,
+    config: &crate::HubConfig,
+    stats: &crate::worker::QueueStats,
+) -> u64 {
+    let fill = u64::from(config.fill());
+    let per = match stats.blocked {
+        Some(_) => POLL_ROUND_MAX_MS,
+        None => stats.round_ms.clamp(POLL_MIN_MS, POLL_ROUND_MAX_MS),
+    };
+    let spot = spot.unwrap_or_default();
+    let interval = match stats.formed_at {
+        Some(t) if !spot.offered && spot.queued < fill => (t + config.batch_interval)
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis(),
+        _ => 0,
+    };
+    (1 + ahead / fill.max(1))
         .saturating_mul(per)
-        .min(10_000)
+        .saturating_add(u64::try_from(interval).unwrap_or(u64::MAX))
+        .clamp(POLL_MIN_MS, POLL_MAX_MS)
 }
 
-/// Packages of the election's last formed batch, or `max_batch` before its first.
-fn batch_size(app: &AppState, eid: &ElectionId) -> u32 {
-    match app.worker(eid).map(|w| w.stats().last_k) {
-        Some(k) if k > 0 => k,
-        _ => app.config.max_batch,
-    }
-}
+/// Bounds of [`poll_after_ms`]: the shortest hint, the longest wait per batch, the longest hint.
+const POLL_MIN_MS: u64 = 250;
+const POLL_ROUND_MAX_MS: u64 = 1_000;
+const POLL_MAX_MS: u64 = 10_000;
 
 /// An organizer-signed later tally deadline (SPEC.md "Election states").
 async fn extend_tally_deadline(

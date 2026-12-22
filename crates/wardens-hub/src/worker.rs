@@ -139,8 +139,8 @@ pub struct QueueStats {
     pub rate_milli: Option<u64>,
     /// The last custody round, from the offer to the commit (ms).
     pub round_ms: u64,
-    /// Packages of the last batch formed.
-    pub last_k: u32,
+    /// When the last fresh batch formed: one that does not fill waits `batch_interval` from it.
+    pub formed_at: Option<Instant>,
     /// Queued rows not verified by q connected members, as last counted (`rows_waiting_ready`).
     pub rows_waiting_ready: u64,
     /// Turns of the worker's run loop, for tests of its idle wait.
@@ -564,6 +564,8 @@ impl Worker {
         let queued = self.handle.queued.clone();
         while !self.state.is_terminal() {
             self.publish_body_gate();
+            let formed_at = self.formed_at;
+            self.handle.set_stats(|s| s.formed_at = formed_at);
             #[cfg(feature = "test-hooks")]
             self.handle.set_stats(|s| s.steps += 1);
             // The queue's timers mean nothing once the election takes no ballot: a passed one
@@ -878,9 +880,6 @@ impl Worker {
             };
             if k == 0 {
                 return Ok((OfferEnd::Refused, isolated(&removed)));
-            }
-            if !readmission {
-                self.handle.set_stats(|s| s.last_k = k);
             }
             let d_b = batch_digest(&self.eid, &batch.digests);
             // Digest-only (SPEC.md "Custody"): each member fetches the bodies `body_hashes`

@@ -1118,6 +1118,36 @@ pub(super) fn queue_status_of(
     })
 }
 
+/// Where a queued package stands, for the status route's poll hint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueSpot {
+    /// Its batch is on offer.
+    pub offered: bool,
+    /// Rows of the election in the queue, queued or offered.
+    pub queued: u64,
+}
+
+/// The [`QueueSpot`] of a queued `digest` (two index lookups), `None` if it is not queued.
+pub fn queue_spot(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<QueueSpot>, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT q.state = 'offered', e.queued_rows FROM ingest_queue q
+             JOIN elections e ON e.election_id = q.election_id
+             WHERE q.election_id = ?1 AND q.pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| {
+            Ok(QueueSpot {
+                offered: r.get(0)?,
+                queued: u(r.get(1)?),
+            })
+        })
+        .optional()?)
+}
+
 /// The counts `GET /queue` serves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QueueCounts {

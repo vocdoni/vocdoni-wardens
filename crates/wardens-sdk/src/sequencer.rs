@@ -122,10 +122,12 @@ pub enum Fate {
     Unknown,
 }
 
-/// How [`Sequencer::wait_logged`] polls: the first wait, doubling up to the last, and never
-/// sooner than a `Queued` status's `retry_after_ms`.
-pub const POLL_FIRST: Duration = Duration::from_secs(1);
+/// How [`Sequencer::wait_logged`] polls: after a `Queued` status's `retry_after_ms`, taken
+/// between `POLL_MIN` and `POLL_MAX`; without a hint from `POLL_MIN`, doubling up to `POLL_MAX`.
+pub const POLL_MIN: Duration = Duration::from_millis(250);
 pub const POLL_MAX: Duration = Duration::from_secs(10);
+/// The least hint a moving queue's wait is extended by four times.
+const MOVING_MIN: Duration = Duration::from_secs(1);
 
 pub struct Sequencer {
     client: HubClient,
@@ -215,13 +217,22 @@ impl Sequencer {
         let mut fates: Vec<Option<Fate>> = vec![None; digests.len()];
         let mut aheads: Vec<Option<u64>> = vec![None; digests.len()];
         let mut batches: BTreeMap<u32, BatchDigestsResponse> = BTreeMap::new();
-        let mut wait = POLL_FIRST;
+        let mut wait = POLL_MIN;
         loop {
-            let mut hint = Duration::ZERO;
-            for ((d, fate), last) in digests.iter().zip(fates.iter_mut()).zip(aheads.iter_mut()) {
-                if fate.is_some() {
+            // The queue is in order: while the one furthest back (by its last `ahead`, then the
+            // last given) is still queued, the others are not asked about.
+            let mut order: Vec<(u64, usize)> = (fates.iter().zip(&aheads).enumerate())
+                .filter(|(_, (f, _))| f.is_none())
+                .map(|(i, (_, a))| (a.map_or(0, |a| a.saturating_add(1)), i))
+                .collect();
+            order.sort_unstable_by(|a, b| b.cmp(a));
+            let mut hint = None;
+            for (_, i) in order {
+                let (Some(d), Some(fate), Some(last)) =
+                    (digests.get(i), fates.get_mut(i), aheads.get_mut(i))
+                else {
                     continue;
-                }
+                };
                 *fate = match self.client.package_status(&id, d).await? {
                     PackageStatus::Queued {
                         ahead,
@@ -232,11 +243,11 @@ impl Sequencer {
                         // A moving queue is waited for: only one that stalls times out.
                         if last.is_some_and(|l| ahead < l) {
                             let moving =
-                                tokio::time::Instant::now() + 4 * after.clamp(POLL_FIRST, POLL_MAX);
+                                tokio::time::Instant::now() + 4 * after.clamp(MOVING_MIN, POLL_MAX);
                             deadline = deadline.max(moving);
                         }
                         *last = Some(ahead);
-                        hint = hint.max(after.min(POLL_MAX));
+                        hint = Some(after);
                         None
                     }
                     PackageStatus::Logged { batch_no, position } => {
@@ -266,6 +277,9 @@ impl Sequencer {
                     PackageStatus::Refused { error, .. } => Some(Fate::Refused(error)),
                     PackageStatus::Unknown => Some(Fate::Unknown),
                 };
+                if fate.is_none() {
+                    break;
+                }
             }
             if fates.iter().all(Option::is_some) {
                 return Ok(fates.into_iter().flatten().collect());
@@ -274,8 +288,15 @@ impl Sequencer {
             if now >= deadline {
                 return Err(SdkError::Timeout("queued ballots to leave the queue"));
             }
-            tokio::time::sleep(wait.max(hint).min(deadline - now)).await;
-            wait = (wait * 2).min(POLL_MAX);
+            let pause = match hint {
+                Some(h) if !h.is_zero() => h.clamp(POLL_MIN, POLL_MAX),
+                _ => {
+                    let w = wait;
+                    wait = (wait * 2).min(POLL_MAX);
+                    w
+                }
+            };
+            tokio::time::sleep(pause.min(deadline - now)).await;
         }
     }
 

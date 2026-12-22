@@ -133,7 +133,8 @@ const ENDS: readonly BallotStatus[] = ['rejected', 'refused', 'superseded', 'exc
 const reached = (status: BallotStatus, target: 'logged' | 'counted') =>
   ENDS.includes(status) || status === 'counted' || (target === 'logged' && status === 'logged');
 
-/** The longest wait between two polls (SPEC.md "Ingest queue"). */
+/** The shortest and the longest wait between two polls (SPEC.md "Ingest queue"). */
+const POLL_MIN_MS = 250;
 const POLL_MAX_MS = 10_000;
 
 /** The least `retryAfterMs` a moving queue's wait is extended by four times. */
@@ -159,7 +160,10 @@ export async function* watchStatus(
     options.timeoutMs ?? (target === 'logged' ? 120_000 : 600_000),
     'timeoutMs'
   );
-  let pollMs = requireSafeUint(options.pollIntervalMs ?? 1_000, 'pollIntervalMs', { min: 1 });
+  const leastMs = requireSafeUint(options.pollIntervalMs ?? POLL_MIN_MS, 'pollIntervalMs', {
+    min: 1,
+  });
+  let pollMs = leastMs;
   const now = ctx.nowMs ?? Date.now;
   const wait = ctx.sleep ?? realSleep;
   const started = now();
@@ -182,8 +186,13 @@ export async function* watchStatus(
     }
     lastAhead = queue?.ahead;
     if (t >= deadline) throw new WaitTimeoutError(`the ballot to be ${target}`, t - started);
-    const hint = Math.min(status.queue?.retryAfterMs ?? 0, POLL_MAX_MS);
-    await wait(Math.min(Math.max(pollMs, hint), deadline - t), options.signal);
-    pollMs = Math.max(pollMs, Math.min(pollMs * 2, POLL_MAX_MS));
+    // The hub's hint paces a queued ballot; without one the wait doubles.
+    const hint = status.queue?.retryAfterMs ?? 0;
+    let pause = Math.min(Math.max(hint, leastMs), POLL_MAX_MS);
+    if (hint === 0) {
+      pause = pollMs;
+      pollMs = Math.max(pollMs, Math.min(pollMs * 2, POLL_MAX_MS));
+    }
+    await wait(Math.min(pause, deadline - t), options.signal);
   }
 }
