@@ -46,11 +46,72 @@ pub const fn layout_b7(chunk_log: usize) -> Layout {
 }
 
 /// The layout of `p`'s statement, fixed by its suite (`validate` admits no other than these).
-/// At `0xB7` T_prod takes chunks of 8 when the prover-memory estimate with them is within the
-/// browser budget, else chunks of 16 (`cost::b7_chunk_log`).
+/// At `0xB7` T_prod takes chunks of 8 when [`b7_rule_bytes`] is within 1 GiB, else chunks of 16.
 pub fn layout(p: &StarkElectionParams) -> Layout {
     match p.suite()[0] {
-        0xB7 => layout_b7(crate::cost::b7_chunk_log(p)),
+        0xB7 => layout_b7(if b7_rule_bytes(p) <= B7_RULE_BUDGET {
+            3
+        } else {
+            4
+        }),
         _ => LAYOUT_B6,
     }
+}
+
+/// The `0xB7` chunk rule's bound on [`b7_rule_bytes`].
+const B7_RULE_BUDGET: u64 = 1 << 30;
+
+/// The `0xB7` chunk rule's figure: `cost::prover_memory_estimate` of the policy with chunks of 8,
+/// copied when `0xB7` shipped. It picks the statement, so it never follows the cost model and
+/// changes only with a new suite (`b7_chunk_rule_golden_vectors`).
+pub fn b7_rule_bytes(p: &StarkElectionParams) -> u64 {
+    // Ring main and preprocessed columns, smallest height, rank, and per table: main,
+    // preprocessed, packed lookups, log quotient degree and height.
+    const RING: (u64, u64) = (4, 2);
+    const RANK: u64 = 18;
+    let height = |rows: u64| rows.next_power_of_two().max(128);
+    let nu = u64::from(p.wardens.nu);
+    let theta = u64::from(p.wardens.theta);
+    let lanes = u64::from(p.packing().lanes);
+    let tables: [(u64, u64, u64, u32, u64); 4] = [
+        (b7_ballot_width(p) + RING.0, 1 + RING.1, 2, 2, 128),
+        (512 + RING.0, 2 + RING.1, 43, 3, height(nu * RANK)),
+        (
+            RANK * 8 + lanes + lanes * theta + 1 + RING.0,
+            nu + 4 + RING.1,
+            8,
+            2,
+            height(nu * 32),
+        ),
+        (1 + RING.0, 1 + RING.1, 3, 1, 256),
+    ];
+    let lde: u64 = (tables.iter())
+        .map(|&(main, pre, lookups, log_q, h)| {
+            let ext = (lookups + 1) + (2 << log_q);
+            (main + pre + 2 * ext) * (2 * h) * 64 * 8
+        })
+        .sum();
+    lde * 6 / 5 + (32 << 20)
+}
+
+/// T_ballot's own main width as `b7_rule_bytes` counts it.
+fn b7_ballot_width(p: &StarkElectionParams) -> u64 {
+    let bitlen = |x: u64| u64::from(u64::BITS - x.leading_zeros());
+    let m = &p.mode;
+    let n = u64::from(m.num_fields);
+    let d = m.max_value.saturating_sub(m.min_value);
+    let bits = match d {
+        0 | 1 => 0,
+        _ if d.checked_add(1).is_some_and(u64::is_power_of_two) => bitlen(d),
+        _ => 2 * bitlen(d),
+    };
+    let limit = if m.cost_from_weight {
+        p.max_weight
+    } else {
+        m.max_value_sum
+    };
+    let cost_bits = bitlen(limit.saturating_sub(m.min_value_sum));
+    let inv = if m.unique_values { n * (n - 1) / 2 } else { 0 };
+    let p2 = if m.cost_exponent >= 3 { n } else { 0 };
+    n + n * bits + inv + p2 + 1 + 2 * cost_bits + 1 + u64::from(p.packing().lanes)
 }

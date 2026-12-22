@@ -2131,11 +2131,12 @@ voter SDK (`wardens_circuit::voter::build_unsigned`, so the WASM SDK too, as `Ve
 `prover_budget`) refuses to start such a proof. Only policies with ν ≥ 15 and a wide T_ballot reach
 it, such as 64 fields of 16-bit or wider values. This is an admission rule of the hub, not a
 validity rule: `StarkElectionParams::validate`, the wardens and auditors do not check it, and an
-election created before it, or by another hub, stays valid. Under `0xB7` the same estimate also
-fixes the statement: T_prod takes chunks of 8 NTT positions when the estimate with them is within
-the budget, else chunks of 16 (`cost::b7_chunk_log`, STATEMENT.md "Conventions"), so every
-prover and verifier derives one layout from the policy alone, and the estimate's constants are
-frozen while `0xB7` elections are verified.
+election created before it, or by another hub, stays valid. Under `0xB7` a frozen copy of this
+estimate also fixes the statement: T_prod takes chunks of 8 NTT positions when the copy with them
+is within 1 GiB, else chunks of 16 (`wardens_ballot::layout::b7_rule_bytes`, STATEMENT.md
+"Conventions"), so every prover and verifier derives one layout from the policy alone. The copy
+never follows a recalibration of the estimate: `b7_chunk_rule_golden_vectors` pins its figure and
+width on both sides of the switch.
 
 A warden obtains the policy from the hub's policy route at the key ceremony and checks, registers
 and stores it before it keys ([Eligibility and election setup order](#87-eligibility-and-election-setup-order)).

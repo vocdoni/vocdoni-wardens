@@ -17,8 +17,8 @@
   at `(i−1)·18` in T_ntt and `(i−1)·C` in T_prod.
 - The suite fixes the layout (`wardens_ballot::layout`): T_prod's chunk width `w` and its `C = 256/w`
   chunks per warden, and T_ntt's LogUp packing budget. Under `0xB7`, `w = 8` when the policy's
-  prover-memory estimate with it is within the 1 GiB browser budget (`cost::b7_chunk_log`), else
-  `w = 16`, and the budget is 8; under `0xB5` and `0xB6`, `w = 16` and the budget is 4. The packing
+  frozen copy of its prover-memory estimate with it is within 1 GiB (`layout::b7_rule_bytes`,
+  `b7_chunk_rule_golden_vectors`), else `w = 16`, and the budget is 8; under `0xB5` and `0xB6`, `w = 16` and the budget is 4. The packing
   budget only sets how many lookups share an aux column; no constraint below depends on it.
 - The statement has four tables (§Statement). `pv[k]` is public value `k` of the T_prod instance,
   laid out as in §Public values (`wardens_ballot::public`); no other instance has any.
