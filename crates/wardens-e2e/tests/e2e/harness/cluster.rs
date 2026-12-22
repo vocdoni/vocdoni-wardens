@@ -417,6 +417,10 @@ impl Cluster {
         self.hub_config.db_path()
     }
 
+    pub fn hub_handle(&self) -> &HubHandle {
+        self.hub.as_ref().expect("hub running")
+    }
+
     pub fn hub_addr(&self) -> std::net::SocketAddr {
         self.hub_config.listen
     }

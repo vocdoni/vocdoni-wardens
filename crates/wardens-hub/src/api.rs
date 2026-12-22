@@ -397,7 +397,7 @@ fn ok_heavy<T: Serialize>(app: &AppState, v: &T, seat: OwnedSemaphorePermit) -> 
 }
 
 /// [`ok_heavy`] of a value already encoded.
-fn ok_heavy_bytes(app: &AppState, body: Vec<u8>, seat: OwnedSemaphorePermit) -> ApiResult {
+fn ok_heavy_bytes<S: Send + 'static>(app: &AppState, body: Vec<u8>, seat: S) -> ApiResult {
     let len = body.len();
     let end = write_deadline(app, len);
     let headers = [
@@ -410,9 +410,37 @@ fn ok_heavy_bytes(app: &AppState, body: Vec<u8>, seat: OwnedSemaphorePermit) -> 
     Ok((headers, heavy_body(body, end, seat)).into_response())
 }
 
-/// Room for an answer of `len` bytes in `answer_budget`, waited for `admission_wait`; `Busy`
-/// without it. Taken before the answer is read, so waiting requests hold no answer.
-async fn answer_room(app: &AppState, len: usize) -> Result<OwnedSemaphorePermit, ApiErr> {
+/// Room for a complaint or Ready answer, taken before it is read: the requesting member's own
+/// (SPEC.md "Limits"), else public room in `answer_budget`.
+enum AnswerRoom {
+    Public(OwnedSemaphorePermit),
+    Member(bodies::MemberRoom),
+}
+
+/// [`AnswerRoom`] for `len` bytes: a member's while its room has them, never waited for; else
+/// public room waited for `admission_wait`, `Busy` without it.
+async fn answer_room(
+    app: &AppState,
+    eid: &ElectionId,
+    headers: &HeaderMap,
+    len: usize,
+) -> Result<AnswerRoom, ApiErr> {
+    let cap = app.config.member_answer_bytes / 1024;
+    if cap > 0
+        && let Some(m) = bodies::member_of(app, eid, headers)
+        && let Some(r) = (app.body_seats).member_answer_room((*eid, m), member_kib(len, cap), cap)
+    {
+        return Ok(AnswerRoom::Member(r));
+    }
+    public_answer_room(app, len).await.map(AnswerRoom::Public)
+}
+
+/// A member's answer takes at most its whole room, so one larger Ready is still served alone.
+fn member_kib(len: usize, cap: usize) -> usize {
+    len.saturating_add(ANSWER_FRAMING).div_ceil(1024).min(cap)
+}
+
+async fn public_answer_room(app: &AppState, len: usize) -> Result<OwnedSemaphorePermit, ApiErr> {
     let room = app
         .answer_budget
         .clone()
@@ -438,18 +466,30 @@ fn answers_full() -> ApiErr {
 
 /// `v` written under `room` and its write deadline; a stored row that grew since its length
 /// was read takes the difference now or is `Busy`.
-fn ok_answer<T: Serialize>(app: &AppState, v: &T, mut room: OwnedSemaphorePermit) -> ApiResult {
+fn ok_answer<T: Serialize>(app: &AppState, v: &T, room: AnswerRoom) -> ApiResult {
     let body = wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-    let need = answer_kib(body.len());
-    let have = u32::try_from(room.num_permits()).unwrap_or(u32::MAX);
-    if need > have {
-        let more = app
-            .answer_budget
-            .clone()
-            .try_acquire_many_owned(need - have);
-        room.merge(more.map_err(|_| answers_full())?);
+    match room {
+        AnswerRoom::Public(mut room) => {
+            let need = answer_kib(body.len());
+            let have = u32::try_from(room.num_permits()).unwrap_or(u32::MAX);
+            if need > have {
+                let more = app
+                    .answer_budget
+                    .clone()
+                    .try_acquire_many_owned(need - have);
+                room.merge(more.map_err(|_| answers_full())?);
+            }
+            ok_heavy_bytes(app, body, room)
+        }
+        AnswerRoom::Member(mut room) => {
+            let cap = app.config.member_answer_bytes / 1024;
+            let need = member_kib(body.len(), cap);
+            if need > room.kib() && !room.grow(need - room.kib(), cap) {
+                return Err(answers_full());
+            }
+            ok_heavy_bytes(app, body, room)
+        }
     }
-    ok_heavy_bytes(app, body, room)
 }
 
 /// When a response of `len` bytes that holds a seat must be written by: `heavy_write_timeout`
@@ -1664,6 +1704,7 @@ async fn get_counted(
 async fn get_complaint(
     State(app): State<AppState>,
     Path((id, index, digest)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
     let eid = parse_id(&id)?;
     let index: u8 = index
@@ -1677,7 +1718,7 @@ async fn get_complaint(
         .query(move |c| store::complaint_len(c, &eid, index, &digest))
         .await?
         .ok_or_else(missing)?;
-    let room = answer_room(&app, len).await?;
+    let room = answer_room(&app, &eid, &headers, len).await?;
     let proof = app
         .db
         .query(move |c| store::complaint(c, &eid, index, &digest))
@@ -1700,6 +1741,7 @@ fn parse_index(index: &str) -> Result<u8, ApiErr> {
 async fn get_ready(
     State(app): State<AppState>,
     Path((id, index)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
     let (eid, index) = (parse_id(&id)?, parse_index(&index)?);
     let missing = || err(ErrorCode::NotFound, "no stored Ready");
@@ -1708,7 +1750,7 @@ async fn get_ready(
         .query(move |c| store::stored_ready_len(c, &eid, index))
         .await?
         .ok_or_else(missing)?;
-    let room = answer_room(&app, len).await?;
+    let room = answer_room(&app, &eid, &headers, len).await?;
     let (ready, complete, _) = app
         .db
         .query(move |c| store::stored_ready(c, &eid, index))

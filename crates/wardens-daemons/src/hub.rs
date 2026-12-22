@@ -177,6 +177,10 @@ pub struct HubArgs {
     /// an `Origin` header (default 4).
     #[arg(long)]
     pub heavy_reads: Option<usize>,
+    /// Bytes of complaint and Ready answers written at once to one committee member, per
+    /// election, apart from the public budget (default 16 MiB; 0: none).
+    #[arg(long)]
+    pub member_answer_bytes: Option<usize>,
     /// The oldest queued ballot is offered anyway this long after its announcement if q members
     /// have not reported it verified (default 2000).
     #[arg(long)]
@@ -369,6 +373,9 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     cfg.cors_write_origins = args.cors_write_origins.clone();
     if let Some(n) = args.heavy_reads {
         cfg.heavy_reads = n;
+    }
+    if let Some(n) = args.member_answer_bytes {
+        cfg.member_answer_bytes = n;
     }
     if let Some(ms) = args.ready_wait_ms {
         cfg.ready_wait = Duration::from_millis(ms);

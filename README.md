@@ -188,6 +188,7 @@ without them the hub sends no CORS header at all:
 |---|---|
 | `--cors-origin <origin\|*>` | Pages of that origin may read the `GET` routes, the [explorer API](#explorer) included |
 | `--cors-write-origin <origin\|*>` | Pages of that origin may call the `POST` routes (create, close, submit); the warden WebSocket never carries CORS headers |
+| `--member-answer-bytes BYTES` | Complaint and Ready answers written at once to one committee member's fetch token, per election, apart from the public 128 MiB budget (default 16 MiB; 0: none) |
 | `--heavy-reads N` | Census, log and batch responses served at once (default 4, at least 1); `N / 2` of the seats are kept for requests without an `Origin` header, so browser pages cannot take them. Best effort, not a security boundary |
 
 [Explorer API](SPEC.md#135-explorer-api) has the CORS rules.
