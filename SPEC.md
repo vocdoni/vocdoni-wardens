@@ -2621,6 +2621,13 @@ Complaint proof cost (BENCHMARK.md, one complaint per proof):
 | P32x4, 36 queries, PoW 20 / 8 / 20 (`0xC6`, earlier elections) | 1.66 to 1.74 s / 0.30 to 0.32 s | about 30 ms / 6 ms | 2.0 MB | 1.12 to 1.16 GB | 107.06 / 105.05, 101.99, 100.20 |
 | P16, 45 queries, 14-bit batch PoW (`0xC5`, earlier elections) | 0.92 s / 0.21 s | about 30 ms / 7.5 ms | 2.44 MB | 0.58 GB | 107.06 / 100.48, 97.73, 95.08 |
 
+The `0xC7` grinding, 20 / 9 / 21 bits, is the cheapest that clears 100 proven bits on the weakest
+round under each accounting: a query fewer or a bit less at any site falls below
+(`complaint_keeps_100_bits`). Its margin on BCHKS25 read literally is 0.14 bit (100.14; 101.95 at
+its proof's `m`, 99.81 and 97.86 summed over the rounds). 20 / 12 / 23 gives the same proof with
+105.89, 103.33 and 100.69 for about three times the grinding; the owner kept 20 / 9 / 21, as the
+floor is the weakest round.
+
 ### 10.4 Resolution at admission
 
 Complaints are resolved at admission ([Admission-time complaints](#721-admission-time-complaints)).
