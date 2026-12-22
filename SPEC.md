@@ -4239,7 +4239,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   not stop a freeze check, and a Byzantine member pins at most its own room until the write
   deadline: members add at most ν × 16 MiB, or ν × one Ready, to the 128 MiB. Public readers
   (auditors) still get `Busy` while the public budget is held; that needs per-client limits at a
-  proxy. A refused freeze check is retried by the warden's reconcile timer.
+  proxy. A warden reads a complaint the hub answered `Busy` or `Unavailable`, or did not answer,
+  once more after 2 s; still unread, it refuses the freeze `Busy`, never as an invalid complaint,
+  and its reconcile timer checks the freeze again.
 - Explorer readers. `/explorer/v1` reads on two connections of its own, with at most 2 requests
   running and 16 waiting for at most 2 s; the rest get 503 code 5030 with `Retry-After: 1`. The
   SQLite authorizer allows only reads and refuses the `cts` table. Each request has a work budget
