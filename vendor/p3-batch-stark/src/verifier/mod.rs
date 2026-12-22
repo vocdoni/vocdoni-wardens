@@ -121,6 +121,18 @@ where
     let is_zk = config.is_zk();
     let mut coms_to_verify = vec![];
 
+    // Compact openings skip the preprocessed round, so they check its metadata here.
+    if let (Some(_), Some(global)) = (&common.compact, &common.preprocessed) {
+        for (i, meta) in global.instances.iter().enumerate() {
+            if meta
+                .as_ref()
+                .is_some_and(|m| degree_bits.get(i) != Some(&m.degree_bits))
+            {
+                return Err(InvalidProofShapeError::PreprocessedMetadataMismatch { air: i }.into());
+            }
+        }
+    }
+
     // Trace round: per instance, open at zeta and zeta_next.
     //
     // The extended domain size is `1 << degree_bits[i]`, gated by `validate_degree_bits` so
@@ -837,14 +849,14 @@ where
             (Some(c), Some(global)) => match (&c.preprocessed[i], &global.instances[i]) {
                 (Some(trace), Some(meta)) => {
                     let dom = pcs.natural_domain_for_degree(1 << meta.degree_bits);
-                    let local = interleaved_at::<SC>(trace, dom, zeta)?;
+                    let local = interleaved_at::<SC>(trace, dom, zeta, i)?;
                     let next = match airs[i].preprocessed_next_row_columns().is_empty() {
                         true => None,
                         false => {
                             let zeta_next = trace_domains[i]
                                 .next_point(zeta)
                                 .ok_or(VerificationError::NextPointUnavailable)?;
-                            Some(interleaved_at::<SC>(trace, dom, zeta_next)?)
+                            Some(interleaved_at::<SC>(trace, dom, zeta_next, i)?)
                         }
                     };
                     Some((local, next))
@@ -925,12 +937,14 @@ where
     Ok(())
 }
 
-/// The polynomial the hiding PCS commits for `trace` on `dom` (size `2h`, trace rows on the even
-/// points, zeros on the odd ones), at `point`: barycentric over `dom`, `point` outside it.
+/// The polynomial the hiding PCS commits for instance `air`'s `trace` on `dom` (size `2h`, trace
+/// rows on the even points, zeros on the odd ones), at `point`: barycentric over `dom`, `point`
+/// outside it.
 fn interleaved_at<SC: SGC>(
     trace: &p3_matrix::dense::RowMajorMatrix<Val<SC>>,
     dom: Domain<SC>,
     point: Challenge<SC>,
+    air: usize,
 ) -> Result<Vec<Challenge<SC>>, VerificationError<PcsError<SC>>> {
     let z = dom.vanishing_poly_at_point(point);
     if z == Challenge::<SC>::ZERO {
@@ -945,6 +959,9 @@ fn interleaved_at<SC: SGC>(
         return Ok(vec![]);
     }
     let h = trace.values.len() / width;
+    if dom.size() != 2 * h {
+        return Err(InvalidProofShapeError::PreprocessedMetadataMismatch { air }.into());
+    }
     // `x_i = g^(2i)` holds row `i`; its weight is `z·x_i / (2h·(point − x_i))`.
     let xs: Vec<Challenge<SC>> = g2.powers().take(h).collect();
     let dens: Vec<Challenge<SC>> = xs.iter().map(|&x| point - x).collect();
