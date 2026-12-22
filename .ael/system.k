@@ -436,6 +436,15 @@ ael.Decision("proof_suite_b7c7") {
     rejected_alternatives = {one_matrix_per_height = "The hiding PCS adds random columns per matrix, so merged tables would need a new zero-knowledge argument and open at the union of points, for about 3 KB.", chunks_of_8_everywhere = "Refuses at creation wide policies that 0xB6 admits.", blowup_128 = "Needs 1.2 GB of browser memory at nu 16.", one_stage_ntt = "About four times the prove time at nu 16.", layout_from_global_constants = "Would silently change the statement of earlier suites."}
 }
 
+ael.Decision("complaint_profile_p64x4") {
+    title = "Complaint proofs under FRI profile P64x4"
+    statement = "New complaint proofs use blowup 64, 4-to-1 folding, 30 queries, query, commit and batch proof of work of 20, 9 and 21 bits and caps of 32 digests (proof version 0xC7, proof suite B7 C7); 0xC6 and 0xC5 complaints count only in elections whose ballot_rules name their suite, and a warden's proving slot takes 2.5 GiB."
+    rationale = "Size first: a complaint every honest warden may have to upload is 15 percent smaller, at least 100 proven bits on the weakest round under DKT26 and both BCHKS25 readings, for about twice the prove time and memory of P32x4."
+    governs = [ref.component("complaint"), ref.component("warden"), ref.component("ballot")]
+    motivated_by = [ref.requirement("universal_verifiability")]
+    rejected_alternatives = {p128 = "A 24 percent smaller proof needs 4.4 GB per proving slot, which an attacker can multiply by forcing complaints.", keep_p32x4 = "Leaves the larger proof in the suite bump that already re-records every fixture."}
+}
+
 # ---------------------------------------------------------------------------------------------
 # Behavior
 # ---------------------------------------------------------------------------------------------

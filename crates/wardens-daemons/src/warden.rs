@@ -76,7 +76,7 @@ pub struct RunArgs {
     pub reconcile_secs: Option<u64>,
     #[arg(long)]
     pub http_timeout_secs: Option<u64>,
-    /// Slots of the proving budget for complaint proofs (default: one per core while each gets 1.25 GiB free).
+    /// Slots of the proving budget for complaint proofs (default: one per core while each gets 2.5 GiB free).
     #[arg(long)]
     pub proving_slots: Option<usize>,
     /// How often a warden still proving at the close reports progress (default 10).

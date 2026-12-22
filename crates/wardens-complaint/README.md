@@ -8,13 +8,13 @@ decapsulation by warden `i`'s key gives: a zero-knowledge STARK of either the se
 rejection (a malformed claim), revealing nothing else (no `m'`, no key), and the native code around it.
 The relation uses no `J`, no `z` and no ceremony change, and proves KeyGen from `d`.
 
-One complaint per proof. A complaint, seed or malformed, proves in about 1.7 s on one thread (0.30 to 0.32 s on 32)
-and verifies in about 30 ms (6 ms with the setup cached), with a 2.0 MB proof, 107.06 conjectured and at least
-100.20 proven list-decoding bits under each of DKT26 and the two BCHKS25 readings
+One complaint per proof. A complaint, seed or malformed, proves in about 3.1 s on one thread (0.53 s on 32)
+and verifies in about 30 ms (6 ms with the setup cached), with a 1.7 MB proof, 107.06 conjectured and at least
+100.14 proven list-decoding bits under each of DKT26 and the two BCHKS25 readings
 ([Measurements](#measurements)).
 
 The stack is `crates/wardens-circuit`'s: Plonky3 0.8.0 batch STARK with LogUp over Goldilocks, hiding FRI with
-salted BLAKE3 Merkle trees, the P32x4 FRI profile, the blind ring and `wardens_circuit::security`, with the stock
+salted BLAKE3 Merkle trees, the P64x4 FRI profile, the blind ring and `wardens_circuit::security`, with the stock
 `p3-keccak-air` behind this crate's `KeccakTable` (`keccak.rs`). The prover randomness is hedged with a
 secret through `ProverConfig::hedged_with_fri` and `RingValues::hedged`
 ([Zero knowledge](#zero-knowledge)).
@@ -194,21 +194,22 @@ Every table has `BLIND-RING`. Every constraint has degree ≤ 3.
   its rate limbs are constants, AIR constants (`H(ek)`, `i`, ctx), bus values from a unique sender, or
   `d`, which is free and pinned by `ρ`.
 - Statement binding. T_cpoly's public values are the BLAKE3 statement digest
-  `H("complaint-seed-statement", version || claim || ek || ct || i || ctx || seed)` (version `0xC6`,
-  `0xC5` for earlier complaints; claim `0x01` seed,
+  `H("complaint-seed-statement", version || claim || ek || ct || i || ctx || seed)` (version `0xC7`,
+  `0xC6` and `0xC5` for earlier complaints; claim `0x01` seed,
   `0x02` malformed, not the wardens blob tags; seed zero for a malformed claim), absorbed before any
   challenge (as the ballot proof's package digest). `ct`'s compressed coefficients are preprocessed, in
   the commitment the verifier recomputes; `A`, `t`, `u'`, `v'`, `ρ`, `H(ek)`, `i`, ctx, the claim and the
   seed are AIR constants the verifier derives from the public inputs, covered by the digest. A proof for
   one statement does not verify for another (`statement_binds_seed_ctx_index_ct_key_and_claim`).
-- Bits. The complaint profile `COMPLAINT` is P32x4: blowup 32, 4-to-1 folding to 16 coefficients,
-  36 queries, query, commit and batch PoW of 20, 8 and 20 bits, caps of 32 digests. Both relations,
-  by every warden index, give 105.05 proven list-decoding bits under DKT26 (binding: FRI query term),
-  101.99 under BCHKS25 at its proof's `m` (FRI query) and 100.20 read literally (FRI commit), weakest
-  round (103.05, 100.69 and 97.94 summed over the rounds), and 107.06 conjectured, which the LogUp
-  term binds. A query fewer, or the ballot's 19-bit batch PoW, falls below 100
-  (`complaint_keeps_100_bits`). Earlier complaints
-  (`LEGACY_COMPLAINT`, `0xC5`: P16, 45 queries, 14-bit batch PoW) have 100.48, 97.73 and 95.08. The
+- Bits. The complaint profile `COMPLAINT` is P64x4: blowup 64, 4-to-1 folding to 16 coefficients,
+  30 queries, query, commit and batch PoW of 20, 9 and 21 bits, caps of 32 digests. Both relations,
+  by every warden index, give 104.90 proven list-decoding bits under DKT26 (binding: FRI query term),
+  101.95 under BCHKS25 at its proof's `m` (batch) and 100.14 read literally (batch), weakest round
+  (102.91, 99.81 and 97.86 summed over the rounds), and 107.06 conjectured, which the LogUp term
+  binds. A query fewer, or a bit less PoW at any site, falls below 100
+  (`complaint_keeps_100_bits`). Earlier complaints (`LEGACY_COMPLAINTS`): `0xC6`, P32x4 (36
+  queries, PoW 20, 8 and 20) with 105.05, 101.99 and 100.20; `0xC5`, P16 (45 queries, 14-bit batch
+  PoW) with 100.48, 97.73 and 95.08. The
   degree (4) and quotient chunks (8) are measured on the setup's packed lookups
   (`security_report_meets_thresholds`). These are individual-proof classical estimates.
 
@@ -254,13 +255,14 @@ proof must be zero knowledge on its own:
 
 ## Wire format
 
-`COMPLAINT_PROOF_VERSION (0xC6) || postcard(BatchProof)`, never a ballot version (`0xB6`, `0xB5`); the ballot
+`COMPLAINT_PROOF_VERSION (0xC7) || postcard(BatchProof)`, never a ballot version (`0xB7`, `0xB6`, `0xB5`); the ballot
 rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The election's suite picks the
-profile, never the proof: `verify_complaint` (hubs, wardens) takes `0xC6` only, and
-`verify_complaint_of_suite` takes the one version a suite names, so `0xC5` only in an election whose
-`ballot_rules` name a `0xC5` suite (`tests/legacy_c5.rs`). `AuditingComplaintVerifier` (SDK, WASM and
-CLI) binds each election's policy to its signed params before checking its complaints; without one
-a `0xC5` complaint is `NeedsPolicy`, no verdict. Every
+profile, never the proof: `verify_complaint` (hubs, wardens) takes `0xC7` only, and
+`verify_complaint_of_suite` takes the one version a suite names, so `0xC5` or `0xC6` only in an
+election whose `ballot_rules` name that suite (`tests/legacy_c5.rs`, `tests/legacy_c6.rs`).
+`AuditingComplaintVerifier` (SDK, WASM and CLI) binds each election's policy to its signed params
+before checking its complaints; without one a `0xC5` or `0xC6` complaint is `NeedsPolicy`, no
+verdict. Every
 commitment must hold exactly its profile's cap digests. The 4 MiB cap applies before decoding (a complaint blob, tag, ciphertext, seed and proof, is capped at 4,195,425 bytes
 in `wardens_protocol::wire`); any
 other version, trailing or missing bytes, and
@@ -280,15 +282,16 @@ a `systemd-run` scope capped at 8 GB), `--features parallel` with rayon at 1, 8 
 
 | Profile | Claim | Threads | Prove | Verify | Verify, setup cached | Proof | Peak RSS | Conjectured bits |
 |---|---|---|---|---|---|---|---|---|
-| P32x4 | seed | 1 | 1.66 to 1.74 s | 31 to 32 ms | 6 ms | 2.0 MB | 1.12 GB | 107.06 |
-| P32x4 | malformed | 1 | 1.68 to 1.70 s | 31 ms | 6 ms | 2.0 MB | 1.12 GB | 107.06 |
-| P32x4 | seed | 8 | 0.36 to 0.38 s | 30 to 35 ms | 7 to 8 ms | 2.0 MB | 1.13 GB | 107.06 |
-| P32x4 | seed | 32 | 0.31 to 0.32 s | 28 ms | 6 ms | 2.0 MB | 1.16 GB | 107.06 |
-| P32x4 | malformed | 32 | 0.30 to 0.32 s | 28 to 29 ms | 6 to 7 ms | 2.0 MB | 1.16 GB | 107.06 |
+| P64x4 | seed | 1 | 3.1 s | 38 ms | 6 ms | 1.70 MB | 2.20 GB | 107.06 |
+| P64x4 | malformed | 1 | 3.0 s | 38 ms | 6 ms | 1.70 MB | 2.20 GB | 107.06 |
+| P64x4 | seed | 32 | 0.53 s | 28 ms | 6 ms | 1.70 MB | 2.24 GB | 107.06 |
+| P64x4 | malformed | 32 | 0.53 s | 28 ms | 6 ms | 1.70 MB | 2.24 GB | 107.06 |
 
-Every row has 105.05 / 101.99 / 100.20 proven bits (DKT26 / BCHKS25 / BCHKS25 literal), on an Intel
-i9-14900K, from [BENCHMARK.md](../../BENCHMARK.md#complaint-proofs), which also has the candidate
-profiles; the earlier P16 profile proved in 0.92 s on one thread with 2.44 MB and 0.58 GB.
+Every row has 104.90 / 101.95 / 100.14 proven bits (DKT26 / BCHKS25 / BCHKS25 literal), median of 3
+on an AMD Ryzen 9 9950X3D shared with other work, so times are indicative. The `0xC6` profile P32x4
+proved in 1.66 to 1.74 s on one thread (0.30 to 0.32 s on 32) with 2.0 MB and 1.12 to 1.16 GB on an
+Intel i9-14900K ([BENCHMARK.md](../../BENCHMARK.md#complaint-proofs), which also has the candidate
+profiles); the earlier P16 profile proved in 0.92 s on one thread with 2.44 MB and 0.58 GB.
 
 The KeyGen part (seven permutations, six CBD slots) was about 0.33 s of the one-thread proving time
 and 15 KB of the proof at P16 with 22 queries.
