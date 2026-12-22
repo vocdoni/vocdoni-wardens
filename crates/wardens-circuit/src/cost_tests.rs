@@ -21,7 +21,8 @@ use wardens_protocol::params::{
 
 use crate::circuit::ElectionCircuit;
 use crate::config::{Val, ballot_profile};
-use wardens_ballot::layout::layout;
+use crate::statement::Statement;
+use wardens_ballot::layout::{b7_rule_bytes, layout};
 
 /// A policy of this shape; only the shape is real (no census, no committee keys).
 fn policy(nu: u8, theta: u8, mode: BallotMode, max_weight: u64, cap: u32) -> StarkElectionParams {
@@ -204,5 +205,32 @@ fn estimate_covers_the_measured_wasm_shapes() {
             assert_eq!(e.budget, WASM_PROVER_BUDGET_BYTES);
             assert!(e.estimate > WASM_PROVER_BUDGET_BYTES);
         }
+    }
+}
+
+/// The `0xB7` chunk rule at the policies on either side of its switch (20-bit values, `e = 2`,
+/// voter cap 4): its figure in bytes and the width it picks are pinned, and the statement takes
+/// that width. A change here changes which statement an existing `0xB7` election proves.
+#[test]
+fn b7_chunk_rule_golden_vectors() {
+    let v20 = (1 << 20) - 2;
+    let fields = |n| fixture_mode(n, v20, 1, 2, false);
+    for (nu, mode, bytes, chunk) in [
+        (16, fields(40), 1_067_083_366, 8),
+        (16, fields(41), 1_084_384_870, 16),
+        (14, fields(48), 929_300_480, 8),
+        (15, fields(48), 1_146_355_712, 16),
+        (16, fixture_mode(32, v20, 1, 1, true), 1_043_490_406, 8),
+    ] {
+        let p = policy(nu, nu, mode, 1, 4);
+        let label = format!("nu {nu}, {} fields", mode.num_fields);
+        assert_eq!(
+            (b7_rule_bytes(&p), layout(&p).chunk()),
+            (bytes, chunk),
+            "{label}"
+        );
+        let matrix = Arc::new(Matrix::for_election(&p.wardens.election_id).unwrap());
+        let st = Statement::new(&p, matrix).unwrap();
+        assert_eq!(st.prod().map(|a| a.chunk), Some(chunk), "{label}");
     }
 }
