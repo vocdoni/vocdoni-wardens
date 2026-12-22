@@ -335,13 +335,13 @@ impl<'a> Stream<'a> {
     }
 
     /// The next batch, newest first: `K`, `D_b` and every package eligible; from the last position,
-    /// each is added unless excluded or outranked by one of its voter met before. `listed` holds
-    /// the body addresses, whose proofs are checked once the counted set is known.
+    /// each is added unless excluded or outranked by one of its voter met before. Returns those
+    /// added, by arrival index ([`Self::log_index`]), with the body address `listed` gives.
     pub fn batch(
         &mut self,
         envelopes: &[BallotEnvelope],
         listed: Option<&[Digest]>,
-    ) -> Result<(), VerifyError> {
+    ) -> Result<Vec<(usize, CountedBody)>, VerifyError> {
         let params: &'a ElectionParams = &self.vks.params;
         let entry = (self
             .served
@@ -397,6 +397,7 @@ impl<'a> Stream<'a> {
                 })?,
             ));
         }
+        let mut added = Vec::new();
         for (position, e) in eligible.into_iter().rev() {
             let Eligible {
                 package: pkg,
@@ -421,6 +422,14 @@ impl<'a> Stream<'a> {
             let add = newer && !excluded;
             if add {
                 self.sums.apply(&pkg, true)?;
+                let listed = listed.and_then(|l| l.get(usize::try_from(position).ok()?));
+                let body = CountedBody {
+                    batch_no,
+                    position,
+                    digest,
+                    listed: listed.copied(),
+                };
+                added.push((self.log.len(), body));
             }
             self.added.push(add);
             self.log.push(p);
@@ -433,7 +442,17 @@ impl<'a> Stream<'a> {
                 self.kept.push((self.log.len() - 1, digest, pkg));
             }
         }
-        Ok(())
+        Ok(added)
+    }
+
+    /// After [`Self::settle`]: the index in the log of the package that arrived `arrival`-th.
+    pub fn log_index(&self, arrival: usize) -> Option<usize> {
+        self.log.len().checked_sub(arrival.checked_add(1)?)
+    }
+
+    /// After [`Self::settle`]: the index in the log of each counted package, in log order.
+    pub fn counted_at(&self) -> &[usize] {
+        &self.counted_at
     }
 
     /// After the last batch: no repeated package, the counted set (within the voter cap), the

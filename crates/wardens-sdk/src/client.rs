@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{CONTENT_TYPE, RANGE, RETRY_AFTER};
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::batch::LogEntryInfo;
@@ -62,6 +62,15 @@ enum Backend {
     },
     /// GETs answered from a transcript; nothing is sent.
     Replay(Arc<Transcript>),
+}
+
+/// A body read from a byte offset on ([`HubClient::body_from`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyPart {
+    /// The bytes from the offset on (206).
+    From(Vec<u8>),
+    /// The whole body, from a server that ignores `Range`.
+    Whole(Vec<u8>),
 }
 
 #[derive(Clone, Debug)]
@@ -245,9 +254,22 @@ impl HubClient {
         path: &str,
         max: usize,
     ) -> (Result<(u16, Vec<u8>), SdkError>, Option<Duration>) {
+        self.get_from(path, None, max).await
+    }
+
+    /// [`Self::get_status`], from byte `from` on when it is set (`Range: bytes={from}-`).
+    async fn get_from(
+        &self,
+        path: &str,
+        from: Option<usize>,
+        max: usize,
+    ) -> (Result<(u16, Vec<u8>), SdkError>, Option<Duration>) {
         let (read, hint) = match &self.backend {
             Backend::Http { client, timeout } => {
-                let req = client.get(format!("{}{path}", self.base)).timeout(*timeout);
+                let mut req = client.get(format!("{}{path}", self.base)).timeout(*timeout);
+                if let Some(n) = from {
+                    req = req.header(RANGE, format!("bytes={n}-"));
+                }
                 self.call_hinted(req, max).await
             }
             Backend::Replay(t) => (self.replayed(t, path, max), None),
@@ -269,11 +291,45 @@ impl HubClient {
         hash: &Digest,
         max: usize,
     ) -> Result<Option<Vec<u8>>, SdkError> {
+        Ok(self.body_read(id, hash, None, max).await?.map(|(_, b)| b))
+    }
+
+    /// [`Self::body`] from byte `from` on (`Range: bytes={from}-`), for a reader that holds the
+    /// bytes before it. A server that ignores `Range` answers the whole body; one that cannot
+    /// serve the range (416) is read whole.
+    pub async fn body_from(
+        &self,
+        id: &ElectionId,
+        hash: &Digest,
+        from: usize,
+        max: usize,
+    ) -> Result<Option<BodyPart>, SdkError> {
+        Ok(self
+            .body_read(id, hash, Some(from), max)
+            .await?
+            .map(|(ranged, b)| {
+                if ranged {
+                    BodyPart::From(b)
+                } else {
+                    BodyPart::Whole(b)
+                }
+            }))
+    }
+
+    /// A body read, from `from` on when set; `true` with the bytes when the server answered the
+    /// range (206).
+    async fn body_read(
+        &self,
+        id: &ElectionId,
+        hash: &Digest,
+        mut from: Option<usize>,
+        max: usize,
+    ) -> Result<Option<(bool, Vec<u8>)>, SdkError> {
         let path = routes::body(id, hash);
         let mut waited = Duration::ZERO;
         let mut tries = 1;
         loop {
-            let (read, hint) = self.get_status(&path, max).await;
+            let (read, hint) = self.get_from(&path, from, max).await;
             let (status, body) = read?;
             let wait = hint
                 .unwrap_or(Duration::from_secs(RETRY_AFTER_SECS))
@@ -289,7 +345,9 @@ impl HubClient {
                     waited += wait;
                     tries += 1;
                 }
-                _ => return Self::judge(status, body).map(Some),
+                416 if from.is_some() => from = None,
+                206 if from.is_some() => return Ok(Some((true, body))),
+                _ => return Self::judge(status, body).map(|b| Some((false, b))),
             }
         }
     }

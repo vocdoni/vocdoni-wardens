@@ -455,3 +455,113 @@ async fn a_protocol_12_election_passes_the_sdk_verifier_after_the_migration() {
     assert_eq!(out.tally, tally);
     hub.shutdown().await;
 }
+
+/// A pipe to `hub` that renames each request's `range` header to `x-ign`, so the hub serves
+/// every body whole, as a mirror that drops `Range` does; its address.
+async fn range_dropping_proxy(hub: std::net::SocketAddr) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(upstream) = tokio::net::TcpStream::connect(hub).await else {
+                    return;
+                };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut ur, mut uw) = upstream.into_split();
+                tokio::spawn(async move { tokio::io::copy(&mut ur, &mut cw).await });
+                // The audit sends only GETs, so each request is a head up to its blank line.
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 16 * 1024]);
+                while let Ok(n) = cr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head: Vec<u8> = buf.drain(..end + 4).collect();
+                        let head = String::from_utf8_lossy(&head);
+                        let head: String = (head.split_inclusive("\r\n"))
+                            .map(|l| match l.get(..6) {
+                                Some(h) if h.eq_ignore_ascii_case("range:") => {
+                                    format!("x-ign:{}", &l[6..])
+                                }
+                                _ => l.to_string(),
+                            })
+                            .collect();
+                        if uw.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// SDK-9 against the hub: an audit with every proof reads each counted body's proof past the
+/// envelope its batch served (`Range`), and gives the same verdict as one through a pipe that
+/// drops `Range`, which reads every body whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_with_proofs_reads_only_the_proofs_from_the_hub() {
+    let mut cfg = ClusterConfig::new(5, timeouts(Duration::from_secs(60)));
+    cfg.max_batch = 8;
+    let c = Cluster::start("b-range-audit", cfg).await;
+    const N: u32 = 64;
+    let voters: Vec<u32> = (0..N).collect();
+    let e = c
+        .create(c.spec(&[1, 2, 3, 4, 5], 3, 4, 1, 900), &voters)
+        .await;
+    let all = votes(0..N);
+    let ballots = build_ballots(&e.keys, &all).await;
+    let mut bare = ballots[0].clone();
+    bare.package = wardens_protocol::package::public_form(&e.params, &bare.package).unwrap();
+    bare.validity_proof = None;
+    let envelope = wardens_protocol::body::body_bytes(&bare).unwrap().len();
+    let mut logged = BTreeSet::new();
+    for chunk in ballots.chunks(8) {
+        logged.extend(batch_of(&c.submit(&e, chunk.to_vec()).await.fates));
+    }
+    let batches = logged.len();
+    assert!(batches >= 8, "{batches}");
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(120))).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+
+    let auditor = DigestBoundProof::new();
+    wardens_ballot::validator::PolicyValidator::register(&auditor, &e.policy).unwrap();
+    let audit = |url: String| {
+        let (c, e, auditor) = (&c, &e, &auditor);
+        async move {
+            let client = wardens_sdk::HubClient::new(&url, Duration::from_secs(30)).unwrap();
+            let out = wardens_sdk::verify_verified_election(
+                &client,
+                &e.id,
+                &c.trusted(),
+                c.complaint_verifier().as_ref(),
+                Some(auditor),
+            )
+            .await
+            .expect("the audit passes");
+            (out.tally, client.bytes_received())
+        }
+    };
+    let proxy = range_dropping_proxy(c.hub_addr()).await;
+    let (whole_tally, whole) = audit(format!("http://{proxy}")).await;
+    let (ranged_tally, ranged) = audit(c.hub_url()).await;
+    let expected = expected_tally(1, &all, &[]);
+    assert_eq!((&whole_tally, &ranged_tally), (&expected, &expected));
+    println!(
+        "audit with proofs, nu 5, {N} ballots in {batches} batches, envelope {envelope} B: \
+         {whole} B with bodies whole, {ranged} B with Range"
+    );
+    // Only the first batch's other 7 bodies, added while the first ranged read probes the hub,
+    // still travel whole.
+    let saved = whole - ranged;
+    assert!(
+        saved >= u64::from(N - 7) * envelope as u64,
+        "{whole} -> {ranged}, envelope {envelope}"
+    );
+    c.shutdown().await;
+}

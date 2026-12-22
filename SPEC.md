@@ -1997,7 +1997,15 @@ proofs at the terminal step, and the report says "proofs checked for the counted
 the batches, the complaints and the sums, the verification reads each counted package's body from
 `GET /bodies/{body_hash}` by the address its batch lists, up to 8 at a time (4 in WASM), the
 hub's default public seats, and checks the bodies already read, in parallel, while the next ones
-are read; errors are reported in log order. Bytes over the
+are read; errors are reported in log order. A body is the envelope its batch serves followed by
+the proof, so during the batch pass the verifier reads, for each package it adds, only the proof
+(`Range: bytes={n}-`, `n` the length of the envelope's encoding) and rebuilds the body from the
+batch's envelope. A rebuilt body that does not hash to its address (the stored envelope carries
+another valid signature, say) is read whole and judged as below, never refuted for that. One read
+probes whether the server honours `Range` and the next batch waits for its answer; the other
+bodies its batch adds, and every body from a server that sends the whole body (200), are read
+whole after the counted set is known. Proofs read during
+the pass come before the freeze checks, so an audit that fails there has read them already. Bytes over the
 election's largest body, or that do not hash to that address, are refused before anything is
 decoded, and a body must hold that package signed by an eligible voter (`BadBody`); its proof must
 pass a `BallotValidator` built from the election's policy, with the voter's weight
