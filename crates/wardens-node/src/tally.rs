@@ -42,6 +42,23 @@ use crate::{Core, Node, Outcome, blocking, locked, now_secs};
 /// Complaint proofs fetched and checked at once while checking a freeze request.
 const COMPLAINT_CHECKS: usize = 4;
 
+/// Wait before the one retry of a complaint read the hub answered `Busy` or `Unavailable`, or
+/// did not answer: the shortest `Busy` `Retry-After`.
+const COMPLAINT_RETRY: std::time::Duration =
+    std::time::Duration::from_secs(*wardens_protocol::wire::BUSY_RETRY_AFTER_SECS.start());
+
+/// A read that may succeed later: it says nothing about the complaint.
+fn unfetched(e: &NodeError) -> bool {
+    matches!(
+        e,
+        NodeError::Unreachable(_)
+            | NodeError::Hub {
+                code: ErrorCode::Busy | ErrorCode::Unavailable,
+                ..
+            }
+    )
+}
+
 /// Seconds a warden's clock may run behind the hub's: without the organizer's signature it
 /// accepts a close from `params.end - CLOSE_SKEW` on, so the hub can close at most this early.
 pub const CLOSE_SKEW: u64 = 60;
@@ -880,14 +897,23 @@ impl<A: HubApi> Node<A> {
             .map(|(d, listings)| {
                 let (eks, params, matrix) = (eks.clone(), row.params.clone(), matrix.clone());
                 async move {
-                    let mut last = None;
+                    let (mut last, mut not_fetched) = (None, None);
                     for (i, e) in listings {
                         let key = (eid, i, e.digest, e.proof_digest);
                         if locked(&self.core.checked_complaints).contains(&key) {
                             return Ok(());
                         }
-                        let proof = match self.api.complaint(&eid, i, &e.digest).await {
+                        let mut got = self.api.complaint(&eid, i, &e.digest).await;
+                        if got.as_ref().is_err_and(unfetched) {
+                            tokio::time::sleep(COMPLAINT_RETRY).await;
+                            got = self.api.complaint(&eid, i, &e.digest).await;
+                        }
+                        let proof = match got {
                             Ok(p) => p,
+                            Err(err) if unfetched(&err) => {
+                                not_fetched = Some(err.to_string());
+                                continue;
+                            }
                             Err(err) => {
                                 last = Some(err.to_string());
                                 continue;
@@ -922,6 +948,16 @@ impl<A: HubApi> Node<A> {
                             Ok(()) => return Ok(()),
                             Err(err) => last = Some(err.to_string()),
                         }
+                    }
+                    // A listing not read may hold the valid complaint: the reconcile timer retries.
+                    if let Some(err) = not_fetched {
+                        return Err(NodeError::refused(
+                            ErrorCode::Busy,
+                            format!(
+                                "freeze request: complaint for excluded package {} not read: {err}",
+                                hex32(&d)
+                            ),
+                        ));
                     }
                     Err(NodeError::refused(
                         ErrorCode::BadRequest,

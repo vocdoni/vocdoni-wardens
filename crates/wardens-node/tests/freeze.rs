@@ -310,6 +310,27 @@ async fn a_freeze_request_that_fails_its_check_binds_nothing() {
     );
 }
 
+/// H1: a complaint read the hub answers `Busy` is retried once; one still not read refuses
+/// the freeze as `Busy`, never as "no valid complaint", and binds nothing.
+#[tokio::test]
+async fn a_busy_complaint_read_is_retried_and_never_counts_as_invalid() {
+    // Voter 0's package fails at warden 2, which lists it: the node reads that complaint.
+    let (h, own) = closed("freeze_busy", 3, 3, &[(0, 2)]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[0]), sim_ready(&h, 3, &[])]);
+    h.hub.with(|s| s.complaint_busy = 2);
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::Busy, "{detail}");
+    assert!(detail.contains("not read"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    h.hub.with(|s| s.complaint_busy = 1);
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+    assert_eq!(h.hub.with(|s| s.complaint_busy), 0, "retried");
+}
+
 #[tokio::test]
 async fn a_different_freeze_halts_the_warden() {
     // Voter 0's package fails at warden 2, which signs two Ready messages: with and without it.

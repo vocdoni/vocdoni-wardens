@@ -45,6 +45,8 @@ pub struct State {
     pub certificate: Option<FreezeCertificate>,
     /// Complaint proofs by `(index, package digest)`.
     pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
+    /// `complaint` answers `Busy` this many more times.
+    pub complaint_busy: u32,
     /// Served instead of the summary of `freeze_request`, if set.
     pub summary: Option<FreezeSummary>,
     /// `GET /readys/{i}` requests served.
@@ -285,6 +287,17 @@ impl HubApi for FakeHub {
         digest: &Digest,
     ) -> Result<Vec<u8>, NodeError> {
         self.check(id)?;
+        let busy = self.with(|s| {
+            let busy = s.complaint_busy > 0;
+            s.complaint_busy = s.complaint_busy.saturating_sub(1);
+            busy
+        });
+        if busy {
+            return Err(NodeError::Hub {
+                code: ErrorCode::Busy,
+                detail: "answers fill the budget (fake)".into(),
+            });
+        }
         self.with(|s| s.complaints.get(&(index, *digest)).cloned())
             .ok_or_else(|| NodeError::Hub {
                 code: ErrorCode::NotFound,
