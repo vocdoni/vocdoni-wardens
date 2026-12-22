@@ -2767,9 +2767,9 @@ pub fn queue_complaints(
 }
 
 /// Up to `limit` pending complaints due at `now`: those of committed packages first, in log
-/// order (the Ready needs them), then those of quarantined ones. A complaint whose voter has a
-/// committed package of higher rank (`LoggedPackage::rank`) is marked `skipped` instead: only
-/// final packages are ever listed.
+/// order (the Ready needs them), then those of quarantined ones in NACK order. A complaint
+/// whose voter has a committed package of higher rank (`LoggedPackage::rank`) is marked
+/// `skipped` instead: only final packages are ever listed.
 pub fn due_complaints(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -2796,7 +2796,7 @@ pub fn due_complaints(
                AND (c.batch_no < 0 OR EXISTS (SELECT 1 FROM batches b
                     WHERE b.election_id = c.election_id AND b.batch_no = c.batch_no
                       AND b.committed = 1))
-             ORDER BY c.batch_no < 0, c.batch_no, c.position LIMIT ?3",
+             ORDER BY c.batch_no < 0, c.batch_no, c.position, c.rowid LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![eid.as_slice(), now, limit], |r| {
             Ok((

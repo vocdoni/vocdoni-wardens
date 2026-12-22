@@ -508,6 +508,24 @@ fn bind_freeze_acks_once_and_its_rows_are_write_once() {
     assert_eq!(acked_freeze(&conn, &eid).unwrap(), Some(f));
 }
 
+/// Quarantined complaints all sort at `(-1, -1)`: they are proved in NACK order, not in digest
+/// order (`c.rowid`).
+#[test]
+fn quarantined_complaints_are_proved_in_nack_order() {
+    let dir = tmpdir("complaint_nack_order");
+    let eid = [4u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    for d in [9u8, 3, 6] {
+        quarantine_packages(&mut conn, &eid, &[([d; 32], vec![d], vec![d; 1088])]).unwrap();
+    }
+    let due: Vec<_> = due_complaints(&mut conn, &eid, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|q| q.digest[0])
+        .collect();
+    assert_eq!(due, vec![9, 3, 6]);
+}
+
 #[test]
 fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
     let dir = tmpdir("complaint_order");
