@@ -179,3 +179,35 @@ async fn a_census_weight_above_max_weight_is_refused_at_creation() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     c.kill().await;
 }
+
+/// F4: one voter key casts a vote and revotes up to its burst; past it only that key's envelope
+/// is refused, with the wait for its next token, and the voters sent with it are logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_key_past_its_burst_is_refused_alone_with_its_wait() {
+    let c = Cluster::start("voter-rate", 3, |cfg| {
+        cfg.voter_burst = 3;
+        cfg.voter_refill = Duration::from_secs(60);
+    })
+    .await;
+    let mut org = Org::new_csp(74, &ElectionSpec::new(3, 2, 2, 1, 4), 10);
+    let vks = c.ready(&mut org).await;
+    for v in [&[1u64][..], &[0], &[1]] {
+        let b = org.ballot(&vks, 0, v);
+        assert_eq!(submit(&c, &org.params, vec![b]).await, [Ok(())]);
+    }
+    let batch = vec![
+        org.ballot(&vks, 1, &[1]),
+        org.ballot(&vks, 0, &[0]),
+        org.ballot(&vks, 2, &[0]),
+    ];
+    let out = submit(&c, &org.params, batch).await;
+    assert_eq!((out[0], out[2]), (Ok(()), Ok(())), "{out:?}");
+    let Err(AdmissionError::VoterRateLimited { retry_after_ms }) = out[1] else {
+        panic!("{out:?}")
+    };
+    assert!(
+        (50_000..=60_000).contains(&retry_after_ms),
+        "{retry_after_ms}"
+    );
+    c.kill().await;
+}

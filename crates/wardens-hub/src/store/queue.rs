@@ -149,6 +149,10 @@ pub struct QueueLimits {
     pub total_bytes: u64,
     /// Rows per voter.
     pub per_voter: u64,
+    /// Rows one voter key may queue in a burst; 0 turns the per-key limiter off.
+    pub voter_burst: u32,
+    /// The limiter's refill: one more row per this many milliseconds.
+    pub voter_refill_ms: u64,
 }
 
 /// One request's envelopes for one election, with what the transaction checks them against.
@@ -177,6 +181,15 @@ pub enum Enqueued {
     /// A queue cap would be passed; nothing is stored.
     Full,
 }
+
+/// The per-key limiter's state (SPEC.md "Ingest queue"): a theoretical arrival time per voter
+/// key, on the writer's connection only, rolled back with its transaction, lost on restart.
+const VOTER_RATE_TEMP: &str = "
+CREATE TEMP TABLE IF NOT EXISTS voter_rate (
+    election_id BLOB NOT NULL, voter_id BLOB NOT NULL, tat_ms INTEGER NOT NULL,
+    PRIMARY KEY (election_id, voter_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS temp.voter_rate_tat ON voter_rate (tat_ms);
+";
 
 /// Threads one request stages its bodies on.
 const STAGE_THREADS: usize = 8;
@@ -342,6 +355,12 @@ fn enqueue_tx(
     // Read before the transaction: what one body can hold.
     let max_body = super::max_body_bytes(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if limits.voter_burst > 0 {
+        tx.execute_batch(VOTER_RATE_TEMP)?;
+        // A key whose bucket is full again needs no row.
+        tx.prepare_cached("DELETE FROM temp.voter_rate WHERE tat_ms <= ?1")?
+            .execute(params![now_ms])?;
+    }
     let mut total: u64 = tx
         .query_row(
             "SELECT coalesce(sum(queued_bytes), 0) FROM elections",
@@ -490,12 +509,13 @@ fn enqueue_job(
         let known = existing(tx, eid, &row.digest, &row.voter_id, &row.nonce, row.cast_at)?;
         let o = match known {
             Some(o) => o,
-            None => match refusal(tx, job, row, counts, n - i as u64, limits)? {
+            None => match refusal(tx, job, row, counts, n - i as u64, now_ms, limits)? {
                 Some(error) => SubmitOutcome::Refused { error },
                 None => insert(tx, eid, row, staged.get(i), now_ms, &mut seq, links)?,
             },
         };
         if matches!(o, SubmitOutcome::Queued { .. }) {
+            spend(tx, eid, &row.voter_id, now_ms, limits)?;
             *total = total.saturating_add(envelope_bytes(&row.envelope) as u64);
             if let Some(nq) = counts.new_queued.as_mut()
                 && new_voter(tx, eid, &row.voter_id)?
@@ -506,6 +526,49 @@ fn enqueue_job(
         out.push(o);
     }
     Ok(Enqueued::Done(out))
+}
+
+/// The wait, in ms, until `voter`'s key has a token again (GCRA: a key may queue while its
+/// arrival time is at most `burst - 1` refills ahead of now), or `None` if it has one.
+fn rate_wait(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    voter: &VoterId,
+    now_ms: i64,
+    limits: QueueLimits,
+) -> Result<Option<u64>, HubStoreError> {
+    if limits.voter_burst == 0 {
+        return Ok(None);
+    }
+    let ahead = (u64::from(limits.voter_burst) - 1).saturating_mul(limits.voter_refill_ms);
+    let tat: Option<i64> = tx
+        .prepare_cached(
+            "SELECT tat_ms FROM temp.voter_rate WHERE election_id = ?1 AND voter_id = ?2",
+        )?
+        .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))
+        .optional()?;
+    let over = u(tat.unwrap_or(0).saturating_sub(now_ms)).saturating_sub(ahead);
+    Ok((over > 0).then_some(over))
+}
+
+/// Takes one token of `voter`'s bucket for a row just queued.
+fn spend(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    voter: &VoterId,
+    now_ms: i64,
+    limits: QueueLimits,
+) -> Result<(), HubStoreError> {
+    if limits.voter_burst == 0 {
+        return Ok(());
+    }
+    let t = i64::try_from(limits.voter_refill_ms).unwrap_or(i64::MAX);
+    tx.prepare_cached(
+        "INSERT INTO temp.voter_rate (election_id, voter_id, tat_ms) VALUES (?1, ?2, ?3 + ?4)
+         ON CONFLICT DO UPDATE SET tat_ms = max(tat_ms, ?3) + ?4",
+    )?
+    .execute(params![eid.as_slice(), voter.as_slice(), now_ms, t])?;
+    Ok(())
 }
 
 /// True if `voter`'s only queued row is the one just inserted and it holds no slot.
@@ -624,14 +687,16 @@ fn queued_cast_at(
 }
 
 /// The checks of a signed envelope the store does not know yet: rejections (verified), the
-/// voter's held and queued `cast_at`, its queued count and the voter cap. `left` counts this row
-/// and the job's rows after it.
+/// voter's held and queued `cast_at`, its queued count, its key's rate and the voter cap. `left`
+/// counts this row and the job's rows after it.
+#[allow(clippy::too_many_arguments)]
 fn refusal(
     tx: &rusqlite::Transaction<'_>,
     job: &EnqueueJob,
     row: &QueueIn,
     counts: &mut CapCounts,
     left: u64,
+    now_ms: i64,
     limits: QueueLimits,
 ) -> Result<Option<AdmissionError>, HubStoreError> {
     let (eid, voter) = (&job.eid, &row.voter_id);
@@ -651,6 +716,10 @@ fn refusal(
         .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?;
     if u(mine) >= limits.per_voter {
         return Ok(Some(AdmissionError::VoterQueueFull));
+    }
+    // This envelope alone: a flooding key never refuses the other voters of its request.
+    if let Some(retry_after_ms) = rate_wait(tx, eid, voter, now_ms, limits)? {
+        return Ok(Some(AdmissionError::VoterRateLimited { retry_after_ms }));
     }
     // SPEC.md "Voter cap": a soft check, only near the cap; the worker's stays authoritative.
     let used = match counts.slots {

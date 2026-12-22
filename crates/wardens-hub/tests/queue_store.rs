@@ -93,6 +93,8 @@ const ROOMY: QueueLimits = QueueLimits {
     bytes: 1 << 30,
     total_bytes: 1 << 30,
     per_voter: 2,
+    voter_burst: 0,
+    voter_refill_ms: 0,
 };
 
 fn enqueue(conn: &mut Connection, rows: Vec<QueueIn>) -> Vec<O> {
@@ -920,4 +922,123 @@ fn the_close_cap_is_checked_in_the_enqueue_transaction() {
         ),
         "{r:?}"
     );
+}
+
+/// F4: the per-key limiter. The default burst (10) and refill (60 s) let a vote and nine revotes
+/// through at once and one more a minute; refused rows spend nothing, other keys are untouched,
+/// a throttled job stores nothing of any voter, and a burst of 0 turns the limiter off.
+#[test]
+fn a_flooding_voter_key_is_throttled_and_revotes_pass() {
+    let mut conn = store("voter-rate");
+    let limits = QueueLimits {
+        per_voter: 1000,
+        voter_burst: 10,
+        voter_refill_ms: 60_000,
+        ..ROOMY
+    };
+    let at = |conn: &mut Connection, now: i64, rows: Vec<QueueIn>| {
+        hub_store::enqueue(conn, &[job(rows)], now, limits)
+            .unwrap()
+            .remove(0)
+    };
+    for d in 1..=10u8 {
+        let out = at(&mut conn, NOW, vec![row(d, 1, d, 10)]);
+        assert!(
+            matches!(&out, Enqueued::Done(o) if matches!(o[..], [O::Queued { .. }])),
+            "{d}: {out:?}"
+        );
+    }
+    // A refused row spends no token: still a full burst for voter 2 after its CastAtBehind.
+    at(&mut conn, NOW, vec![row(20, 2, 20, 10)]);
+    let behind = at(&mut conn, NOW, vec![row(21, 2, 21, 5)]);
+    assert!(
+        matches!(&behind, Enqueued::Done(o) if matches!(o[..], [O::Refused { .. }])),
+        "{behind:?}"
+    );
+    let queued = count(&conn, "SELECT count(*) FROM ingest_queue");
+    let flood = at(
+        &mut conn,
+        NOW + 1,
+        vec![row(30, 3, 30, 10), row(11, 1, 11, 10)],
+    );
+    let limited = |retry_after_ms| O::Refused {
+        error: A::VoterRateLimited { retry_after_ms },
+    };
+    assert_eq!(
+        flood,
+        Enqueued::Done(vec![O::Queued { seq: 11 }, limited(59_999)])
+    );
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM ingest_queue"),
+        queued + 1,
+        "voter 3 queued, the flooding key refused alone"
+    );
+    for d in 31..=39u8 {
+        let out = at(&mut conn, NOW + 1, vec![row(d, 2, d, 10)]);
+        assert!(matches!(out, Enqueued::Done(_)), "voter 2, {d}: {out:?}");
+    }
+    // One refill later voter 1 casts once more, then waits a whole refill again.
+    let out = at(&mut conn, NOW + 60_000, vec![row(11, 1, 11, 10)]);
+    assert!(
+        matches!(&out, Enqueued::Done(o) if matches!(o[..], [O::Queued { .. }])),
+        "{out:?}"
+    );
+    let again = at(&mut conn, NOW + 60_000, vec![row(12, 1, 12, 10)]);
+    assert_eq!(again, Enqueued::Done(vec![limited(60_000)]));
+    // Ten refills after its last cast the key has its whole burst back.
+    for d in 40..50u8 {
+        let out = at(&mut conn, NOW + 11 * 60_000, vec![row(d, 1, d, 10)]);
+        assert!(matches!(out, Enqueued::Done(_)), "{d}: {out:?}");
+    }
+    let off = QueueLimits {
+        voter_burst: 0,
+        ..limits
+    };
+    for d in 50..70u8 {
+        let r = hub_store::enqueue(
+            &mut conn,
+            &[job(vec![row(d, 1, d, 10)])],
+            NOW + 11 * 60_000,
+            off,
+        );
+        assert!(matches!(r.unwrap()[..], [Enqueued::Done(_)]), "{d}");
+    }
+}
+
+/// F4: one request of a sequencer that batches a flooding key with ten honest voters queues
+/// every honest envelope; only the flooder's are refused, each with the wait for its next token.
+#[test]
+fn a_flooding_key_does_not_hold_back_the_voters_batched_with_it() {
+    let mut conn = store("voter-rate-batch");
+    let limits = QueueLimits {
+        per_voter: 1000,
+        voter_burst: 2,
+        voter_refill_ms: 60_000,
+        ..ROOMY
+    };
+    let flood: Vec<QueueIn> = (1..=2u8).map(|d| row(d, 1, d, 10)).collect();
+    hub_store::enqueue(&mut conn, &[job(flood)], NOW, limits).unwrap();
+    let mut rows = vec![row(3, 1, 3, 10)];
+    rows.extend((4..=13u8).map(|v| row(v, v, v, 10)));
+    rows.push(row(14, 1, 14, 10));
+    let out = hub_store::enqueue(&mut conn, &[job(rows)], NOW, limits)
+        .unwrap()
+        .remove(0);
+    let Enqueued::Done(out) = out else {
+        panic!("{out:?}")
+    };
+    let limited = O::Refused {
+        error: A::VoterRateLimited {
+            retry_after_ms: 60_000,
+        },
+    };
+    assert_eq!(
+        (out[0].clone(), out[11].clone()),
+        (limited.clone(), limited)
+    );
+    assert!(
+        out[1..11].iter().all(|o| matches!(o, O::Queued { .. })),
+        "{out:?}"
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 12);
 }

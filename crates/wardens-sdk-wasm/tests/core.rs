@@ -119,7 +119,8 @@ fn versions_name_every_protocol_constant_and_error() {
             "CastAtBehind",
             "ElectionClosed",
             "CustodyRefused",
-            "VoterQueueFull"
+            "VoterQueueFull",
+            "VoterRateLimited"
         ])
     );
 }

@@ -29,6 +29,8 @@ pub const ROOMY: QueueLimits = QueueLimits {
     bytes: 1 << 40,
     total_bytes: 1 << 40,
     per_voter: 4,
+    voter_burst: 0,
+    voter_refill_ms: 0,
 };
 
 /// A store with election `eid` in `ready` (params not decoded by the store paths used here).

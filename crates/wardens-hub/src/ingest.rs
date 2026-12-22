@@ -140,6 +140,8 @@ impl QueueGauge {
             bytes: c.max_queued_bytes,
             total_bytes: self.hub_cap(c.max_queue_bytes_total),
             per_voter: c.max_queued_per_voter,
+            voter_burst: c.voter_burst,
+            voter_refill_ms: u64::try_from(c.voter_refill.as_millis()).unwrap_or(u64::MAX),
         }
     }
 

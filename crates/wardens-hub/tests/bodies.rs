@@ -111,6 +111,8 @@ const ROOMY: QueueLimits = QueueLimits {
     bytes: 1 << 40,
     total_bytes: 1 << 40,
     per_voter: 2,
+    voter_burst: 0,
+    voter_refill_ms: 0,
 };
 
 fn enqueue(conn: &mut Connection, rows: Vec<QueueIn>) -> Vec<O> {

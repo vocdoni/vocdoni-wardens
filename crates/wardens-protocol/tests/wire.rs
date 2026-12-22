@@ -722,7 +722,16 @@ fn error_variant_indices_are_pinned() {
         assert_eq!(encode(e).unwrap(), [i], "{e:?}");
         assert_eq!(decode::<AdmissionError>(&[i]).unwrap(), *e);
     }
-    assert!(decode::<AdmissionError>(&[n + 1 + queue.len() as u8]).is_err());
+    let next = n + 1 + queue.len() as u8;
+    let limited = A::VoterRateLimited {
+        retry_after_ms: 300,
+    };
+    assert_eq!(encode(&limited).unwrap(), [next, 0xac, 0x02]);
+    assert_eq!(
+        decode::<AdmissionError>(&[next, 0xac, 0x02]).unwrap(),
+        limited
+    );
+    assert!(decode::<AdmissionError>(&[next + 1, 0]).is_err());
     use ErrorCode as C;
     let codes = [
         C::BadRequest,
