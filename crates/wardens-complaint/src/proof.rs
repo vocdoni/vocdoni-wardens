@@ -47,39 +47,51 @@ impl ComplaintProfile {
 /// 100 proven bits under DKT26 and both BCHKS25 readings (`complaint_keeps_100_bits`).
 pub const COMPLAINT: ComplaintProfile = ComplaintProfile {
     version: COMPLAINT_PROOF_VERSION,
-    fri: FriProfile {
-        name: "P32x4",
-        log_blowup: 5,
-        num_queries: 36,
-        query_pow_bits: 20,
-        commit_pow_bits: 8,
-        cap_height: 5,
-        log_final_poly_len: 4,
-        max_log_arity: 2,
-    },
+    fri: P32X4,
     batch_pow_bits: 20,
 };
-/// Complaints of earlier elections (`0xC5`): P16 with 45 queries and a 14-bit batch PoW, 100.48
-/// proven bits under DKT26 only. Verified by auditors, never made.
-pub const LEGACY_COMPLAINT: ComplaintProfile = ComplaintProfile {
-    version: LEGACY_COMPLAINT_PROOF_VERSION,
-    fri: FriProfile {
-        num_queries: 45,
-        ..P16
-    },
-    batch_pow_bits: 14,
+/// The P32x4 complaint profile, of `0xC6` complaints too.
+const P32X4: FriProfile = FriProfile {
+    name: "P32x4",
+    log_blowup: 5,
+    num_queries: 36,
+    query_pow_bits: 20,
+    commit_pow_bits: 8,
+    cap_height: 5,
+    log_final_poly_len: 4,
+    max_log_arity: 2,
 };
+/// Complaints of earlier elections, in `LEGACY_COMPLAINT_PROOF_VERSIONS` order: P16 with 45
+/// queries and a 14-bit batch PoW at `0xC5` (100.48 proven bits under DKT26 only), and P32x4 at
+/// `0xC6`. Verified by auditors, never made.
+pub const LEGACY_COMPLAINTS: [ComplaintProfile; 2] = [
+    ComplaintProfile {
+        version: LEGACY_COMPLAINT_PROOF_VERSIONS[0],
+        fri: FriProfile {
+            num_queries: 45,
+            ..P16
+        },
+        batch_pow_bits: 14,
+    },
+    ComplaintProfile {
+        version: LEGACY_COMPLAINT_PROOF_VERSIONS[1],
+        fri: P32X4,
+        batch_pow_bits: 20,
+    },
+];
 /// Never a ballot (`0x0x`, `0x1x`, `0xBx`) version. `0x63`, `0x64` and `0xC4` are reserved,
 /// never reused.
-pub const COMPLAINT_PROOF_VERSION: u8 = 0xC6;
-pub const LEGACY_COMPLAINT_PROOF_VERSION: u8 = 0xC5;
-// The ballot rules digest names this version; earlier elections' rules the legacy one.
+pub const COMPLAINT_PROOF_VERSION: u8 = 0xC7;
+pub const LEGACY_COMPLAINT_PROOF_VERSIONS: [u8; 2] = [0xC5, 0xC6];
+// The ballot rules digest names this version; earlier elections' rules the legacy ones.
 const _: () = assert!(COMPLAINT_PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[1]);
-const _: () =
-    assert!(LEGACY_COMPLAINT_PROOF_VERSION == wardens_ballot::params::LEGACY_PROOF_SUITES[1][1]);
+const _: () = assert!(
+    LEGACY_COMPLAINT_PROOF_VERSIONS[0] == wardens_ballot::params::LEGACY_PROOF_SUITES[1][1]
+        && LEGACY_COMPLAINT_PROOF_VERSIONS[1] == wardens_ballot::params::LEGACY_PROOF_SUITES[2][1]
+);
 // p3-challenger asserts `bits < usize::BITS`, which is 32 in the browser (wasm32).
 const _: () = {
-    let both = [COMPLAINT, LEGACY_COMPLAINT];
+    let both = [COMPLAINT, LEGACY_COMPLAINTS[0], LEGACY_COMPLAINTS[1]];
     let mut k = 0;
     while k < both.len() {
         let p = both[k];
@@ -450,7 +462,8 @@ pub fn verify_complaint(
 
 /// [`verify_complaint`] for an election of proof suite `suite`, read from its policy bound to its
 /// signed `ballot_rules` (`StarkElectionParams::suite`): only the complaint profile the suite
-/// names, so an earlier election's `0xC5` complaints verify and a new election refuses them.
+/// names, so an earlier election's `0xC5` or `0xC6` complaints verify and a new election refuses
+/// them.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_complaint_of_suite(
     suite: [u8; 2],
@@ -461,8 +474,7 @@ pub fn verify_complaint_of_suite(
     claim: &Claim,
     proof: &[u8],
 ) -> Result<(), ComplaintError> {
-    let profile = [COMPLAINT, LEGACY_COMPLAINT]
-        .into_iter()
+    let profile = ([COMPLAINT].into_iter().chain(LEGACY_COMPLAINTS))
         .find(|p| p.version == suite[1])
         .ok_or(ComplaintError::Wire("unsupported suite"))?;
     verify_complaint_in(&[profile], ek, ct, index, ctx, claim, proof)

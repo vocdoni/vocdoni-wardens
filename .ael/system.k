@@ -427,6 +427,15 @@ ael.Decision("complaint_profile_p32x4") {
     rejected_alternatives = {more_pow_at_p16 = "Clears the bounds at the same speed but keeps 2.44 MB proofs.", p64x4 = "A 12 percent smaller proof for about 1.8 times the prove time and twice the memory per proving slot.", profile_from_the_version_byte = "An auditor would take a weaker 0xC5 complaint in a new election.", proving_by_suite_after_upgrade = "Keeps the 0xC5 prover alive in every warden for elections that can be tallied before the upgrade.", protocol_bump = "The suite in ballot_rules already makes every mismatched hub, warden and SDK refuse the election before any complaint."}
 }
 
+ael.Decision("proof_suite_b7c7") {
+    title = "Proof suite B7 C7: smaller ballot proofs"
+    statement = "New ballot proofs (version 0xB7) use T_ntt LogUp packing 8 and T_prod chunks of 8 NTT positions when the policy's prover-memory estimate with them is within the 1 GiB browser budget, else chunks of 16, under FRI profile P64x4q29: blowup 64, 29 queries, query, commit and batch proof of work of 22, 12 and 23 bits, a final polynomial of 128 coefficients and caps of 16 digests. Each suite fixes its layout and profile; 0xB5 and 0xB6 proofs of earlier elections are verified by auditors only, and hubs and wardens refuse to start while a live election names a legacy suite."
+    rationale = "The owner puts proof size first: about a fifth smaller ballot proofs at the same memory and at least 100 proven bits on the weakest round under DKT26 and both BCHKS25 readings, with more margin than 0xB6."
+    governs = [ref.component("circuit"), ref.component("ballot"), ref.component("complaint"), ref.component("sdk_wasm")]
+    motivated_by = [ref.requirement("universal_verifiability")]
+    rejected_alternatives = {chunks_of_8_everywhere = "Refuses at creation wide policies that 0xB6 admits.", blowup_128 = "Needs 1.2 GB of browser memory at nu 16.", one_stage_ntt = "About four times the prove time at nu 16.", layout_from_global_constants = "Would silently change the statement of earlier suites."}
+}
+
 # ---------------------------------------------------------------------------------------------
 # Behavior
 # ---------------------------------------------------------------------------------------------

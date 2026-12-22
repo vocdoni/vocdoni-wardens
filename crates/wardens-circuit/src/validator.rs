@@ -18,9 +18,14 @@ use crate::circuit::ElectionCircuit;
 use crate::statement::CircuitError;
 
 const CURRENT: &[[u8; 2]] = &[PROOF_SUITE];
-const AUDITING: &[[u8; 2]] = &[PROOF_SUITE, LEGACY_PROOF_SUITES[0], LEGACY_PROOF_SUITES[1]];
+const AUDITING: &[[u8; 2]] = &[
+    PROOF_SUITE,
+    LEGACY_PROOF_SUITES[0],
+    LEGACY_PROOF_SUITES[1],
+    LEGACY_PROOF_SUITES[2],
+];
 const _: () = assert!(
-    LEGACY_PROOF_SUITES.len() == 2,
+    LEGACY_PROOF_SUITES.len() == 3,
     "AUDITING lists every legacy suite"
 );
 

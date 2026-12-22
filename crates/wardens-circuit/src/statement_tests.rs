@@ -13,7 +13,7 @@ use p3_matrix::Matrix as _;
 use p3_matrix::dense::RowMajorMatrix;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use wardens_ballot::layout::{LAYOUT_B6, layout};
+use wardens_ballot::layout::{LAYOUT_B6, layout, layout_b7};
 use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::LayoutError;
@@ -28,9 +28,8 @@ use zeroize::Zeroizing;
 use crate::blind::{RING_MAIN, RING_PRE, RingValues, unmasked_terminal, with_ring_disabled};
 use crate::circuit::{ElectionCircuit, ProveError, Proved, VerifyError, budgets, public_config};
 use crate::config::{
-    BALLOT_PROFILE, Challenge, Config, LEGACY_BALLOT_PROFILE, MIN_PROVEN_LDR_BITS,
-    MIN_TABLE_HEIGHT, NUM_RANDOM_CODEWORDS, ProverConfig, PublicConfig, Val, config_with_codewords,
-    fri_parameters,
+    BALLOT_PROFILE, Challenge, Config, LEGACY_BALLOTS, MIN_PROVEN_LDR_BITS, MIN_TABLE_HEIGHT,
+    NUM_RANDOM_CODEWORDS, ProverConfig, PublicConfig, Val, config_with_codewords, fri_parameters,
 };
 use crate::groups::with_disabled;
 use crate::ring::{Ntt, b_hat, b0_hat, inverse_rows, lift, stage_cuts, val};
@@ -43,7 +42,7 @@ use crate::tables::prod::{
 };
 use crate::tables::range::{RANGE_TABLE, RANGE_WIDTH, RangeAir};
 use crate::tables::{Table, fill_ring};
-use crate::wire::{LEGACY_PROOF_VERSION, MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
+use crate::wire::{LEGACY_PROOF_VERSIONS, MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
 use crate::witness::WitnessError;
 
 const VOTES: [u64; 8] = [3, 1, 0, 2, 3, 3, 0, 1];
@@ -494,7 +493,7 @@ fn old_proof_versions_are_refused() {
     let c = case(3, 2);
     let cfg = ProverConfig::from_os().unwrap();
     let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
-    for v in [0x16, 0xA5, 0xB4, LEGACY_PROOF_VERSION] {
+    for v in [0x16, 0xA5, 0xB4].into_iter().chain(LEGACY_PROOF_VERSIONS) {
         let mut old = bytes.clone();
         old[0] = v;
         assert!(matches!(decode_proof(&old), Err(WireError::Version(x)) if x == v));
@@ -683,17 +682,20 @@ fn stage_maps_compose_to_the_ntt() {
     assert_eq!(stage_cuts(8, LAYOUT_B6.stages), [(0, 4), (4, 8)]);
 }
 
-/// The last stage stays inside aligned blocks of `2^last_layers = w` positions: each chunk
-/// T_ntt sends reads only the chunk's own first-stage outputs.
+/// The last stage stays inside aligned blocks of `2^last_layers` positions, and every layout's
+/// chunk width divides the block: each chunk T_ntt sends reads only its block's first-stage
+/// outputs.
 #[test]
 fn last_stage_is_block_local() {
-    let ntt = Ntt::new(LAYOUT_B6.stages);
-    let block = 1 << ntt.last_layers();
-    assert_eq!(block, LAYOUT_B6.chunk());
-    let maps = ntt.stage_maps();
-    for (x, terms) in maps.last().unwrap().iter().enumerate() {
-        assert_eq!(terms.len(), block);
-        assert!(terms.iter().all(|&(y, _)| y as usize / block == x / block));
+    for l in [LAYOUT_B6, layout_b7(3), layout_b7(4)] {
+        let ntt = Ntt::new(l.stages);
+        let block = 1 << ntt.last_layers();
+        assert_eq!(block % l.chunk(), 0, "{l:?}");
+        let maps = ntt.stage_maps();
+        for (x, terms) in maps.last().unwrap().iter().enumerate() {
+            assert_eq!(terms.len(), block);
+            assert!(terms.iter().all(|&(y, _)| y as usize / block == x / block));
+        }
     }
 }
 
@@ -776,7 +778,7 @@ fn padding_rows_are_inert() {
 fn multiplicity_height_bound_holds() {
     let c = case(16, 9);
     let (st, pd) = (&c.circuit.cached.statement, &c.circuit.cached.pd);
-    assert_eq!(st.heights, [128, 512, 256, 256]);
+    assert_eq!(st.heights, [128, 512, 512, 256]);
     p3_lookup::check_multiplicity_height_bound(&pd.common.lookups, &st.heights).unwrap();
     let scaled: Vec<usize> = st.heights.iter().map(|h| h << 50).collect();
     assert!(p3_lookup::check_multiplicity_height_bound(&pd.common.lookups, &scaled).is_err());
@@ -894,7 +896,7 @@ fn ring_has_all_four_tables() {
     ));
     // Two opening points per table (`ζ`, `ζg`: lookups always open both).
     let budget = 2 * (BALLOT_PROFILE.num_queries + 2 * 2);
-    assert_eq!(budget, 70);
+    assert_eq!(budget, 66);
     for (t, &h) in tables.iter().zip(&c.circuit.cached.statement.heights) {
         assert!(h >= MIN_TABLE_HEIGHT && h >= budget, "{h}");
         use p3_air::BaseAir;
@@ -906,9 +908,9 @@ fn ring_has_all_four_tables() {
     }
     assert_eq!(NUM_RANDOM_CODEWORDS, 2);
     // The masked combined codeword has `2 * tallest` unknowns; FRI reveals the final
-    // polynomial and `arity - 1` siblings per query and round, for either ballot profile.
+    // polynomial and `arity - 1` siblings per query and round, for every ballot profile.
     let tallest = *c.circuit.cached.statement.heights.iter().max().unwrap();
-    for p in [BALLOT_PROFILE, LEGACY_BALLOT_PROFILE] {
+    for p in [BALLOT_PROFILE, LEGACY_BALLOTS[0].fri, LEGACY_BALLOTS[1].fri] {
         let bits = (2 * tallest).ilog2() as usize - p.log_final_poly_len;
         let per_query = (bits / p.max_log_arity) * ((1 << p.max_log_arity) - 1)
             + (1 << (bits % p.max_log_arity))

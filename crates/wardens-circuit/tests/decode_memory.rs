@@ -144,13 +144,14 @@ fn crafted_proofs_decode_in_bounded_memory() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// An honest proof's commitments are caps of 32 digests; the decoder charges it at most half its
-/// per-byte budget. A proof whose cap fills the size cap decodes within the bound and is refused.
+/// An honest proof's commitments are caps of 16 digests; the decoder charges it at most 1.6 bytes
+/// per byte (its 36 quotient matrices), under the bound of 3. A proof whose cap fills the size cap
+/// decodes within the bound and is refused.
 #[test]
 fn decode_memory_stays_under_the_bound_with_caps() {
     let honest = honest_proof();
     let p = decode_proof(&honest).unwrap();
-    assert_eq!(p.commitments.main.num_roots(), 32);
+    assert_eq!(p.commitments.main.num_roots(), 16);
     let body = &honest[1..];
     let (_, rest, charged) =
         bounded::take_from_bytes::<BatchProof<Config>>(body, usize::MAX).unwrap();
@@ -161,7 +162,7 @@ fn decode_memory_stays_under_the_bound_with_caps() {
         body.len()
     );
     assert!(
-        2.0 * per_byte <= DECODE_MEMORY_PER_BYTE as f64,
+        per_byte <= 1.6 && per_byte < DECODE_MEMORY_PER_BYTE as f64,
         "{per_byte:.2}"
     );
 

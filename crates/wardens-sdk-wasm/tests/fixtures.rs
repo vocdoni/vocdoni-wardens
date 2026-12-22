@@ -4,7 +4,7 @@
 //! (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without their ballot proofs, and are
 //! checked with the real verifiers: `legacy-p16x4.*` from protocol 12 and `legacy-b6c5.*` from
 //! protocol 13, served as the upgraded hub serves them (`common::upgrade_protocol_12`), and
-//! `verified.*` from protocol 14.
+//! `legacy-b6c6.*` and `verified.*` (suite `0xB7 0xC7`) from protocol 14.
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -129,6 +129,18 @@ fn verified() -> &'static Verified {
         recorded(
             Transcript::decode(include_bytes!("fixtures/verified.transcript")).unwrap(),
             include_str!("fixtures/verified.json"),
+        )
+    })
+}
+
+/// The election recorded under the `0xB6 0xC6` suite (ballot P64x4, complaint P32x4) at
+/// protocol 14.
+fn legacy_b6c6() -> &'static Verified {
+    static V: OnceLock<Verified> = OnceLock::new();
+    V.get_or_init(|| {
+        recorded(
+            Transcript::decode(include_bytes!("fixtures/legacy-b6c6.transcript")).unwrap(),
+            include_str!("fixtures/legacy-b6c6.json"),
         )
     })
 }
@@ -386,7 +398,7 @@ async fn a_protocol_14_transcript_verifies_bound_by_its_freeze() {
 /// receipt.
 #[tokio::test]
 async fn a_p16x4_election_still_verifies_after_stage_2() {
-    for v in [legacy(), legacy_b6c5()] {
+    for v in [legacy(), legacy_b6c5(), legacy_b6c6()] {
         let r = run(&v.transcript, &v.id, &v.trusted, false, Some(&v.counted)).await;
         assert_eq!(r.verdict, Verdict::Verified, "{r:?}");
         assert_eq!(r.tally, Some(v.tally.clone()));
@@ -403,6 +415,7 @@ async fn either_ballot_suite_registers_for_an_audit() {
         (verified(), PROOF_SUITE),
         (legacy(), LEGACY_PROOF_SUITES[0]),
         (legacy_b6c5(), LEGACY_PROOF_SUITES[1]),
+        (legacy_b6c6(), LEGACY_PROOF_SUITES[2]),
     ] {
         let policy = &v.transcript.responses[&routes::policy(&id_bytes(&v.id))].1;
         assert_eq!(StarkElectionParams::decode(policy).unwrap().suite(), suite);
@@ -438,6 +451,7 @@ async fn a_0xc5_complaint_counts_only_in_a_legacy_suite_election() {
         (verified(), PROOF_SUITE, false),
         (legacy(), LEGACY_PROOF_SUITES[0], true),
         (legacy_b6c5(), LEGACY_PROOF_SUITES[1], true),
+        (legacy_b6c6(), LEGACY_PROOF_SUITES[2], false),
     ] {
         let complaints = AuditingComplaintVerifier::new();
         let params = params_of(&v.params_hex);

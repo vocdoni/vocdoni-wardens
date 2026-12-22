@@ -520,17 +520,10 @@ fn wire_is_strict() {
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
     // The ballot versions, the reserved complaint bytes and the legacy complaint version.
-    use wardens_circuit::wire::{LEGACY_PROOF_VERSION, PROOF_VERSION};
-    let legacy = LEGACY_COMPLAINT_PROOF_VERSION;
-    for version in [
-        PROOF_VERSION,
-        LEGACY_PROOF_VERSION,
-        0x16,
-        0x63,
-        0x64,
-        0xC4,
-        legacy,
-    ] {
+    use wardens_circuit::wire::{LEGACY_PROOF_VERSIONS, PROOF_VERSION};
+    let [c5, c6] = LEGACY_COMPLAINT_PROOF_VERSIONS;
+    let [b5, b6] = LEGACY_PROOF_VERSIONS;
+    for version in [PROOF_VERSION, b5, b6, 0x16, 0x63, 0x64, 0xC4, c5, c6] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -602,7 +595,10 @@ fn a_commitment_with_extra_cap_digests_is_refused() {
 #[test]
 fn old_complaint_proof_version_is_refused() {
     let (p, proof) = proved();
-    for v in [0x64, 0xC4, LEGACY_COMPLAINT_PROOF_VERSION] {
+    for v in [0x64, 0xC4]
+        .into_iter()
+        .chain(LEGACY_COMPLAINT_PROOF_VERSIONS)
+    {
         let mut old = proof.clone();
         old[0] = v;
         assert!(matches!(
@@ -611,7 +607,7 @@ fn old_complaint_proof_version_is_refused() {
         ));
     }
     let mut old = proof.clone();
-    old[0] = LEGACY_COMPLAINT_PROOF_VERSION;
+    old[0] = LEGACY_COMPLAINT_PROOF_VERSIONS[0];
     let suite = wardens_ballot::params::LEGACY_PROOF_SUITES[1];
     let (ek, ct) = (&p.pk.ek, &p.ct.bytes);
     let res = verify_complaint_of_suite(suite, ek, ct, p.index, &p.ctx, &p.claim, &old);
@@ -624,6 +620,11 @@ fn old_complaint_proof_version_is_refused() {
         ),
         "{res:?}"
     );
+    // At `0xC6`, with the same profile, the version is bound in the statement digest.
+    old[0] = LEGACY_COMPLAINT_PROOF_VERSIONS[1];
+    let suite = wardens_ballot::params::LEGACY_PROOF_SUITES[2];
+    let res = verify_complaint_of_suite(suite, ek, ct, p.index, &p.ctx, &p.claim, &old);
+    assert!(res.is_err(), "{res:?}");
 }
 
 /// The statement's claim bytes stay `0x01` and `0x02`, inside the statement digest, whatever the
@@ -742,11 +743,15 @@ fn complaint_profile_is_p32x4() {
     };
     assert_eq!(
         (shape(&COMPLAINT), COMPLAINT.fri.cap_height),
-        ((0xC6, "P32x4", (5, 2, 4, 36), 20, 8, 20), 5)
+        ((0xC7, "P32x4", (5, 2, 4, 36), 20, 8, 20), 5)
     );
+    let legacy = LEGACY_COMPLAINTS.map(|c| (shape(&c), c.fri.cap_height));
     assert_eq!(
-        (shape(&LEGACY_COMPLAINT), LEGACY_COMPLAINT.fri.cap_height),
-        ((0xC5, "P16", (4, 1, 0, 45), 16, 0, 14), 0)
+        legacy,
+        [
+            ((0xC5, "P16", (4, 1, 0, 45), 16, 0, 14), 0),
+            ((0xC6, "P32x4", (5, 2, 4, 36), 20, 8, 20), 5)
+        ]
     );
     let fri = public_config().profile();
     assert_eq!(fri, COMPLAINT.fri);
@@ -803,8 +808,8 @@ fn complaint_keeps_100_bits() {
         },
         ..COMPLAINT
     };
-    let ballot_pow = ComplaintProfile {
-        batch_pow_bits: wardens_circuit::config::BALLOT_BATCH_POW_BITS,
+    let less_batch_pow = ComplaintProfile {
+        batch_pow_bits: COMPLAINT.batch_pow_bits - 1,
         ..COMPLAINT
     };
     let fri = |query_pow_bits, commit_pow_bits| ComplaintProfile {
@@ -817,12 +822,12 @@ fn complaint_keeps_100_bits() {
     };
     let (q, c) = (COMPLAINT.fri.query_pow_bits, COMPLAINT.fri.commit_pow_bits);
     // Each knob a bit lower fails somewhere: queries, query, commit and batch PoW.
-    let short = [fewer, fri(q - 1, c), fri(q, c - 1), ballot_pow];
+    let short = [fewer, fri(q - 1, c), fri(q, c - 1), less_batch_pow];
     let mut fails = [false; 4];
     let mut worst = [(f64::MAX, f64::MAX); 3];
     for (label, st, lookups) in supported_statements() {
         let b = bits_with(&st, &lookups, &COMPLAINT);
-        let legacy = bits_with(&st, &lookups, &LEGACY_COMPLAINT);
+        let legacy = bits_with(&st, &lookups, &LEGACY_COMPLAINTS[0]);
         eprintln!("{label}: {b}\n{label} legacy: {legacy}");
         assert!(b.meets_thresholds(), "{label}: {b}");
         let fri = fri_parameters_of(COMPLAINT.fri, (), COMPLAINT.batch_pow_bits);
@@ -872,7 +877,7 @@ fn complaint_keeps_100_bits() {
 fn hiding_budget_holds_for_both_profiles() {
     let st = Statement::new(&proved().0).unwrap();
     let tallest = *st.heights.iter().max().unwrap();
-    for c in [COMPLAINT, LEGACY_COMPLAINT] {
+    for c in [COMPLAINT, LEGACY_COMPLAINTS[0], LEGACY_COMPLAINTS[1]] {
         let p = c.fri;
         assert!(
             2 * (p.num_queries + 2 * 2) <= MIN_TABLE_HEIGHT,

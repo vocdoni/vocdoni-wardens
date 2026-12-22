@@ -238,7 +238,7 @@
     "packageVersion": 8,
     "paramsVersion": 5,
     "policyVersion": 3,
-    "proofSuite": "b6c6",
+    "proofSuite": "b7c7",
     "protocolVersion": 14,
     "routes": {
       "batch": "/v1/elections/{id}/batches/{n}",

@@ -2,8 +2,8 @@ import { PROOF_BYTES_PER_BALLOT, WardensSDK } from '@vocdoni/wardens-sdk'
 import { describe, expect, it } from 'vitest'
 import { proofsRootRow, protocolRows } from '~election/protocol'
 
-const sdk = { protocol: 14, proofSuite: [0xb6, 0xc6] as const }
-const CURRENT = { suite: 'b6c6', legacy: false }
+const sdk = { protocol: 14, proofSuite: [0xb7, 0xc7] as const }
+const CURRENT = { suite: 'b7c7', legacy: false }
 const rows = (over: Partial<Parameters<typeof protocolRows>[0]> = {}) => protocolRows({ hubProtocol: 14, sdk, suite: CURRENT, plan: undefined, ...over })
 const row = (list: ReturnType<typeof protocolRows>, id: string) => list.find((r) => r.id === id)
 
@@ -18,11 +18,11 @@ describe('protocol rows of the technical view', () => {
 
   it('names the election’s own proof suite: current, or an earlier one that is still verified', () => {
     const current = row(rows(), 'proof-suite')
-    expect(current).toMatchObject({ label: 'Proof suite of this election', value: 'b6c6 (current)' })
+    expect(current).toMatchObject({ label: 'Proof suite of this election', value: 'b7c7 (current)' })
     expect(current?.note).toBe('The version of the ballot proofs this election uses: the one new elections get.')
     const legacy = row(rows({ suite: { suite: 'b6c5', legacy: true } }), 'proof-suite')
     expect(legacy?.value).toBe('b6c5 (earlier suite)')
-    expect(legacy?.note).toMatch(/earlier version of the ballot proofs\. They are still verified; new elections use suite b6c6\./)
+    expect(legacy?.note).toMatch(/earlier version of the ballot proofs\. They are still verified; new elections use suite b7c7\./)
   })
 
   it('says why there is no suite: no stored policy, or a hub that does not report it', () => {
@@ -30,7 +30,7 @@ describe('protocol rows of the technical view', () => {
     expect(lost).toMatchObject({ value: '—', note: 'The hub holds no ballot policy for this election, so it cannot name the suite.' })
     const older = row(rows({ suite: undefined }), 'proof-suite')
     expect(older?.value).toBe('—')
-    expect(older?.note).toMatch(/^This hub does not report it\. New elections use suite b6c6\.$/)
+    expect(older?.note).toMatch(/^This hub does not report it\. New elections use suite b7c7\.$/)
     // The current suite named there is the build's own.
     expect(row(rows({ suite: undefined, sdk: WardensSDK.protocol }), 'proof-suite')?.note).toMatch(/use suite [0-9a-f]{4}\.$/)
   })

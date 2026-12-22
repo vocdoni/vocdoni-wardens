@@ -36,8 +36,21 @@ pub const LAYOUT_B6: Layout = Layout {
     pack: 4,
 };
 
-/// The layout of `p`'s statement, fixed by its suite: every suite `validate` admits (`0xB5`,
-/// `0xB6`) has [`LAYOUT_B6`].
-pub fn layout(_p: &StarkElectionParams) -> Layout {
-    LAYOUT_B6
+/// The layout of the `0xB7` ballot statement with chunks of `2^chunk_log` positions.
+pub const fn layout_b7(chunk_log: usize) -> Layout {
+    Layout {
+        stages: 2,
+        chunk_log,
+        pack: 8,
+    }
+}
+
+/// The layout of `p`'s statement, fixed by its suite (`validate` admits no other than these).
+/// At `0xB7` T_prod takes chunks of 8 when the prover-memory estimate with them is within the
+/// browser budget, else chunks of 16 (`cost::b7_chunk_log`).
+pub fn layout(p: &StarkElectionParams) -> Layout {
+    match p.suite()[0] {
+        0xB7 => layout_b7(crate::cost::b7_chunk_log(p)),
+        _ => LAYOUT_B6,
+    }
 }
