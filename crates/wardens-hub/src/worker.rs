@@ -352,6 +352,8 @@ struct Worker {
     next_offer_at: Option<Instant>,
     /// A batch below `batch_fill` waits until then for more envelopes.
     linger_until: Option<Instant>,
+    /// When the last fresh batch formed: the next one that does not fill waits `batch_interval`.
+    formed_at: Option<Instant>,
     /// The second half of the last split batch: offered next, so a fresh window cannot take the
     /// refused envelope into a full batch again.
     split_rest: Vec<u64>,
@@ -514,6 +516,7 @@ impl Worker {
             backoff_step: 0,
             next_offer_at: None,
             linger_until: None,
+            formed_at: None,
             split_rest: Vec::new(),
             prefetch: None,
             offer_frames: BTreeMap::new(),
@@ -1456,20 +1459,25 @@ impl Worker {
             }
             tracing::debug!(election = %self.eid_hex(), seq = oldest.0, "oldest queued row not verified by q members after ready_wait: offered anyway");
             self.offer_fails = 0;
+            self.formed_at = Some(Instant::now());
             return Ok(Some(window.into_iter().map(|w| w.0).collect()));
         };
         // Cut by count or bytes, or as large as `batch_fill`: full. Else it waits for more, until
-        // its oldest envelope is `batch_linger` old; the close drain does not wait.
+        // its oldest envelope is `batch_linger` old and `batch_interval` passed since the last
+        // fresh batch formed; the close drain waits for neither.
         let full = (run.len() == window.len() && (window.len() as u64) < queued)
             || run.len() >= c.fill() as usize;
         let due = at.saturating_add(ms(c.batch_linger));
         let now = now_ms();
-        if !full && !self.close_pending && now < due {
-            let wait = std::time::Duration::from_millis(u64::try_from(due - now).unwrap_or(0));
-            self.linger_until = Some(Instant::now() + wait);
+        let linger = std::time::Duration::from_millis(u64::try_from(due - now).unwrap_or(0));
+        let t = Instant::now();
+        let until = (t + linger).max(self.formed_at.map_or(t, |f| f + c.batch_interval));
+        if !full && !self.close_pending && until > t {
+            self.linger_until = Some(until);
             return Ok(None);
         }
         self.offer_fails = 0;
+        self.formed_at = Some(t);
         Ok(Some(run.into_iter().map(|r| r.0).collect()))
     }
 

@@ -967,3 +967,161 @@ async fn the_close_guard_needs_a_rate_and_spares_an_idle_election() {
     assert!(matches!(s[..], [PackageStatus::Logged { .. }]), "{s:?}");
     c.kill().await;
 }
+
+/// Ballots that arrive one at a time at `rate` a second for `secs` seconds, each posted as it is
+/// due: how many batches log them and how long that takes.
+async fn paced(
+    c: &Cluster,
+    org: &mut Org,
+    vks: &wardens_protocol::ceremony::VerifiedKeySet,
+    rate: u32,
+    secs: u32,
+) -> (usize, Duration) {
+    let n = rate * secs;
+    let envs: Vec<_> = (0..n as usize)
+        .map(|v| {
+            let e = org.ballot(vks, v, &[1]);
+            org.batch(vec![e])
+        })
+        .collect();
+    let eid = org.eid();
+    let start = tokio::time::Instant::now();
+    let mut posts = Vec::new();
+    for (i, b) in envs.into_iter().enumerate() {
+        tokio::time::sleep_until(start + Duration::from_secs_f64(i as f64 / f64::from(rate))).await;
+        let http = c.http.clone();
+        posts.push(tokio::spawn(async move { http.submit(&b).await }));
+    }
+    for p in posts {
+        assert!(queued(&p.await.unwrap()));
+    }
+    let sizes = wait_for(T * 2, || async move {
+        let sizes = batch_sizes(c, &eid).await;
+        (sizes.iter().sum::<u32>() == n).then_some(sizes)
+    })
+    .await
+    .expect("every ballot logged");
+    (sizes.len(), start.elapsed())
+}
+
+/// ARCH-3 (SPEC.md "Batches"): ballots arriving at 5 a second form a batch at most every
+/// `batch_interval`; a full batch and the close drain do not wait for it, and `retry_after_ms`
+/// counts it per batch ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batches_that_do_not_fill_form_at_most_every_interval() {
+    let interval = Duration::from_secs(1);
+    let c = Cluster::start("ingest_interval", 3, |cfg| cfg.batch_interval = interval).await;
+    let mut org = Org::new(210, &ElectionSpec::new(3, 2, 2, 1, 40));
+    let vks = c.ready(&mut org).await;
+    let (batches, took) = paced(&c, &mut org, &vks, 5, 4).await;
+    let most = (took.as_secs_f64() / interval.as_secs_f64()).ceil() as usize + 1;
+    assert!(
+        (2..=most).contains(&batches),
+        "{batches} batches in {took:?}"
+    );
+    c.kill().await;
+
+    // `batch_fill` rows form a batch at once, the interval notwithstanding.
+    let mut c = Cluster::start("ingest_interval_full", 3, |cfg| {
+        cfg.batch_interval = Duration::from_secs(600);
+        cfg.batch_fill = Some(2);
+    })
+    .await;
+    let mut org = Org::new(211, &ElectionSpec::new(3, 2, 2, 1, 8));
+    let vks = c.ready(&mut org).await;
+    let eid = org.eid();
+    let e = org.ballot(&vks, 0, &[1]);
+    let d = org.digest(&e);
+    assert!(queued(&c.http.submit(&org.batch(vec![e])).await));
+    c.http.settle(&eid, &[d], T).await;
+    for w in &mut c.wardens {
+        w.disconnect();
+    }
+    for v in 1..3 {
+        let e = org.ballot(&vks, v, &[1]);
+        let out = c.http.submit(&org.batch(vec![e])).await;
+        assert!(queued(&out), "{out:?}");
+    }
+    let addr = c.addr();
+    for w in c.wardens.iter_mut().take(2) {
+        w.reconnect(addr).await;
+    }
+    let sizes = {
+        let c = &c;
+        wait_for(T, || async move {
+            let sizes = batch_sizes(c, &eid).await;
+            (sizes.iter().sum::<u32>() == 3).then_some(sizes)
+        })
+        .await
+    };
+    assert_eq!(sizes, Some(vec![1, 2]));
+    c.kill().await;
+
+    // The close drain does not wait: a lone ballot queued when the organizer closes is logged.
+    // Queued, it is told to come back after one interval per batch ahead, at most 10 s.
+    let mut c = Cluster::start("ingest_interval_close", 3, |cfg| {
+        cfg.batch_interval = Duration::from_secs(600);
+    })
+    .await;
+    let mut org = Org::new(212, &ElectionSpec::new(3, 2, 2, 1, 8));
+    let vks = c.ready(&mut org).await;
+    let eid = org.eid();
+    let (a, b) = (org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1]));
+    let da = org.digest(&a);
+    assert!(queued(&c.http.submit(&org.batch(vec![a])).await));
+    c.http.settle(&eid, &[da], T).await;
+    for w in &mut c.wardens {
+        w.disconnect();
+    }
+    let db = org.digest(&b);
+    assert!(queued(&c.http.submit(&org.batch(vec![b])).await));
+    match c.http.status(&eid, &db).await {
+        PackageStatus::Queued { retry_after_ms, .. } => assert_eq!(retry_after_ms, 10_000),
+        s => panic!("{s:?}"),
+    }
+    let addr = c.addr();
+    for w in c.wardens.iter_mut().take(2) {
+        w.reconnect(addr).await;
+    }
+    let close = org.close();
+    let t = std::time::Instant::now();
+    let _: CloseResponse = c.http.post_ok(&routes::close(&eid), &close).await;
+    let s = c.http.settle(&eid, &[db], T).await;
+    assert!(
+        matches!(s[..], [PackageStatus::Logged { batch_no: 1, .. }]),
+        "{s:?}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+    c.kill().await;
+}
+
+/// ARCH-3 measurement, run by hand (`--ignored --nocapture`): batches a second while lone
+/// ballots arrive at 5, 20 and 50 a second for 20 s, without the interval and at its default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn measure_batches_per_second() {
+    for interval in [Duration::ZERO, wardens_hub::config::DEFAULT_BATCH_INTERVAL] {
+        for rate in [5u32, 20, 50] {
+            let name = format!("ingest_rate_{}_{rate}", interval.as_millis());
+            let c = Cluster::start(&name, 3, |cfg| {
+                cfg.batch_linger = Duration::from_millis(250);
+                cfg.batch_interval = interval;
+            })
+            .await;
+            let mut org = Org::new(
+                300 + u64::from(rate),
+                &ElectionSpec::new(3, 2, 2, 1, (rate * 20) as usize),
+            );
+            let vks = c.ready(&mut org).await;
+            let (batches, took) = paced(&c, &mut org, &vks, rate, 20).await;
+            println!(
+                "interval {} ms, {rate} ballots/s: {batches} batches in {:.1} s, {:.2} batches/s, {:.1} ballots a batch",
+                interval.as_millis(),
+                took.as_secs_f64(),
+                batches as f64 / took.as_secs_f64(),
+                f64::from(rate * 20) / batches as f64,
+            );
+            c.kill().await;
+        }
+    }
+}

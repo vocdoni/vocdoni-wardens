@@ -235,6 +235,8 @@ impl Cluster {
         );
         cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
         cfg.allow_any_organizer = true;
+        // Ballots are admitted in small batches one after the other: no interval between them.
+        cfg.batch_interval = std::time::Duration::ZERO;
         cfg.alter_offered_cd = setup.alter_offered_cd;
         cfg.replay_logged = setup.replay_logged;
         cfg.hold_purge = setup.hold_purge;

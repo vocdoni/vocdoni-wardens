@@ -1385,7 +1385,9 @@ refused 503 `Busy` when the election's queued and offered rows plus its envelope
 `c × (end + close_drain − now − t_batch)`: `c` is the rows the election logged per second over its
 current busy period (from the earlier of its previous commit, when a batch formed within a second
 of it, and the batch's formation), at least `--close-guard-floor` (20/s), and `t_batch` its last
-custody round. Before a batch is logged after start-up there is no `c` and nothing is refused.
+custody round. Under `--batch-interval-ms` over 1 s a batch that does not fill forms more than a
+second after the previous commit, so each such batch starts a new period and `c` is its rows over
+its own round, nearer the rate the drain reaches. Before a batch is logged after start-up there is no `c` and nothing is refused.
 The same cap is checked in the enqueue transaction, so concurrent requests cannot pass it
 together, and the `Retry-After` of a refused batch never points past `end`. It is best effort: a
 slower round, the shared capacity of other elections or an organizer's early close (not
@@ -1444,7 +1446,12 @@ public form, the `bytes` column); if the oldest row is not verified by q members
 (2 s) after its announcement, the oldest rows are offered anyway and the wardens fetch them on the
 offer. Readiness is never trusted for safety: each warden checks its own set at the offer. A batch
 of verified rows below `--batch-fill` (default `max_batch`) waits until its oldest row is
-`--batch-linger-ms` (250 ms) old. A row that more than ν − q members report failing with
+`--batch-linger-ms` (250 ms) old, and until `--batch-interval-ms` (2 s, 0 turns it off) passed since
+the previous fresh batch formed, so moderate rates log fewer, larger batches and every ballot waits
+at most that interval more for `logged`. A full batch, the close drain, the offered rows again, a
+split's rest, re-admission offers, the refusal of rejected rows and the `--ready-wait-ms` offer do
+not wait for the interval. With `--max-queued-per-voter` (2) rows queued, a voter's third cast
+within one interval is refused `VoterQueueFull`. A row that more than ν − q members report failing with
 `BadSignature` or `BatchRejected` is refused `CustodyRefused` without an offer; `InvalidState` and
 `Unavailable` never refuse a row. Several envelopes of one voter may share a batch, in `seq` order.
 Right before the offer the worker repeats the order-dependent checks of the old synchronous path
@@ -1508,7 +1515,7 @@ held packages as before.
 [Retention](#137-retention)), all read in one snapshot, so a ballot that moves from
 the queue to the log or the quarantine meanwhile is never `Unknown`. `ahead = seq - queue_head` is an upper bound (rows
 refused in between are counted) read from two rows, so no status query scans the queue;
-`retry_after_ms` is one second per batch ahead (counted at the size of the election's last formed
+`retry_after_ms` is one second, or `--batch-interval-ms` if longer, per batch ahead (counted at the size of the election's last formed
 batch, else `max_batch`), 1 to 10 s; `blocked` is `Committee` while fewer
 than q members are connected and `HeldCaps` as above. Only the worker writes `ingest_refused`, and
 only for rows that were queued.
@@ -3024,7 +3031,7 @@ exits non-zero with its own error, its data directory unlocked. The hub's timeou
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs` and
 `--partial-grace-secs`, with the close
 timers of [Binaries and the ballot policy](#133-binaries-and-the-ballot-policy). The ingest queue has `--max-batch`, `--batch-fill`,
-`--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
+`--batch-linger-ms`, `--batch-interval-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
 `--admission-wait-ms`, `--max-queued-ballots`,
 `--max-queued-bytes`, `--max-queue-bytes-total` and `--max-queued-per-voter` ([Ingest
 queue](#65-ingest-queue)); `--max-queued-batches`, `--batch-queue-wait-ms` and

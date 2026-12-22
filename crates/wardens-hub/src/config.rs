@@ -63,6 +63,9 @@ pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default of [`HubConfig::body_budget`]: four of the largest request bodies.
 pub const DEFAULT_BODY_BUDGET: usize = 4 * wardens_protocol::wire::MAX_BODY_BYTES;
 
+/// Default of [`HubConfig::batch_interval`].
+pub const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Default of [`HubConfig::ready_wait`].
 pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(2);
 
@@ -181,6 +184,9 @@ pub struct HubConfig {
     pub batch_linger: Duration,
     /// Envelopes that form a batch at once (default `None`: `max_batch`).
     pub batch_fill: Option<u32>,
+    /// A fresh batch that does not fill forms at most this long after the previous one (default
+    /// 2 s), so moderate rates make fewer, larger batches; 0 turns it off.
+    pub batch_interval: Duration,
     /// After the election stops taking ballots, envelopes still queued are offered for at most
     /// this long (default 45 s, at most [`MAX_CLOSE_DRAIN`]); the rest are refused
     /// `ElectionClosed`.
@@ -351,6 +357,7 @@ impl fmt::Debug for HubConfig {
             .field("max_queued_per_voter", &self.max_queued_per_voter)
             .field("batch_linger", &self.batch_linger)
             .field("batch_fill", &self.batch_fill)
+            .field("batch_interval", &self.batch_interval)
             .field("close_drain", &self.close_drain)
             .field("timeouts", &self.timeouts)
             .field("body_budget", &self.body_budget)
@@ -426,6 +433,7 @@ impl HubConfig {
             max_queued_per_voter: 2,
             batch_linger: Duration::from_millis(250),
             batch_fill: None,
+            batch_interval: DEFAULT_BATCH_INTERVAL,
             close_drain: Duration::from_secs(45),
             timeouts: HubTimeouts::default(),
             body_budget: DEFAULT_BODY_BUDGET,
@@ -556,6 +564,7 @@ mod tests {
             (Duration::from_millis(250), 1024, Duration::from_secs(45))
         );
         assert_eq!(c.max_batch, 1024);
+        assert_eq!(c.batch_interval, Duration::from_secs(2));
         assert_eq!(
             (c.close_guard, c.close_guard_floor),
             (Duration::from_secs(300), 20)

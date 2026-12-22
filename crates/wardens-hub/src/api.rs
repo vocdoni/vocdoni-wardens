@@ -1707,7 +1707,7 @@ async fn get_package(
             seq,
             ahead,
             since_ms,
-            retry_after_ms: poll_after_ms(ahead, batch_size(&app, &eid)),
+            retry_after_ms: poll_after_ms(ahead, batch_size(&app, &eid), app.config.batch_interval),
             blocked: app.worker(&eid).and_then(|h| h.stats().blocked),
         },
         s => s,
@@ -1715,10 +1715,15 @@ async fn get_package(
     ok(&status)
 }
 
-/// The soonest a client should ask again about a queued package: a second per batch ahead of it,
-/// from 1 s to 10 s.
-fn poll_after_ms(ahead: u64, batch: u32) -> u64 {
-    (1 + ahead / u64::from(batch.max(1))).min(10) * 1000
+/// The soonest a client should ask again about a queued package: a second, or `interval` if
+/// longer, per batch ahead of it, from 1 s to 10 s.
+fn poll_after_ms(ahead: u64, batch: u32, interval: std::time::Duration) -> u64 {
+    let per = u64::try_from(interval.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1000);
+    (1 + ahead / u64::from(batch.max(1)))
+        .saturating_mul(per)
+        .min(10_000)
 }
 
 /// Packages of the election's last formed batch, or `max_batch` before its first.
