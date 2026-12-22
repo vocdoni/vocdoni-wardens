@@ -262,9 +262,10 @@ impl ElectionCircuit {
         drop(bw);
         clock.phases.trace_ms += clock.lap();
         let mut cfg = cfg.hedged_by(&mix);
+        let public = public_config(&self.params);
         for _ in 0..PROVE_ATTEMPTS {
             let proof = stark::prove(&cfg, &s.pd, &st.tables, &traces.0, &pvs)?;
-            if blind::ring_hides(&st.tables, &pvs, &proof, &s.pd.common) {
+            if blind::ring_hides(&public, &st.tables, &pvs, &proof, &s.pd.common) {
                 return Ok(Proved { proof, traces });
             }
             cfg = ProverConfig::hedged(&mix)?;
@@ -313,15 +314,10 @@ impl ElectionCircuit {
     ) -> Result<(), VerifyError> {
         let s = &self.cached;
         let st = &s.statement;
-        stark::verify(
-            &public_config(&self.params),
-            &s.pd.common,
-            &st.tables,
-            &st.heights,
-            proof,
-            pvs,
-        )?;
-        if !blind::ring_hides(&st.tables, pvs, proof, &s.pd.common) {
+        // One config for both: the ring replay must follow the profile the proof was checked under.
+        let public = public_config(&self.params);
+        stark::verify(&public, &s.pd.common, &st.tables, &st.heights, proof, pvs)?;
+        if !blind::ring_hides(&public, &st.tables, pvs, proof, &s.pd.common) {
             return Err(VerifyError::BaseFieldChallenge);
         }
         Ok(())
@@ -334,7 +330,7 @@ fn proof_version(params: &StarkElectionParams) -> u8 {
 }
 
 /// The public config of the policy's suite; the decoder refuses any version but the two.
-fn public_config(params: &StarkElectionParams) -> PublicConfig {
+pub(crate) fn public_config(params: &StarkElectionParams) -> PublicConfig {
     if proof_version(params) == LEGACY_PROOF_VERSION {
         PublicConfig::legacy_ballot()
     } else {
@@ -438,6 +434,33 @@ mod prover_tests {
         }
         let res = circuit().prove(&cfg, &pkg, &w, WEIGHT + 1);
         assert!(matches!(res, Err(ProveError::Witness(_))), "{res:?}");
+    }
+
+    /// A recorded `0xB5` (P16x4) proof passes the blind-ring replay under its own profile's
+    /// config, which `verify` selects from the policy's suite, and so verifies.
+    #[test]
+    fn a_legacy_proof_verifies_through_the_ring_replay() {
+        use wardens_ballot::validator::policy_of;
+        use wardens_protocol::package::parse_package;
+        use wardens_protocol::params::ElectionParams;
+
+        use crate::config::LEGACY_BALLOT_PROFILE;
+
+        let params =
+            ElectionParams::decode_canonical(include_bytes!("../tests/fixtures/p16x4.params"))
+                .unwrap();
+        let policy = policy_of(&params, include_bytes!("../tests/fixtures/p16x4.policy")).unwrap();
+        let pkg =
+            parse_package(&params, include_bytes!("../tests/fixtures/p16x4.package")).unwrap();
+        let bytes = include_bytes!("../tests/fixtures/p16x4.proof");
+        let c = ElectionCircuit::new(policy).unwrap();
+        let public = public_config(c.params());
+        assert_eq!(public.profile(), LEGACY_BALLOT_PROFILE);
+        let (st, common) = (&c.cached.statement, &c.cached.pd.common);
+        let pvs = c.instance_pvs(st, &pkg, 1).unwrap();
+        let proof = decode_proof_for(bytes, st.tables.len(), LEGACY_PROOF_VERSION).unwrap();
+        assert!(blind::ring_hides(&public, &st.tables, &pvs, &proof, common));
+        c.verify(&pkg, 1, bytes).unwrap();
     }
 
     /// A base-field LogUp `beta` (forced: a real one has probability about 2^-64) is never emitted:
