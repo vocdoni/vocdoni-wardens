@@ -118,19 +118,17 @@ async fn a_check_with_a_validator_checks_every_ballot_proof() {
     };
     let checked = verify_election_with(&client(&url), &id, &e.trusted, opts).await;
     assert_eq!(checked.unwrap().unwrap().outcome.tally, e.expected_tally);
-    // Two batches, then the proofs, counted as each group of bodies read is checked.
+    // Two batches, then the proofs; each is counted once checked, in the pass or after it.
     let seen = seen.lock().unwrap().clone();
     let batches = seen.iter().filter(|(p, _)| *p == Phase::Batches).count();
-    let proofs: Vec<u64> = (seen.iter().filter(|(p, _)| *p == Phase::Proofs))
-        .map(|(_, n)| *n)
-        .collect();
     assert_eq!(batches, 2, "{seen:?}");
-    assert!(
-        seen.iter().all(|(p, n)| *p == Phase::Proofs || *n == 0),
+    assert_eq!(
+        seen.last().map(|(p, _)| *p),
+        Some(Phase::Proofs),
         "{seen:?}"
     );
-    assert!(proofs.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
-    assert_eq!(proofs.last(), Some(&3), "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0].1 <= w[1].1), "{seen:?}");
+    assert_eq!(seen.last().map(|(_, n)| *n), Some(3), "{seen:?}");
     let mut bad = e.data.clone();
     bad.batches[1][0].validity_proof = Some(vec![0; 32]);
     let (url, _) = serve_election(&bad, Some(&e.evidence)).await;

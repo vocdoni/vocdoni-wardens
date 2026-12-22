@@ -21,7 +21,7 @@ mod light;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo, verify_cert_in_log};
-use wardens_protocol::body::{max_body_len, open_body};
+use wardens_protocol::body::{body_bytes, body_hash, max_body_len, open_body};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet};
 use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier, ReadyEntry};
 use wardens_protocol::error::{CustodyError, TallyError};
@@ -47,7 +47,7 @@ pub use light::{
     verify_ballot_counted_light_data,
 };
 
-use crate::client::{HubClient, LogPages};
+use crate::client::{BodyPart, HubClient, LogPages};
 use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
 use crate::rt::{self, cpu};
 
@@ -695,14 +695,30 @@ async fn verify_online(
         batches_total: u32::try_from(log.len()).unwrap_or(u32::MAX),
         proofs_checked: 0,
     };
+    let mut proofs = s.validator().map(|v| InPass::new(client, id, max_body, v));
     while let Some((envelopes, listed)) = batches.next().await? {
-        cpu(|| s.batch(&envelopes, Some(&listed)))?;
+        let added = cpu(|| s.batch(&envelopes, Some(&listed)))?;
+        if let Some(p) = proofs.as_mut() {
+            p.add(&s, added, &envelopes).await?;
+            done.proofs_checked = p.checked;
+        }
         done.batches_done += 1;
         if let Some(f) = progress {
             f(done);
         }
     }
+    let read = match proofs {
+        Some(p) => {
+            let (read, checked) = p.finish(&s).await?;
+            done.proofs_checked = checked;
+            read
+        }
+        None => BTreeMap::new(),
+    };
     let plan = cpu(|| s.settle())?;
+    let read: BTreeMap<usize, Read> = (read.into_iter())
+        .filter_map(|(arrival, r)| Some((s.log_index(arrival)?, r)))
+        .collect();
     let kept = s.take_kept();
     prove_online(client, id, &mut s, kept).await?;
     let numbers = plan.iter().map(|(n, _)| *n).collect();
@@ -732,7 +748,7 @@ async fn verify_online(
                 progress,
                 done,
             };
-            bodies.check(&s, v).await?
+            bodies.check(&s, v, read).await?
         }
         None => None,
     };
@@ -942,6 +958,188 @@ const BODY_WINDOW: usize = 8;
 #[cfg(target_arch = "wasm32")]
 const BODY_WINDOW: usize = 4;
 
+/// A counted package's body as the batch pass read it.
+#[derive(Debug)]
+enum Read {
+    Checked,
+    /// Not served (404 or 410).
+    Missing,
+    Refuted(VerifyError),
+}
+
+/// `env`'s body by its address, rebuilt from the envelope and the proof read past it. One that
+/// misses `listed` (another valid signature) or whose ranged read fails in transport (a denied
+/// CORS preflight) is read whole, never a verdict; `false` if the range was not answered.
+async fn read_body_of(
+    client: &HubClient,
+    id: &ElectionId,
+    env: &BallotEnvelope,
+    listed: &Digest,
+    max: usize,
+) -> Result<Option<(Vec<u8>, bool)>, SdkError> {
+    let bare = BallotEnvelope {
+        validity_proof: None,
+        ..env.clone()
+    };
+    let Ok(mut bytes) = body_bytes(&bare) else {
+        return Ok(client.body(id, listed, max).await?.map(|b| (b, false)));
+    };
+    let part = match client.body_from(id, listed, bytes.len(), max).await {
+        Err(SdkError::Transport(_)) => {
+            return Ok(client.body(id, listed, max).await?.map(|b| (b, false)));
+        }
+        r => r?,
+    };
+    match part {
+        None => Ok(None),
+        Some(BodyPart::Whole(whole)) => Ok(Some((whole, false))),
+        Some(BodyPart::From(proof)) => {
+            bytes.extend_from_slice(&proof);
+            if bytes.len() <= max && body_hash(&bytes) == *listed {
+                return Ok(Some((bytes, true)));
+            }
+            Ok(client.body(id, listed, max).await?.map(|b| (b, true)))
+        }
+    }
+}
+
+/// A spawned body read.
+type BodyTask = rt::Task<Result<Option<Vec<u8>>, SdkError>>;
+
+/// A spawned read of a body rebuilt from its envelope.
+type RebuiltTask = rt::Task<Result<Option<(Vec<u8>, bool)>, SdkError>>;
+
+/// Bodies of the packages each batch adds, read while its envelopes are held so only the proofs
+/// travel ([`read_body_of`]), checked as they arrive. One read probes `Range` first, awaited by the
+/// next batch; the rest of its batch, and every body from a server that ignores it, is read after
+/// `settle`.
+struct InPass<'v> {
+    client: HubClient,
+    id: ElectionId,
+    max: usize,
+    v: &'v dyn BallotValidator,
+    inflight: VecDeque<(usize, CountedBody, RebuiltTask)>,
+    got: Vec<(usize, CountedBody, Option<Vec<u8>>)>,
+    read: BTreeMap<usize, Read>,
+    checked: u64,
+    /// Whether the server answered a range; `None` until a read tells.
+    ranged: Option<bool>,
+}
+
+impl<'v> InPass<'v> {
+    fn new(client: &HubClient, id: &ElectionId, max: usize, v: &'v dyn BallotValidator) -> Self {
+        InPass {
+            client: client.clone(),
+            id: *id,
+            max,
+            v,
+            inflight: VecDeque::new(),
+            got: Vec::new(),
+            read: BTreeMap::new(),
+            checked: 0,
+            ranged: None,
+        }
+    }
+
+    /// Starts the reads of the packages `envelopes`' batch added, at most [`BODY_WINDOW`] in
+    /// flight, and checks what has arrived.
+    async fn add(
+        &mut self,
+        s: &Stream<'_>,
+        added: Vec<(usize, CountedBody)>,
+        envelopes: &[BallotEnvelope],
+    ) -> Result<(), SdkError> {
+        // The probe's answer is worth one round trip: batches come faster than a body read, and
+        // each body skipped while it is out is read whole after `settle`.
+        if self.ranged.is_none() && !added.is_empty() && !self.inflight.is_empty() {
+            self.wait_one().await?;
+        }
+        for (arrival, b) in added {
+            match self.ranged {
+                Some(false) => break,
+                None if !self.inflight.is_empty() => continue,
+                _ => {}
+            }
+            let (Some(env), Some(listed)) = (
+                usize::try_from(b.position)
+                    .ok()
+                    .and_then(|i| envelopes.get(i)),
+                b.listed,
+            ) else {
+                continue;
+            };
+            while self.inflight.len() >= BODY_WINDOW {
+                self.wait_one().await?;
+                if self.got.len() >= BODY_WINDOW {
+                    self.check(s);
+                }
+            }
+            let (client, id, max, env) = (self.client.clone(), self.id, self.max, env.clone());
+            let task =
+                rt::spawn(async move { read_body_of(&client, &id, &env, &listed, max).await });
+            self.inflight.push_back((arrival, b, task));
+        }
+        while let Some((_, _, t)) = self.inflight.front_mut() {
+            let Some(r) = t.try_join() else { break };
+            if let Some((arrival, b, _)) = self.inflight.pop_front() {
+                self.keep(arrival, b, r.and_then(|r| r)?);
+            }
+        }
+        self.check(s);
+        Ok(())
+    }
+
+    async fn wait_one(&mut self) -> Result<(), SdkError> {
+        if let Some((arrival, b, mut t)) = self.inflight.pop_front() {
+            let r = t.join().await.and_then(|r| r)?;
+            self.keep(arrival, b, r);
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, arrival: usize, b: CountedBody, read: Option<(Vec<u8>, bool)>) {
+        if let Some((_, ranged)) = &read {
+            self.ranged = Some(self.ranged.unwrap_or(true) && *ranged);
+        }
+        self.got.push((arrival, b, read.map(|(body, _)| body)));
+    }
+
+    fn check(&mut self, s: &Stream<'_>) {
+        if self.got.is_empty() {
+            return;
+        }
+        let (v, max) = (self.v, self.max);
+        let got = std::mem::take(&mut self.got);
+        let outcomes = cpu(|| {
+            parallel::map(&got, s.threads, |(_, b, body)| match (body, b.listed) {
+                (Some(bytes), Some(h)) => match open_listed(&b.digest, &h, bytes, max)
+                    .and_then(|env| s.check_body(v, b, &env))
+                {
+                    Ok(()) => Read::Checked,
+                    Err(e) => Read::Refuted(e),
+                },
+                _ => Read::Missing,
+            })
+        });
+        for ((arrival, _, _), r) in got.iter().zip(outcomes) {
+            self.checked += u64::from(matches!(r, Read::Checked));
+            self.read.insert(*arrival, r);
+        }
+    }
+
+    /// Every read waited for and checked: each outcome by arrival index, and the proofs checked.
+    async fn finish(mut self, s: &Stream<'_>) -> Result<(BTreeMap<usize, Read>, u64), SdkError> {
+        while !self.inflight.is_empty() {
+            self.wait_one().await?;
+            if self.got.len() >= BODY_WINDOW {
+                self.check(s);
+            }
+        }
+        self.check(s);
+        Ok((self.read, self.checked))
+    }
+}
+
 /// Body reads run by spawned tasks, in order, at most [`BODY_WINDOW`] in flight, so they go on
 /// while the caller checks the bodies already read; dropping it aborts the rest.
 struct BodyReads {
@@ -949,7 +1147,7 @@ struct BodyReads {
     id: ElectionId,
     max: usize,
     todo: std::vec::IntoIter<Digest>,
-    inflight: VecDeque<rt::Task<Result<Option<Vec<u8>>, SdkError>>>,
+    inflight: VecDeque<BodyTask>,
 }
 
 impl BodyReads {
@@ -991,23 +1189,6 @@ impl BodyReads {
     }
 }
 
-/// Each of `hashes` read from the body route, at most [`BODY_WINDOW`] at once.
-async fn fetch_bodies(
-    client: &HubClient,
-    id: &ElectionId,
-    max: usize,
-    hashes: &[Digest],
-) -> Result<Vec<Option<Vec<u8>>>, SdkError> {
-    use futures_util::{StreamExt, TryStreamExt};
-    // The futures are built up front, not in a `map` closure: that closure makes the future
-    // fail `Send` ("not general enough"). They do nothing until polled.
-    let reads: Vec<_> = hashes.iter().map(|h| client.body(id, h, max)).collect();
-    futures_util::stream::iter(reads)
-        .buffered(BODY_WINDOW)
-        .try_collect()
-        .await
-}
-
 /// The body listed for package `digest`, opened against its address.
 fn open_listed(
     digest: &Digest,
@@ -1031,58 +1212,80 @@ struct Bodies<'c, 'p> {
 }
 
 impl Bodies<'_, '_> {
-    /// Each counted body read by the address the hub lists, opened and its proof checked, then
-    /// `proofs_root` recomputed from those addresses; the paths are read only on a mismatch.
-    /// Reads go on while the bodies already read are checked in parallel; errors come in log
-    /// order. Returns the first counted package whose body is not served.
+    /// Each counted body not in `read` (the pass's, by log index) read, opened and its proof
+    /// checked while the next are read; then `proofs_root` from the listed addresses, the paths
+    /// read only on a mismatch. Errors in log order; returns the first counted body not served.
     async fn check(
         &mut self,
         s: &Stream<'_>,
         v: &dyn BallotValidator,
+        mut read: BTreeMap<usize, Read>,
     ) -> Result<Option<Digest>, Stop> {
         let bodies = s.counted_bodies();
         let listed = bodies
             .iter()
             .map(|b| b.listed.ok_or(VerifyError::BatchDataMismatch(b.batch_no)))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut pre: Vec<Option<Read>> =
+            (s.counted_at().iter()).map(|at| read.remove(at)).collect();
+        // Bodies before the first refutation the pass found are read here if it did not.
+        let refuted = pre.iter().position(|r| matches!(r, Some(Read::Refuted(_))));
+        let todo: Vec<usize> = (0..bodies.len())
+            .filter(|&i| matches!(pre.get(i), Some(None)) && refuted.is_none_or(|j| i < j))
+            .collect();
+        let mut missing = BTreeSet::new();
+        let mut first_missing: Option<usize> = None;
+        for (i, (b, r)) in bodies.iter().zip(&pre).enumerate() {
+            if let Some(Read::Missing) = r {
+                missing.insert(b.digest);
+                first_missing = Some(first_missing.map_or(i, |f| f.min(i)));
+            }
+        }
         self.done.phase = Phase::Proofs;
         self.done.batches_done = 0;
-        self.done.batches_total = u32::try_from(bodies.len()).unwrap_or(u32::MAX);
-        let mut missing = BTreeSet::new();
-        let mut first_missing = None;
-        let mut reads = BodyReads::new(self.client, self.id, self.max, listed.clone());
+        self.done.batches_total = u32::try_from(todo.len()).unwrap_or(u32::MAX);
+        if let Some(f) = self.progress {
+            f(self.done);
+        }
+        let hashes: Vec<Digest> = (todo.iter())
+            .filter_map(|&i| listed.get(i).copied())
+            .collect();
+        let mut reads = BodyReads::new(self.client, self.id, self.max, hashes);
         let mut at = 0;
         while let Some(first) = reads.next().await {
             // The bodies read so far, up to a failed read, which is reported after their checks.
-            let (mut read, mut failed) = (Vec::new(), None);
+            let (mut got, mut failed) = (Vec::new(), None);
             let mut next = Some(first);
             while let Some(r) = next {
                 match r {
-                    Ok(body) => read.push(body),
+                    Ok(body) => got.push(body),
                     Err(e) => {
                         failed = Some(e);
                         break;
                     }
                 }
-                next = (read.len() < BODY_WINDOW).then(|| reads.ready()).flatten();
+                next = (got.len() < BODY_WINDOW).then(|| reads.ready()).flatten();
             }
-            let end = at + read.len();
-            let (Some(part), Some(hashes)) = (bodies.get(at..end), listed.get(at..end)) else {
+            let end = at + got.len();
+            let Some(part) = todo.get(at..end) else {
                 return Err(SdkError::InvalidInput("more bodies read than listed").into());
             };
             at = end;
-            let items: Vec<_> = part.iter().zip(hashes).zip(&read).collect();
+            let items: Vec<_> = (part.iter())
+                .zip(&got)
+                .filter_map(|(&i, body)| Some((i, bodies.get(i)?, listed.get(i)?, body)))
+                .collect();
             let checked = cpu(|| {
-                parallel::map(&items, s.threads, |((b, h), body)| match body {
+                parallel::map(&items, s.threads, |(_, b, h, body)| match body {
                     Some(bytes) => s.check_body(v, b, &open_listed(&b.digest, h, bytes, self.max)?),
                     None => Ok(()),
                 })
             });
-            for ((b, body), r) in part.iter().zip(&read).zip(checked) {
+            for ((i, b, _, body), r) in items.iter().zip(checked) {
                 r?;
                 if body.is_none() {
                     missing.insert(b.digest);
-                    first_missing.get_or_insert(b.digest);
+                    first_missing = Some(first_missing.map_or(*i, |f| f.min(*i)));
                 } else {
                     self.done.proofs_checked += 1;
                 }
@@ -1098,6 +1301,10 @@ impl Bodies<'_, '_> {
                 return Err(e.into());
             }
         }
+        if let Some(Some(Read::Refuted(e))) = refuted.and_then(|j| pre.get_mut(j)).map(Option::take)
+        {
+            return Err(e.into());
+        }
         if let Some(root) = s.proofs_root() {
             let pairs = bodies.iter().zip(&listed).map(|(b, h)| (b.digest, *h));
             if proofs_root_of(pairs) != root {
@@ -1107,7 +1314,7 @@ impl Bodies<'_, '_> {
                     .into());
             }
         }
-        Ok(first_missing)
+        Ok(first_missing.and_then(|i| bodies.get(i)).map(|b| b.digest))
     }
 
     /// The first counted package (log order) whose listed body, checked above, is not the leaf
@@ -1157,9 +1364,20 @@ async fn attach_proofs(
     envelopes: &mut [BallotEnvelope],
     listed: &[Digest],
 ) -> Result<(), SdkError> {
-    let read = fetch_bodies(client, id, max, listed).await?;
+    let read = {
+        use futures_util::{StreamExt, TryStreamExt};
+        // The futures are built up front, not in a stream's `map` closure: that closure makes
+        // the future fail `Send` ("not general enough"). They do nothing until polled.
+        let reads: Vec<_> = (envelopes.iter().zip(listed))
+            .map(|(env, h)| read_body_of(client, id, env, h, max))
+            .collect();
+        futures_util::stream::iter(reads)
+            .buffered(BODY_WINDOW)
+            .try_collect::<Vec<_>>()
+            .await?
+    };
     for ((env, h), body) in envelopes.iter_mut().zip(listed).zip(read) {
-        let Some(bytes) = body else { continue };
+        let Some((bytes, _)) = body else { continue };
         let digest = pkg_digest(&env.package);
         let mut opened = open_listed(&digest, h, &bytes, max)?;
         let proof = opened.validity_proof.take();

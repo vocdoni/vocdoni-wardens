@@ -836,7 +836,68 @@ fn the_online_audit_agrees_with_the_oracle() {
             let got = rt.block_on(online(&client, proofs, KEEP_EXCLUDED));
             assert_eq!(got, oracle, "{} (proofs {proofs})", c.name);
         }
+        // A hub that honours `Range`: bodies rebuilt from the batches' envelopes.
+        let count = Arc::new(Mutex::new(Served::default()));
+        let routes_map = election_routes(&c.data.data, Some(&c.data.evidence));
+        let got = rt.block_on(async {
+            let url = common::serve_heads(counting_hub(routes_map, true, count), None).await;
+            let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+            online(&client, true, KEEP_EXCLUDED).await
+        });
+        assert_eq!(got, offline(c, true, true, 0), "{} (ranged)", c.name);
     }
+}
+
+/// With proofs, each counted body is read once: rebuilt from its batch's envelope where the hub
+/// honours `Range` (but for those added while the first read probes it), whole where it does not.
+#[test]
+fn counted_bodies_are_read_once() {
+    let d = revote_election();
+    let counted = CENSUS - d.data.exclusions.set.as_ref().unwrap().excluded.len();
+    let whole = served_to(d, "proofs", false);
+    assert_eq!((whole.whole_bodies, whole.ranged_bodies), (counted, 0));
+    let ranged = served_to(d, "proofs", true);
+    assert_eq!(
+        ranged.whole_bodies + ranged.ranged_bodies,
+        counted,
+        "{ranged:?}"
+    );
+    assert!(ranged.ranged_bodies > counted / 2, "{ranged:?}");
+    // Each ranged read leaves out the envelope the batch already served.
+    let envelope = d.data.batches[0][0].package.len();
+    let saved = whole.bodies - ranged.bodies;
+    assert!(
+        saved > ranged.ranged_bodies * envelope,
+        "{whole:?} {ranged:?}"
+    );
+}
+
+/// SDK-9: a rebuilt body that does not hash to its listed address (the hub's body holds another
+/// envelope) is read whole, never judged on the rebuilt bytes.
+#[test]
+fn a_rebuilt_body_that_misses_its_address_is_read_whole() {
+    let id = base().params.election_id;
+    let env = revote_election().data.batches[0][0].clone();
+    let mut other = env.clone();
+    if let Some(b) = other.voter_sig.first_mut() {
+        *b ^= 1;
+    }
+    let (hash, body) = common::body_of(&other);
+    let mut routes_map = std::collections::HashMap::new();
+    routes_map.insert(
+        format!("GET {}", routes::body(&id, &hash)),
+        (200, body.clone()),
+    );
+    let count = Arc::new(Mutex::new(Served::default()));
+    let handler = counting_hub(routes_map, true, count.clone());
+    let read = runtime().block_on(async {
+        let url = common::serve_heads(handler, None).await;
+        let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+        read_body_of(&client, &id, &env, &hash, usize::MAX).await
+    });
+    assert_eq!(read.unwrap(), Some((body, true)));
+    let c = *count.lock().unwrap();
+    assert_eq!((c.ranged_bodies, c.whole_bodies), (1, 1));
 }
 
 /// The online check of case `name` keeping `keep` bytes, against a hub that serves batch `n`
@@ -1046,6 +1107,9 @@ struct Served {
     batch_reads: usize,
     batches: usize,
     bodies: usize,
+    /// Body reads answered whole, and from an offset on.
+    whole_bodies: usize,
+    ranged_bodies: usize,
     complaints: usize,
     rest: usize,
 }
@@ -1078,23 +1142,33 @@ fn revote_plan(broken_voters: &[usize]) -> Vec<Vec<Slot>> {
     slots.chunks(10).map(<[Slot]>::to_vec).collect()
 }
 
-/// What a hub serving `d` sends one check: an audit without (`"no proofs"`) or with
-/// (`"proofs"`) the ballot proofs, or the full receipt check of the last logged package.
-fn served_to(d: &VerifiedElectionData, kind: &str) -> Served {
-    let id = base().params.election_id;
-    let routes_map = election_routes(&d.data, Some(&d.evidence));
-    let receipt = (d.data.batches.last())
-        .and_then(|b| b.last())
-        .map(|env| pkg_digest(&env.package));
-    let seen = Arc::new(Mutex::new(Served::default()));
-    let count = seen.clone();
-    let election = routes::election(&id);
-    let handler: common::Handler = Arc::new(move |m, p, _| {
-        let r =
+/// A hub serving `routes`, counting what it sends into `count`; with `ranged` it honours
+/// `Range: bytes={n}-` on bodies, as a static mirror or a CDN does.
+fn counting_hub(
+    routes_map: std::collections::HashMap<String, (u16, Vec<u8>)>,
+    ranged: bool,
+    count: Arc<Mutex<Served>>,
+) -> common::HeadHandler {
+    let election = routes::election(&base().params.election_id);
+    Arc::new(move |m, p, head, _| {
+        let mut r =
             (routes_map.get(&format!("{m} {p}")).cloned()).unwrap_or((404, b"not found".to_vec()));
-        let mut c = count.lock().unwrap();
-        let n = r.1.len();
         let rest = p.strip_prefix(&election).unwrap_or(p);
+        let from = (head.lines())
+            .find_map(|l| l.strip_prefix("range: bytes="))
+            .and_then(|v| v.trim().strip_suffix('-')?.parse::<usize>().ok());
+        let mut c = count.lock().unwrap();
+        if rest.starts_with("/bodies/") && r.0 == 200 {
+            match from.filter(|_| ranged) {
+                Some(n) if n < r.1.len() => {
+                    r = (206, r.1[n..].to_vec());
+                    c.ranged_bodies += 1;
+                }
+                Some(_) => r = (416, Vec::new()),
+                None => c.whole_bodies += 1,
+            }
+        }
+        let n = r.1.len();
         if rest.starts_with("/batches/") {
             c.batch_reads += 1;
             c.batches += n;
@@ -1106,10 +1180,23 @@ fn served_to(d: &VerifiedElectionData, kind: &str) -> Served {
             c.rest += n;
         }
         r
-    });
+    })
+}
+
+/// What a hub serving `d` sends one check: an audit without (`"no proofs"`) or with
+/// (`"proofs"`) the ballot proofs, or the full receipt check of the last logged package. With
+/// `ranged` the hub honours `Range` on bodies.
+fn served_to(d: &VerifiedElectionData, kind: &str, ranged: bool) -> Served {
+    let id = base().params.election_id;
+    let routes_map = election_routes(&d.data, Some(&d.evidence));
+    let receipt = (d.data.batches.last())
+        .and_then(|b| b.last())
+        .map(|env| pkg_digest(&env.package));
+    let seen = Arc::new(Mutex::new(Served::default()));
+    let handler = counting_hub(routes_map, ranged, seen.clone());
     let b = base();
     runtime().block_on(async {
-        let url = serve(handler).await;
+        let url = common::serve_heads(handler, None).await;
         let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
         if kind == "receipt" {
             let r = verify_ballot_counted_online(
@@ -1139,12 +1226,18 @@ fn served_to(d: &VerifiedElectionData, kind: &str) -> Served {
 fn batches_are_read_again_for_corrections_only() {
     let case = |name: &str| &all_cases().iter().find(|c| c.name == name).unwrap().data;
     // 4 batches with two exclusions, revotes in order: each read once.
-    assert_eq!(served_to(case("in order"), "no proofs").batch_reads, 4);
+    assert_eq!(
+        served_to(case("in order"), "no proofs", false).batch_reads,
+        4
+    );
     // 3 batches, read again: 1 (voter 3's older one, met before its excluded final) and 2
     // (voter 0's older one, logged after its final).
     let out_of_order = case("older cast_at logged later");
-    assert_eq!(served_to(out_of_order, "no proofs").batch_reads, 3 + 2);
-    assert_eq!(served_to(case("gaps"), "no proofs").batch_reads, 6);
+    assert_eq!(
+        served_to(out_of_order, "no proofs", false).batch_reads,
+        3 + 2
+    );
+    assert_eq!(served_to(case("gaps"), "no proofs", false).batch_reads, 6);
 }
 
 /// Download of the audit without and with the ballot proofs and of the full receipt check, on
@@ -1170,14 +1263,22 @@ fn audit_bytes_of(d: &VerifiedElectionData) {
         "{} batches, {logged} logged, {excluded} excluded",
         d.data.log.len()
     );
-    for kind in ["no proofs", "proofs", "receipt"] {
-        let s = served_to(d, kind);
+    for (kind, ranged) in [
+        ("no proofs", false),
+        ("proofs", false),
+        ("proofs", true),
+        ("receipt", false),
+    ] {
+        let s = served_to(d, kind, ranged);
+        let kind = if ranged { "proofs, Range" } else { kind };
         println!(
-            "{kind:>9}: {:>10} B total, batches {:>9} B in {} reads, bodies {:>9} B, complaints {} B, rest {} B",
+            "{kind:>13}: {:>10} B total, batches {:>9} B in {} reads, bodies {:>9} B ({} whole, {} ranged), complaints {} B, rest {} B",
             s.total(),
             s.batches,
             s.batch_reads,
             s.bodies,
+            s.whole_bodies,
+            s.ranged_bodies,
             s.complaints,
             s.rest
         );
