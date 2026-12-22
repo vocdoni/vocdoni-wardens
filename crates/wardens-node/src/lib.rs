@@ -173,6 +173,9 @@ pub(crate) struct Core {
     pub(crate) unopenable_finals: Mutex<HashMap<ElectionId, (Digest, Arc<UnopenableFinals>)>>,
     /// Complaints of other wardens already checked: `(election, index, digest, proof digest)`.
     pub(crate) checked_complaints: Mutex<HashSet<(ElectionId, u8, Digest, Digest)>>,
+    /// Signatures of complaint uploads still in progress, by `(election, package digest)`: a
+    /// retry re-sends the same signed bytes (the proof is written once).
+    pub(crate) upload_sigs: Mutex<HashMap<(ElectionId, Digest), Vec<u8>>>,
     /// Per election, what the last offer of its pending batch passed (`custody::CheckedOffer`).
     pub(crate) checked_offers: Mutex<HashMap<ElectionId, custody::CheckedOffer>>,
     pub(crate) timeouts: NodeTimeouts,
@@ -470,6 +473,7 @@ impl Core {
         locked(&self.csp_keys).remove(eid);
         locked(&self.unopenable_finals).remove(eid);
         locked(&self.checked_offers).remove(eid);
+        locked(&self.upload_sigs).retain(|(e, _), _| e != eid);
         if let Some(f) = self.fetcher.get() {
             f.forget(eid);
         }
@@ -1067,6 +1071,7 @@ impl<A: HubApi + Clone + 'static> Node<A> {
                 unopenable_finals: Mutex::default(),
                 checked_offers: Mutex::default(),
                 checked_complaints: Mutex::default(),
+                upload_sigs: Mutex::default(),
                 timeouts,
                 metrics: Metrics::default(),
                 dead: watch::Sender::new(false),

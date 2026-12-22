@@ -264,6 +264,7 @@ impl<A: HubApi + 'static> Shared<A> {
     fn forget(&self, eid: &ElectionId) {
         lock(&self.synced).remove(eid);
         lock(&self.upload_retry).retain(|(e, _), _| e != eid);
+        lock(&self.node.core.upload_sigs).retain(|(e, _), _| e != eid);
     }
 
     fn send_initiated(&self, msg: WardenToHub) {
@@ -330,6 +331,8 @@ impl<A: HubApi + 'static> Shared<A> {
                     ),
                     _ => true,
                 };
+                // A paused upload and a `NotFound` tried again keep their signature.
+                let mut settled = !pause;
                 if mark && !pause {
                     let not_found = matches!(
                         &answer,
@@ -345,11 +348,15 @@ impl<A: HubApi + 'static> Shared<A> {
                         e.1 = tokio::time::Instant::now() + Duration::from_secs(1 << e.0.min(8));
                         e.0 >= UPLOAD_NOT_FOUND_TRIES
                     };
-                    if !not_found || give_up {
+                    settled = !not_found || give_up;
+                    if settled {
                         lock(&self.upload_retry).remove(&(eid, *d));
                         let ok = matches!(answer, Some(HubToWarden::Ok));
                         let _ = self.node.complaint_uploaded(&eid, *d, !ok).await;
                     }
+                }
+                if settled {
+                    self.node.upload_settled(&eid, d);
                 }
                 (answer, pause)
             });
