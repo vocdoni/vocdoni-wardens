@@ -1,7 +1,6 @@
 //! The verifier checks before it fetches: the key set, the log and every signature that needs
-//! no batch come first, each batch is checked against its log entry as it arrives, and the
-//! commitment sums are built by adding every package outside the exclusion set and subtracting
-//! the superseded ones read again.
+//! no batch come first, each batch is checked against its log entry as it arrives, newest first,
+//! and the commitment sums are built by adding each voter's highest-ranked package met so far.
 mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,10 +59,10 @@ async fn a_broken_log_is_refused_before_any_batch_is_fetched() {
     assert_eq!(fetches.load(Ordering::Relaxed), 0, "batch fetches");
 }
 
-/// The honest election fetches each batch once, and batch 0 again for voter 1's superseded
-/// package and voter 2's excluded one.
+/// The honest election fetches each batch once, and batch 0 again for voter 2's excluded
+/// package; voter 1's superseded package there is met after its final one, so never added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_batch_is_fetched_once_plus_the_superseded_ones() {
+async fn each_batch_is_fetched_once_plus_the_excluded_ones() {
     let e = election();
     let (url, fetches) = serve_election(&e.data, Some(&e.evidence)).await;
     let out = verify(&client(&url), e).await.unwrap();
@@ -72,7 +71,7 @@ async fn each_batch_is_fetched_once_plus_the_superseded_ones() {
 }
 
 /// A hub that serves batch 0 honestly, then other bytes when it is read again for the
-/// subtraction, is caught by the second `D_b` check.
+/// complaint, is caught by the second `D_b` check.
 #[tokio::test]
 async fn a_batch_served_differently_the_second_time_is_refused() {
     let e = election();

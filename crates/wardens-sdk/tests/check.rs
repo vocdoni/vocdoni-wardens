@@ -92,7 +92,7 @@ async fn a_check_reports_progress_params_and_receipt_fates() {
             .iter()
             .map(|p| (p.phase, p.batches_done, p.batches_total, p.proofs_checked))
             .collect();
-        // Two batches, then batch 0 again for voter 1's superseded package.
+        // Two batches, newest first, then batch 0 again for voter 2's excluded package.
         assert_eq!(
             phases,
             vec![

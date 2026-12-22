@@ -904,10 +904,82 @@ fn revote_plan() -> Vec<Vec<Slot>> {
     for i in 0..20usize {
         let at = 10 * (i + 2) + x.below(10) as usize;
         // A voter logged before, so the revote comes later in the log and in `cast_at`.
-        let v = x.below(at as u64) as usize;
-        slots.insert(at, cast(v, (CENSUS + i) as u64));
+        let Slot::Cast { voter, .. } = slots[x.below(at as u64) as usize] else {
+            unreachable!()
+        };
+        slots.insert(at, cast(voter, (CENSUS + i) as u64));
     }
     slots.chunks(10).map(<[Slot]>::to_vec).collect()
+}
+
+/// What a hub serving `d` sends one check: an audit without (`"no proofs"`) or with
+/// (`"proofs"`) the ballot proofs, or the full receipt check of the last logged package.
+fn served_to(d: &VerifiedElectionData, kind: &str) -> Served {
+    let id = base().params.election_id;
+    let routes_map = election_routes(&d.data, Some(&d.evidence));
+    let receipt = (d.data.batches.last())
+        .and_then(|b| b.last())
+        .map(|env| pkg_digest(&env.package));
+    let seen = Arc::new(Mutex::new(Served::default()));
+    let count = seen.clone();
+    let election = routes::election(&id);
+    let handler: common::Handler = Arc::new(move |m, p, _| {
+        let r =
+            (routes_map.get(&format!("{m} {p}")).cloned()).unwrap_or((404, b"not found".to_vec()));
+        let mut c = count.lock().unwrap();
+        let n = r.1.len();
+        let rest = p.strip_prefix(&election).unwrap_or(p);
+        if rest.starts_with("/batches/") {
+            c.batch_reads += 1;
+            c.batches += n;
+        } else if rest.starts_with("/bodies/") {
+            c.bodies += n;
+        } else if rest.starts_with("/complaints/") {
+            c.complaints += n;
+        } else {
+            c.rest += n;
+        }
+        r
+    });
+    let b = base();
+    runtime().block_on(async {
+        let url = serve(handler).await;
+        let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+        if kind == "receipt" {
+            let r = verify_ballot_counted_online(
+                &client,
+                &id,
+                &b.trusted,
+                &b.params,
+                &receipt.unwrap(),
+                &b.complaints,
+                None,
+            )
+            .await;
+            r.unwrap().unwrap();
+        } else {
+            let v = (kind == "proofs").then_some(validator() as &dyn BallotValidator);
+            verify_verified_election(&client, &id, &b.trusted, &b.complaints, v)
+                .await
+                .unwrap();
+        }
+    });
+    *seen.lock().unwrap()
+}
+
+/// Batches are read again only for the excluded packages and for corrections: an excluded
+/// final package marks its voter, so an older package of its met later is not added.
+#[test]
+fn batches_are_read_again_for_exclusions_and_corrections_only() {
+    let case = |name: &str| &all_cases().iter().find(|c| c.name == name).unwrap().data;
+    // 4 batches, read again: 0 (voter 2 excluded) and 3 (voter 0's final excluded).
+    assert_eq!(served_to(case("in order"), "no proofs").batch_reads, 4 + 2);
+    // 3 batches, read again: 0 (voter 3 excluded), 1 (voter 3's older one, met first) and 2
+    // (voter 0's older one, logged after its final).
+    let out_of_order = case("older cast_at logged later");
+    assert_eq!(served_to(out_of_order, "no proofs").batch_reads, 3 + 3);
+    // 6 batches, no exclusion, revotes in order: each read once.
+    assert_eq!(served_to(case("gaps"), "no proofs").batch_reads, 6);
 }
 
 /// Download of the audit without and with the ballot proofs and of the full receipt check, on
@@ -917,64 +989,6 @@ fn revote_plan() -> Vec<Vec<Slot>> {
 #[ignore = "measurement"]
 fn audit_bytes() {
     let d = build(&revote_plan(), Lie::None, Serve::Honest, 7);
-    let rt = runtime();
-    let id = base().params.election_id;
-    let routes_map = Arc::new(election_routes(&d.data, Some(&d.evidence)));
-    let receipt = d.data.log.last().map(|_| {
-        let env = &d.data.batches[d.data.batches.len() - 1][0];
-        pkg_digest(&env.package)
-    });
-    let run = |kind: &str| -> Served {
-        let seen = Arc::new(Mutex::new(Served::default()));
-        let count = seen.clone();
-        let routes_map = routes_map.clone();
-        let election = routes::election(&id);
-        let handler: common::Handler = Arc::new(move |m, p, _| {
-            let r = (routes_map.get(&format!("{m} {p}")).cloned())
-                .unwrap_or((404, b"not found".to_vec()));
-            let mut c = count.lock().unwrap();
-            let n = r.1.len();
-            let rest = p.strip_prefix(&election).unwrap_or(p);
-            if rest.starts_with("/batches/") {
-                c.batch_reads += 1;
-                c.batches += n;
-            } else if rest.starts_with("/bodies/") {
-                c.bodies += n;
-            } else if rest.starts_with("/complaints/") {
-                c.complaints += n;
-            } else {
-                c.rest += n;
-            }
-            r
-        });
-        let b = base();
-        rt.block_on(async {
-            let url = serve(handler).await;
-            let client = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
-            match kind {
-                "receipt" => {
-                    let r = verify_ballot_counted_online(
-                        &client,
-                        &id,
-                        &b.trusted,
-                        &b.params,
-                        &receipt.unwrap(),
-                        &b.complaints,
-                        None,
-                    )
-                    .await;
-                    r.unwrap().unwrap();
-                }
-                kind => {
-                    let v = (kind == "proofs").then_some(validator() as &dyn BallotValidator);
-                    verify_verified_election(&client, &id, &b.trusted, &b.complaints, v)
-                        .await
-                        .unwrap();
-                }
-            }
-        });
-        *seen.lock().unwrap()
-    };
     let logged: usize = d.data.batches.iter().map(Vec::len).sum();
     let excluded = d
         .data
@@ -987,7 +1001,7 @@ fn audit_bytes() {
         d.data.log.len()
     );
     for kind in ["no proofs", "proofs", "receipt"] {
-        let s = run(kind);
+        let s = served_to(&d, kind);
         println!(
             "{kind:>9}: {:>10} B total, batches {:>9} B in {} reads, bodies {:>9} B, complaints {} B, rest {} B",
             s.total(),

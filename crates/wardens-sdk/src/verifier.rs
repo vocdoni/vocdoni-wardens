@@ -5,13 +5,13 @@
 //!
 //! A check runs in two passes. The first takes everything but the batches: the key set and the
 //! organizer's signature, the log chain and every custody certificate, the exclusion set, the
-//! freeze certificate, and every partial and abstain signature. The second takes the batches in
-//! log order, each checked against its verified log entry as it arrives and then dropped, keeping
-//! about 150 bytes per ballot. The commitment sums add every package outside the exclusion set;
-//! the superseded ones are subtracted at the end from their batches read again, and the excluded
-//! packages are read again for their complaints. With a validator, the counted packages' bodies
-//! come last: each proof is checked, and the bodies' addresses against the freeze's
-//! `proofs_root` (SPEC.md "Verification").
+//! freeze certificate, and every partial and abstain signature. The second takes the batches
+//! newest first, each checked against its verified log entry as it arrives and then dropped,
+//! keeping about 150 bytes per ballot. The commitment sums add each voter's highest-ranked
+//! package met so far, unless excluded; batches are read again only to subtract one added but not
+//! counted (a log out of rank order) and for the excluded packages' complaints. With a validator,
+//! the counted packages' bodies come last: each proof is checked, and the bodies' addresses
+//! against the freeze's `proofs_root` (SPEC.md "Verification").
 mod check;
 #[cfg(test)]
 mod differential;
@@ -251,7 +251,7 @@ fn verify_data(
     }
     let lines: Vec<LogLine> = data.log.iter().map(LogLine::from).collect();
     let mut s = Stream::begin(&vks, trusted, served(data, &lines), check)?;
-    for envelopes in &data.batches {
+    for envelopes in data.batches.iter().rev() {
         s.batch(envelopes, None)?;
     }
     for (n, needs) in s.settle()? {
@@ -438,9 +438,10 @@ pub type OnProgress<'a> = &'a dyn Fn(Progress);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
-    /// Every logged batch, in log order.
+    /// Every logged batch, newest first.
     Batches,
-    /// The batches read again for superseded and excluded packages.
+    /// The batches read again for excluded packages and for corrections of a log out of rank
+    /// order.
     Revisit,
     /// The counted packages' bodies, with a validator.
     Proofs,
@@ -674,7 +675,7 @@ async fn verify_online(
         result: &result,
     };
     let mut s = cpu(|| Stream::begin(&vks, trusted, served, check))?;
-    let numbers = log.iter().map(|e| e.batch_no).collect();
+    let numbers = log.iter().rev().map(|e| e.batch_no).collect();
     let mut batches = Prefetch::new(client, id, ballot_proofs, numbers);
     let mut done = Progress {
         phase: Phase::Batches,
