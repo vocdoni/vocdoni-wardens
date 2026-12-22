@@ -3716,6 +3716,13 @@ prove times a long tail; memory and proof sizes are exact (proofs: mean of seven
 | 16 / 16, 48 fields of 20-bit values (`16 16 48 c=4,m=1048574,w=1,e=2,u=0`) | 2.4 s | 3.6 s (4.0 s) | 909.0 MB | 984.6 KB | 3.5 ms |
 | 16 / 16, 64 fields of 20-bit values (`16 16 64 c=1,m=1048574,w=1,e=2,u=0`) | 2.2 s | 4.6 s (4.4 s) | 986.7 MB | 1,139.3 KB | 3.9 ms |
 
+The SDK's shipped wasm (`crates/wardens-sdk-wasm`, `scripts/sdk-wasm-build.sh`) is built as this
+harness is, with `simd128` and BLAKE3's wasm SIMD path. In Node, `ballot_prepare` (the proof and its
+self-check) of the recorded 5 / 3 election of `crates/wardens-sdk-wasm/tests/fixtures` takes 0.79
+to 0.85 s warm with that path and 0.93 to 0.98 s without; one STARK verify in the harness takes
+3.4 ms with it and 3.0 to 3.1 ms without. Voters prove; the slower verify costs a browser audit of
+2,000 ballot proofs under a second.
+
 The same runs of the `0xB6` suite gave 435.2 KB, 470.4 KB and 1,111.3 KB for the first, second and
 fourth rows (201.7, 594.8 and 961.2 MB, 0.45 to 1.6 s native), so `0xB7` proofs are 26 % smaller
 at ν = 5 and 16 and 11 % smaller at the widest admitted policy, for about twice the prove time

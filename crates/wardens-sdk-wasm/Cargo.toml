@@ -37,6 +37,8 @@ rand_core.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
+# BLAKE3's wasm SIMD path for the prover's hashing; the artefact is already built with +simd128.
+p3-blake3 = { workspace = true, features = ["wasm32-simd"] }
 
 [dev-dependencies]
 # The SDK's in-memory election with fake ballot proofs (`crates/wardens-sdk/tests/common`).
