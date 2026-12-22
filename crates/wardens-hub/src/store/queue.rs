@@ -4,14 +4,14 @@
 use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::package::{BallotEnvelope, pkg_digest};
 use wardens_protocol::wire::{
     AdmissionError, PackageStatus, SubmitOutcome, encode, envelope_bytes, public_envelope_bytes,
 };
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use super::{
-    HubStoreError, behind, body_at, body_cts, d32, head_of, held_cast_at, in_quarantine,
+    HubStoreError, behind, body_at, body_cts, corrupt, d32, head_of, held_cast_at, in_quarantine,
     insert_body_row, insert_cts, load_envelope, logged_cast_at, nonce_in_quarantine,
     rejected_count, stored_cast_at, voter_slots,
 };
@@ -780,17 +780,19 @@ pub fn queue_window(
 }
 
 /// A queued row that did not load: its body (read error or damaged, which the worker checks
-/// again) or its ciphertexts (damaged, refused).
+/// again), its ciphertexts (damaged, refused) or a body read whole whose package is not the
+/// row's `pkg_digest` (refused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Damaged {
     Body(u64),
     Cts(u64),
+    Package(u64),
 }
 
 impl Damaged {
     pub fn seq(self) -> u64 {
         match self {
-            Damaged::Body(s) | Damaged::Cts(s) => s,
+            Damaged::Body(s) | Damaged::Cts(s) | Damaged::Package(s) => s,
         }
     }
 }
@@ -832,16 +834,22 @@ pub fn load_queued(
         let Some(((d, v, n, body_id), (hash, len, env_bytes))) = row else {
             continue;
         };
+        let digest = d32(d)?;
         // SPEC.md "Ingest queue": a damaged body is refused like damaged ciphertexts.
+        let envelope = load_envelope(conn, bodies, body_id);
+        if matches!(&envelope, Ok(e) if pkg_digest(&e.package) != digest) {
+            corrupt(body_id, "package digest");
+            damaged.push(Damaged::Package(*seq));
+            continue;
+        }
         let (Ok(envelope), Some(body_hash), Ok(len)) = (
-            load_envelope(conn, bodies, body_id),
+            envelope,
             hash.and_then(|h| Digest::try_from(h.as_slice()).ok()),
             u32::try_from(len),
         ) else {
             damaged.push(Damaged::Body(*seq));
             continue;
         };
-        let digest = d32(d)?;
         let cts = match body_cts(conn, body_id, nu) {
             Err(HubStoreError::Corrupt(why)) => {
                 tracing::error!(package = ?digest, why, "queued package ciphertexts damaged, not offered");

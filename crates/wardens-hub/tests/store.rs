@@ -608,28 +608,8 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         hub_store::held_since(&conn, &eid, i64::MAX).unwrap(),
         vec![[2; 32], [3; 32], [4; 32]]
     );
-    let loaded =
-        hub_store::load_held(&conn, &bs(&conn), &eid, &[[9; 32], [2; 32], [3; 32]], 9, 2).unwrap();
-    assert_eq!(
-        loaded.len(),
-        1,
-        "cut by bytes, at least one, unknown skipped"
-    );
-    assert_eq!(loaded[0].digest, [2; 32]);
-    // Kept with its key and signature, its proof in the body at its address, so the wardens
-    // can check it again at re-admission.
-    let first = env(2, 1);
-    assert_eq!(
-        loaded[0].body_hash,
-        wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(&first).unwrap())
-    );
-    assert_eq!(
-        loaded[0].envelope,
-        BallotEnvelope {
-            validity_proof: None,
-            ..first
-        }
-    );
+    // Their loading is `held_packages_load_whole_and_cut_by_bytes`: these digests are not
+    // their packages', which a load refuses.
     // A complaint rejects a held package for good.
     hub_store::put_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
     assert!(hub_store::reject_held(&conn, &eid, &[4; 32], 2).unwrap());
@@ -1523,6 +1503,28 @@ fn hold_with_cts(conn: &mut rusqlite::Connection, eid: &[u8; 32], d: u8, v: u8, 
     hub_store::hold(conn, eid, &q, 1, 1, 10, 10).unwrap();
 }
 
+/// [`hold_with_cts`] under the package's real `pkg-digest`, which a load checks; returns it.
+fn hold_real_with_cts(
+    conn: &mut rusqlite::Connection,
+    eid: &[u8; 32],
+    d: u8,
+    v: u8,
+    at: u64,
+) -> [u8; 32] {
+    let e = envelope_cast_at(d, v, at);
+    let cts = vec![vec![d; 1088], vec![d.wrapping_add(1); 1088]];
+    let digest = wardens_protocol::package::pkg_digest(&e.package);
+    let q = hub_store::QuarantineIn {
+        digest,
+        voter_id: [v; 32],
+        nonce: [d; 32],
+        envelope: &e,
+        cts: &cts,
+    };
+    hub_store::hold(conn, eid, &q, 1, 1, 10, 10).unwrap();
+    digest
+}
+
 /// SPEC.md "Custody": a held package's ciphertexts go when it is rejected or dropped and stay when
 /// it is re-admitted; an election's go in the transaction that records its terminal state,
 /// `Failed` or `Finished`, overwritten in the file and journal; and none is written afterwards.
@@ -1764,6 +1766,63 @@ fn a_terminal_state_stands_whatever_the_wal_checkpoint_gives() {
     assert_eq!(cts_of(&conn, &failed) + cts_of(&conn, &finished), 0);
 }
 
+/// Held packages load in the order asked, cut by bytes (at least one), unknown ones skipped,
+/// each with its key and signature and its proof left in the body at its address, so the
+/// wardens can check it again at re-admission; one whose body is not its digest's is skipped.
+#[test]
+fn held_packages_load_whole_and_cut_by_bytes() {
+    use hub_store::QuarantineIn;
+    let dir = tmpdir("held_load");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [9u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    let env = |d: u8, v: u8| envelope(&[d; 32], &[v; 32], Some(b"proof".to_vec()));
+    let real = |e: &BallotEnvelope| wardens_protocol::package::pkg_digest(&e.package);
+    let (two, three) = (env(2, 1), env(3, 3));
+    for (e, d, i) in [(&two, 2u8, 2u8), (&three, 3, 3)] {
+        let q = QuarantineIn {
+            digest: real(e),
+            voter_id: [e.voter_pk[0]; 32],
+            nonce: [d; 32],
+            envelope: e,
+            cts: &[vec![d; 1088], vec![d; 1088]],
+        };
+        hub_store::hold(&mut conn, &eid, &q, i, 1, 3, 2).unwrap();
+    }
+    let ask = [[9; 32], real(&two), real(&three)];
+    let loaded = hub_store::load_held(&conn, &bs(&conn), &eid, &ask, 9, 2).unwrap();
+    assert_eq!(
+        loaded.len(),
+        1,
+        "cut by bytes, at least one, unknown skipped"
+    );
+    assert_eq!(loaded[0].digest, real(&two));
+    assert_eq!(
+        loaded[0].body_hash,
+        wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(&two).unwrap())
+    );
+    assert_eq!(
+        loaded[0].envelope,
+        BallotEnvelope {
+            validity_proof: None,
+            ..two.clone()
+        }
+    );
+    let both = hub_store::load_held(&conn, &bs(&conn), &eid, &ask, usize::MAX, 2).unwrap();
+    assert_eq!(both.len(), 2);
+    // HUB-9: a held body that is not its row's package is not offered.
+    let q = QuarantineIn {
+        digest: [5; 32],
+        voter_id: [5; 32],
+        nonce: [5; 32],
+        envelope: &env(5, 5),
+        cts: &[vec![5; 1088], vec![5; 1088]],
+    };
+    hub_store::hold(&mut conn, &eid, &q, 4, 1, 3, 2).unwrap();
+    let fake = hub_store::load_held(&conn, &bs(&conn), &eid, &[[5; 32]], usize::MAX, 2).unwrap();
+    assert!(fake.is_empty());
+}
+
 /// A package's ciphertexts come back as exactly `1..=nu` in index order; a gap, which would shift
 /// a ciphertext to another warden, is an error and the package is not offered.
 #[test]
@@ -1772,36 +1831,31 @@ fn package_cts_refuse_a_gap_and_a_held_package_with_one_is_not_loaded() {
     let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
     let eid = [30u8; 32];
     ready_election(&conn, eid, [4; 32]);
-    hold_with_cts(&mut conn, &eid, 1, 1, 200);
-    hold_with_cts(&mut conn, &eid, 2, 2, 200);
+    let one = hold_real_with_cts(&mut conn, &eid, 1, 1, 200);
+    let two = hold_real_with_cts(&mut conn, &eid, 2, 2, 200);
     let want = vec![vec![1; 1088], vec![2; 1088]];
-    assert_eq!(
-        hub_store::package_cts(&conn, &eid, &[1; 32], 2).unwrap(),
-        want
-    );
-    let both =
-        hub_store::load_held(&conn, &bs(&conn), &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
+    assert_eq!(hub_store::package_cts(&conn, &eid, &one, 2).unwrap(), want);
+    let both = hub_store::load_held(&conn, &bs(&conn), &eid, &[one, two], usize::MAX, 2).unwrap();
     assert_eq!(both.len(), 2);
     assert_eq!(both[0].cts, want);
     // Wrong expected count, a missing first row and a missing last row all fail.
-    assert!(hub_store::package_cts(&conn, &eid, &[1; 32], 3).is_err());
+    assert!(hub_store::package_cts(&conn, &eid, &one, 3).is_err());
     conn.execute(
         "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 1",
-        [[1u8; 32].as_slice()],
+        [one.as_slice()],
     )
     .unwrap();
     assert!(matches!(
-        hub_store::package_cts(&conn, &eid, &[1; 32], 2),
+        hub_store::package_cts(&conn, &eid, &one, 2),
         Err(HubStoreError::Corrupt(_))
     ));
     conn.execute(
         "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 2",
-        [[2u8; 32].as_slice()],
+        [two.as_slice()],
     )
     .unwrap();
-    assert!(hub_store::package_cts(&conn, &eid, &[2; 32], 2).is_err());
-    let none =
-        hub_store::load_held(&conn, &bs(&conn), &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
+    assert!(hub_store::package_cts(&conn, &eid, &two, 2).is_err());
+    let none = hub_store::load_held(&conn, &bs(&conn), &eid, &[one, two], usize::MAX, 2).unwrap();
     assert!(none.is_empty(), "damaged packages are not offered");
 }
 
