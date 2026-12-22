@@ -1,13 +1,15 @@
 //! AC2 (SPEC.md "Ballot policy"): `CreateElection` carries the ballot policy. The hub checks it
 //! after the organizer signature and before it stores anything, stores it with the election,
 //! registers it again at each start, forgets it when the election ends and serves it in every
-//! state.
+//! state. It refuses a policy over the voter's prover budget.
 mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
+use wardens_ballot::cost::check_prover_budget;
+use wardens_ballot::mode::BallotMode;
 use wardens_ballot::testing::{DigestBoundProof, test_policy};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
@@ -16,9 +18,13 @@ use wardens_protocol::wire::{
 
 /// A cluster whose fake validator the test keeps a handle on.
 async fn cluster(name: &str) -> (Cluster, Arc<DigestBoundProof>) {
+    cluster_of(name, 3).await
+}
+
+async fn cluster_of(name: &str, wardens: usize) -> (Cluster, Arc<DigestBoundProof>) {
     let v = Arc::new(DigestBoundProof::new());
     let shared = v.clone();
-    let c = Cluster::start(name, 3, move |cfg| cfg.validator = shared).await;
+    let c = Cluster::start(name, wardens, move |cfg| cfg.validator = shared).await;
     (c, v)
 }
 
@@ -77,6 +83,40 @@ async fn a_create_is_refused_without_its_own_policy() {
         c.http.get(&routes::policy(&org.eid())).await,
         (200, good.policy.clone())
     );
+    c.kill().await;
+}
+
+/// A policy whose estimated prover memory is over the browser budget, 64 fields of 20-bit values
+/// at ν = 16, is refused `ProverBudget` before anything is stored; a ν = 16 policy of the test
+/// mode on the same committee is created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_over_the_prover_budget_is_refused() {
+    let (c, v) = cluster_of("policy_budget", 16).await;
+    let mut wide = Org::new(93, &ElectionSpec::new(16, 16, 16, 22, 1));
+    let max = (1 << 20) - 2;
+    let mode = BallotMode {
+        num_fields: 64,
+        min_value: 0,
+        max_value: max,
+        unique_values: false,
+        cost_exponent: 2,
+        max_value_sum: max * max * 64,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: false,
+    };
+    wide.with_mode(mode, 1);
+    assert!(check_prover_budget(&wide.policy).is_err());
+    let body = wide.create();
+    refused(&c, &v, &body, ErrorCode::ProverBudget).await;
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &body).await;
+    assert_eq!(s, 400);
+    assert!(e.detail.contains("MiB"), "{}", e.detail);
+
+    let mut org = Org::new(94, &ElectionSpec::new(16, 9, 9, 4, 3));
+    assert!(check_prover_budget(&org.policy).is_ok());
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &org.create()).await;
+    assert!(v.is_registered(&org.eid()));
     c.kill().await;
 }
 

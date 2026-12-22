@@ -25,7 +25,7 @@ use wardens_protocol::package::{
 use zeroize::Zeroizing;
 
 use crate::blind::{RING_MAIN, RING_PRE, RingValues, unmasked_terminal, with_ring_disabled};
-use crate::circuit::{ElectionCircuit, ProveError, Proved, VerifyError, budgets};
+use crate::circuit::{ElectionCircuit, ProveError, Proved, VerifyError, budgets, public_config};
 use crate::config::{
     BALLOT_PROFILE, Challenge, Config, LEGACY_BALLOT_PROFILE, MIN_PROVEN_LDR_BITS,
     MIN_TABLE_HEIGHT, NUM_RANDOM_CODEWORDS, ProverConfig, PublicConfig, Val, config_with_codewords,
@@ -926,7 +926,9 @@ fn ring_has_all_four_tables() {
         let pvs = circuit.instance_pvs(&s.statement, &c.pkg, WEIGHT).unwrap();
         let tables = &s.statement.tables;
         for i in 0..tables.len() {
-            let unmasked = unmasked_terminal(tables, i, &traces.0, &pvs, &proof, &s.pd.common);
+            let public = public_config(circuit.params());
+            let unmasked =
+                unmasked_terminal(&public, tables, i, &traces.0, &pvs, &proof, &s.pd.common);
             assert!(unmasked.is_some(), "table {i} has no data bus");
             let published = terminals(&proof)[i];
             if masked {

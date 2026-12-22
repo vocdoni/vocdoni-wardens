@@ -747,6 +747,7 @@ fn error_variant_indices_are_pinned() {
         C::Unavailable,
         C::ProtocolVersion,
         C::BodiesMissing,
+        C::ProverBudget,
     ];
     for (i, c) in codes.iter().enumerate() {
         assert_eq!(encode(c).unwrap(), [i as u8], "{c:?}");

@@ -17,6 +17,7 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 | Largest at ν = 16 (unverified, historical) | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
 | Ballot proof, profile P64x4 (current) | ν = 5, 8 fields: 434.2 KB median (438.1 KB max), 371 ms median to prove on one thread, 1.69 ms to verify; ν = 16, 16 fields: 470.3 KB, 1.09 s, 2.17 ms (Intel i9-14900K, [Ballot STARK, profile P64x4](#ballot-stark-profile-p64x4)) |
 | Ballot proof, native, one thread (P16x4) | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
+| Ballot proof, WASM (Node, P64x4, current) | ν = 5, 8 fields: 0.79 to 0.85 s warm, 201.7 MB; ν = 16, 16 fields: 2.3 to 2.4 s warm, 594.8 MB; 32 ranked fields at ν = 5: 307.8 MB; near the widest policy (ν = 16, 64 fields of 20-bit values): 3.3 to 3.5 s warm, 4.0 s cold and 1,038.9 MB, 97 % of the 1 GiB gate ([Ballot STARK, WASM (Node)](#ballot-stark-wasm-node)) |
 | Ballot proof, WASM (Node, P16x4) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
 | Ballot proof size and verify (P16x4) | 582 to 959 KB over the grid, 2.3 to 3.7 ms to verify; the widest policy the circuit accepts (20-bit values, 62-bit cost range, ν = θ = 16) reaches 1.82 MB, under half of `MAX_PROOF_BYTES` |
 | Admission at the hub | 0.10 ms per envelope without a proof (0.14 ms with a CSP credential), 2.4 ms with one; 5,800 proved envelopes/s on 32 threads |
@@ -332,6 +333,23 @@ per core instead (the verified end-to-end section measures that).
 
 ## Ballot STARK, WASM (Node)
 
+Under the shipped P64x4 profile, at commit `d08b43d` on this machine while it was shared (load
+average 5 to 14, so the times are indicative; memory and sizes are exact): the fixtures of
+`crates/wardens-wasm/examples/fixture.rs` with the arguments given, `run.mjs` with three calls per
+process, and `/usr/bin/time` on `examples/native`.
+
+| Fixture | WASM warm (cold) | WASM memory | Native prove, 1 thread | Native peak RSS | Proof |
+|---|---|---|---|---|---|
+| `5 3 8 light` | 0.79 to 0.85 s (1.3 s) | 201.7 MB | 447 ms | 199.3 MB | 436.6 KB |
+| `16 9 16 light` | 2.3 to 2.4 s (3.1 s) | 594.8 MB | 1.22 s | 583.2 MB | 472.3 KB |
+| `5 3 32 c=1000000,m=63,w=1,e=1,u=1` (ranked) | about 1.06 s (1.6 s) | 307.8 MB | about 0.58 s | 303.0 MB | 642.8 KB |
+| `16 16 64 c=1,m=1048574,w=1,e=2,u=0` | 3.3 to 3.5 s (4.0 s) | 1,038.9 MB | about 1.75 s | 1,015.2 MB | 1,270.6 KB |
+
+The last fixture is 99 % of the widest T_ballot a policy can have (packing allows it only with a
+voter cap of 1 or 2), and its memory is 97 % of the 1 GiB gate of `scripts/wasm-bench.sh`. Memory
+is about four times the P16x4 figures below, as the blowup is: it is almost all low-degree
+extensions, each width × height × blowup. The rest of this section was measured with P16x4.
+
 The same prover compiled to `wasm32-unknown-unknown` with `simd128`, wrapped by wasm-bindgen and run
 by `crates/wardens-wasm/run.mjs` in Node 22 on one thread. The first call of a process is cold (it
 builds the per-election setup), the next are warm; memory is the WASM linear memory after the last
@@ -389,9 +407,9 @@ xychart-beta
     line [903, 922, 921, 935, 957, 981, 980]
 ```
 
-WASM costs 1.7 to 1.8 times native, whatever the shape. The worst case measured, 64 fields at
-ν = 16, proves in 1.14 s cold with 178 MB of linear memory, far inside the browser budget of 15 s
-cold and 1 GiB that `scripts/wasm-bench.sh` enforces.
+WASM costs 1.7 to 1.8 times native, whatever the shape. Under P16x4 the worst case of this grid,
+64 fields at ν = 16, proves in 1.14 s cold with 178 MB of linear memory; under P64x4 the same
+committee needs over 0.59 GB, and a policy near the widest about 1.04 GB (the table above).
 
 ## Complaint proofs
 
@@ -1168,9 +1186,11 @@ elections, historical; verified ingest is limited by bandwidth, see above):
    traffic is about ν + 1 envelopes per ballot (0.38 MB at ν = 5, 3.2 MB at ν = 16), and the hub's
    CPU per ballot grows from 1 ms to 17 ms. At ν = 16 the hub, not the wardens, is the busiest
    process.
-4. **Proving, for verified elections.** A proof costs 0.15 to 0.6 s of one core natively and 1.7 to
-   1.8 times that in WASM, so a voter's browser proves in at most about 1.2 s; a server proving
-   for voters gets about 6 proofs per second per physical core at ν = 5. Verifying a proof (2.4 ms)
+4. **Proving, for verified elections.** Under P64x4 a proof costs 0.45 to 1.75 s of one core
+   natively and about twice that in WASM: a desktop browser proves in about 0.8 s at ν = 5 and
+   2.4 s at ν = 16, up to 4.0 s cold near the widest policy, with 0.2 to 0.6 GB of memory and up
+   to 1.04 GB. A server proving for voters gets about 6 proofs per second per physical core at
+   ν = 5 (P16x4). Verifying a proof (2.4 ms)
    is 96 % of the hub's admission cost, and admission scales with the cores (5,800 proofs/s).
 
 Scaling laws measured here:

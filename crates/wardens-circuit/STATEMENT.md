@@ -301,10 +301,11 @@ T_ntt rows from `18ν`: `active = 0`, so they send nothing on `xfer`; `NTT-STAGE
 still hold, so their `r` is in range and is counted by T_range, and nothing else reads them. An
 honest trace has zeros there; another in-range polynomial in a padding row still verifies and
 changes nothing proven (`padding_rows_are_inert`). T_prod rows from `16ν`: every `wsel_i` is 0, so
-`PROD-T0` forces every product `Σ_j Â·R` to 0 and `PROD-T1` forces `acc + inner = 0` on chunk 15;
-they receive nothing (`active = 0`), and carry `a` and `weight`. A nonzero `R` there is rejected
-(`padding_rows_are_inert`). T_range row 255 provides 0 with multiplicity 0; a nonzero
-multiplicity there provides only zeros, which are in range anyway.
+`PROD-T0` forces every product `Σ_j Â·R` to 0 and `PROD-T1` forces `acc + inner = 0` on chunk 15:
+their `R` is constrained to the kernel of `Â` (5 equations on 18 unknowns per slot), not to 0; they
+receive nothing (`active = 0`), and carry `a` and `weight`, so an `R` in that kernel is inert. One
+outside it is rejected (`padding_rows_are_inert`). T_range row 255 provides 0 with multiplicity 0; a
+nonzero multiplicity there provides only zeros, which are in range anyway.
 
 ## §Multiplicity bound
 
@@ -322,11 +323,12 @@ commitments, fresh OS randomness per proof, and the blind ring (§BLIND) over al
 its first-stage NTT values, the transferred chunks, the accumulators, the Shamir coefficients and
 the range multiplicities (a histogram of `r`) are main witness columns only; the public values are
 package values and the weight, and the preprocessed and periodic columns come from the policy and
-the matrix (`witness_values_are_private_columns`). Every table is at least 128 rows high, above
-the hiding budget `2·(22 + 2·2) = 52` of two opening points; two proofs of one ballot differ in
-bytes and in every terminal (`repeated_proofs_of_one_ballot_differ`), and with the ring on no table
-publishes the terminal an observer recomputes from the witness (`ring_has_all_four_tables`). A zero
-LogUp denominator stops the prover (`zero_lookup_denominator_fails_closed`).
+the matrix (`witness_values_are_private_columns`). Every table is at least 128 rows high, above the
+hiding budget `2·(31 + 2·2) = 70` of the ballot profile's 31 queries and two opening points
+(`2·(46 + 2·2) = 100` under the legacy profile); two proofs of one ballot differ in bytes and in
+every terminal (`repeated_proofs_of_one_ballot_differ`), and with the ring on no table publishes the
+terminal an observer recomputes from the witness (`ring_has_all_four_tables`). A zero LogUp
+denominator stops the prover (`zero_lookup_denominator_fails_closed`).
 
 The prover is not constant time: the range histogram indexes rows by coefficients of `r`, and trace
 generation and proving branch and allocate on witness data. It must run where timing and cache

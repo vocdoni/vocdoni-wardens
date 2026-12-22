@@ -473,6 +473,7 @@ fn rule_err(e: BallotError) -> Error {
 fn prove_err(e: ProveError) -> Error {
     match e {
         ProveError::Weight => rule_err(BallotError::Weight),
+        e @ ProveError::Budget(_) => verification("prover_budget", e.to_string()),
         e => Error::new(Kind::Internal, "prove", e.to_string()),
     }
 }

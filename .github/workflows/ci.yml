@@ -72,6 +72,15 @@ jobs:
           echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
       - run: scripts/wasm-kat.sh
       - run: scripts/wasm-verify-smoke.sh
+      # The browser prover's memory and cold time at nu = 16 and at the widest policy the hub admits
+      # (`wardens_ballot::cost`), against its 1 GiB budget. simd128 changes the flags: own target dir.
+      - name: wasm prover memory and time gate
+        env:
+          WASM_BENCH_MAX_MEM_BYTES: "1073741824"
+        run: |
+          export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/wasm-bench"
+          scripts/wasm-bench.sh ballot 2 16 9 16 light
+          scripts/wasm-bench.sh ballot 2 16 16 48 c=4,m=1048574,w=1,e=2,u=0
 
   test:
     name: unit tests (${{ matrix.name }})

@@ -361,6 +361,9 @@ pub enum ErrorCode {
     /// A warden could not fetch the bodies an offer names: a delivery fault, never a refusal of
     /// the ballots (`WardenToHub::BodiesMissing` names them).
     BodiesMissing,
+    /// `CreateElection`: the policy's estimated prover memory is over the voter's browser
+    /// budget (`wardens_ballot::cost::WASM_PROVER_BUDGET_BYTES`).
+    ProverBudget,
 }
 
 impl ErrorCode {
@@ -371,7 +374,8 @@ impl ErrorCode {
             | ErrorCode::InvalidParams
             | ErrorCode::BadSignature
             | ErrorCode::CensusMismatch
-            | ErrorCode::ProtocolVersion => 400,
+            | ErrorCode::ProtocolVersion
+            | ErrorCode::ProverBudget => 400,
             ErrorCode::Unauthorized => 401,
             ErrorCode::NotFound => 404,
             ErrorCode::ElectionExists

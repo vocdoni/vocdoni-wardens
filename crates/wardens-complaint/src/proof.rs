@@ -345,15 +345,14 @@ impl Statement {
         traces: &mut [RowMajorMatrix<Val>],
         mix: &[u8; 32],
     ) -> Result<BatchProof<Config>, ComplaintError> {
+        let public = self.profile.public_config();
         for _ in 0..PROVE_ATTEMPTS {
             let rho = RingValues::hedged(self.tables.len(), mix)?;
             fill_ring(&self.tables, traces, &rho);
             let (fri, pow) = (self.profile.fri, self.profile.batch_pow_bits);
             let cfg = ProverConfig::hedged_with_fri(fri, pow, mix)?;
             let proof = stark::prove(&cfg, pd, &self.tables, traces, &self.pvs)?;
-            // The transcript up to the LogUp challenges does not depend on FRI parameters, so
-            // `ring_hides` replays it correctly under the complaint profile.
-            if ring_hides(&self.tables, &self.pvs, &proof, &pd.common) {
+            if ring_hides(&public, &self.tables, &self.pvs, &proof, &pd.common) {
                 return Ok(proof);
             }
         }
@@ -365,15 +364,16 @@ impl Statement {
         common: &CommonData<Config>,
         proof: &BatchProof<Config>,
     ) -> Result<(), ComplaintError> {
+        let public = self.profile.public_config();
         stark::verify(
-            &self.profile.public_config(),
+            &public,
             common,
             &self.tables,
             &self.heights,
             proof,
             &self.pvs,
         )?;
-        if !ring_hides(&self.tables, &self.pvs, proof, common) {
+        if !ring_hides(&public, &self.tables, &self.pvs, proof, common) {
             return Err(ComplaintError::BaseFieldChallenge);
         }
         Ok(())

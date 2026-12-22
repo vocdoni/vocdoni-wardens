@@ -23,6 +23,7 @@ export const HUB_ERROR_CODES = [
   'Unavailable',
   'ProtocolVersion',
   'BodiesMissing',
+  'ProverBudget',
 ] as const;
 
 /** The code of a hub `ApiError` on the `/v1` routes. */

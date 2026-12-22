@@ -563,7 +563,8 @@ The end-to-end tests start real hubs and wardens, so a full run takes several mi
 builds prove slowly and their constraint checks panic instead of returning an error: run the STARK
 tests in release. CI (`.github/workflows/ci.yml`) runs lint, the unit and integration tests, the
 end-to-end tests, the STARK tests, a release build with a simulator smoke run (real proofs),
-and the wasm32 build with its known answers.
+the wasm32 build with its known answers, and `scripts/wasm-bench.sh` at ν = 16 and at the widest
+policy the hub admits.
 
 `scripts/wasm-bench.sh` fails if the cold WASM call takes more than 15 s, the proof exceeds 4 MiB
 (`MAX_PROOF_BYTES`, the cap the hub and the wardens enforce) or the WASM memory exceeds 1 GiB

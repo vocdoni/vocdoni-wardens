@@ -612,6 +612,9 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     })
     .await?;
     let policy = policy.map_err(|e| err(ErrorCode::InvalidParams, format!("policy: {e}")))?;
+    // Voters prove in one browser thread; checked at creation only, so live elections stay valid.
+    wardens_ballot::cost::check_prover_budget(&policy)
+        .map_err(|e| err(ErrorCode::ProverBudget, e.to_string()))?;
     // Every package check and aggregate check of the election needs its matrix.
     blocking(move || Matrix::for_election(&eid))
         .await?

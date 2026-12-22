@@ -58,12 +58,12 @@ pub fn tmpdir(name: &str) -> PathBuf {
     d
 }
 
-/// Eight warden identities, generated once per test binary.
+/// `MAX_NU` warden identities, generated once per test binary.
 fn warden_key_bytes() -> &'static Vec<Vec<u8>> {
     static KEYS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let mut r = rng(0x3A_B0B);
-        (0..8)
+        (0..usize::from(wardens_protocol::params::MAX_NU))
             .map(|_| WardenSigningKey::generate(&mut r).to_bytes().to_vec())
             .collect()
     })
