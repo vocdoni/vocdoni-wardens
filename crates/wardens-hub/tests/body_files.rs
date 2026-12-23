@@ -576,3 +576,50 @@ async fn the_background_check_repeats_on_its_period() {
     assert!(found.is_some(), "a later pass found the damaged body");
     c.kill().await;
 }
+
+/// The file store's ranged read seeks to the slice of a stored body, tells a range past its end
+/// from a purged body (only its envelope file) and from a missing one.
+#[test]
+fn a_ranged_read_seeks_to_the_slice_of_the_file() {
+    use wardens_hub::bodies::{BodyStore, ByteRange, RangeRead};
+    let (_, mut conn) = store_with("range_read", &[EID]);
+    let files = wardens_hub::bodies::FileBodies::of(&conn);
+    let r = row(1, 1);
+    hub_store::enqueue(&mut conn, &[job(EID, vec![r.clone()])], NOW, ROOMY).unwrap();
+    let hash = address(&r.envelope);
+    let BodyRead::Present(whole) = files.read(&EID, &hash).unwrap() else {
+        panic!("the body is stored");
+    };
+    let len = whole.len() as u64;
+    for range in [
+        ByteRange::FromTo(3, 9),
+        ByteRange::FromTo(len - 2, len + 9),
+        ByteRange::From(5),
+        ByteRange::Suffix(4),
+        ByteRange::Suffix(len + 1),
+    ] {
+        let (first, last) = range.resolve(len).unwrap();
+        let want = RangeRead::Slice {
+            bytes: whole[first as usize..=last as usize].to_vec(),
+            first,
+            len,
+        };
+        assert_eq!(
+            files.read_range(&EID, &hash, range).unwrap(),
+            want,
+            "{range:?}"
+        );
+    }
+    for range in [ByteRange::From(len), ByteRange::Suffix(0)] {
+        let got = files.read_range(&EID, &hash, range).unwrap();
+        assert_eq!(got, RangeRead::Unsatisfiable { len }, "{range:?}");
+    }
+    std::fs::rename(files.address(&EID, &hash), files.env_path(&EID, &hash)).unwrap();
+    let from = ByteRange::From(0);
+    assert_eq!(
+        files.read_range(&EID, &hash, from).unwrap(),
+        RangeRead::Purged
+    );
+    let other = files.read_range(&EID, &[0xEE; 32], from).unwrap();
+    assert_eq!(other, RangeRead::Missing);
+}

@@ -121,10 +121,12 @@ async fn no_route(uri: axum::http::Uri) -> Response {
 }
 
 /// The CORS layer of the read router for `origins` (`--cors-origin`), `None` when empty: `*`
-/// alone allows any origin, otherwise each must be a bare `http(s)://host[:port]`.
+/// alone allows any origin, otherwise each must be a bare `http(s)://host[:port]`. Browsers
+/// may send `Range` and read `Content-Range` and `Accept-Ranges` (the body route).
 pub fn cors_layer(origins: &[String]) -> Result<Option<CorsLayer>, String> {
     let methods = [Method::GET, Method::HEAD, Method::OPTIONS];
-    cors_for(origins, &methods, &[])
+    let expose = [header::CONTENT_RANGE, header::ACCEPT_RANGES];
+    cors_for(origins, &methods, &[header::RANGE], &expose)
 }
 
 /// The CORS layer of the `POST` routes for `origins` (`--cors-write-origin`), validated as for
@@ -137,13 +139,16 @@ pub fn cors_write_layer(origins: &[String]) -> Result<Option<CorsLayer>, String>
             header::CONTENT_TYPE,
             header::HeaderName::from_static(PROTOCOL_HEADER),
         ],
+        &[],
     )
 }
 
+/// The CORS layer for `origins`; `Retry-After` is exposed along with `expose`.
 fn cors_for(
     origins: &[String],
     methods: &[Method],
     allow_headers: &[header::HeaderName],
+    expose: &[header::HeaderName],
 ) -> Result<Option<CorsLayer>, String> {
     if origins.is_empty() {
         return Ok(None);
@@ -165,7 +170,7 @@ fn cors_for(
             .allow_origin(allow)
             .allow_methods(methods.to_vec())
             .allow_headers(allow_headers.to_vec())
-            .expose_headers([header::RETRY_AFTER])
+            .expose_headers([&[header::RETRY_AFTER][..], expose].concat())
             .max_age(std::time::Duration::from_secs(600)),
     ))
 }
