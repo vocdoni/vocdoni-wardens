@@ -3,7 +3,7 @@
 //! write-once file per body under `<data-dir>/bodies/`; only the hub's writer creates or
 //! unlinks an address.
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,9 +25,81 @@ pub enum BodyRead {
     Missing,
 }
 
+/// One byte range of a body, as a `Range: bytes=` header names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByteRange {
+    /// `a-b`, both inclusive, `a <= b`.
+    FromTo(u64, u64),
+    /// `a-`: from `a` to the end.
+    From(u64),
+    /// `-n`: the last `n` bytes.
+    Suffix(u64),
+}
+
+impl ByteRange {
+    /// The first and last (inclusive) byte of the range in a body of `len` bytes, `None` when
+    /// none of its bytes is there (RFC 9110 "Range": unsatisfiable).
+    pub fn resolve(self, len: u64) -> Option<(u64, u64)> {
+        let end = len.checked_sub(1)?;
+        match self {
+            ByteRange::FromTo(a, b) => (a <= end).then(|| (a, b.min(end))),
+            ByteRange::From(a) => (a <= end).then_some((a, end)),
+            ByteRange::Suffix(0) => None,
+            ByteRange::Suffix(n) => Some((len - n.min(len), end)),
+        }
+    }
+}
+
+/// What a ranged body read finds at an address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RangeRead {
+    /// Bytes `first..first + bytes.len()` of a body of `len` bytes.
+    Slice {
+        bytes: Vec<u8>,
+        first: u64,
+        len: u64,
+    },
+    /// The range misses the body of `len` bytes.
+    Unsatisfiable {
+        len: u64,
+    },
+    Purged,
+    Missing,
+}
+
+impl RangeRead {
+    /// `range` of a whole body read.
+    pub fn of(read: BodyRead, range: ByteRange) -> RangeRead {
+        match read {
+            BodyRead::Present(mut bytes) => {
+                let len = bytes.len() as u64;
+                match range.resolve(len) {
+                    Some((first, last)) => {
+                        bytes.truncate(last as usize + 1);
+                        bytes.drain(..first as usize);
+                        RangeRead::Slice { bytes, first, len }
+                    }
+                    None => RangeRead::Unsatisfiable { len },
+                }
+            }
+            BodyRead::Purged => RangeRead::Purged,
+            BodyRead::Missing => RangeRead::Missing,
+        }
+    }
+}
+
 /// The hub's ballot bodies. Reads never touch the hub's writer.
 pub trait BodyStore: Send + Sync + 'static {
     fn read(&self, eid: &ElectionId, hash: &Digest) -> std::io::Result<BodyRead>;
+    /// `range` of the body; this default reads it whole, [`FileBodies`] seeks to the slice.
+    fn read_range(
+        &self,
+        eid: &ElectionId,
+        hash: &Digest,
+        range: ByteRange,
+    ) -> std::io::Result<RangeRead> {
+        Ok(RangeRead::of(self.read(eid, hash)?, range))
+    }
     /// The envelope of a body, its first `env_len` bytes, also after a proof purge; `None`
     /// when neither is stored.
     fn read_envelope(
@@ -450,6 +522,38 @@ impl BodyStore for FileBodies {
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn read_range(
+        &self,
+        eid: &ElectionId,
+        hash: &Digest,
+        range: ByteRange,
+    ) -> std::io::Result<RangeRead> {
+        let mut f = match std::fs::File::open(self.address(eid, hash)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(if self.env_path(eid, hash).exists() {
+                    RangeRead::Purged
+                } else {
+                    RangeRead::Missing
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let len = f.metadata()?.len();
+        let Some((first, last)) = range.resolve(len) else {
+            return Ok(RangeRead::Unsatisfiable { len });
+        };
+        let n = last - first + 1;
+        f.seek(SeekFrom::Start(first))?;
+        let mut bytes = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+        f.take(n).read_to_end(&mut bytes)?;
+        // Body files are write-once, so a short read is a fault, never a shorter body.
+        if bytes.len() as u64 != n {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(RangeRead::Slice { bytes, first, len })
     }
 
     fn read_envelope(

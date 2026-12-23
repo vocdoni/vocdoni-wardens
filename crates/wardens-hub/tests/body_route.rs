@@ -533,3 +533,219 @@ async fn queued_ballots_turn_the_voting_rate_on() {
     assert!(limited.retry_after.is_some());
     s.c.kill().await;
 }
+
+/// SPEC.md "Body route", ranges: one byte range answers 206 with its slice and `Content-Range`
+/// (start, open-ended, suffix, clamped end), one past the end 416 with `bytes */len`; several
+/// ranges, a malformed one or an `If-Range` the whole body. Every answer names `Accept-Ranges`.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_range_answers_206_or_416_anything_else_the_whole_body() {
+    let store = Arc::new(Double::default());
+    let bytes: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    let hash = body_hash(&bytes);
+    store.put(hash, BodyRead::Present(bytes.clone()));
+    let (fresh, fb) = blob(300, 8);
+    store.put(fresh, BodyRead::Present(fb.clone()));
+    store.unlogged.lock().unwrap().insert(fresh);
+    store.put([9; 32], BodyRead::Purged);
+    let (c, org) = with_store("body_route_ranges", &store, false, |_| {}).await;
+    let (a, eid) = (c.addr(), org.eid());
+
+    let whole = get_body(a, &eid, &hash, None).await;
+    assert_eq!(
+        (whole.status, whole.accept_ranges.as_deref()),
+        (200, Some("bytes"))
+    );
+    assert_eq!(whole.content_range, None);
+    for (range, first, last) in [
+        ("bytes=0-9", 0, 9),
+        ("bytes=600-", 600, 999),
+        ("bytes=-57", 943, 999),
+        ("bytes=990-5000", 990, 999),
+        ("bytes=-5000", 0, 999),
+        ("BYTES=10-10", 10, 10),
+    ] {
+        let got = get_range(a, &eid, &hash, None, range).await;
+        assert_eq!(got.status, 206, "{range}");
+        assert_eq!(got.bytes, bytes[first..=last], "{range}");
+        let cr = format!("bytes {first}-{last}/1000");
+        assert_eq!(got.content_range.as_deref(), Some(cr.as_str()), "{range}");
+        let n = (last - first + 1).to_string();
+        assert_eq!(got.content_length.as_deref(), Some(n.as_str()), "{range}");
+        assert_eq!(got.accept_ranges.as_deref(), Some("bytes"), "{range}");
+        assert_eq!(
+            got.cache_control, whole.cache_control,
+            "{range}: same immutability"
+        );
+        assert_eq!(got.content_type, whole.content_type, "{range}");
+    }
+    // An unlogged body's slice keeps the short cache header.
+    let got = get_range(a, &eid, &fresh, None, "bytes=100-").await;
+    assert_eq!((got.status, got.bytes.as_slice()), (206, &fb[100..]));
+    assert_eq!(got.cache_control.as_deref(), Some("public, max-age=3600"));
+
+    for range in ["bytes=1000-", "bytes=1000-1001", "bytes=-0"] {
+        let got = get_range(a, &eid, &hash, None, range).await;
+        assert_eq!(got.status, 416, "{range}");
+        assert_eq!(
+            got.content_range.as_deref(),
+            Some("bytes */1000"),
+            "{range}"
+        );
+        assert_eq!(got.cache_control.as_deref(), Some("no-store"), "{range}");
+        assert!(got.bytes.is_empty(), "{range}");
+    }
+    for range in [
+        "bytes=0-9,20-29",
+        "bytes=0-9, 20-29",
+        "bytes=9-0",
+        "bytes=-",
+        "bytes=a-",
+        "bytes=+1-",
+        "items=0-9",
+        "bytes 0-9",
+        "",
+    ] {
+        let got = get_range(a, &eid, &hash, None, range).await;
+        assert_eq!(
+            (got.status, got.content_range.as_deref()),
+            (200, None),
+            "{range:?}"
+        );
+        assert_eq!(got.bytes, bytes, "{range:?}");
+    }
+    let path = routes::body(&eid, &hash);
+    let two = [("range", "bytes=0-9"), ("range", "bytes=20-29")];
+    let got = get_with(a, &path, None, &two).await;
+    assert_eq!(
+        (got.status, got.bytes.len()),
+        (200, 1000),
+        "two Range headers"
+    );
+    let cond = [("range", "bytes=0-9"), ("if-range", "\"x\"")];
+    let got = get_with(a, &path, None, &cond).await;
+    assert_eq!((got.status, got.bytes.len()), (200, 1000), "If-Range");
+
+    // A purge and a miss answer as without a range.
+    let got = get_range(a, &eid, &[9; 32], None, "bytes=0-").await;
+    assert_eq!((got.status, got.content_range), (410, None));
+    assert_eq!(
+        get_range(a, &eid, &[8; 32], None, "bytes=0-").await.status,
+        404
+    );
+    c.kill().await;
+}
+
+/// SPEC.md "Body route", ranges and limits: the shared rate, the egress counts and the write
+/// deadline take the bytes served, the slice; a member's ranged read takes its own seat and a
+/// public one a public seat.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_is_charged_and_seated_by_its_slice() {
+    let store = Arc::new(Double::default());
+    let (big, bytes) = blob(10_000, 4);
+    store.put(big, BodyRead::Present(bytes));
+    let (c, org) = with_store("body_route_range_rate", &store, true, |cfg| {
+        cfg.body_reads = 1;
+        cfg.body_read_rate = 1_000;
+    })
+    .await;
+    let (a, eid) = (c.addr(), org.eid());
+    // A full bucket, then a member's read: custody demand, so the rate applies.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let token = c.wardens[0].fetch_token();
+    let got = get_range(a, &eid, &big, Some(token), "bytes=-100").await;
+    assert_eq!(got.status, 206);
+    assert_eq!(member_egress(a, 0).await, 100);
+    // 50 slices of 10 bytes fit a 1000-byte bucket; one whole body would not leave room for two.
+    for i in 0..50 {
+        let got = get_range(a, &eid, &big, None, "bytes=-10").await;
+        assert_eq!(got.status, 206, "slice {i}");
+    }
+    let m = body_metrics(a).await;
+    assert_eq!(m["egressPublicBytes"], 500, "{m}");
+    assert_eq!(m["bodyReadsRejectedPublic"], 0, "{m}");
+    // A slice of 9000 bytes puts the bucket about 8.5 s in debt.
+    assert_eq!(
+        get_range(a, &eid, &big, None, "bytes=1000-").await.status,
+        206
+    );
+    let refused = get_range(a, &eid, &big, None, "bytes=-10").await;
+    assert_eq!(refused.status, 503);
+    let secs: u64 = refused.retry_after.unwrap().parse().unwrap();
+    assert!((7..=10).contains(&secs), "{secs}");
+    assert_eq!(body_metrics(a).await["egressPublicBytes"], 9_500);
+    c.kill().await;
+
+    // Seats: a held ranged read takes the one public seat; a member's ranged read still has its
+    // own.
+    let store = Arc::new(Double::default());
+    let (slow, sb) = blob(100, 5);
+    let (fast, fb) = blob(100, 6);
+    store.put(slow, BodyRead::Present(sb));
+    store.put(fast, BodyRead::Present(fb.clone()));
+    store.block(slow);
+    let (c, org) = with_store("body_route_range_seats", &store, true, |cfg| {
+        cfg.body_reads = 1;
+        cfg.body_read_rate = 1 << 30;
+    })
+    .await;
+    let (a, eid) = (c.addr(), org.eid());
+    let held = tokio::spawn(async move { get_range(a, &eid, &slow, None, "bytes=50-").await });
+    wait_entered(&store, 1).await;
+    let refused = get_range(a, &eid, &fast, None, "bytes=50-").await;
+    assert_eq!(
+        (refused.status, refused.retry_after.as_deref()),
+        (503, Some("1"))
+    );
+    let token = c.wardens[1].fetch_token();
+    let got = get_range(a, &eid, &fast, Some(token), "bytes=50-").await;
+    assert_eq!((got.status, got.bytes.as_slice()), (206, &fb[50..]));
+    assert_eq!(member_egress(a, 1).await, 50);
+    store.release();
+    let got = held.await.unwrap();
+    assert_eq!((got.status, got.bytes.len()), (206, 50));
+    c.kill().await;
+}
+
+/// The file store serves a range of a stored ballot body with a seek: every slice is that of
+/// the whole body the route serves, and the hash still names the whole body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_body_serves_its_ranges_from_its_file() {
+    let c = Cluster::start("body_route_file_ranges", 4, |_| {}).await;
+    let mut org = Org::new(13, &ElectionSpec::new(4, 2, 3, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let env = org.ballot(&vks, 0, &[1, 1]);
+    c.http
+        .submit_logged(&org.params, &batch_of(org.eid(), vec![env.clone()]))
+        .await;
+    let eid = org.eid();
+    let public = BallotEnvelope {
+        validity_proof: env.validity_proof.clone(),
+        ..org.public(&env)
+    };
+    let hash = body_hash(&body_bytes(&public).unwrap());
+    let whole = get_body(c.addr(), &eid, &hash, None).await;
+    assert_eq!((whole.status, body_hash(&whole.bytes)), (200, hash));
+    let n = whole.bytes.len();
+    for (range, first) in [
+        ("bytes=0-99".to_string(), 0),
+        (format!("bytes={}-", n / 2), n / 2),
+        ("bytes=-64".to_string(), n - 64),
+    ] {
+        let got = get_range(c.addr(), &eid, &hash, None, &range).await;
+        assert_eq!(got.status, 206, "{range}");
+        assert!(whole.bytes[first..].starts_with(&got.bytes), "{range}");
+        let last = first + got.bytes.len() - 1;
+        let cr = format!("bytes {first}-{last}/{n}");
+        assert_eq!(got.content_range.as_deref(), Some(cr.as_str()), "{range}");
+    }
+    let past = format!("bytes={n}-");
+    let got = get_range(c.addr(), &eid, &hash, None, &past).await;
+    let cr = format!("bytes */{n}");
+    assert_eq!(
+        (got.status, got.content_range.as_deref()),
+        (416, Some(cr.as_str()))
+    );
+    c.kill().await;
+}

@@ -3398,7 +3398,7 @@ its voter and not excluded. These flags are what the hub computes, not a verifie
 
 `GET /v1/elections/{id}/bodies/{body_hash}` serves a ballot body (envelope, then proof) by its
 address from the hub's body store alone, plus the worker handles' committee and window, never the
-database. 200 carries the bytes with `Content-Length`; 410 means the proof was purged; 404 a body
+database. 200 carries the bytes with `Content-Length` (206 a range of them, below); 410 means the proof was purged; 404 a body
 the hub does not hold, also one it deleted at once (a refused, dropped or rejected envelope); 400 a
 malformed id or hash; 503 with `Retry-After` is a seat or rate limit ([Sizing under
 load](#134-sizing-under-load)). `Cache-Control` is `public, max-age=3600` while the body is not
@@ -3406,6 +3406,15 @@ logged yet, `public, max-age=31536000, immutable` once it is, and `no-store` on 
 The hub keeps the unlogged hashes in memory, so a body logged a moment ago can still carry the
 short header. The route holds no ciphertext (a body is the envelope and its proof) and has no
 listing.
+
+The route honours one byte range (`Range: bytes=a-b`, `bytes=a-` or `bytes=-n`), so a reader that
+holds a body's envelope reads only its proof. 206 carries the slice with `Content-Range: bytes
+a-b/len` and the same `Cache-Control` as the whole body; a range with no byte in the body is 416
+with `Content-Range: bytes */len` and an empty body. Several ranges, a malformed header, a repeated
+`Range` or any `If-Range` (the route names no validator) answer the whole body with 200. Every 200,
+206 and 416 carries `Accept-Ranges: bytes`. The slice is read with a seek, the rate and egress
+counts and the write deadline take its length, the seats are the same, and the address still names
+the whole body, so a reader hashes the body it rebuilds.
 
 #### Conventions
 
@@ -3496,8 +3505,8 @@ all of `/explorer/v1` and its JSON 404 and 405 answers. The write router holds t
 warden WebSocket.
 
 - `--cors-origin <origin|*>`, repeatable, enables CORS on the read router: methods `GET`, `HEAD`
-  and `OPTIONS`, no credentials, `Retry-After` exposed, a preflight cached for 600 s. Error
-  responses carry the headers too.
+  and `OPTIONS`, request header `Range`, no credentials, `Retry-After`, `Content-Range` and
+  `Accept-Ranges` exposed, a preflight cached for 600 s. Error responses carry the headers too.
 - `--cors-write-origin <origin|*>`, repeatable, does the same for the `POST`s of `/v1`, the
   metadata upload included: methods
   `POST` and `OPTIONS`, header `content-type`. The WebSocket upgrade never carries CORS headers.

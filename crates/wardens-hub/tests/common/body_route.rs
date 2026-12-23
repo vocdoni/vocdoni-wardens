@@ -87,6 +87,8 @@ pub struct Got {
     pub content_length: Option<String>,
     pub content_type: Option<String>,
     pub retry_after: Option<String>,
+    pub content_range: Option<String>,
+    pub accept_ranges: Option<String>,
     pub bytes: Vec<u8>,
 }
 
@@ -101,9 +103,33 @@ pub async fn get_body(
 }
 
 pub async fn get_path(addr: SocketAddr, path: &str, token: Option<[u8; 32]>) -> Got {
+    get_with(addr, path, token, &[]).await
+}
+
+/// [`get_body`] with `Range: {range}`.
+pub async fn get_range(
+    addr: SocketAddr,
+    eid: &ElectionId,
+    hash: &Digest,
+    token: Option<[u8; 32]>,
+    range: &str,
+) -> Got {
+    get_with(addr, &routes::body(eid, hash), token, &[("range", range)]).await
+}
+
+/// [`get_path`] with the `extra` request headers.
+pub async fn get_with(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<[u8; 32]>,
+    extra: &[(&str, &str)],
+) -> Got {
     let mut req = reqwest::Client::new().get(format!("http://{addr}{path}"));
     if let Some(t) = token {
         req = req.header(FETCH_TOKEN_HEADER, hex32(&t));
+    }
+    for (k, v) in extra {
+        req = req.header(*k, *v);
     }
     let r = req.send().await.unwrap();
     let h = |n: &str| r.headers().get(n).map(|v| v.to_str().unwrap().to_string());
@@ -113,6 +139,8 @@ pub async fn get_path(addr: SocketAddr, path: &str, token: Option<[u8; 32]>) -> 
         content_length: h("content-length"),
         content_type: h("content-type"),
         retry_after: h("retry-after"),
+        content_range: h("content-range"),
+        accept_ranges: h("accept-ranges"),
         bytes: r.bytes().await.unwrap().to_vec(),
     }
 }

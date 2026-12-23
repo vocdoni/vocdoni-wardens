@@ -103,6 +103,33 @@ async fn read_routes_carry_cors_headers_for_the_configured_origin_only() {
     h.kill().await;
 }
 
+/// SPEC.md "CORS", body ranges: a preflight that asks for `Range` on a GET is allowed, and a
+/// ranged answer exposes `Content-Range` and `Accept-Ranges` to the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_routes_allow_range_and_expose_its_headers() {
+    let h = hub("cors_range", |c| c.cors_origins = vec![ORIGIN.into()]).await;
+    let path = routes::body(&[7; 32], &[8; 32]);
+    let preflight = [
+        ("access-control-request-method", "GET"),
+        ("access-control-request-headers", "range"),
+    ];
+    let (s, acao, headers) = cors_of(h.addr, Method::OPTIONS, &path, ORIGIN, &preflight).await;
+    assert_eq!((s, acao.as_deref()), (200, Some(ORIGIN)));
+    let allow = headers["access-control-allow-headers"].to_str().unwrap();
+    assert!(allow.to_ascii_lowercase().contains("range"), "{allow}");
+    let range = [("range", "bytes=10-")];
+    let (_, acao, headers) = cors_of(h.addr, Method::GET, &path, ORIGIN, &range).await;
+    assert_eq!(acao.as_deref(), Some(ORIGIN));
+    let exposed = headers["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    for name in ["retry-after", "content-range", "accept-ranges"] {
+        assert!(exposed.contains(name), "{name} in {exposed}");
+    }
+    h.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn any_origin_and_no_flag() {
     let h = hub("cors_any", |c| c.cors_origins = vec!["*".into()]).await;

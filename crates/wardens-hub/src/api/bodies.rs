@@ -15,7 +15,7 @@ use wardens_protocol::wire::{self, ErrorCode, FETCH_TOKEN_HEADER, parse_hex32};
 use wardens_protocol::{ElectionId, WardenId};
 
 use super::{ApiErr, blocking, err, parse_id};
-use crate::bodies::BodyRead;
+use crate::bodies::{BodyRead, ByteRange, RangeRead};
 use crate::metrics::ReadPool;
 use crate::{AppState, now_ms};
 
@@ -240,8 +240,9 @@ pub(super) fn member_of(app: &AppState, eid: &ElectionId, headers: &HeaderMap) -
         .filter(|m| handle.body.has_member(m))
 }
 
-/// 200 with the bytes, 410 once the proof is purged, 404 for no such body, 503 over a limit.
-/// Every 4xx and 5xx carries `no-store`, so a mirror never caches a miss.
+/// 200 with the bytes (206 with one asked byte range, 416 for one that misses), 410 once the
+/// proof is purged, 404 for no such body, 503 over a limit. Every 4xx and 5xx carries
+/// `no-store`, so a mirror never caches a miss.
 pub(super) async fn get_body(
     State(app): State<AppState>,
     Path((id, hash)): Path<(String, String)>,
@@ -290,24 +291,36 @@ async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Ser
             (seat, limited, None)
         }
     };
+    let range = requested_range(headers);
     let bodies = app.bodies.clone();
     let (read, unlogged) = blocking(move || {
-        let read = bodies.read(&eid, &hash)?;
-        let unlogged = matches!(read, BodyRead::Present(_)) && bodies.unlogged(&eid, &hash);
+        let read = match range {
+            Some(r) => bodies.read_range(&eid, &hash, r)?,
+            None => match bodies.read(&eid, &hash)? {
+                BodyRead::Present(bytes) => RangeRead::Slice {
+                    len: bytes.len() as u64,
+                    bytes,
+                    first: 0,
+                },
+                BodyRead::Purged => RangeRead::Purged,
+                BodyRead::Missing => RangeRead::Missing,
+            },
+        };
+        let unlogged = matches!(read, RangeRead::Slice { .. }) && bodies.unlogged(&eid, &hash);
         std::io::Result::Ok((read, unlogged))
     })
     .await
     .map_err(refusal)?
     .map_err(|e| refusal(err(ErrorCode::Internal, e.to_string())))?;
     match read {
-        BodyRead::Present(bytes) => {
-            let len = bytes.len();
+        RangeRead::Slice { bytes, first, len } => {
+            let served = bytes.len();
             match served_to {
-                Some(m) => app.metrics.egress(&m, len as u64),
-                None => app.metrics.egress_public(len as u64),
+                Some(m) => app.metrics.egress(&m, served as u64),
+                None => app.metrics.egress_public(served as u64),
             }
             if limited {
-                app.body_seats.charge(len);
+                app.body_seats.charge(served);
             }
             let cache = if unlogged {
                 UNLOGGED_CACHE
@@ -320,12 +333,59 @@ async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Ser
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(wire::CONTENT_TYPE),
             );
-            h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(served));
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if range.is_some() {
+                let last = first + served as u64 - 1;
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes {first}-{last}/{len}")) {
+                    h.insert(header::CONTENT_RANGE, v);
+                }
+                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            }
             Ok(resp)
         }
-        BodyRead::Purged => Ok(StatusCode::GONE.into_response()),
-        BodyRead::Missing => Err(refusal(err(ErrorCode::NotFound, "no such body"))),
+        RangeRead::Unsatisfiable { len } => {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            let h = resp.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{len}")) {
+                h.insert(header::CONTENT_RANGE, v);
+            }
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            Ok(resp)
+        }
+        RangeRead::Purged => Ok(StatusCode::GONE.into_response()),
+        RangeRead::Missing => Err(refusal(err(ErrorCode::NotFound, "no such body"))),
+    }
+}
+
+/// The one byte range `headers` ask for, `None` for the whole body: no `Range`, several of
+/// them, a malformed one or several ranges in it, and any `If-Range`, since the route names no
+/// validator one could match (RFC 9110 "If-Range").
+fn requested_range(headers: &HeaderMap) -> Option<ByteRange> {
+    if headers.contains_key(header::IF_RANGE) {
+        return None;
+    }
+    let mut all = headers.get_all(header::RANGE).iter();
+    let (v, None) = (all.next()?, all.next()) else {
+        return None;
+    };
+    let (unit, spec) = v.to_str().ok()?.trim().split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let num = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    match spec.split_once('-')? {
+        ("", n) => Some(ByteRange::Suffix(num(n)?)),
+        (a, "") => Some(ByteRange::From(num(a)?)),
+        (a, b) => {
+            let (a, b) = (num(a)?, num(b)?);
+            (a <= b).then_some(ByteRange::FromTo(a, b))
+        }
     }
 }
 
