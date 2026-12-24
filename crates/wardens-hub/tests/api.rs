@@ -585,7 +585,7 @@ async fn a_batch_outside_the_ready_state_is_refused_unread() {
 }
 
 /// Bodies being read hold a hub-wide byte budget once their prefix passed: a batch finding no
-/// room is `Busy`.
+/// room is `Busy`, counted under its cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_bodies_share_a_hub_wide_byte_budget() {
     let c = Cluster::start("api_body_budget", 3, |cfg| {
@@ -603,6 +603,18 @@ async fn request_bodies_share_a_hub_wide_byte_budget() {
     let batch = org.batch(vec![ballot]);
     let (s, e) = c.http.post_err(&path, &batch).await;
     assert_eq!((s, e.code), (503, ErrorCode::Busy));
+    // Counted under its cause (SPEC.md "Sizing under load").
+    let raw = reqwest::get(format!("http://{}/explorer/v1/metrics", c.addr()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let busy = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["busy"].clone();
+    assert_eq!(
+        (busy["bodyBudget"].as_u64(), busy["admissionSeats"].as_u64()),
+        (Some(1), Some(0))
+    );
     drop(slow);
     let ok = wait_for(Duration::from_secs(10), || {
         let (http, path, body) = (c.http.clone(), path.clone(), encode(&batch).unwrap());

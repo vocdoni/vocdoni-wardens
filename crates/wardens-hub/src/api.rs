@@ -33,6 +33,7 @@ use wardens_protocol::wire::{
 use wardens_protocol::{ElectionId, VoterId};
 
 use crate::error::{HubError, api_error};
+use crate::metrics::BusyCause;
 use crate::store::{EnqueueJob, Enqueued, QueueIn};
 use crate::worker::{ElectionCmd, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
@@ -377,7 +378,7 @@ async fn read_body_from(
         r = room => match r {
             Ok(Ok(p)) => p,
             Ok(Err(_)) => return Err(unavailable()),
-            Err(_) => return Err(err(ErrorCode::Busy, "request bodies fill the hub's budget")),
+            Err(_) => return Err(busy(app, BusyCause::BodyBudget, "request bodies fill the hub's budget")),
         },
     };
     let read = tokio::time::timeout(deadline, axum::body::to_bytes(body, limit));
@@ -473,7 +474,7 @@ async fn public_answer_room(app: &AppState, len: usize) -> Result<OwnedSemaphore
     match tokio::time::timeout(app.config.admission_wait, room).await {
         Ok(Ok(p)) => Ok(p),
         Ok(Err(_)) => Err(unavailable()),
-        Err(_) => Err(answers_full()),
+        Err(_) => Err(answers_full(app)),
     }
 }
 
@@ -482,11 +483,18 @@ fn answer_kib(len: usize) -> u32 {
     u32::try_from(kib.min(ANSWER_BUDGET_KIB)).unwrap_or(u32::MAX)
 }
 
-fn answers_full() -> ApiErr {
-    err(
-        ErrorCode::Busy,
+fn answers_full(app: &AppState) -> ApiErr {
+    busy(
+        app,
+        BusyCause::AnswerBudget,
         "complaint and Ready answers fill the hub's budget",
     )
+}
+
+/// A `Busy` refusal for `cause`, counted in the metrics.
+fn busy(app: &AppState, cause: BusyCause, detail: &str) -> ApiErr {
+    app.metrics.busy(cause);
+    err(ErrorCode::Busy, detail)
 }
 
 /// `v` written under `room` and its write deadline; a stored row that grew since its length
@@ -502,7 +510,7 @@ fn ok_answer<T: Serialize>(app: &AppState, v: &T, room: AnswerRoom) -> ApiResult
                     .answer_budget
                     .clone()
                     .try_acquire_many_owned(need - have);
-                room.merge(more.map_err(|_| answers_full())?);
+                room.merge(more.map_err(|_| answers_full(app))?);
             }
             ok_heavy_bytes(app, body, room)
         }
@@ -510,7 +518,7 @@ fn ok_answer<T: Serialize>(app: &AppState, v: &T, room: AnswerRoom) -> ApiResult
             let cap = app.config.member_answer_bytes / 1024;
             let need = member_kib(body.len(), cap);
             if need > room.kib() && !room.grow(need - room.kib(), cap) {
-                return Err(answers_full());
+                return Err(answers_full(app));
             }
             ok_heavy_bytes(app, body, room)
         }
@@ -621,7 +629,11 @@ async fn heavy_read(app: &AppState, headers: &HeaderMap) -> Result<OwnedSemaphor
     match tokio::time::timeout(app.config.admission_wait, seat).await {
         Ok(Ok(p)) => Ok(p),
         Ok(Err(_)) => Err(unavailable()),
-        Err(_) => Err(err(ErrorCode::Busy, "too many large reads at once")),
+        Err(_) => Err(busy(
+            app,
+            BusyCause::HeavyReads,
+            "too many large reads at once",
+        )),
     }
 }
 
@@ -988,7 +1000,7 @@ async fn submit_batch_checked(
             r = seat => match r {
                 Ok(Ok(s)) => s,
                 Ok(Err(_)) => return Err(unavailable()),
-                Err(_) => return Err(err(ErrorCode::Busy, "every admission seat is taken")),
+                Err(_) => return Err(busy(app, BusyCause::AdmissionSeats, "every admission seat is taken")),
             },
         };
         let validator = app.validator.clone();
@@ -1057,7 +1069,7 @@ async fn submit_batch_checked(
             }
             Ok(Enqueued::NotOpen) => return Err(err(ErrorCode::NotOpen, "election is not open")),
             Ok(Enqueued::Full) => {
-                let full = err(ErrorCode::Busy, "the ingest queue is full");
+                let full = busy(app, BusyCause::EnqueueCap, "the ingest queue is full");
                 return Err(before_end(full.0, end));
             }
             Err(e) if e.code == ErrorCode::Internal => {
@@ -1263,7 +1275,7 @@ async fn take_budget(app: &AppState, kib: u32) -> Result<OwnedSemaphorePermit, A
         r = room => match r {
             Ok(Ok(p)) => Ok(p),
             Ok(Err(_)) => Err(unavailable()),
-            Err(_) => Err(err(ErrorCode::Busy, "request bodies fill the hub's budget")),
+            Err(_) => Err(busy(app, BusyCause::BodyBudget, "request bodies fill the hub's budget")),
         },
     }
 }

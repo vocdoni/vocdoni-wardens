@@ -1092,7 +1092,7 @@
         "operationId": "metrics",
         "responses": {
           "200": {
-            "description": "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, and the writer's hold times with the ballot bodies stored",
+            "description": "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, the writer's hold times with the ballot bodies stored, the `Busy` answers by cause and the warden responses dropped on a full worker queue",
             "content": {
               "application/json": {
                 "schema": {
@@ -1793,6 +1793,62 @@
             "type": "integer",
             "format": "int64",
             "description": "Queued rows of every election not yet reported verified by q members, as last counted.",
+            "minimum": 0
+          }
+        }
+      },
+      "BusyView": {
+        "type": "object",
+        "description": "`Busy` answers to HTTP requests since start-up, by [`BusyCause`]; body reads count in\n[`BodiesView`].",
+        "required": [
+          "bodyBudget",
+          "admissionSeats",
+          "closeCap",
+          "electionQueue",
+          "hubQueue",
+          "enqueueCap",
+          "answerBudget",
+          "heavyReads"
+        ],
+        "properties": {
+          "admissionSeats": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "answerBudget": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bodyBudget": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "closeCap": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "electionQueue": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "enqueueCap": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "heavyReads": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "hubQueue": {
+            "type": "integer",
+            "format": "int64",
             "minimum": 0
           }
         }
@@ -2842,7 +2898,9 @@
           "members",
           "pushes",
           "writer",
-          "bodies"
+          "bodies",
+          "busy",
+          "responsesDropped"
         ],
         "properties": {
           "batches": {
@@ -2854,6 +2912,9 @@
           },
           "bodies": {
             "$ref": "#/components/schemas/BodiesView"
+          },
+          "busy": {
+            "$ref": "#/components/schemas/BusyView"
           },
           "lastMinute": {
             "oneOf": [
@@ -2880,6 +2941,12 @@
               }
             },
             "description": "Each member's last [`KEPT`] pushes, oldest first, in `members` order."
+          },
+          "responsesDropped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Warden responses dropped since start-up because their election worker's queue was full.",
+            "minimum": 0
           },
           "writer": {
             "$ref": "#/components/schemas/WriterView"

@@ -96,7 +96,7 @@ fn election_id(v: &str) -> Result<[u8; 32], ExplorerError> {
     path = "/explorer/v1/metrics",
     tag = "hub",
     responses(
-        (status = 200, description = "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, and the writer's hold times with the ballot bodies stored", body = crate::metrics::MetricsView),
+        (status = 200, description = "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, the writer's hold times with the ballot bodies stored, the `Busy` answers by cause and the warden responses dropped on a full worker queue", body = crate::metrics::MetricsView),
         (status = 400, description = "A query parameter was given", body = ErrorBody),
     )
 )]

@@ -147,6 +147,54 @@ pub struct BodiesView {
     pub egress_public_bytes: u64,
 }
 
+/// Why the hub answered an HTTP request `Busy` (SPEC.md "Sizing under load").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusyCause {
+    /// Request bodies fill the body budget.
+    BodyBudget,
+    /// Every admission seat is taken.
+    AdmissionSeats,
+    /// The election's queue would not drain before the close (close-time admission).
+    CloseCap,
+    /// The election's queue is at its row or byte cap.
+    ElectionQueue,
+    /// The hub's queue is at its byte cap, which follows free disk.
+    HubQueue,
+    /// A queue cap would be passed in the enqueue transaction.
+    EnqueueCap,
+    /// Complaint and Ready answers fill their budget.
+    AnswerBudget,
+    /// Every large-read seat is taken.
+    HeavyReads,
+}
+
+/// `Busy` answers to HTTP requests since start-up, by [`BusyCause`]; body reads count in
+/// [`BodiesView`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BusyView {
+    pub body_budget: u64,
+    pub admission_seats: u64,
+    pub close_cap: u64,
+    pub election_queue: u64,
+    pub hub_queue: u64,
+    pub enqueue_cap: u64,
+    pub answer_budget: u64,
+    pub heavy_reads: u64,
+}
+
+/// Warden responses (acks, NACKs and the rest) dropped since start-up because their election
+/// worker's queue was full, and those not yet in a warning.
+#[derive(Default)]
+struct Dropped {
+    total: u64,
+    unwarned: u64,
+    warned_at: Option<std::time::Instant>,
+}
+
+/// Least time between two warnings of dropped responses.
+pub const DROP_WARN_EVERY: Duration = Duration::from_secs(10);
+
 /// `GET /explorer/v1/metrics`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +207,9 @@ pub struct MetricsView {
     pub last_minute: Option<Minute>,
     pub writer: WriterView,
     pub bodies: BodiesView,
+    pub busy: BusyView,
+    /// Warden responses dropped since start-up because their election worker's queue was full.
+    pub responses_dropped: u64,
 }
 
 #[derive(Default)]
@@ -171,6 +222,8 @@ struct Inner {
     enqueue_holds: VecDeque<u64>,
     commit_holds: VecDeque<u64>,
     bodies: BodiesView,
+    busy: BusyView,
+    dropped: Dropped,
 }
 
 fn keep(v: &mut VecDeque<u64>, d: Duration) {
@@ -276,6 +329,35 @@ impl Metrics {
         t.egress_bytes = t.egress_bytes.saturating_add(bytes);
     }
 
+    /// An HTTP request answered `Busy` for `cause`.
+    pub fn busy(&self, cause: BusyCause) {
+        let b = &mut self.lock().busy;
+        let n = match cause {
+            BusyCause::BodyBudget => &mut b.body_budget,
+            BusyCause::AdmissionSeats => &mut b.admission_seats,
+            BusyCause::CloseCap => &mut b.close_cap,
+            BusyCause::ElectionQueue => &mut b.election_queue,
+            BusyCause::HubQueue => &mut b.hub_queue,
+            BusyCause::EnqueueCap => &mut b.enqueue_cap,
+            BusyCause::AnswerBudget => &mut b.answer_budget,
+            BusyCause::HeavyReads => &mut b.heavy_reads,
+        };
+        *n = n.saturating_add(1);
+    }
+
+    /// A warden response dropped on a full worker queue at `now`. Returns the drops to warn of
+    /// (this one included) when no warning went out in the last [`DROP_WARN_EVERY`].
+    pub fn response_dropped(&self, now: std::time::Instant) -> Option<u64> {
+        let d = &mut self.lock().dropped;
+        d.total = d.total.saturating_add(1);
+        d.unwarned = d.unwarned.saturating_add(1);
+        if d.warned_at.is_some_and(|t| now < t + DROP_WARN_EVERY) {
+            return None;
+        }
+        d.warned_at = Some(now);
+        Some(std::mem::take(&mut d.unwarned))
+    }
+
     /// `bytes` of bodies served without a member's token.
     pub fn egress_public(&self, bytes: u64) {
         let b = &mut self.lock().bodies;
@@ -307,6 +389,8 @@ impl Metrics {
                 ..WriterView::default()
             },
             bodies: m.bodies.clone(),
+            busy: m.busy.clone(),
+            responses_dropped: m.dropped.total,
         }
     }
 
@@ -425,6 +509,43 @@ mod tests {
             }
         );
         assert_eq!(v.members[0].egress_bytes, 15);
+    }
+
+    /// Each `Busy` cause counts on its own, and dropped responses warn at most once per
+    /// [`DROP_WARN_EVERY`] with the drops since the last warning.
+    #[test]
+    fn busy_causes_and_dropped_responses_count() {
+        let m = Metrics::default();
+        assert_eq!(
+            (m.view().busy, m.view().responses_dropped),
+            (BusyView::default(), 0)
+        );
+        m.busy(BusyCause::BodyBudget);
+        m.busy(BusyCause::BodyBudget);
+        m.busy(BusyCause::AdmissionSeats);
+        m.busy(BusyCause::CloseCap);
+        m.busy(BusyCause::ElectionQueue);
+        m.busy(BusyCause::HubQueue);
+        m.busy(BusyCause::EnqueueCap);
+        m.busy(BusyCause::AnswerBudget);
+        m.busy(BusyCause::HeavyReads);
+        let want = BusyView {
+            body_budget: 2,
+            admission_seats: 1,
+            close_cap: 1,
+            election_queue: 1,
+            hub_queue: 1,
+            enqueue_cap: 1,
+            answer_budget: 1,
+            heavy_reads: 1,
+        };
+        assert_eq!(m.view().busy, want);
+        let t = std::time::Instant::now();
+        assert_eq!(m.response_dropped(t), Some(1));
+        assert_eq!(m.response_dropped(t + Duration::from_secs(1)), None);
+        assert_eq!(m.response_dropped(t + Duration::from_secs(9)), None);
+        assert_eq!(m.response_dropped(t + DROP_WARN_EVERY), Some(3));
+        assert_eq!(m.view().responses_dropped, 4);
     }
 
     /// The writer holds: the last [`HOLDS`] of each kind, with their median, p99 and maximum.

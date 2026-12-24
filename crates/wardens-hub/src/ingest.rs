@@ -12,6 +12,7 @@ use wardens_protocol::wire::{ApiError, ErrorCode, SubmitOutcome};
 
 use crate::bodies::{FileBodies, StagedJob};
 use crate::error::api_error;
+use crate::metrics::BusyCause;
 use crate::store::{self, EnqueueJob, Enqueued, QueueLimits};
 use crate::{AppState, now_ms};
 
@@ -156,20 +157,24 @@ impl QueueGauge {
     ) -> Result<(), ApiError> {
         let limits = self.limits(app);
         let (rows, bytes) = self.per().get(eid).copied().unwrap_or((0, 0));
+        let busy = |cause, detail| {
+            app.metrics.busy(cause);
+            Err(api_error(ErrorCode::Busy, detail))
+        };
         if close_cap.is_some_and(|cap| rows.saturating_add(count) > cap) {
-            return Err(api_error(
-                ErrorCode::Busy,
+            return busy(
+                BusyCause::CloseCap,
                 "the election's queue would not drain before the close",
-            ));
+            );
         }
         if rows.saturating_add(count) > limits.rows || bytes >= limits.bytes {
-            return Err(api_error(
-                ErrorCode::Busy,
+            return busy(
+                BusyCause::ElectionQueue,
                 "the election's ingest queue is full",
-            ));
+            );
         }
         if self.total.load(Ordering::SeqCst) >= limits.total_bytes {
-            return Err(api_error(ErrorCode::Busy, "the hub's ingest queue is full"));
+            return busy(BusyCause::HubQueue, "the hub's ingest queue is full");
         }
         Ok(())
     }

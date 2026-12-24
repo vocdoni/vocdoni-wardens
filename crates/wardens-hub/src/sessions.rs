@@ -1258,10 +1258,19 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
     };
     let from = *from;
     let route = |eid: &ElectionId, cmd: ElectionCmd| {
-        // A full queue drops the response; the hub re-pushes on reconnect and the warden
-        // re-sends stored messages on reconciliation.
-        if let Some(h) = app.worker(eid) {
-            let _ = h.cmds.try_send(cmd);
+        // A full queue drops the response, counted and warned of: a reconnect re-pushes and a
+        // reconciliation re-sends stored messages, but a connected member's ack waits for the
+        // offer's timeout and its NACK is missed.
+        let Some(h) = app.worker(eid) else { return };
+        let kind = match &cmd {
+            ElectionCmd::Ack { .. } => "ack",
+            ElectionCmd::Nack { .. } => "NACK",
+            _ => "response",
+        };
+        if let Err(TrySendError::Full(_)) = h.cmds.try_send(cmd)
+            && let Some(n) = app.metrics.response_dropped(std::time::Instant::now())
+        {
+            tracing::warn!(election = %hex32(eid), warden = %hex32(&from), kind, dropped = n, "election worker queue full: warden responses dropped");
         }
     };
     match msg {

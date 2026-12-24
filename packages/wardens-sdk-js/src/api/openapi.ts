@@ -463,6 +463,28 @@ export interface components {
        */
       rowsWaitingReady: number;
     };
+    /**
+     * @description `Busy` answers to HTTP requests since start-up, by [`BusyCause`]; body reads count in
+     *     [`BodiesView`].
+     */
+    BusyView: {
+      /** Format: int64 */
+      admissionSeats: number;
+      /** Format: int64 */
+      answerBudget: number;
+      /** Format: int64 */
+      bodyBudget: number;
+      /** Format: int64 */
+      closeCap: number;
+      /** Format: int64 */
+      electionQueue: number;
+      /** Format: int64 */
+      enqueueCap: number;
+      /** Format: int64 */
+      heavyReads: number;
+      /** Format: int64 */
+      hubQueue: number;
+    };
     /** @description A census election's eligibility. */
     CensusEligibility: {
       root: components['schemas']['Hex32'];
@@ -839,10 +861,16 @@ export interface components {
       /** @description The last [`KEPT`] batches, oldest first. */
       batches: components['schemas']['BatchPhases'][];
       bodies: components['schemas']['BodiesView'];
+      busy: components['schemas']['BusyView'];
       lastMinute?: null | components['schemas']['Minute'];
       members: components['schemas']['MemberTotals'][];
       /** @description Each member's last [`KEPT`] pushes, oldest first, in `members` order. */
       pushes: components['schemas']['Push'][][];
+      /**
+       * Format: int64
+       * @description Warden responses dropped since start-up because their election worker's queue was full.
+       */
+      responsesDropped: number;
       writer: components['schemas']['WriterView'];
     };
     /** @description The batches logged in one minute and each member's pushes in it. */
@@ -1808,7 +1836,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, and the writer's hold times with the ballot bodies stored */
+      /** @description Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, the last minute's totals, the writer's hold times with the ballot bodies stored, the `Busy` answers by cause and the warden responses dropped on a full worker queue */
       200: {
         headers: {
           [name: string]: unknown;
