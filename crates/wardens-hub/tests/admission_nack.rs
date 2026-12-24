@@ -1564,3 +1564,147 @@ async fn running_sums_after_a_nack_removal_equal_a_recount_of_the_log() {
     assert_eq!(running, recount);
     s.c.kill().await;
 }
+
+#[cfg(feature = "test-hooks")]
+/// Holds `b[1]` in quarantine (warden 0 NACKs it) and returns its complaint upload by warden 0,
+/// signed up front: stored with `complaint_store_delay`, it keeps the election worker busy.
+async fn held_with_complaint(s: &mut Setup) -> WardenToHub {
+    let b = [s.ballot(0), s.ballot(1)];
+    s.nack(0, &[&b[1]]);
+    s.submit(&b).await.expect("commits");
+    for w in 0..4 {
+        s.c.wardens[w].set_behavior(|x| x.nack.clear());
+    }
+    upload(s.org.eid(), 1, s.d(&b[1]), blob(&s.org.ct(&b[1], 1), &[1]))
+}
+
+#[cfg(feature = "test-hooks")]
+/// Submits `envs` and waits until warden 0 is offered them (earlier pushes discarded).
+async fn offered(s: &mut Setup, envs: &[BallotEnvelope]) -> u32 {
+    s.c.wardens[0].drain_pushes();
+    let out = s.c.http.submit(&s.org.batch(envs.to_vec())).await;
+    assert!(
+        out.iter()
+            .all(|o| matches!(o, SubmitOutcome::Queued { .. })),
+        "{out:?}"
+    );
+    let d = s.d(&envs[0]);
+    match s.c.wardens[0]
+        .wait_push(
+            prompt(),
+            |m| matches!(m, HubToWarden::CustodyOffer { digests, .. } if digests.contains(&d)),
+        )
+        .await
+    {
+        Some(HubToWarden::CustodyOffer { batch_no, .. }) => batch_no,
+        other => panic!("no offer: {other:?}"),
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+/// Offers of batch `n` pushed to warden 0 since the last look.
+fn offers_of(s: &mut Setup, n: u32) -> usize {
+    (s.c.wardens[0].drain_pushes().iter())
+        .filter(|m| matches!(m, HubToWarden::CustodyOffer { batch_no, .. } if *batch_no == n))
+        .count()
+}
+
+#[cfg(feature = "test-hooks")]
+/// SPEC.md "Admission-time complaints": acks the hub received before `ack_timeout` ran out count,
+/// though the worker reads them only after a complaint store that outlasts the timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acks_queued_behind_a_slow_complaint_commit_past_the_ack_timeout() {
+    let mut s = Setup::new("queued-acks", |cfg| {
+        cfg.timeouts.ack_timeout = sc(Duration::from_secs(10));
+        cfg.complaint_store_delay = Some(sc(Duration::from_secs(14)));
+    })
+    .await;
+    let complaint = held_with_complaint(&mut s).await;
+    for w in 0..4 {
+        s.c.wardens[w].set_behavior(|x| x.ack_delay = sc(Duration::from_secs(2)));
+    }
+    let e = s.ballot(2);
+    let n = offered(&mut s, std::slice::from_ref(&e)).await;
+    // Stored after `ack_timeout`; every ack came in meanwhile.
+    let t = Instant::now();
+    assert_eq!(
+        s.c.wardens[0].send_initiated(complaint).await,
+        Some(HubToWarden::Ok)
+    );
+    assert!(
+        t.elapsed() > sc(Duration::from_secs(10)),
+        "{:?}",
+        t.elapsed()
+    );
+    s.wait_status(&e, "logged", logged).await;
+    assert_eq!(offers_of(&mut s, n), 0, "committed on its first offer");
+    s.c.kill().await;
+}
+
+#[cfg(feature = "test-hooks")]
+/// An ack of another `D_b` queued behind the same slow complaint still counts for nothing: the
+/// offer times out and is made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_ack_queued_behind_a_slow_complaint_does_not_count() {
+    let mut s = Setup::new("queued-stale-ack", |cfg| {
+        cfg.timeouts.ack_timeout = sc(Duration::from_secs(10));
+        cfg.complaint_store_delay = Some(sc(Duration::from_secs(14)));
+    })
+    .await;
+    let complaint = held_with_complaint(&mut s).await;
+    for w in 0..4 {
+        s.c.wardens[w].set_behavior(|x| x.ack_delay = sc(Duration::from_secs(2)));
+    }
+    s.c.wardens[2].set_behavior(|x| x.ack_tamper = AckTamper::WrongDb);
+    s.c.wardens[3].set_behavior(|x| x.ack = false);
+    let e = s.ballot(2);
+    let n = offered(&mut s, std::slice::from_ref(&e)).await;
+    assert_eq!(
+        s.c.wardens[0].send_initiated(complaint).await,
+        Some(HubToWarden::Ok)
+    );
+    let again = s.c.wardens[0]
+        .wait_push(
+            sc(Duration::from_secs(10)),
+            |m| matches!(m, HubToWarden::CustodyOffer { batch_no, .. } if *batch_no == n),
+        )
+        .await;
+    assert!(again.is_some(), "timed out and offered again");
+    assert!(matches!(s.status(&e).await, PackageStatus::Queued { .. }));
+    s.c.wardens[2].set_behavior(|x| x.ack_tamper = AckTamper::None);
+    s.wait_status(&e, "logged on the next offer", logged).await;
+    s.c.kill().await;
+}
+
+#[cfg(feature = "test-hooks")]
+/// A NACK the hub received before `nack_grace` ran out acts, though the worker reads it only
+/// after a complaint store that outlasts the grace: its package is held, not logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nack_queued_behind_a_slow_complaint_acts_before_the_grace_commit() {
+    let mut s = Setup::new("queued-nack", |cfg| {
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(8));
+        cfg.complaint_store_delay = Some(sc(Duration::from_secs(10)));
+    })
+    .await;
+    let complaint = held_with_complaint(&mut s).await;
+    let b = [s.ballot(2), s.ballot(3)];
+    // Wardens 0-2 ack at once; warden 3 NACKs while the complaint is being stored.
+    let bad = s.d(&b[1]);
+    s.c.wardens[3].set_behavior(|x| {
+        x.nack = vec![bad];
+        x.ack_delay = sc(Duration::from_secs(5));
+    });
+    offered(&mut s, &b).await;
+    tokio::time::sleep(sc(Duration::from_secs(4))).await;
+    assert_eq!(
+        s.c.wardens[0].send_initiated(complaint).await,
+        Some(HubToWarden::Ok)
+    );
+    s.wait_status(&b[0], "logged", logged).await;
+    assert!(
+        matches!(s.status(&b[1]).await, PackageStatus::Quarantined { .. }),
+        "{:?}",
+        s.status(&b[1]).await
+    );
+    s.c.kill().await;
+}

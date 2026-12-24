@@ -359,6 +359,10 @@ pub struct HubConfig {
     /// limit. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub slow_vacuum_step: Option<Arc<dyn Fn(i64) + Send + Sync>>,
+    /// Test hook: an election worker waits this long before it stores a complaint, as it does
+    /// on a contended writer, reading no command meanwhile. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub complaint_store_delay: Option<Duration>,
 }
 
 impl fmt::Debug for HubConfig {
@@ -431,7 +435,8 @@ impl fmt::Debug for HubConfig {
             .field("skip_admission", &self.skip_admission)
             .field("freeze_store_failures", &self.freeze_store_failures)
             .field("explorer_query_delay", &self.explorer_query_delay)
-            .field("slow_vacuum_step", &self.slow_vacuum_step.is_some());
+            .field("slow_vacuum_step", &self.slow_vacuum_step.is_some())
+            .field("complaint_store_delay", &self.complaint_store_delay);
         d.finish()
     }
 }
@@ -525,6 +530,8 @@ impl HubConfig {
             explorer_query_delay: None,
             #[cfg(feature = "test-hooks")]
             slow_vacuum_step: None,
+            #[cfg(feature = "test-hooks")]
+            complaint_store_delay: None,
         }
     }
 

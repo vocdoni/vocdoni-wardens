@@ -2289,15 +2289,18 @@ impl Worker {
         }
     }
 
-    /// Ack loop of the batch in flight; acks and NACKs are verified off the executor, `Close`
-    /// and a closing tick set `close_pending`. It ends once q acks cannot come, and after the
-    /// quorum of a first offer waits `nack_grace` for members that still answer (SPEC.md
-    /// "Admission-time complaints").
+    /// Ack loop of the batch in flight, until q acks cannot come or, after a first offer's
+    /// quorum, `nack_grace` for members still answering. A timer that ran out acts only once the
+    /// commands queued by then are handled, in order (SPEC.md "Admission-time complaints").
     async fn await_quorum(&mut self) -> Result<BatchEnd, Stop> {
         let mut quorum_at: Option<Instant> = None;
         // When each member answered, and how long after the quorum a late one is waited for.
         let mut answered: BTreeMap<u8, Instant> = BTreeMap::new();
         let mut late_after = std::time::Duration::ZERO;
+        // The passed timer whose queued commands are being handled, with how many are left, and
+        // the latest timer that may act. A snapshot: commands queued later cannot hold it off.
+        let mut drain: Option<(Instant, usize)> = None;
+        let mut drained_to: Option<Instant> = None;
         self.just_rejected = None;
         let silent_max = self.app.config.silent_batches;
         let queued = self.handle.queued.clone();
@@ -2319,8 +2322,27 @@ impl Worker {
                     }
                 }
             }
+            let now = Instant::now();
+            let passed = match quorum_at {
+                None => Some(deadline).filter(|d| now >= *d),
+                Some(q) => [q + grace, q + late_after].into_iter().find(|t| now >= *t),
+            };
+            match passed.filter(|t| drained_to < Some(*t)) {
+                Some(t) => {
+                    if drain.is_none_or(|d| d.0 != t) {
+                        drain = Some((t, self.cmds.len()));
+                    }
+                    if drain == Some((t, 0)) {
+                        (drain, drained_to) = (None, Some(t));
+                    }
+                }
+                None => drain = None,
+            }
+            let settled = |t: Instant| drained_to >= Some(t);
+            if quorum_at.is_none() && settled(deadline) {
+                return Ok(BatchEnd::Timeout);
+            }
             if let Some(q) = quorum_at {
-                let now = Instant::now();
                 let all = self.inflight.as_ref().is_some_and(|inf| {
                     self.params.committee.iter().enumerate().all(|(pos, m)| {
                         let i = u8::try_from(pos + 1).unwrap_or(0);
@@ -2329,11 +2351,11 @@ impl Worker {
                             || self.offer_missing.contains_key(&i)
                             || self.nacks_ignored(i)
                             || self.silent.get(&i).is_some_and(|n| *n >= silent_max)
-                            || (self.is_late(i) && now >= q + late_after)
+                            || (self.is_late(i) && settled(q + late_after))
                             || !self.app.sessions.is_connected(m)
                     })
                 });
-                if all || now >= q + grace {
+                if all || settled(q + grace) {
                     // A re-admission offer has no grace: its commit says nothing of silence.
                     if let Some((n, d)) = self
                         .inflight
@@ -2357,93 +2379,95 @@ impl Worker {
             tokio::select! {
                 biased;
                 _ = self.app.dead.wait() => return Err(Stop),
-                _ = tokio::time::sleep_until(wake) => {
-                    if quorum_at.is_none() {
-                        return Ok(BatchEnd::Timeout);
-                    }
-                }
+                // Acted on at the loop top, once the commands queued by then are handled.
+                _ = tokio::time::sleep_until(wake), if drain.is_none() => {}
                 // Announcements go on while a batch is in custody.
                 _ = queued.notified() => self.announce().await?,
                 _ = sleep_until(announce_at) => self.announce().await?,
-                cmd = self.cmds.recv() => match cmd {
-                    None => return Err(Stop),
-                    Some(ElectionCmd::Ack { from, ack }) => {
-                        self.late_ack(&from, &ack).await;
-                        let Some(mut inf) = self.inflight.take() else {
-                            return Ok(BatchEnd::Failed);
-                        };
-                        let (params, app) = (self.params.clone(), self.app.clone());
-                        let r = tokio::task::spawn_blocking(move || {
-                            let o = inf.on_ack(&params, &app.registry.trusted, &from, ack);
-                            (inf, o)
-                        })
-                        .await;
-                        match r {
-                            Ok((inf, outcome)) => {
-                                self.inflight = Some(inf);
-                                if outcome == AckOutcome::QuorumReached && quorum_at.is_none() {
-                                    let q = Instant::now();
-                                    quorum_at = Some(q);
-                                    late_after = (self.inflight.as_ref())
-                                        .map_or(grace, |i| self.late_after(i.offered_at, q))
-                                        .min(grace);
+                cmd = self.cmds.recv() => {
+                    if let Some(d) = drain.as_mut() {
+                        d.1 = d.1.saturating_sub(1);
+                    }
+                    match cmd {
+                        None => return Err(Stop),
+                        Some(ElectionCmd::Ack { from, ack }) => {
+                            self.late_ack(&from, &ack).await;
+                            let Some(mut inf) = self.inflight.take() else {
+                                return Ok(BatchEnd::Failed);
+                            };
+                            let (params, app) = (self.params.clone(), self.app.clone());
+                            let r = tokio::task::spawn_blocking(move || {
+                                let o = inf.on_ack(&params, &app.registry.trusted, &from, ack);
+                                (inf, o)
+                            })
+                            .await;
+                            match r {
+                                Ok((inf, outcome)) => {
+                                    self.inflight = Some(inf);
+                                    if outcome == AckOutcome::QuorumReached && quorum_at.is_none() {
+                                        let q = Instant::now();
+                                        quorum_at = Some(q);
+                                        late_after = (self.inflight.as_ref())
+                                            .map_or(grace, |i| self.late_after(i.offered_at, q))
+                                            .min(grace);
+                                    }
                                 }
+                                Err(_) => return Ok(BatchEnd::Failed),
                             }
-                            Err(_) => return Ok(BatchEnd::Failed),
+                        }
+                        Some(ElectionCmd::Nack { from, nack }) => {
+                            self.late_nack(&from, &nack).await;
+                            if let Some(out) = self.on_nack(from, nack).await? {
+                                return Ok(BatchEnd::Removed(out));
+                            }
+                            // Checked after a NACK or a tick, never before the first answers are read.
+                            if quorum_at.is_none() && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i)) {
+                                return Ok(self.no_quorum());
+                            }
+                        }
+                        Some(ElectionCmd::Close { sig, reply }) => {
+                            if self.state == ElectionState::Ready && now_secs() >= self.params.start {
+                                self.accept_close(sig, reply).await?;
+                            } else {
+                                self.on_close(sig, reply).await?;
+                            }
+                        }
+                        Some(ElectionCmd::Refusal { from, frame, code, detail }) => {
+                            if self.on_refusal(&from, frame, code, detail)
+                                && quorum_at.is_none()
+                                && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i))
+                            {
+                                return Ok(self.no_quorum());
+                            }
+                        }
+                        Some(ElectionCmd::Missing { from, frame, batch_no, d_b, digests }) => {
+                            if self.on_missing(&from, frame, batch_no, &d_b, digests)
+                                && quorum_at.is_none()
+                                && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i))
+                            {
+                                return Ok(self.no_quorum());
+                            }
+                        }
+                        Some(ElectionCmd::Tick) => {
+                            if self.state == ElectionState::Ready && now_secs() >= self.params.end {
+                                self.close_pending = true;
+                            }
+                            self.readmit_due = true;
+                            if quorum_at.is_none() && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i)) {
+                                return Ok(self.no_quorum());
+                            }
+                        }
+                        Some(other) => {
+                            self.handle(other).await?;
+                            // The rejection wins: a package rejected while offered is never logged.
+                            if let Some(d) = self.just_rejected.take()
+                                && self.inflight.as_ref().is_some_and(|i| i.batch.digests.contains(&d))
+                            {
+                                return Ok(BatchEnd::Removed(vec![(d, Fate::Rejected)]));
+                            }
                         }
                     }
-                    Some(ElectionCmd::Nack { from, nack }) => {
-                        self.late_nack(&from, &nack).await;
-                        if let Some(out) = self.on_nack(from, nack).await? {
-                            return Ok(BatchEnd::Removed(out));
-                        }
-                        // Checked after a NACK or a tick, never before the first answers are read.
-                        if quorum_at.is_none() && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i)) {
-                            return Ok(self.no_quorum());
-                        }
-                    }
-                    Some(ElectionCmd::Close { sig, reply }) => {
-                        if self.state == ElectionState::Ready && now_secs() >= self.params.start {
-                            self.accept_close(sig, reply).await?;
-                        } else {
-                            self.on_close(sig, reply).await?;
-                        }
-                    }
-                    Some(ElectionCmd::Refusal { from, frame, code, detail }) => {
-                        if self.on_refusal(&from, frame, code, detail)
-                            && quorum_at.is_none()
-                            && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i))
-                        {
-                            return Ok(self.no_quorum());
-                        }
-                    }
-                    Some(ElectionCmd::Missing { from, frame, batch_no, d_b, digests }) => {
-                        if self.on_missing(&from, frame, batch_no, &d_b, digests)
-                            && quorum_at.is_none()
-                            && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i))
-                        {
-                            return Ok(self.no_quorum());
-                        }
-                    }
-                    Some(ElectionCmd::Tick) => {
-                        if self.state == ElectionState::Ready && now_secs() >= self.params.end {
-                            self.close_pending = true;
-                        }
-                        self.readmit_due = true;
-                        if quorum_at.is_none() && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i)) {
-                            return Ok(self.no_quorum());
-                        }
-                    }
-                    Some(other) => {
-                        self.handle(other).await?;
-                        // The rejection wins: a package rejected while offered is never logged.
-                        if let Some(d) = self.just_rejected.take()
-                            && self.inflight.as_ref().is_some_and(|i| i.batch.digests.contains(&d))
-                        {
-                            return Ok(BatchEnd::Removed(vec![(d, Fate::Rejected)]));
-                        }
-                    }
-                },
+                }
             }
         }
     }
@@ -3140,6 +3164,10 @@ impl Worker {
                 ErrorCode::BadRequest,
                 format!("complaint refused: {why}"),
             ));
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(d) = self.app.config.complaint_store_delay {
+            tokio::time::sleep(d).await;
         }
         let eid = self.eid;
         // The complaint and its effects are one transaction: a crash in between would leave a

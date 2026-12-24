@@ -1702,7 +1702,11 @@ are fewer than q, instead of waiting `ack_timeout`. A member away for less than 
 (30 s) still counts, since a reconnect gets the offer again; such an offer ends at `reconnect_grace`
 or `ack_timeout`, whichever comes first. After q acks the hub waits until every connected warden
 whose NACK still counts has answered, or `nack_grace` (10 s) has passed, so a warden still checking
-ballot proofs on a large batch is not missed. A connected warden that leaves `silent_batches` (3)
+ballot proofs on a large batch is not missed. These timers (`ack_timeout`, `nack_grace`,
+`late_after`) act only once the hub has handled, in arrival order, every answer and other command
+the election had received when the timer ran out: a hub held up by its own writes, such as a
+complaint store, neither fails an offer whose q acks are in nor commits past a NACK that came in
+time. Answers received after that do not hold the timer off. A connected warden that leaves `silent_batches` (3)
 first offers in a row unanswered by their commit is flagged silent and not waited for. One that
 answers `silent_batches` first offers in a row more than `late_after` past their quorum is marked
 late, where `late_after` is twice the time from the offer to its quorum, at least 2 s and at most
