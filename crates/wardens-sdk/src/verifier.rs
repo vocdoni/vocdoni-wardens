@@ -713,12 +713,22 @@ async fn verify_online(
             done.proofs_checked = checked;
             read
         }
-        None => BTreeMap::new(),
+        None => Vec::new(),
     };
     let plan = cpu(|| s.settle())?;
-    let read: BTreeMap<usize, Read> = (read.into_iter())
-        .filter_map(|(arrival, r)| Some((s.log_index(arrival)?, r)))
-        .collect();
+    // By log index; a Vec, not a map, keeps the wasm small.
+    let mut by_log: Vec<Option<Read>> = Vec::new();
+    for (arrival, r) in read {
+        let Some(i) = s.log_index(arrival) else {
+            continue;
+        };
+        if by_log.len() <= i {
+            by_log.resize_with(i + 1, || None);
+        }
+        if let Some(slot) = by_log.get_mut(i) {
+            *slot = Some(r);
+        }
+    }
     let kept = s.take_kept();
     prove_online(client, id, &mut s, kept).await?;
     let numbers = plan.iter().map(|(n, _)| *n).collect();
@@ -748,7 +758,7 @@ async fn verify_online(
                 progress,
                 done,
             };
-            bodies.check(&s, v, read).await?
+            bodies.check(&s, v, by_log).await?
         }
         None => None,
     };
@@ -981,26 +991,24 @@ async fn read_body_of(
         validity_proof: None,
         ..env.clone()
     };
-    let Ok(mut bytes) = body_bytes(&bare) else {
-        return Ok(client.body(id, listed, max).await?.map(|b| (b, false)));
-    };
-    let part = match client.body_from(id, listed, bytes.len(), max).await {
-        Err(SdkError::Transport(_)) => {
-            return Ok(client.body(id, listed, max).await?.map(|b| (b, false)));
-        }
-        r => r?,
-    };
-    match part {
-        None => Ok(None),
-        Some(BodyPart::Whole(whole)) => Ok(Some((whole, false))),
-        Some(BodyPart::From(proof)) => {
-            bytes.extend_from_slice(&proof);
-            if bytes.len() <= max && body_hash(&bytes) == *listed {
-                return Ok(Some((bytes, true)));
+    // One whole read at the end serves every fallback, so the spawned future stays small.
+    let mut ranged = false;
+    if let Ok(mut bytes) = body_bytes(&bare) {
+        match client.body_from(id, listed, bytes.len(), max).await {
+            Err(SdkError::Transport(_)) => {}
+            Err(e) => return Err(e),
+            Ok(None) => return Ok(None),
+            Ok(Some(BodyPart::Whole(whole))) => return Ok(Some((whole, false))),
+            Ok(Some(BodyPart::From(proof))) => {
+                bytes.extend_from_slice(&proof);
+                if bytes.len() <= max && body_hash(&bytes) == *listed {
+                    return Ok(Some((bytes, true)));
+                }
+                ranged = true;
             }
-            Ok(client.body(id, listed, max).await?.map(|b| (b, true)))
         }
     }
+    Ok(client.body(id, listed, max).await?.map(|b| (b, ranged)))
 }
 
 /// A spawned body read.
@@ -1020,7 +1028,7 @@ struct InPass<'v> {
     v: &'v dyn BallotValidator,
     inflight: VecDeque<(usize, CountedBody, RebuiltTask)>,
     got: Vec<(usize, CountedBody, Option<Vec<u8>>)>,
-    read: BTreeMap<usize, Read>,
+    read: Vec<(usize, Read)>,
     checked: u64,
     /// Whether the server answered a range; `None` until a read tells.
     ranged: Option<bool>,
@@ -1035,7 +1043,7 @@ impl<'v> InPass<'v> {
             v,
             inflight: VecDeque::new(),
             got: Vec::new(),
-            read: BTreeMap::new(),
+            read: Vec::new(),
             checked: 0,
             ranged: None,
         }
@@ -1108,27 +1116,25 @@ impl<'v> InPass<'v> {
         if self.got.is_empty() {
             return;
         }
-        let (v, max) = (self.v, self.max);
         let got = std::mem::take(&mut self.got);
-        let outcomes = cpu(|| {
-            parallel::map(&got, s.threads, |(_, b, body)| match (body, b.listed) {
-                (Some(bytes), Some(h)) => match open_listed(&b.digest, &h, bytes, max)
-                    .and_then(|env| s.check_body(v, b, &env))
-                {
-                    Ok(()) => Read::Checked,
-                    Err(e) => Read::Refuted(e),
-                },
-                _ => Read::Missing,
-            })
-        });
-        for ((arrival, _, _), r) in got.iter().zip(outcomes) {
+        // Every read body has its address: `add` starts no read without one.
+        let items: Vec<_> = (got.iter())
+            .filter_map(|(arrival, b, body)| Some((*arrival, b, b.listed.as_ref()?, body)))
+            .collect();
+        let outcomes = check_bodies(s, self.v, self.max, &items);
+        for ((arrival, _, _, body), r) in items.iter().zip(outcomes) {
+            let r = match (r, body) {
+                (Err(e), _) => Read::Refuted(e),
+                (Ok(()), Some(_)) => Read::Checked,
+                (Ok(()), None) => Read::Missing,
+            };
             self.checked += u64::from(matches!(r, Read::Checked));
-            self.read.insert(*arrival, r);
+            self.read.push((*arrival, r));
         }
     }
 
     /// Every read waited for and checked: each outcome by arrival index, and the proofs checked.
-    async fn finish(mut self, s: &Stream<'_>) -> Result<(BTreeMap<usize, Read>, u64), SdkError> {
+    async fn finish(mut self, s: &Stream<'_>) -> Result<(Vec<(usize, Read)>, u64), SdkError> {
         while !self.inflight.is_empty() {
             self.wait_one().await?;
             if self.got.len() >= BODY_WINDOW {
@@ -1189,6 +1195,22 @@ impl BodyReads {
     }
 }
 
+/// The check of each read body against its address, `Ok` for one not served. Both proof paths
+/// share this one instantiation of `parallel::map`, which keeps the wasm small.
+fn check_bodies(
+    s: &Stream<'_>,
+    v: &dyn BallotValidator,
+    max: usize,
+    items: &[(usize, &CountedBody, &Digest, &Option<Vec<u8>>)],
+) -> Vec<Result<(), VerifyError>> {
+    cpu(|| {
+        parallel::map(items, s.threads, |(_, b, h, body)| match body {
+            Some(bytes) => s.check_body(v, b, &open_listed(&b.digest, h, bytes, max)?),
+            None => Ok(()),
+        })
+    })
+}
+
 /// The body listed for package `digest`, opened against its address.
 fn open_listed(
     digest: &Digest,
@@ -1219,28 +1241,21 @@ impl Bodies<'_, '_> {
         &mut self,
         s: &Stream<'_>,
         v: &dyn BallotValidator,
-        mut read: BTreeMap<usize, Read>,
+        mut read: Vec<Option<Read>>,
     ) -> Result<Option<Digest>, Stop> {
         let bodies = s.counted_bodies();
         let listed = bodies
             .iter()
             .map(|b| b.listed.ok_or(VerifyError::BatchDataMismatch(b.batch_no)))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut pre: Vec<Option<Read>> =
-            (s.counted_at().iter()).map(|at| read.remove(at)).collect();
+        let mut pre: Vec<Option<Read>> = (s.counted_at().iter())
+            .map(|&at| read.get_mut(at).and_then(Option::take))
+            .collect();
         // Bodies before the first refutation the pass found are read here if it did not.
         let refuted = pre.iter().position(|r| matches!(r, Some(Read::Refuted(_))));
         let todo: Vec<usize> = (0..bodies.len())
             .filter(|&i| matches!(pre.get(i), Some(None)) && refuted.is_none_or(|j| i < j))
             .collect();
-        let mut missing = BTreeSet::new();
-        let mut first_missing: Option<usize> = None;
-        for (i, (b, r)) in bodies.iter().zip(&pre).enumerate() {
-            if let Some(Read::Missing) = r {
-                missing.insert(b.digest);
-                first_missing = Some(first_missing.map_or(i, |f| f.min(i)));
-            }
-        }
         self.done.phase = Phase::Proofs;
         self.done.batches_done = 0;
         self.done.batches_total = u32::try_from(todo.len()).unwrap_or(u32::MAX);
@@ -1275,17 +1290,13 @@ impl Bodies<'_, '_> {
                 .zip(&got)
                 .filter_map(|(&i, body)| Some((i, bodies.get(i)?, listed.get(i)?, body)))
                 .collect();
-            let checked = cpu(|| {
-                parallel::map(&items, s.threads, |(_, b, h, body)| match body {
-                    Some(bytes) => s.check_body(v, b, &open_listed(&b.digest, h, bytes, self.max)?),
-                    None => Ok(()),
-                })
-            });
-            for ((i, b, _, body), r) in items.iter().zip(checked) {
+            let checked = check_bodies(s, v, self.max, &items);
+            for ((i, _, _, body), r) in items.iter().zip(checked) {
                 r?;
                 if body.is_none() {
-                    missing.insert(b.digest);
-                    first_missing = Some(first_missing.map_or(*i, |f| f.min(*i)));
+                    if let Some(slot) = pre.get_mut(*i) {
+                        *slot = Some(Read::Missing);
+                    }
                 } else {
                     self.done.proofs_checked += 1;
                 }
@@ -1305,6 +1316,15 @@ impl Bodies<'_, '_> {
         {
             return Err(e.into());
         }
+        // The pass's misses and the reads' together, in log order.
+        let mut missing = BTreeSet::new();
+        let mut first_missing = None;
+        for (b, r) in bodies.iter().zip(&pre) {
+            if let Some(Read::Missing) = r {
+                missing.insert(b.digest);
+                first_missing.get_or_insert(b.digest);
+            }
+        }
         if let Some(root) = s.proofs_root() {
             let pairs = bodies.iter().zip(&listed).map(|(b, h)| (b.digest, *h));
             if proofs_root_of(pairs) != root {
@@ -1314,7 +1334,7 @@ impl Bodies<'_, '_> {
                     .into());
             }
         }
-        Ok(first_missing.and_then(|i| bodies.get(i)).map(|b| b.digest))
+        Ok(first_missing)
     }
 
     /// The first counted package (log order) whose listed body, checked above, is not the leaf
