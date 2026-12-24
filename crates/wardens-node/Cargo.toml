@@ -18,9 +18,12 @@ wardens-crypto.workspace = true
 # Policy decoding and the registry trait; no proof system.
 wardens-ballot.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
-tokio-tungstenite.workspace = true
+# TLS for a warden dialing an `https` hub (`wss` session), native roots.
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 futures-util.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+# The process-wide crypto provider tokio-tungstenite's TLS needs; the one reqwest uses.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rusqlite.workspace = true
 rustix.workspace = true
 zeroize.workspace = true

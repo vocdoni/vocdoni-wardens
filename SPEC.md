@@ -3590,7 +3590,7 @@ The `docker/` directory holds the images and compose files of a test network:
 
 The test network starts the hubs with `--allow-any-organizer`, `--cors-origin '*'` and
 `--cors-write-origin '*'`, which are for tests only. It has no TLS. A production deployment lists its organizers, names its origins and
-puts a TLS proxy and a per-client rate limit in front of the hub ([Limits](#155-limits)).
+puts a TLS proxy and a per-client rate limit in front of the hub ([Limits](#155-limits)). A warden dials an `https://` hub over `wss` (rustls, system roots).
 
 ### 13.7 Retention
 
