@@ -501,12 +501,30 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// fsyncs each directory once.
+/// Threads [`sync_dirs`] fsyncs on at most.
+const SYNC_THREADS: usize = 16;
+
+/// fsyncs each directory once, several at a time: each fsync waits for a device cache flush,
+/// and concurrent ones share a flush where sequential ones each queue behind the disk's writes.
 pub fn sync_dirs(dirs: &BTreeSet<PathBuf>) -> std::io::Result<()> {
-    for d in dirs {
-        sync_dir(d)?;
-    }
-    Ok(())
+    let dirs: Vec<&PathBuf> = dirs.iter().collect();
+    let threads = dirs.len().min(SYNC_THREADS);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let sync = || -> std::io::Result<()> {
+        while let Some(d) = dirs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            sync_dir(d)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads).map(|_| s.spawn(sync)).collect();
+        let mut r = sync();
+        for t in others {
+            let joined = t.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            r = r.and(joined);
+        }
+        r
+    })
 }
 
 impl BodyStore for FileBodies {
