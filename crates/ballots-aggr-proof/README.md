@@ -45,6 +45,6 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 `BENCHMARK.md` has the measured shards of 10 to 50,000 distinct ballots (`examples/bench.rs`,
 `--features parallel`, 32 threads): on the `bench` fixture with Ligero B4 source proofs, a
-shard of 1,000 ballots takes 0.54 s to aggregate (0.19 s of native re-verification, 0.35 s
-of STARK) and one of 50,000 takes 33 s (10 s and 23 s); they verify in 1.5 and 2.4 ms and
-are 175 and 287 KB. Memory peaks at 14 GiB for 10,000 ballots and 59 GiB for 50,000.
+shard of 1,000 ballots takes 0.50 s to aggregate (0.19 s of native re-verification, 0.31 s
+of STARK) and one of 50,000 takes 34 s (11 s and 22 s); they verify in 1.5 and 2.3 ms and
+are 172 and 284 KB. Memory peaks at 14 GiB for 10,000 ballots and 58 GiB for 50,000.

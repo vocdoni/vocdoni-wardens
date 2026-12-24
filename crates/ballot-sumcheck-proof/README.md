@@ -80,22 +80,21 @@ n = 8 under `bench`), and runs each prover (`stark`, then `fri-b16`, `fri-b4`,
 `RAYON_NUM_THREADS=1` process, six prove runs plus seven verify calls. Peak RSS is read
 from `/proc/self/status` (`VmHWM`), so no GNU `/usr/bin/time` is required.
 
-The current numbers at commit `2524216` (working tree, see `BENCHMARK.md` for the exact state)
-on AMD Ryzen 9 5900XT, rustc 1.99.1 release, warm prove median, proof size and verify median:
+The current numbers at commit `436136e` on AMD Ryzen 9 5900XT, rustc 1.99.1 release, warm prove median, proof size and verify median:
 
 | Prover | ν = 5 prove | ν = 5 proof | ν = 5 verify | ν = 16 prove | ν = 16 proof | ν = 16 verify |
 |---|---|---|---|---|---|---|
-| STARK (P16x4) | 224 ms | 585 KB | 3.3 ms | 775 ms | 613 KB | 3.6 ms |
-| fri-b16 | 320 ms | 130 KB | 3.2 ms | 1547 ms | 163 KB | 7.5 ms |
-| fri-b4 | 147 ms | 191 KB | 4.0 ms | 576 ms | 245 KB | 8.3 ms |
-| basefold-b16 | 308 ms | 98 KB | 2.0 ms | 1245 ms | 123 KB | 4.2 ms |
-| basefold-b4 | 97 ms | 134 KB | 2.5 ms | 380 ms | 177 KB | 5.1 ms |
-| ligero-b16 | 96 ms | 108 KB | 3.0 ms | 457 ms | 192 KB | 7.1 ms |
-| ligero-b4 | 48 ms | 156 KB | 2.5 ms | 168 ms | 273 KB | 5.5 ms |
-| whir-b16 | 185 ms | 82 KB | 2.0 ms | 767 ms | 94 KB | 4.1 ms |
-| whir-b4 | 84 ms | 113 KB | 2.3 ms | 295 ms | 131 KB | 4.8 ms |
-| whir-w6 | 968 ms | 62 KB | 1.7 ms | 3280 ms | 69 KB | 4.0 ms |
-| whir-w5 | 543 ms | 65 KB | 1.8 ms | 1775 ms | 80 KB | 4.0 ms |
+| STARK (P16x4) | 214 ms | 584 KB | 3.1 ms | 770 ms | 615 KB | 3.7 ms |
+| fri-b16 | 327 ms | 135 KB | 3.3 ms | 1605 ms | 166 KB | 7.8 ms |
+| fri-b4 | 152 ms | 192 KB | 4.0 ms | 596 ms | 246 KB | 8.7 ms |
+| basefold-b16 | 307 ms | 96 KB | 2.0 ms | 1256 ms | 123 KB | 4.4 ms |
+| basefold-b4 | 97 ms | 134 KB | 2.5 ms | 378 ms | 175 KB | 4.9 ms |
+| ligero-b16 | 99 ms | 109 KB | 3.0 ms | 449 ms | 191 KB | 6.9 ms |
+| ligero-b4 | 46 ms | 155 KB | 2.4 ms | 169 ms | 272 KB | 5.7 ms |
+| whir-b16 | 198 ms | 82 KB | 2.0 ms | 774 ms | 94 KB | 4.2 ms |
+| whir-b4 | 80 ms | 114 KB | 2.4 ms | 293 ms | 133 KB | 4.6 ms |
+| whir-w6 | 891 ms | 62 KB | 1.7 ms | 3228 ms | 70 KB | 3.9 ms |
+| whir-w5 | 491 ms | 64 KB | 1.8 ms | 1664 ms | 80 KB | 4.0 ms |
 
 At the shared dial WHIR gives the smallest proofs (about seven times under the STARK). At
 the `B4` rate every backend proves faster than the STARK at both sizes, Ligero in under a
@@ -103,6 +102,6 @@ quarter of its time and WHIR in about a third, at half the STARK's memory; at `B
 is still faster and WHIR just under it. The two profiles proven at 100 bits are smaller
 still, 62 to 80 KB (nine times under the STARK), and pay for the bar in prover time: about
 4.5 million single-threaded Blake3 evaluations of grinding and a codeword domain 4× (`W6`)
-or 2× (`W5`) larger than `B16`'s, so they prove in 2.3 to 4.3 times the STARK's time. See
+or 2× (`W5`) larger than `B16`'s, so they prove in 2.2 to 4.2 times the STARK's time. See
 `BENCHMARK.md` for the full method, peak RSS, the exact pinned commands and the reading of
 the numbers.

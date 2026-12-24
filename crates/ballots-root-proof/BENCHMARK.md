@@ -1,6 +1,6 @@
 # Benchmark: one root over 10 to 1,000 shard proofs
 
-Measured on 2026-12-22 on the working tree over commit `4d18cfb`, with the `parallel` feature.
+Measured on 2026-12-22 at commit `436136e`, with the `parallel` feature.
 One root per run holds every shard proof (`n` = number of shard proofs), each shard proof over
 `k = 8` distinct ballot proofs, so each row is one root proof over `n` shard proofs over `8n`
 ballot proofs. The root's cost does not depend on `k`: the gate program is fixed by the shard
@@ -38,13 +38,13 @@ height and the peak RSS.
 
 | shard proofs | ballot proofs | gate rows per shard proof | table height | setup | native pass (verify, replay, execute) | STARK prove | root prove (native + STARK) | verify | root proof | shard proofs replaced | peak RSS |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 10 | 80 | 598 | 8,192 | 7 ms | 2 ms | 25 ms | 27 ms | 1.1 ms | 122 KB | 0.8 MB | 475 MiB |
-| 100 | 800 | 598 | 65,536 | 59 ms | 8 ms | 168 ms | 176 ms | 1.4 ms | 166 KB | 8.0 MB | 1.3 GiB |
-| 1,000 | 8,000 | 598 | 1,048,576 | 0.97 s | 65 ms | 3.02 s | 3.09 s | 1.9 ms | 238 KB | 80 MB | 12.0 GiB |
+| 10 | 80 | 598 | 8,192 | 8 ms | 2 ms | 26 ms | 28 ms | 1.1 ms | 120 KB | 0.8 MB | 479 MiB |
+| 100 | 800 | 598 | 65,536 | 59 ms | 8 ms | 165 ms | 173 ms | 1.4 ms | 166 KB | 8.0 MB | 1.1 GiB |
+| 1,000 | 8,000 | 598 | 1,048,576 | 0.95 s | 63 ms | 3.08 s | 3.14 s | 1.9 ms | 235 KB | 80 MB | 11.7 GiB |
 
-Per shard proof at 1,000: 65 µs of native verification and replay, 3 ms of STARK proving. The
-root over 1,000 shard proofs is 238 KB and verifies in 1.9 ms, against 80 MB of shard proofs
-that verify in about 65 ms on 32 threads, themselves standing for 8,000 ballot proofs.
+Per shard proof at 1,000: 63 µs of native verification and replay, 3.1 ms of STARK proving.
+The root over 1,000 shard proofs is 235 KB and verifies in 1.9 ms, against 80 MB of shard
+proofs that verify in about 63 ms on 32 threads, themselves standing for 8,000 ballot proofs.
 
 ## Reading the numbers
 
@@ -54,9 +54,9 @@ tables at the bench shape, 1,048,576 rows at 1,000. The native pass is small bec
 verifier is one batch-STARK verification per shard proof, 1 ms, in parallel.
 
 Verification is one batch-STARK verification: 1.1 to 1.9 ms. Proof size grows with the log of
-the height, 122 to 238 KB. Memory is about 11 KB per row, as the shard crate's tables, 12 GiB
-at a million rows; the figure before the root, 2.5 GiB at 1,000, is the ballot and shard
-proofs held in memory while they were made.
+the height, 120 to 235 KB. Memory is about 11 KB per row, as the shard crate's tables,
+11.7 GiB at a million rows; the figure before the root, 2.5 GiB at 1,000, is the ballot and
+shard proofs held in memory while they were made.
 
 Caveat. A root proof of this milestone establishes only that the prover holds, for each of the
 `n` slots, openings and challenges on which both final identities of the shard verifier hold
