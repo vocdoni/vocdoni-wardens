@@ -726,6 +726,7 @@ fn open_with(
         }
     }
     let mut conn = Connection::open(path)?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     // Both take effect only on a new file, before WAL: 16 KiB pages suit the large package
     // rows, and `--vacuum` switches an older file to incremental auto-vacuum.
     conn.pragma_update(None, "page_size", 16384)?;
@@ -4137,6 +4138,10 @@ pub fn session_closed(
 /// Read-only connections that serve HTTP reads beside the writer.
 pub const READ_CONNECTIONS: usize = 4;
 
+/// Cached prepared statements per connection. One enqueued row cycles through about 20, and an
+/// LRU cache smaller than that cycle misses on every statement (rusqlite's default is 16).
+pub const STATEMENT_CACHE: usize = 128;
+
 /// Opens a read-only connection to the hub DB (WAL lets it read beside the writer).
 pub fn open_reader(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let conn = Connection::open_with_flags(
@@ -4145,6 +4150,7 @@ pub fn open_reader(path: &std::path::Path) -> Result<Connection, HubStoreError> 
     )?;
     conn.pragma_update(None, "query_only", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     Ok(conn)
 }
 
