@@ -876,15 +876,24 @@ fn next_backoff(cur: Duration, max: Duration) -> Duration {
 
 async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     let mut backoff = sh.timeouts.backoff_min;
+    // Warn once per distinct failure so a hub that stays down does not spam every retry.
+    let mut last_err: Option<String> = None;
     while !sh.is_halted() {
         let attempt = async {
             match connect_and_auth(&sh).await {
                 Ok((sink, stream)) => {
+                    last_err = None;
                     run_session(&sh, sink, stream).await;
                     true
                 }
                 Err(e) => {
-                    tracing::debug!(error = %e, "hub session not established");
+                    let msg = e.to_string();
+                    if last_err.as_deref() == Some(msg.as_str()) {
+                        tracing::debug!(error = %msg, "hub session not established");
+                    } else {
+                        tracing::warn!(error = %msg, "hub session not established");
+                        last_err = Some(msg);
+                    }
                     false
                 }
             }
@@ -1015,6 +1024,8 @@ async fn expiry_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
     config.validate()?;
     let ws_url = config.ws_url()?;
+    // wss needs a process default provider; an already installed one is kept.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     identity::create_data_dir(&config.data_dir)?;
     let lock = store::lock_data_dir(&config.data_dir)?;
     let sk = identity::load_or_create(&config.data_dir)?;

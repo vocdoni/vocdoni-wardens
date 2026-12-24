@@ -217,12 +217,36 @@ fn ws_url_is_derived_from_the_hub_url() {
         "ws://127.0.0.1:8700/v1/wardens/session"
     );
     let c = WardenConfig::with_defaults(
+        "https://hub.example/".into(),
+        "x".into(),
+        TrustedWardens::default(),
+        plain_proofs(),
+    );
+    assert_eq!(c.ws_url().unwrap(), "wss://hub.example/v1/wardens/session");
+    let c = WardenConfig::with_defaults(
         "ftp://h".into(),
         "x".into(),
         TrustedWardens::default(),
         plain_proofs(),
     );
     assert!(c.ws_url().is_err());
+}
+
+/// A `wss` dial reaches the TCP connect (refused here); without TLS it fails earlier with
+/// "TLS support not compiled in".
+#[tokio::test]
+async fn wss_is_dialed_with_tls_compiled_in() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let err = tokio_tungstenite::connect_async(format!("wss://127.0.0.1:{port}/"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, tokio_tungstenite::tungstenite::Error::Io(_)),
+        "{err}"
+    );
 }
 
 #[tokio::test]
