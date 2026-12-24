@@ -652,3 +652,97 @@ fn body_files_restart_scan() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// One request's enqueue group: 175 rows (SPEC.md "Ingest queue"), each body with a proof.
+const HOLD_ROWS: u64 = 175;
+const HOLD_PROOF_LEN: usize = 370_000;
+const HOLD_JOBS: u64 = 40;
+
+/// The p50 hold, in ms, of [`HOLD_JOBS`] enqueue groups (limiter on) while `stagers` threads
+/// stage bodies as requests do.
+fn hold_under_staging(name: &str, stagers: usize) -> f64 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("writer-hold-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis)
+         VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
+        params![EID.as_slice(), [1u8; 32].as_slice()],
+    )
+    .unwrap();
+    let files = wardens_hub::bodies::FileBodies::of(&conn);
+    let mut template = vec![0u8; PACKAGE_LEN];
+    template[0] = 8;
+    let proved = |i: u64| {
+        let mut r = row(i, &template);
+        r.envelope.validity_proof = Some(vec![i as u8; HOLD_PROOF_LEN]);
+        r
+    };
+    let limits = QueueLimits {
+        voter_burst: 10,
+        voter_refill_ms: 60_000,
+        ..LIMITS
+    };
+    let stop = AtomicBool::new(false);
+    let mut held = Vec::new();
+    std::thread::scope(|s| {
+        for t in 0..stagers as u64 {
+            let (files, stop, proved) = (&files, &stop, &proved);
+            s.spawn(move || {
+                let mut i = (t + 1) << 32;
+                while !stop.load(Ordering::Relaxed) {
+                    let staged = files.stage_envelope(&EID, &proved(i).envelope).unwrap();
+                    std::fs::remove_file(&staged.tmp).unwrap();
+                    i += 1;
+                }
+            });
+        }
+        for j in 0..HOLD_JOBS {
+            let job = EnqueueJob {
+                eid: EID,
+                start: 0,
+                end: u64::MAX,
+                voter_cap: u32::MAX,
+                max_rejected: Some(3),
+                close_cap: None,
+                rows: (j * HOLD_ROWS..(j + 1) * HOLD_ROWS).map(proved).collect(),
+            };
+            let staged = hub_store::stage_job(&files, &job).unwrap();
+            let t = Instant::now();
+            let out = hub_store::enqueue_group(
+                &mut conn,
+                &files,
+                &[job],
+                vec![staged],
+                1_000_000,
+                limits,
+            );
+            held.push(ms(t.elapsed()));
+            assert!(matches!(out[..], [Ok(Enqueued::Done(_))]), "{out:?}");
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let p50 = pct(&mut held, 50);
+    println!(
+        "writer hold, {stagers} stagers: p50 {p50:.0} ms, p90 {:.0} ms",
+        pct(&mut held, 90)
+    );
+    p50
+}
+
+/// The enqueue group's hold while requests stage bodies beside it at the hub's staging limit:
+/// the writer's directory fsyncs share device flushes instead of each queueing behind the
+/// stagers' writes. Ignored: about 2 GB of writes; run it in release on the disk under test.
+#[test]
+#[ignore = "about 2 GB of writes: run in release, by hand"]
+fn enqueue_hold_beside_staging() {
+    let alone = hold_under_staging("alone", 0);
+    let beside = hold_under_staging("beside", hub_store::STAGE_SLOTS);
+    assert!(
+        beside <= 5.0 * alone.max(10.0),
+        "hold {beside:.0} ms beside staging, {alone:.0} ms alone"
+    );
+}
