@@ -726,11 +726,9 @@ fn refusal(
         Some(s) => s,
         None => *counts.slots.insert(voter_slots(tx, eid)?),
     };
-    let queued: i64 = tx.query_row(
-        "SELECT queued_rows FROM elections WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?;
+    let queued: i64 = tx
+        .prepare_cached("SELECT queued_rows FROM elections WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
     if used.saturating_add(u(queued)).saturating_add(left) <= u64::from(job.voter_cap) {
         return Ok(None);
     }

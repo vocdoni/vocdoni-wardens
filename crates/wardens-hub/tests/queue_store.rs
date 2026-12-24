@@ -1048,3 +1048,63 @@ fn a_flooding_key_does_not_hold_back_the_voters_batched_with_it() {
     );
     assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 12);
 }
+
+/// Every statement an enqueued row runs stays prepared from row to row, with the per-key
+/// limiter, the rejection count and the voter-cap checks on: a statement prepared again for
+/// each row keeps its run count, and the writer pays a parse and a plan per statement per row.
+#[test]
+fn an_enqueued_rows_statements_stay_prepared() {
+    use rusqlite::StatementStatus;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    let mut conn = store("statement-cache");
+    let limits = QueueLimits {
+        voter_burst: 10,
+        voter_refill_ms: 60_000,
+        ..ROOMY
+    };
+    // 20 queued and 20 coming pass 39: every row takes the voter-cap path.
+    let near_cap = |from: u8| EnqueueJob {
+        voter_cap: 39,
+        max_rejected: Some(3),
+        ..job((from..from + 20).map(|d| row(d, d, d, 10)).collect())
+    };
+    hub_store::enqueue(&mut conn, &[near_cap(1)], NOW, limits).unwrap();
+    let runs = Arc::new(std::sync::Mutex::new(Vec::<(String, i32)>::new()));
+    let seen = runs.clone();
+    let trace = move |e: TraceEvent<'_>| {
+        // A trigger's program reports its own `--` text on its parent statement.
+        if let TraceEvent::Stmt(s, sql) = e
+            && !sql.starts_with("--")
+        {
+            let n = s.get_status(StatementStatus::Run);
+            seen.lock().unwrap().push((sql.to_owned(), n));
+        }
+    };
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+        .unwrap();
+    let out = hub_store::enqueue(&mut conn, &[near_cap(101)], NOW, limits).unwrap();
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
+    let Enqueued::Done(out) = &out[0] else {
+        panic!("{out:?}")
+    };
+    assert!(
+        out[..19].iter().all(|o| matches!(o, O::Queued { .. })),
+        "{out:?}"
+    );
+    assert_eq!(
+        out[19],
+        O::Refused {
+            error: A::VoterCapReached
+        }
+    );
+    let mut by_sql: std::collections::BTreeMap<String, Vec<i32>> = Default::default();
+    for (sql, n) in runs.lock().unwrap().iter() {
+        by_sql.entry(sql.clone()).or_default().push(*n);
+    }
+    let fresh: Vec<&String> = (by_sql.iter())
+        .filter(|(_, n)| n.len() > 1 && n.iter().all(|r| *r == n[0]))
+        .map(|(sql, _)| sql)
+        .collect();
+    assert!(fresh.is_empty(), "prepared again for each row: {fresh:#?}");
+}
