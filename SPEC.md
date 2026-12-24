@@ -3326,7 +3326,13 @@ residual bound under [Proven complaints](#10-proven-complaints).
   `commit_hold_ms`), the ballot bodies stored and their bytes, and the bodies found damaged since
   start-up (`body_corrupt_total`), and the WAL checkpoints of the checkpoint task, its `RESTART`s
   and those the writer forced ([Ingest queue](#65-ingest-queue)). Each batch is logged at `debug`, and the totals
-  of each minute at `info`, the writer holds with them.
+  of each minute at `info`, the writer holds with them. Since start-up it also counts its `Busy`
+  answers by cause (`busy`: the body budget, admission seats, the close-time cap, the election's
+  queue, the hub's queue, a cap passed in the enqueue transaction, the complaint and Ready answer
+  budget, large-read seats; body reads count below), and the warden responses (acks, NACKs and
+  the rest) dropped because their election's worker queue (1,024 commands) was full
+  (`responses_dropped`, with a `warn` at most every 10 s). A dropped ack costs its offer a
+  timeout, a dropped NACK goes unseen.
 - Body reads (`GET /bodies/{body_hash}`, [Body route](#body-route)) take no database reader and no
   heavy-read seat. A committee member's fetch token holds at most 16 seats per election, ν × 16 per
   election in all; every other read, and a member's beyond 16, shares `--body-reads` seats (default
@@ -3396,7 +3402,7 @@ a hub test fails when the two differ and when a route is missing from it.
 | `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`, `electionCount` (committees it is on), `connectedSince` (the open session's start) and `lastSeen` (when the hub last recorded this warden: now while connected, else the end of its last session, or its start if the hub stopped uncleanly; `null` if never seen). Informational; never a trust anchor |
 | `/wardens/{wardenId}` | One registered warden as in the list; 4045 for an id not in the registry |
 | `/search?q=` | `q` is an election id or `<electionId>/<pkgDigest>`; the hits are `{type, electionId, pkgDigest?}` |
-| `/metrics` | Ingest metrics of this hub since it started, from memory ([Sizing under load](#134-sizing-under-load)): the last 64 batches' phase times, each committee member's totals and last 64 custody offers, the last minute's totals, and the writer's hold times with the ballot bodies stored (counted in the database) |
+| `/metrics` | Ingest metrics of this hub since it started, from memory ([Sizing under load](#134-sizing-under-load)): the last 64 batches' phase times, each committee member's totals and last 64 custody offers, the last minute's totals, the writer's hold times with the ballot bodies stored (counted in the database), the `Busy` answers by cause and the warden responses dropped on a full worker queue |
 
 The API never serves a package, a proof, a complaint or a delivery ciphertext whole. A ballot's
 header and each `cd_i` are read out of the stored package by byte range, and the `cts` table is
