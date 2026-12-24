@@ -217,6 +217,8 @@ enum Job {
         reply: Reply,
         /// `None` for an injected push, which is not counted.
         bytes: Option<InboundBytes>,
+        /// A routed custody offer's batch and routing number (`Shared::latest_offers`).
+        offer: Option<(u32, u64)>,
     },
     Reconcile,
     /// Upload the proved complaints the hub has not accepted yet.
@@ -245,6 +247,10 @@ struct Shared<A: HubApi> {
     upload_retry: Mutex<HashMap<(ElectionId, Digest), (u32, tokio::time::Instant)>>,
     /// Wire bytes of the pushes held in election queues (`MAX_INBOUND_BYTES`).
     inbound: Arc<AtomicUsize>,
+    /// Per election, the batch and routing number of the newest custody offer queued: an older
+    /// offer of that batch still queued is skipped (SPEC.md "Custody", superseded offers).
+    latest_offers: Mutex<HashMap<ElectionId, (u32, u64)>>,
+    offer_seq: AtomicU64,
 }
 
 impl<A: HubApi + 'static> Shared<A> {
@@ -270,6 +276,7 @@ impl<A: HubApi + 'static> Shared<A> {
     /// Drops the session's entries of an election that has no more work (SPEC.md "Retention").
     fn forget(&self, eid: &ElectionId) {
         lock(&self.synced).remove(eid);
+        lock(&self.latest_offers).remove(eid);
         lock(&self.upload_retry).retain(|(e, _), _| e != eid);
         lock(&self.node.core.upload_sigs).retain(|(e, _), _| e != eid);
     }
@@ -392,9 +399,23 @@ impl<A: HubApi + 'static> Shared<A> {
             workers.push(handle);
             tx
         });
+        let offer = match &job {
+            Job::Push { offer, .. } => *offer,
+            _ => None,
+        };
         // Sent under the `queues` lock: a worker releasing its queue relies on it.
         match tx.try_send(job) {
-            Ok(()) => true,
+            Ok(()) => {
+                // Recorded once queued, so a dropped offer never makes an older one skipped.
+                if let Some(o) = offer {
+                    let mut latest = lock(&self.latest_offers);
+                    let e = latest.entry(eid).or_insert(o);
+                    if o.1 > e.1 {
+                        *e = o;
+                    }
+                }
+                true
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::warn!(
                     election = %hex32(&eid),
@@ -405,6 +426,41 @@ impl<A: HubApi + 'static> Shared<A> {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
+    }
+
+    /// Queues hub push `msg` on its election's worker as the session reader does, a custody offer
+    /// numbered as the newest of its batch; `false` if it was dropped.
+    fn enqueue_push(
+        self: &Arc<Self>,
+        eid: ElectionId,
+        msg: HubToWarden,
+        reply: Reply,
+        bytes: Option<InboundBytes>,
+    ) -> bool {
+        let offer = match &msg {
+            HubToWarden::CustodyOffer { batch_no, .. } => Some((
+                *batch_no,
+                self.offer_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            )),
+            _ => None,
+        };
+        let msg = Box::new(msg);
+        self.enqueue(
+            eid,
+            Job::Push {
+                msg,
+                reply,
+                bytes,
+                offer,
+            },
+        )
+    }
+
+    /// True if a custody offer of batch `n` routed after number `seq` is queued for `eid`.
+    fn superseded(&self, eid: &ElectionId, n: u32, seq: u64) -> bool {
+        lock(&self.latest_offers)
+            .get(eid)
+            .is_some_and(|&(b, s)| b == n && s > seq)
     }
 
     /// Queues one reconciliation per non-terminal election (at most one pending each).
@@ -501,17 +557,11 @@ impl<A: HubApi + 'static> Shared<A> {
                     budget: self.inbound.clone(),
                     len,
                 };
-                self.enqueue(
-                    eid,
-                    Job::Push {
-                        msg: Box::new(frame.msg),
-                        reply: Reply::Socket {
-                            id: frame.id,
-                            out: out.clone(),
-                        },
-                        bytes: Some(bytes),
-                    },
-                );
+                let reply = Reply::Socket {
+                    id: frame.id,
+                    out: out.clone(),
+                };
+                self.enqueue_push(eid, frame.msg, reply, Some(bytes));
             }
             None => {
                 out.send(Frame {
@@ -550,7 +600,17 @@ async fn worker<A: HubApi + 'static>(
             _ = sh.halted() => return,
         };
         match job {
-            Job::Push { msg, reply, bytes } => {
+            // Safe unanswered: the hub counts acks of the current `D_b` and silence on the current
+            // offer only, and the newer offer holds every package left that a NACK would name.
+            Job::Push {
+                offer: Some((n, seq)),
+                ..
+            } if sh.superseded(&eid, n, seq) => {
+                tracing::debug!(election = %hex32(&eid), batch_no = n, "custody offer superseded by a queued one; skipped");
+            }
+            Job::Push {
+                msg, reply, bytes, ..
+            } => {
                 // After the close, a reconciliation sends the Ready or progress and uploads
                 // the complaints the hub lacks.
                 let follow = matches!(
@@ -1061,6 +1121,8 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         link,
         upload_retry: Mutex::default(),
         inbound: Arc::default(),
+        latest_offers: Mutex::default(),
+        offer_seq: AtomicU64::new(0),
     });
     let main = vec![
         tokio::spawn(session_loop(sh.clone())),
@@ -1186,6 +1248,7 @@ impl WardenHandle {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
                 bytes: None,
+                offer: None,
             },
         ))
     }
@@ -1203,9 +1266,59 @@ impl WardenHandle {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
                 bytes: None,
+                offer: None,
             },
         );
         rx.await.unwrap_or(None)
+    }
+}
+
+/// Test hook: the per-election queues of a session over `node`, with no socket and no timers.
+#[cfg(feature = "test-hooks")]
+pub struct ElectionQueues<A: HubApi + 'static> {
+    shared: Arc<Shared<A>>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl<A: HubApi + 'static> ElectionQueues<A> {
+    pub fn new(node: Node<A>, timeouts: NodeTimeouts) -> Self {
+        let shared = Arc::new(Shared {
+            node,
+            ws_url: String::new(),
+            timeouts,
+            stop: watch::Sender::new(false),
+            queues: Mutex::default(),
+            reconcile_queued: Mutex::default(),
+            synced: Mutex::default(),
+            workers: Mutex::default(),
+            link: Arc::default(),
+            upload_retry: Mutex::default(),
+            inbound: Arc::default(),
+            latest_offers: Mutex::default(),
+            offer_seq: AtomicU64::new(0),
+        });
+        ElectionQueues { shared }
+    }
+
+    /// Queues `msg` as the session reader queues a hub push; the answer's receiver, which errs
+    /// if the push is dropped or skipped unanswered. `None` for a push without an election.
+    pub fn push(&self, msg: HubToWarden) -> Option<oneshot::Receiver<Option<WardenToHub>>> {
+        let eid = election_of(&msg)?;
+        let (tx, rx) = oneshot::channel();
+        (self.shared).enqueue_push(eid, msg, Reply::Direct(tx), None);
+        Some(rx)
+    }
+
+    pub fn node(&self) -> &Node<A> {
+        &self.shared.node
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl<A: HubApi + 'static> Drop for ElectionQueues<A> {
+    fn drop(&mut self) {
+        self.shared.stop.send_replace(true);
+        self.shared.abort_workers();
     }
 }
 

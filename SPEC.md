@@ -418,6 +418,11 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   part as one message, chunked like any other). The re-offer of the rest after a NACK, a
   re-admission offer and the re-push to a member that reconnects are each built for that member's
   own index.
+- **Superseded offers.** A warden handles one election's pushes in order. A custody offer for
+  which a newer offer of the same batch (`batch_no`) is already queued is dropped unanswered,
+  nothing stored or signed for it: the hub counts acks of the current `D_b` and silence on the
+  current offer only, and every package of the older offer that is still in the batch, and that a
+  NACK would name, is in the newer one.
 - **The verified set.** A warden acks only bodies it fetched and checked itself: eligibility,
   voter signature and proof against the election's signed params and registered policy, and
   `cast_at` not over `CLOCK_SKEW` ahead of its clock. A body that passes is recorded with the

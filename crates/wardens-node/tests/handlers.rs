@@ -2351,3 +2351,32 @@ async fn announced_bodies_are_checked_and_reported() {
         (2, 1)
     );
 }
+
+/// SPEC.md "Custody", superseded offers: of two offers of one batch queued at once only the newer
+/// is answered, with one signature and one store; the older one gets no answer.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn an_offer_superseded_while_queued_is_skipped_unanswered() {
+    let mut h = Harness::new("custody_superseded", election(&[0, 1, 2], 2, 2, 1, 4, 9));
+    h.ready().await;
+    let (p0, p1) = (h.ballot(0, &[1]), h.ballot(1, &[0]));
+    let first = h.offer(0, h.head, &[p0, p1.clone()]);
+    let second = h.offer(0, h.head, &[p1]);
+    let HubToWarden::CustodyOffer { d_b, .. } = second else {
+        unreachable!()
+    };
+    let q = wardens_node::session::ElectionQueues::new(h.node, test_timeouts());
+    // Both are queued before the election's worker first runs (one-thread runtime).
+    let (r1, r2) = (q.push(first).unwrap(), q.push(second).unwrap());
+    let r2 = r2.await;
+    let Ok(Some(WardenToHub::CustodyAck(ack))) = r2 else {
+        panic!("expected CustodyAck, got {r2:?}");
+    };
+    assert_eq!((ack.batch_no, ack.d_b), (0, d_b));
+    assert!(r1.await.is_err(), "the older offer is not answered");
+    assert_eq!(q.node().metrics().acks_signed, 1);
+    let db = rusqlite::Connection::open(h.dir.join(wardens_node::DB_FILE)).unwrap();
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM acks"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM packages"), 1);
+}
