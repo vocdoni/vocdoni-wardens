@@ -4537,12 +4537,15 @@ impl Db {
         .map_err(|e| HubError::Join(e.to_string()))?
     }
 
-    /// Waits until no closure holds the connection (used by kill/shutdown so nothing of this
+    /// Waits until no closure holds the connection and no body is being linked (used by kill/shutdown so nothing of this
     /// hub instance writes after they return).
     pub async fn quiesce(&self) {
-        let conn = self.conn.clone();
+        let (conn, files) = (self.conn.clone(), self.files());
         let _ = tokio::task::spawn_blocking(move || {
             drop(conn.lock().unwrap_or_else(|p| p.into_inner()));
+            if let Some(files) = files {
+                files.quiesce();
+            }
         })
         .await;
     }

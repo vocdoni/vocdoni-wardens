@@ -1149,7 +1149,7 @@ fn check_files_with(
         };
         seen.insert((f.eid, hash, f.env));
         let Some(&(id, len, env_len, purged)) = rows.get(&(f.eid, hash)) else {
-            if !live || !settling(conn, &f.eid, &hash, &f.path)? {
+            if !live || !settling(conn, files, &f.eid, &hash, &f.path)? {
                 out.push(format!("{}: no body row", f.path.display()));
             }
             continue;
@@ -1163,7 +1163,7 @@ fn check_files_with(
                 ));
             }
         } else if purged {
-            if live && !f.path.exists() {
+            if live && (files.is_linking(&f.eid, &hash) || !f.path.exists()) {
                 continue;
             }
             out.push(format!(
@@ -1211,15 +1211,17 @@ fn read_once(path: &std::path::Path, drop_cache: bool) -> std::io::Result<Vec<u8
     Ok(bytes)
 }
 
-/// True while a file with no row in the check's snapshot is one the writer is settling: its row
-/// exists now, or the file is under a minute old (linked, not yet committed).
+/// True while a file with no row in the check's snapshot is one the hub is settling: its enqueue
+/// group is in progress, its row exists now, or the file is under a minute old.
 fn settling(
     conn: &Connection,
+    files: &FileBodies,
     eid: &ElectionId,
     hash: &Digest,
     path: &std::path::Path,
 ) -> Result<bool, HubStoreError> {
-    if body_at(conn, eid, hash)?.is_some() {
+    // The group first: once it is cleared the row, or no file, is there.
+    if files.is_linking(eid, hash) || body_at(conn, eid, hash)?.is_some() {
         return Ok(true);
     }
     let age = std::fs::metadata(path)

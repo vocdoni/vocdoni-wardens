@@ -1301,9 +1301,9 @@ the status route. The triggers keep the invariants: a row is inserted only while
 `queued_bytes` and `queue_head` (the lowest `seq` still queued, `next_seq` when none) follow every
 insert and delete.
 
-**Storage.** Each envelope is written once, as one file, and only the hub's writer task, which
-also runs every transaction, gives a file its address or unlinks one, so the two never
-interleave. A body is the public form as admitted (`postcard(BallotEnvelope)` with
+**Storage.** Each envelope is written once, as one file. Only the enqueue task and the writer (the
+one connection that runs every transaction) give a file its address, and only the writer unlinks
+one. A body is the public form as admitted (`postcard(BallotEnvelope)` with
 `validity_proof` None, so it keeps its version byte) followed by its ballot proof, at its address
 `H("body", bytes)`: the file `<data-dir>/bodies/<election hex>/<aa>/<body_hash hex>` (`aa` its
 first byte), which holds exactly those bytes; hub.db holds none of them. A `ballot_bodies` row
@@ -1317,16 +1317,26 @@ copy, at most 4 MiB, outside the body budget), every file fsynced before the job
 staged file paired with its own row by position, never by completion order; a request whose
 staging fails unlinks what it wrote. A 125-body request of 490 KB bodies stages in about 20 ms
 instead of 70 to 80 ms. Staging an election's first body also creates its 256 `<aa>` directories
-under one fsync, once per process, so the writer creates none under its transaction. In the
-enqueue group the writer inserts the row after every check of that transaction passed; only for
-an inserted row it adds the address to the unlogged set (below)
-and hard-links the temporary file to the address (a file left there by a deleted row of the same
-bytes is replaced), fsyncs each touched directory once per group (16 at once, sharing device
-flushes), then commits; the 202 follows
-the commit, and only then is each temporary file unlinked by its own name. A row not inserted
-(`AlreadyQueued`, `AlreadyLogged`, `Full`, refused) has only its temporary file unlinked; an
-address is never unlinked on that path. When a transaction rolls back (also the group's, before
-each job is tried alone), each address it linked is unlinked unless a row holds it. An
+under one fsync, once per process, so the writer creates none under its transaction. The enqueue
+task collects a group and, before it asks for the writer, notes the group's addresses as
+unlogged (below), hard-links each temporary file to its address (a file already there, of a deleted
+row or a live one of the same bytes, is replaced by a rename, so a reader never finds the address
+empty) and fsyncs each touched directory once (16 at once, sharing device flushes). So every file
+is durable at its address before the transaction that inserts its row begins, and the writer does
+no file work for it but one lookup per inserted row: only the writer unlinks, so a file found
+there stays until the commit, and one that a drained unlink of a deleted row (below) took since is
+linked again and fsynced inside the transaction. That is also what the writer does for the whole
+group when a link or an fsync failed before it (it relies on the filesystem stopping on a failed
+journal write, as ext4 and XFS do: a second fsync alone can succeed after a failed one). The 202
+follows the commit. Then, still on the
+writer, each address of the group that no row holds with its proof is unlinked (a refused row, a
+job that failed, a package logged and purged). Off the writer, once the group is answered, the
+enqueue task fsyncs the directories of those unlinks, and only then removes each temporary file by
+its own name. A crash at any point before that leaves the temporary files, by which the start-up
+clears the same addresses in the same order; a group the writer never took, because the hub
+stopped, or one with an address that could not be cleared or fsynced, keeps them for the same
+reason. When a transaction rolls back (also the group's, before each job is tried
+alone), each address it linked itself is unlinked unless a row holds it. An
 `AFTER DELETE` trigger lists a deleted row's address in `body_unlinks` in the same transaction;
 after every writer job, before the next, the writer unlinks each listed file (and its `.env`)
 unless a row with that address exists again, fsyncs the directories and deletes the entries, at
@@ -1354,8 +1364,9 @@ logged before schema 20 have no body and are found by digest (a partial index). 
 reads a body by `(election_id, body_hash)` through the body store: the whole file, or the
 envelope as its first `env_len` bytes or its `.env` file; `GET /batches/{n}/packages` copies each
 stored envelope into `postcard(entry) || varint(k) || envelopes` without decoding it. The hub keeps
-in memory the addresses of the bodies of queued and held packages (the unlogged set): the writer
-adds one before its file is linked and drops it after the commit that logs or deletes its row
+in memory the addresses of the bodies of queued and held packages (the unlogged set), and those of
+the enqueue group in progress from before their files are linked until its addresses are cleared: the writer
+adds an inserted row's and drops it after the commit that logs or deletes its row
 (a temporary trigger of the writer's connection notes the logged ones), and the start-up rebuilds
 it from the queue and the quarantine. Measured on the hub's host (8 readers, 300 bodies/s), one
 file per body keeps the `202` at p50 7.4 ms, p99 141.7 ms and max 536.6 ms, the writer's hold
@@ -1366,8 +1377,8 @@ each queued or held body it loads (one BLAKE3 of the public form, off the writer
 its row's `pkg_digest` counts in `body_corrupt_total` too and is refused `CustodyRefused` (a held
 one is not offered), as the digest-only offer would otherwise put damaged commitments into the
 hub's sums and fail the freeze. Before the hub serves, the
-start-up unlinks, for each file left in a `tmp/`, the address it names unless a row holds it,
-then the file itself; drains `body_unlinks`; and checks that the file of every queued and held
+start-up unlinks, for each file left in a `tmp/`, the address it names unless a row holds it with
+its proof, fsyncs those directories, then removes the files; drains `body_unlinks`; and checks that the file of every queued and held
 row exists with its `len`: a row that fails is logged at `error`, counted in
 `body_corrupt_total` and refused `CustodyRefused` (a held one is dropped). After it serves, a
 background task compares the body directory with the table, as `--check-bodies` does, logging
@@ -1453,7 +1464,8 @@ from all requests in one IMMEDIATE transaction; if it fails, each request's enve
 in a transaction of their own, so one request cannot fail the others. Once a minute the writer
 logs at `info` its group commits (`enqueue_groups`, one fsynced transaction each), their rows
 (`enqueue_rows`) and the p95 and the maximum of their wait for the writer mutex
-(`writer_wait_ms_p95`, `writer_wait_ms_max`). The enqueue transaction decides every outcome: it
+(`writer_wait_ms_p95`, `writer_wait_ms_max`), and the time spent linking and fsyncing their bodies
+before it (`link_ms`). The enqueue transaction decides every outcome: it
 repeats the lookups above against the log, the quarantine and the queue, refuses a voter with
 `max_rejected_per_voter` rejected packages (`TooManyRejected`), a `cast_at`
 below the voter's latest held or queued one (`CastAtBehind`), a voter with
@@ -3471,8 +3483,8 @@ the hub does not hold, also one it deleted at once (a refused, dropped or reject
 malformed id or hash; 503 with `Retry-After` is a seat or rate limit ([Sizing under
 load](#134-sizing-under-load)). `Cache-Control` is `public, max-age=3600` while the body is not
 logged yet, `public, max-age=31536000, immutable` once it is, and `no-store` on every 4xx and 5xx.
-The hub keeps the unlogged hashes in memory, so a body logged a moment ago can still carry the
-short header. The route holds no ciphertext (a body is the envelope and its proof) and has no
+The hub keeps the unlogged hashes in memory and looks before and after it reads the file, so a body
+refused during the read, or logged a moment ago, carries the short header. The route holds no ciphertext (a body is the envelope and its proof) and has no
 listing.
 
 The route honours one byte range (`Range: bytes=a-b`, `bytes=a-` or `bytes=-n`), so a reader that

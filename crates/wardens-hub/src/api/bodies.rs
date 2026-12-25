@@ -294,6 +294,8 @@ async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Ser
     let range = requested_range(headers);
     let bodies = app.bodies.clone();
     let (read, unlogged) = blocking(move || {
+        // Before and after the read: a refused body may be unlinked, and leave the set, during it.
+        let before = bodies.unlogged(&eid, &hash);
         let read = match range {
             Some(r) => bodies.read_range(&eid, &hash, r)?,
             None => match bodies.read(&eid, &hash)? {
@@ -306,7 +308,8 @@ async fn serve(app: &AppState, id: &str, hash: &str, headers: &HeaderMap) -> Ser
                 BodyRead::Missing => RangeRead::Missing,
             },
         };
-        let unlogged = matches!(read, RangeRead::Slice { .. }) && bodies.unlogged(&eid, &hash);
+        let unlogged =
+            matches!(read, RangeRead::Slice { .. }) && (before || bodies.unlogged(&eid, &hash));
         std::io::Result::Ok((read, unlogged))
     })
     .await
