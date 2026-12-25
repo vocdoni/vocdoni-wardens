@@ -160,6 +160,8 @@ pub enum BusyCause {
     ElectionQueue,
     /// The hub's queue is at its byte cap, which follows free disk.
     HubQueue,
+    /// Under 2 GiB free on the data directory's filesystem.
+    LowDisk,
     /// A queue cap would be passed in the enqueue transaction.
     EnqueueCap,
     /// Complaint and Ready answers fill their budget.
@@ -178,6 +180,7 @@ pub struct BusyView {
     pub close_cap: u64,
     pub election_queue: u64,
     pub hub_queue: u64,
+    pub low_disk: u64,
     pub enqueue_cap: u64,
     pub answer_budget: u64,
     pub heavy_reads: u64,
@@ -338,6 +341,7 @@ impl Metrics {
             BusyCause::CloseCap => &mut b.close_cap,
             BusyCause::ElectionQueue => &mut b.election_queue,
             BusyCause::HubQueue => &mut b.hub_queue,
+            BusyCause::LowDisk => &mut b.low_disk,
             BusyCause::EnqueueCap => &mut b.enqueue_cap,
             BusyCause::AnswerBudget => &mut b.answer_budget,
             BusyCause::HeavyReads => &mut b.heavy_reads,
@@ -526,6 +530,7 @@ mod tests {
         m.busy(BusyCause::CloseCap);
         m.busy(BusyCause::ElectionQueue);
         m.busy(BusyCause::HubQueue);
+        m.busy(BusyCause::LowDisk);
         m.busy(BusyCause::EnqueueCap);
         m.busy(BusyCause::AnswerBudget);
         m.busy(BusyCause::HeavyReads);
@@ -535,6 +540,7 @@ mod tests {
             close_cap: 1,
             election_queue: 1,
             hub_queue: 1,
+            low_disk: 1,
             enqueue_cap: 1,
             answer_budget: 1,
             heavy_reads: 1,

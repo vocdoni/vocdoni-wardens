@@ -484,6 +484,8 @@ export interface components {
       heavyReads: number;
       /** Format: int64 */
       hubQueue: number;
+      /** Format: int64 */
+      lowDisk: number;
     };
     /** @description A census election's eligibility. */
     CensusEligibility: {
