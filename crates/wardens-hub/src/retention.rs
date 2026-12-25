@@ -43,37 +43,62 @@ pub(crate) async fn run(app: AppState) {
 }
 
 /// Purges every terminal election whose purge has not ended, then goes on with the vacuum run
-/// `pace` and, once it ends, owes the WAL a truncation. Returns the elections purged and whether the
-/// vacuum ended.
+/// `pace` and, once it ends, owes the WAL a truncation. Returns the elections purged and whether
+/// the vacuum ended; one whose purge fails is logged, left for the next pass and stops no other.
 pub async fn purge_all(
     app: &AppState,
     pace: &mut VacuumPace,
 ) -> Result<(Vec<ElectionId>, bool), HubError> {
     let todo = app.db.read(store::unpurged).await?;
-    let files = app.db.files().ok_or(HubError::Stopped)?;
-    for eid in &todo {
-        let (eid, started, mut steps) = (*eid, Instant::now(), 1u32);
-        while !app
-            .db
-            .write({
-                let files = files.clone();
-                move |c| store::purge_step_with(c, &files, &eid, now_ms())
-            })
-            .await?
-        {
-            steps += 1;
+    let mut done = Vec::with_capacity(todo.len());
+    for eid in todo {
+        match purge_one(app, eid).await {
+            Ok(()) => done.push(eid),
+            Err(HubError::Stopped) => return Err(HubError::Stopped),
+            Err(e) => {
+                tracing::warn!(election = %hex32(&eid), error = %e, "purge failed; retrying later")
+            }
         }
-        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        tracing::info!(election = %hex32(&eid), steps, ms, "election data purged");
     }
     // Also after a stop between a purge and its vacuum: the free list says what is left.
     let Some(freed) = give_back(app, pace).await? else {
-        return Ok((todo, false));
+        return Ok((done, false));
     };
-    if freed > 0 || !todo.is_empty() {
+    if freed > 0 || !done.is_empty() {
         app.wal.owe_truncate();
     }
-    Ok((todo, true))
+    Ok((done, true))
+}
+
+/// Every purge step of one election, each followed by a pause as long as it held the writer, so
+/// other elections' writes get at least half the time.
+async fn purge_one(app: &AppState, eid: ElectionId) -> Result<(), HubError> {
+    let (started, mut steps) = (Instant::now(), 0u32);
+    let files = app.db.files().ok_or(HubError::Stopped)?;
+    loop {
+        let f = files.clone();
+        let (ended, held) = app
+            .db
+            .write_held(move |c| store::purge_step_with(c, &f, &eid, now_ms()))
+            .await?;
+        if ended {
+            break;
+        }
+        steps += 1;
+        pause(app, held).await?;
+    }
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(election = %hex32(&eid), steps, ms, "election data purged");
+    Ok(())
+}
+
+/// Sleeps `d`, or ends the pass if the hub stops.
+async fn pause(app: &AppState, d: Duration) -> Result<(), HubError> {
+    tokio::select! {
+        biased;
+        _ = app.dead.wait() => Err(HubError::Stopped),
+        _ = tokio::time::sleep(d) => Ok(()),
+    }
 }
 
 /// `incremental_vacuum` steps paced to a hold budget ([`VacuumPace`]), each followed by a pause
@@ -112,11 +137,6 @@ async fn give_back(app: &AppState, pace: &mut VacuumPace) -> Result<Option<i64>,
             }
             return Ok(Some(run.freed));
         }
-        let pause = pace.record(pages, held);
-        tokio::select! {
-            biased;
-            _ = app.dead.wait() => return Err(HubError::Stopped),
-            _ = tokio::time::sleep(pause) => {}
-        }
+        pause(app, pace.record(pages, held)).await?;
     }
 }
