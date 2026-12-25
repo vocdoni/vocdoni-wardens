@@ -385,6 +385,17 @@ fn same_rows(rows: &[Row], damaged: &[store::Damaged], seqs: &[u64]) -> bool {
     got == want
 }
 
+/// True while the election has a queued row. Rows leave the queue by its worker only, so a non-empty
+/// queue needs no more; an empty one is read again behind the writer, as an enqueue begun before
+/// `end` may still be committing.
+async fn queue_waiting(db: &store::Db, eid: ElectionId) -> Result<bool, HubError> {
+    let nonempty = move |c: &rusqlite::Connection| store::queue_nonempty(c, &eid);
+    match db.worker_query(nonempty).await {
+        Ok(false) => db.read(nonempty).await,
+        r => r,
+    }
+}
+
 /// Sleeps until `at`, or forever without one.
 async fn sleep_until(at: Option<Instant>) {
     match at {
@@ -559,7 +570,7 @@ impl Worker {
     ) -> Result<Option<Worker>, HubError> {
         let Some((e, flags)) = app
             .db
-            .read(move |c| {
+            .worker_query(move |c| {
                 let e = store::load_election(c, &eid)?;
                 Ok(e.map(|e| {
                     let more = store::warden_flags(c, &eid)
@@ -871,7 +882,7 @@ impl Worker {
         let pre = self
             .app
             .db
-            .read(move |c| {
+            .worker_query(move |c| {
                 let head = store::log_len_and_head(c, &eid)?;
                 if !readmission {
                     return Ok((Vec::new(), head));
@@ -912,7 +923,7 @@ impl Worker {
             let r = self
                 .app
                 .db
-                .read(move |c| {
+                .worker_query(move |c| {
                     let Some((_, envelopes)) = store::batch(c, &*bodies, &eid, 0)? else {
                         return Ok(None);
                     };
@@ -947,7 +958,7 @@ impl Worker {
         {
             let bodies = self.app.bodies.clone();
             let read = (self.app.db)
-                .read(move |c| store::envelopes_of(c, &*bodies, &eid, &[d]))
+                .worker_query(move |c| store::envelopes_of(c, &*bodies, &eid, &[d]))
                 .await;
             if let Ok(mut envs) = read
                 && let Some(mut e) = envs.pop()
@@ -1230,12 +1241,7 @@ impl Worker {
             return Ok(());
         }
         let eid = self.eid;
-        let waiting = match self
-            .app
-            .db
-            .read(move |c| store::queue_nonempty(c, &eid))
-            .await
-        {
+        let waiting = match queue_waiting(&self.app.db, eid).await {
             Ok(w) => w,
             Err(e) => return self.db_failed("read the queue", &e),
         };
@@ -1262,7 +1268,12 @@ impl Worker {
             }
             crash_point!(self, AfterQueueSweep);
         }
-        let held = match self.app.db.read(move |c| store::any_held(c, &eid)).await {
+        let held = match self
+            .app
+            .db
+            .worker_query(move |c| store::any_held(c, &eid))
+            .await
+        {
             Ok(h) => h,
             Err(e) => return self.db_failed("count held packages", &e),
         };
@@ -1341,7 +1352,7 @@ impl Worker {
         let picked = self
             .app
             .db
-            .read(move |c| {
+            .worker_query(move |c| {
                 // SPEC.md "Admission-time complaints": parked packages pass every hold cap, so
                 // what the quarantine retains is bounded here, before anything is offered.
                 let full = match held_bound {
@@ -1786,7 +1797,7 @@ impl Worker {
             .collect();
         self.app
             .db
-            .read(move |c| {
+            .worker_query(move |c| {
                 let digests: Vec<Digest> = keys.iter().map(|k| k.1).collect();
                 let nonces: Vec<_> = keys.iter().map(|k| (k.2, k.3)).collect();
                 let in_log = store::digest_or_nonce_in_log(c, &eid, &digests, &nonces)?;
@@ -1879,7 +1890,7 @@ impl Worker {
         let seqs = match self
             .app
             .db
-            .read(move |c| store::offered_seqs(c, &eid))
+            .worker_query(move |c| store::offered_seqs(c, &eid))
             .await
         {
             Ok(s) => s,
@@ -1925,7 +1936,7 @@ impl Worker {
         let held = match self
             .app
             .db
-            .read(move |c| store::held_since(c, &eid, now.saturating_sub(timeout)))
+            .worker_query(move |c| store::held_since(c, &eid, now.saturating_sub(timeout)))
             .await
         {
             Ok(h) => h,
@@ -1971,7 +1982,9 @@ impl Worker {
             let one = match self
                 .app
                 .db
-                .read(move |c| store::load_held(c, &*bodies, &eid, &[d], usize::MAX, nu))
+                .worker_query_bodies(move |c| {
+                    store::load_held(c, &*bodies, &eid, &[d], usize::MAX, nu)
+                })
                 .await
             {
                 Ok(h) => h,
@@ -1998,7 +2011,7 @@ impl Worker {
             let held = match self
                 .app
                 .db
-                .read(move |c| {
+                .worker_query_bodies(move |c| {
                     let max = wardens_protocol::wire::MAX_BATCH_BYTES;
                     store::load_held(c, &*bodies, &eid, &w2, max, nu)
                 })
@@ -2732,7 +2745,7 @@ impl Worker {
             let read = self
                 .app
                 .db
-                .read(move |c| store::announce_rows(c, &eid, from, MAX_ANNOUNCE_ITEMS))
+                .worker_query(move |c| store::announce_rows(c, &eid, from, MAX_ANNOUNCE_ITEMS))
                 .await;
             let (first_seq, mut rows) = match read {
                 Ok(r) => r,
@@ -3058,7 +3071,7 @@ impl Worker {
         let r = self
             .app
             .db
-            .read(move |c| {
+            .worker_query(move |c| {
                 let Some(manifest) = store::stored_manifest(c, &eid)? else {
                     return Ok(None);
                 };
@@ -3089,7 +3102,7 @@ impl Worker {
         match self
             .app
             .db
-            .read(move |c| store::stored_ready(c, &eid, index))
+            .worker_query(move |c| store::stored_ready(c, &eid, index))
             .await
         {
             Ok(Some((stored, _, _))) if stored == ready => return Ok(HubToWarden::Ok),
@@ -3354,7 +3367,7 @@ impl Worker {
         let complete = match self
             .app
             .db
-            .read(move |c| store::complete_readys(c, &eid))
+            .worker_query(move |c| store::complete_readys(c, &eid))
             .await
         {
             Ok(v) => v,
@@ -3467,7 +3480,7 @@ impl Worker {
         let pre = self
             .app
             .db
-            .read(move |c| {
+            .worker_query(move |c| {
                 let cert = store::freeze_certificate(c, &eid)?;
                 Ok((
                     store::stored_exclusion_set(c, &eid)?,
@@ -3642,7 +3655,7 @@ impl Worker {
         if self
             .app
             .db
-            .read(move |c| store::has_freeze(c, &eid))
+            .worker_query(move |c| store::has_freeze(c, &eid))
             .await?
         {
             self.freeze_stored = true;
@@ -3773,7 +3786,7 @@ impl Worker {
         let req = match self
             .app
             .db
-            .read(move |c| store::freeze_request(c, &eid))
+            .worker_query(move |c| store::freeze_request(c, &eid))
             .await
         {
             Ok(Some(r)) => r,
@@ -3801,7 +3814,7 @@ impl Worker {
         let req = match self
             .app
             .db
-            .read(move |c| store::freeze_request(c, &eid))
+            .worker_query(move |c| store::freeze_request(c, &eid))
             .await
         {
             Ok(Some(r)) => r,
@@ -3815,7 +3828,7 @@ impl Worker {
                 let log = match self
                     .app
                     .db
-                    .read(move |c| {
+                    .worker_query(move |c| {
                         let log = store::logged_packages(c, &eid)?;
                         let mut bytes = Vec::with_capacity(log.len());
                         store::counted_package_bytes(c, &*bodies, &eid, &log, |b| {
@@ -3861,7 +3874,7 @@ impl Worker {
         let r = self
             .app
             .db
-            .read(move |c| {
+            .worker_query(move |c| {
                 let acked = store::freeze_acks(c, &eid)?
                     .iter()
                     .any(|a| a.index == index);
@@ -4007,7 +4020,7 @@ impl Worker {
         match self
             .app
             .db
-            .read(move |c| {
+            .worker_query(move |c| {
                 let cert = store::freeze_certificate(c, &eid)?;
                 Ok(cert
                     .is_some_and(|c| c.freeze.counted_set_digest == counted_set_digest(&eid, &[])))
@@ -4018,7 +4031,12 @@ impl Worker {
             Ok(false) => {}
             Err(e) => return self.db_failed("load freeze certificate", &e),
         }
-        let partials = match self.app.db.read(move |c| store::partials(c, &eid)).await {
+        let partials = match self
+            .app
+            .db
+            .worker_query(move |c| store::partials(c, &eid))
+            .await
+        {
             Ok(p) => p,
             Err(e) => return self.db_failed("load partials", &e),
         };
@@ -4089,7 +4107,7 @@ impl Worker {
         let answered = match self
             .app
             .db
-            .read(move |c| store::tally_answers(c, &eid))
+            .worker_query(move |c| store::tally_answers(c, &eid))
             .await
         {
             Ok(a) => a,
@@ -4184,7 +4202,12 @@ impl Worker {
         let eid = self.eid;
         match self.state {
             ElectionState::KeyCeremony => {
-                match self.app.db.read(move |c| store::keys(c, &eid)).await {
+                match self
+                    .app
+                    .db
+                    .worker_query(move |c| store::keys(c, &eid))
+                    .await
+                {
                     Ok(keys) if !keys.iter().any(|k| k.index == index) => {
                         self.app.sessions.push(
                             &id,
@@ -4218,7 +4241,7 @@ impl Worker {
                 let r = self
                     .app
                     .db
-                    .read(move |c| store::stored_manifest(c, &eid))
+                    .worker_query(move |c| store::stored_manifest(c, &eid))
                     .await;
                 match r {
                     Ok(m) => {
@@ -4265,6 +4288,44 @@ mod tests {
 
     use super::*;
     use std::time::Duration;
+
+    /// The close does not take the queue for empty while an enqueue is committing a row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_enqueue_still_committing_holds_the_close() {
+        let dir = std::env::temp_dir().join(format!("hub-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, eid) = (dir.join("hub.db"), [4u8; 32]);
+        let conn = store::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
+             VALUES (?1, x'00', x'00', 'ready', 0)",
+            [eid.as_slice()],
+        )
+        .unwrap();
+        let db = store::Db::new(conn, Arc::default())
+            .with_worker_readers(vec![store::open_reader(&path).unwrap()]);
+        assert!(!queue_waiting(&db, eid).await.unwrap());
+        let (started, enqueuing) = std::sync::mpsc::channel();
+        let w = db.clone();
+        let enqueue = tokio::spawn(async move {
+            w.write(move |c| {
+                let tx = c.transaction()?;
+                tx.execute("UPDATE elections SET queued_rows = 1", [])?;
+                started.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(1));
+                Ok(tx.commit()?)
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || enqueuing.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(queue_waiting(&db, eid).await.unwrap());
+        enqueue.await.unwrap().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_drain_never_outlives_the_seeds() {

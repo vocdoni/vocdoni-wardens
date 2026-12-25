@@ -525,23 +525,29 @@ async fn finish_start(
     let wal = Arc::new(store::WalWatch::default());
     let watch = wal.clone();
     let opening = progress.clone();
-    let (conn, readers, explorer, checkpointer) = tokio::task::spawn_blocking(move || {
+    let (conn, readers, workers, explorer, checkpointer) = tokio::task::spawn_blocking(move || {
         let mut conn = store::open_reporting(&path, &opening)?;
         conn.busy_timeout(store::WRITER_BUSY_TIMEOUT)?;
         store::install_wal_hook(&mut conn, watch)?;
         let checkpointer = store::open_checkpointer(&path)?;
         store::sync_wardens(&mut conn, &rows)?;
-        let readers = (0..store::READ_CONNECTIONS)
-            .map(|_| store::open_reader(&path))
-            .collect::<Result<Vec<_>, _>>()?;
+        let open = |n: usize| {
+            (0..n)
+                .map(|_| store::open_reader(&path))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let readers = open(store::READ_CONNECTIONS)?;
+        let workers = open(store::WORKER_CONNECTIONS)?;
         let explorer = explorer::reader::Readers::open(&path, budget)?;
         #[cfg(feature = "test-hooks")]
         let explorer = explorer.with_delay(explorer_delay);
-        Ok::<_, store::HubStoreError>((conn, readers, explorer, checkpointer))
+        Ok::<_, store::HubStoreError>((conn, readers, workers, explorer, checkpointer))
     })
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
-    let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
+    let db = Db::with_readers(conn, readers, dead.flag.clone())
+        .with_worker_readers(workers)
+        .with_wal(wal.clone());
     // `open` truncates too, but another process reading the file then can prevent it.
     wal.owe_truncate();
     let bodies = bodies::open_store(&config, &db)?;
@@ -730,10 +736,10 @@ impl Checkpoints {
             tokio::select! {
                 biased;
                 _ = self.dead.wait() => return false,
-                r = self.db.hold_readers() => r,
+                r = self.db.hold_all_readers() => r,
             }
         } else {
-            None
+            Vec::new()
         };
         let w = self.wal.clone();
         let r = (self.db)
@@ -925,33 +931,52 @@ mod tests {
     /// succeeds, because the task then takes the pooled readers first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_owed_truncation_ends_under_overlapping_reads() {
+        truncated_under_overlapping_reads(false).await;
+    }
+
+    /// The same when the reads that overlap are the election workers', the oldest of them always
+    /// further from its end than the longest wait: only taking their connections ends that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_owed_truncation_ends_under_overlapping_worker_reads() {
+        truncated_under_overlapping_reads(true).await;
+    }
+
+    async fn truncated_under_overlapping_reads(workers: bool) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("hub-owed-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hub-owed-{workers}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hub.db");
         let mut conn = store::open(&path).unwrap();
         let wal = Arc::new(store::WalWatch::default());
         store::install_wal_hook(&mut conn, wal.clone()).unwrap();
-        let readers = (0..store::READ_CONNECTIONS)
-            .map(|_| store::open_reader(&path).unwrap())
-            .collect();
+        let readers = |n| (0..n).map(|_| store::open_reader(&path).unwrap()).collect();
         let dead = Dead::new();
-        let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
+        let db = Db::with_readers(conn, readers(store::READ_CONNECTIONS), dead.flag.clone())
+            .with_worker_readers(readers(store::WORKER_CONNECTIONS))
+            .with_wal(wal.clone());
+        // One reader is always more than 1 s (the workers': 10 s) from its end, and commits go on
+        // between attempts.
+        let (overlapping, apart, settled) = match workers {
+            true => (store::WORKER_CONNECTIONS, Duration::from_secs(4), 13),
+            false => (store::READ_CONNECTIONS, Duration::from_millis(600), 2),
+        };
+        let length = apart * overlapping as u32;
+        let slow = move |c: &rusqlite::Connection| {
+            c.query_row("SELECT count(*) FROM elections", [], |r| r.get::<_, i64>(0))?;
+            std::thread::sleep(length);
+            Ok(())
+        };
         let mut tasks = Vec::new();
-        // One reader is always more than 1 s from its end, and commits go on between attempts.
-        for k in 0..store::READ_CONNECTIONS as u32 {
+        for k in 0..overlapping as u32 {
             let (db, dead) = (db.clone(), dead.clone());
             tasks.push(tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(600) * k).await;
+                tokio::time::sleep(apart * k).await;
                 while !dead.is_dead() {
-                    db.query(|c| {
-                        let tx = c.unchecked_transaction()?;
-                        tx.query_row("SELECT count(*) FROM elections", [], |r| r.get::<_, i64>(0))?;
-                        std::thread::sleep(Duration::from_millis(2400));
-                        Ok(())
-                    })
-                    .await
+                    match workers {
+                        true => db.worker_query(slow).await,
+                        false => db.query(move |c| slow(&*c.unchecked_transaction()?)).await,
+                    }
                     .unwrap();
                 }
             }));
@@ -965,7 +990,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }));
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        tokio::time::sleep(Duration::from_secs(settled)).await;
         wal.owe_truncate();
         let task = Checkpoints {
             dead: dead.clone(),

@@ -906,6 +906,83 @@ fn a_reader_holding_the_wal_does_not_hold_the_writer() {
     assert!(hub_store::restart_wal(&conn, &watch).unwrap());
 }
 
+/// SPEC.md "Sizing under load": while a worker read is open the WAL grows only by what is written
+/// meanwhile, and no writer job waits for the read; once it ends the WAL starts over in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wal_starts_over_once_a_worker_read_ends() {
+    use std::sync::mpsc::channel;
+    let (path, mut conn) = store("wal_worker_read");
+    let watch = Arc::new(hub_store::WalWatch::default());
+    let policy = hub_store::WalPolicy {
+        passive: 1 << 20,
+        restart: 1 << 20,
+        forced: 1 << 30,
+    };
+    hub_store::install_wal_hook(&mut conn, watch.clone()).unwrap();
+    let task = hub_store::open_checkpointer(&path).unwrap();
+    let db = hub_store::Db::new(conn, Arc::default())
+        .with_worker_readers(vec![hub_store::open_reader(&path).unwrap()])
+        .with_wal(watch.clone());
+    // A round of writes, then the checkpoint task's step: whether the WAL starts over.
+    let round = |n: u32| {
+        let (db, w) = (db.clone(), watch.clone());
+        let task = &task;
+        async move {
+            db.write(move |c| {
+                fill(c, n * 1_000, 2 << 20);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(hub_store::passive_checkpoint(task, &w, policy).unwrap());
+            assert!(hub_store::restart_due(&w, policy));
+            let t = std::time::Instant::now();
+            let w2 = w.clone();
+            let over = db
+                .write(move |c| hub_store::restart_wal(c, &w2))
+                .await
+                .unwrap();
+            assert!(over || t.elapsed() < std::time::Duration::from_secs(2));
+            over
+        }
+    };
+    let size = || {
+        std::fs::metadata(path.with_file_name("hub.db-wal"))
+            .unwrap()
+            .len()
+    };
+    assert!(round(0).await);
+    let one = size();
+    let ((open_tx, open), (end, end_rx)) = (channel(), channel::<()>());
+    let r = db.clone();
+    let read = tokio::spawn(async move {
+        r.worker_query(move |c| {
+            let n = count(c, "SELECT count(*) FROM ingest_queue");
+            open_tx.send(()).unwrap();
+            end_rx.recv().unwrap();
+            Ok((n, count(c, "SELECT count(*) FROM ingest_queue")))
+        })
+        .await
+    });
+    tokio::task::spawn_blocking(move || open.recv().unwrap())
+        .await
+        .unwrap();
+    for n in 1..=3 {
+        assert!(!round(n).await, "the read holds the WAL");
+    }
+    let grown = size();
+    assert!(grown > one && grown <= 5 * one, "{one} then {grown}");
+    end.send(()).unwrap();
+    let (first, last) = read.await.unwrap().unwrap();
+    assert_eq!(first, last, "one snapshot");
+    assert!(round(4).await, "the read is over");
+    let most = size();
+    for n in 5..=9 {
+        assert!(round(n).await);
+    }
+    assert_eq!(size(), most, "written over from its start");
+}
+
 /// F7: past the forced bound the writer runs a RESTART after its job, counted, at most one per
 /// `RESTART_BACKOFF`.
 #[test]
