@@ -641,6 +641,10 @@ an election row is destroyed.
 - The opening seed of warden `i` is `SHAKE256(0x76 0x02 0x06 i || K_i || ctx)[0..32]`; the header
   kind `0x06` (`SHAKE_KIND_SEED`) is used by no other SHAKE input
   ([Seed derivation](#31-seed-derivation)).
+- The hub stores warden `i`'s ciphertext of a package XORed with
+  `SHAKE256(0x76 0x02 0x10 i || key || pkgDigest)`, `key` the election's 32 random bytes; the header
+  kind `0x10` (`SHAKE_KIND_CT_MASK`) is used by no other SHAKE input. It is a local storage format:
+  no other party sees or checks it ([Secrets and backups](#154-secrets-and-backups)).
 - The lattice streams use the domains `"vocdoni-wardens v1 lattice-matrix-seed"`,
   `"vocdoni-wardens v1 lattice-matrix"` and `"vocdoni-wardens v1 lattice-r"`
   (`wardens_crypto::lattice`), each followed by `PROFILE_ID`; `"vocdoni-wardens v1 lattice-kat"` is

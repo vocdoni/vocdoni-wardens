@@ -137,7 +137,8 @@ ael check --strict </dev/null   # the AEL spec, see "AEL spec" below
 - **Domain strings do not change.** `DOMAIN_PREFIX = "vocdoni-wardens v1 "` and every tag in
   `wardens_protocol::tags`; the lattice domains `DST_MATRIX_SEED`, `DST_MATRIX`, `DST_R` and
   `DST_KAT` in `wardens_crypto::lattice`; the seed header `0x76 0x02 0x06 i`
-  (`wardens_crypto::hash::seed_header`); `"vocdoni-wardens-stark v1 params"`,
+  (`wardens_crypto::hash::seed_header`) and the mask header `0x76 0x02 0x10 i` of the hub's stored
+  ciphertexts (`wardens_crypto::hash::mask_ct`); `"vocdoni-wardens-stark v1 params"`,
   `"vocdoni-wardens-stark v1 ballot rules"` and `"vocdoni-wardens-stark v1 setup"` in the STARK
   crates, which also use the hedge tags `stark-hedge` and `ballot-hedge` of `wardens_protocol::tags`.
   A new hash or signature gets a new tag; an existing one is never reused or edited, and a retired
