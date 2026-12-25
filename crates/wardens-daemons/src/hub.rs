@@ -29,7 +29,8 @@ pub struct HubArgs {
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
     #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum", "check_upgrade", "check_bodies"])]
     pub registry: Option<PathBuf>,
-    /// Takes the database in `--data-dir` back to this schema version and exits: 22 from 23
+    /// Takes the database in `--data-dir` back to this schema version and exits: 23 from 24
+    /// while no live election created at 24 holds a ciphertext, 22 from 23
     /// while no election was created at 23 (the body files go back into hub.db), 20 from 21 with
     /// no group object, 19 from 20 once no live election holds a ballot, 18 from 19, or 17 from
     /// 18 with an empty ingest queue only. Schema 22 does not go back (SPEC.md "Rollback").
@@ -228,6 +229,7 @@ pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
     use wardens_hub::store;
     if let Some(v) = args.downgrade_schema {
         let r = match v {
+            23 => store::downgrade_to_23(&db).map_err(Into::into),
             22 => store::downgrade_to_22(&db, store::MOVE_CHUNK_BYTES).map_err(Into::into),
             21 => Err(anyhow!(
                 "schema 22 does not go back to 21: keep this build, or wipe the data directory \
@@ -238,7 +240,7 @@ pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
             18 => store::downgrade_to_18(&db).map_err(Into::into),
             17 => store::downgrade_to_17(&db).map_err(Into::into),
             _ => Err(anyhow!(
-                "only --downgrade-schema 22, 20, 19, 18 or 17 is supported"
+                "only --downgrade-schema 23, 22, 20, 19, 18 or 17 is supported"
             )),
         };
         return Some(

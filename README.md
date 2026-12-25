@@ -143,18 +143,21 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 [`wardens-cli`](#cli), verifies. A binary refuses a database schema it does not know and never
 replaces it; never replace a warden or its database while an election it serves is live
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
-to 22 to schema 23 on start (19 to 20 moves queued and held ballots into bodies, a progress line
+to 23 to schema 24 on start (19 to 20 moves queued and held ballots into bodies, a progress line
 per 64 MiB; 22 adds the policy table and drops the report-based tally's one table,
 `exclusion_reports`; 23 moves every ballot body into its own file, 64 MiB a transaction, and
-re-encodes the stored freezes without `proofs_root`), and this warden a schema 14 to 17 one to 18
-(each package's body address and the verified set). Both refuse to start, naming the first
+re-encodes the stored freezes without `proofs_root`; 24 adds a key per election under which its
+delivery ciphertexts are stored), and this warden a schema 14 to 17 one to 18
+(each package's body address and the verified set). Both refuse to start (the hub from schema 16 to
+22 only: 23 to 24 keeps live elections, their ciphertexts unencrypted), naming the first
 election and their count, while the file holds an election that is not finished or one without
 the verified flag: finish them with the previous build or wipe the data directory
 (`wardens-hub --check-upgrade` and `warden check-upgrade --data-dir ...` show the same refusal
-without changing the file). Schema 23 goes back to 22 only while no election was created at 23
+without changing the file). Schema 24 goes back to 23 (`wardens-hub --downgrade-schema 23`) while no
+live election created at 24 holds a ciphertext, and 23 to 22 only while no election was created at 23
 (`wardens-hub --downgrade-schema 22`), and a warden's 18 to 17 while no election is live
 (`warden downgrade-schema 17`, [Rollback](SPEC.md#65-ingest-queue)); 22 and 17 do not go back.
-The previous hub release cannot open schema 23; older steps are in
+The previous hub release cannot open schema 24; older steps are in
 [versions](SPEC.md#132-signals-timeouts-and-versions). Never replace a warden's `warden.db`. The
 hub, every warden, the SDKs and the web apps speak protocol 14 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
@@ -168,7 +171,8 @@ the previous release. A starting hub listens at once: `/v1/health` answers 200 w
 `"status":"starting"` or `"migrating"` and the current step (rows done and total where known)
 while every other route answers 503 `Unavailable`, so a health check on any 200 survives a long
 migration; `{"status":"ok"}` means ready. The hub logs the step every 10 s.
-The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
+The hub's data directory holds the delivery ciphertexts of live elections and the keys they are
+stored under, which are private: the
 hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
 not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).
 Besides `hub.db` it holds `bodies/`, one write-once file per ballot body (envelope and proof):

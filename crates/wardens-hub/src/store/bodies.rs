@@ -2382,11 +2382,13 @@ pub struct UpgradeCheck {
     pub bytes: u64,
     /// Bytes of ballot bodies the upgrade to 23 moves out of the file into body files.
     pub to_files: u64,
+    /// Live elections, which an upgrade from 23 leaves with their ciphertexts unencrypted.
+    pub live: u64,
     /// Free bytes on the file's filesystem, and what the moves need.
     pub free: u64,
     pub needed: u64,
     /// What stops the upgrade: an election ([`super::upgrade_refusal`]) or two bodies that would
-    /// share an address; at the current schema, what stops the start ([`super::suite_refusal`]).
+    /// share an address; from schema 23 on, what stops the start ([`super::suite_refusal`]).
     pub refusal: Option<String>,
 }
 
@@ -2426,9 +2428,15 @@ impl std::fmt::Display for UpgradeCheck {
             v if v == to && self.queued + self.held == 0 && self.to_files == 0 => {
                 write!(f, "schema {v}: nothing to do")
             }
+            v if v == 23 && self.queued + self.held == 0 && self.to_files == 0 => write!(
+                f,
+                "schema {v} to {to}: adds the ciphertext keys; {} live elections keep theirs \
+                 unencrypted until they end",
+                self.live
+            ),
             v if self.queued + self.held == 0 => {
                 write!(f, "schema {v} to {to}: ")?;
-                if v < to {
+                if v < 23 {
                     write!(
                         f,
                         "hashes every ballot body in one transaction (not resumable), then "
@@ -2448,7 +2456,7 @@ impl std::fmt::Display for UpgradeCheck {
                      body files, 64 MiB a transaction",
                     self.queued, self.held, self.bytes,
                 )?;
-                if v < to {
+                if v < 23 {
                     write!(
                         f,
                         ", then hashes every ballot body in one transaction (not resumable)"
@@ -2535,17 +2543,29 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreErr
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    let refusal = if (16..super::HUB_SCHEMA_VERSION).contains(&version) {
+    let refusal = if (16..super::LIVE_UPGRADES_FROM).contains(&version) {
         match super::upgrade_refusal(&conn)? {
             None if version >= 20 && has_table(&conn, "ballot_body_parts")? => {
                 move_dead_end(&conn)?
             }
             r => r,
         }
-    } else if version == super::HUB_SCHEMA_VERSION {
+    } else if (super::LIVE_UPGRADES_FROM..=super::HUB_SCHEMA_VERSION).contains(&version) {
         super::suite_refusal(&conn)?
     } else {
         None
+    };
+    let live: i64 = if (16..=super::HUB_SCHEMA_VERSION).contains(&version) {
+        conn.query_row(
+            &format!(
+                "SELECT count(*) FROM elections WHERE state IN {}",
+                super::LIVE_STATES
+            ),
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0
     };
     // The body files take their bytes in full; the file's freed pages are reused, not given back.
     let needed = crate::ingest::MIN_FREE_BYTES
@@ -2557,6 +2577,7 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<UpgradeCheck, HubStoreErr
         held,
         bytes,
         to_files,
+        live: u(live),
         free: crate::ingest::free_bytes(dir).unwrap_or(0),
         needed,
         refusal,

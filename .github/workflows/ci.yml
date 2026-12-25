@@ -102,7 +102,7 @@ jobs:
               --test store --test verified_ready --test voter_cap --test queue_store --test retention
               --test store_once_cost --test bodies --test groups --test policy
               --test body_files --test body_route --test readiness --test refusal_linger
-              --test member_answers
+              --test member_answers --test ct_keys
           - name: other crates
             id: crates
             packages: >-

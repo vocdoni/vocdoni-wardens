@@ -50,14 +50,26 @@ pub async fn purge_all(
     pace: &mut VacuumPace,
 ) -> Result<(Vec<ElectionId>, bool), HubError> {
     let todo = app.db.read(store::unpurged).await?;
-    let mut done = Vec::with_capacity(todo.len());
+    let failed = |eid: &ElectionId, e: HubError| match e {
+        HubError::Stopped => Err(e),
+        e => {
+            tracing::warn!(election = %hex32(eid), error = %e, "purge failed; retrying later");
+            Ok(())
+        }
+    };
+    // Every election's ciphertexts first: a copy of its key opens them until they are gone.
+    let mut erased = Vec::with_capacity(todo.len());
     for eid in todo {
+        match purge_cts(app, eid).await {
+            Ok(()) => erased.push(eid),
+            Err(e) => failed(&eid, e)?,
+        }
+    }
+    let mut done = Vec::with_capacity(erased.len());
+    for eid in erased {
         match purge_one(app, eid).await {
             Ok(()) => done.push(eid),
-            Err(HubError::Stopped) => return Err(HubError::Stopped),
-            Err(e) => {
-                tracing::warn!(election = %hex32(&eid), error = %e, "purge failed; retrying later")
-            }
+            Err(e) => failed(&eid, e)?,
         }
     }
     // Also after a stop between a purge and its vacuum: the free list says what is left.
@@ -70,8 +82,48 @@ pub async fn purge_all(
     Ok((done, true))
 }
 
-/// Every purge step of one election, each followed by a pause as long as it held the writer, so
-/// other elections' writes get at least half the time.
+/// Deletes the ciphertext rows of one election in steps paced to the vacuum's hold budget, rows in
+/// place of pages, each followed by a pause as long as itself; custody never holds it up.
+async fn purge_cts(app: &AppState, eid: ElectionId) -> Result<(), HubError> {
+    let mut pace = VacuumPace::default();
+    loop {
+        let n = pace.pages();
+        #[cfg(feature = "test-hooks")]
+        let hook = app.config.slow_cts_step.clone();
+        let (rows, held) = app
+            .db
+            .write_held(move |c| {
+                #[cfg(feature = "test-hooks")]
+                if let Some(h) = &hook {
+                    h(n);
+                }
+                store::purge_cts(c, &eid, n)
+            })
+            .await?;
+        if rows == 0 {
+            break;
+        }
+        pause(
+            app,
+            pace.record(i64::try_from(rows).unwrap_or(i64::MAX), held),
+        )
+        .await?;
+    }
+    if pace.freed > 0 {
+        tracing::info!(
+            election = %hex32(&eid),
+            rows = pace.freed,
+            steps = pace.steps,
+            held_ms = crate::metrics::ms(pace.held),
+            max_hold_ms = crate::metrics::ms(pace.max_hold),
+            "ciphertext rows deleted"
+        );
+    }
+    Ok(())
+}
+
+/// Every other purge step of one election, each followed by a pause as long as it held the writer,
+/// so other elections' writes get at least half the time.
 async fn purge_one(app: &AppState, eid: ElectionId) -> Result<(), HubError> {
     let (started, mut steps) = (Instant::now(), 0u32);
     let files = app.db.files().ok_or(HubError::Stopped)?;

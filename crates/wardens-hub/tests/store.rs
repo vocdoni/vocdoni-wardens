@@ -67,6 +67,12 @@ fn ready_election(conn: &rusqlite::Connection, eid: [u8; 32], genesis: [u8; 32])
         params![eid.as_slice(), genesis.as_slice()],
     )
     .unwrap();
+    // As an election of schema 23: its ciphertexts are stored as they are.
+    conn.execute(
+        "INSERT INTO cts_keys (election_id, key) VALUES (?1, NULL)",
+        [eid.as_slice()],
+    )
+    .unwrap();
 }
 
 #[test]
@@ -548,8 +554,8 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 #[test]
 fn schema_8_to_15_are_refused() {
     // Versions of earlier hub schemas: none opens, and the file is left as it was. 16 logs the
-    // public form of each package and keeps its ciphertexts apart (`cts`); 17 to 23 migrate it.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 23);
+    // public form of each package and keeps its ciphertexts apart (`cts`); 17 to 24 migrate it.
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 24);
     let dir = tmpdir("schema_8_to_15");
     for v in [8i64, 9, 10, 11, 12, 13, 14, 15] {
         let p = dir.join(format!("v{v}.db"));
@@ -1681,34 +1687,6 @@ fn without_the_trigger_a_rejected_package_keeps_its_ciphertexts() {
     );
 }
 
-/// A store left with ciphertexts of a terminal election (a run stopped before its deletion) loses
-/// them when it is opened again, before anything is served; opening again is harmless.
-#[test]
-fn opening_sweeps_the_ciphertexts_of_terminal_elections() {
-    let dir = tmpdir("cts_sweep");
-    let path = dir.join("hub.db");
-    let (live, gone) = ([22u8; 32], [23u8; 32]);
-    {
-        let mut conn = hub_store::open(&path).unwrap();
-        ready_election(&conn, live, [4; 32]);
-        ready_election(&conn, gone, [4; 32]);
-        hold_with_cts(&mut conn, &live, 1, 1, 200);
-        hold_with_cts(&mut conn, &gone, 2, 2, 200);
-        conn.execute_batch("DROP TRIGGER cts_gone_when_terminal")
-            .unwrap();
-        conn.execute(
-            "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
-            [gone.as_slice()],
-        )
-        .unwrap();
-        assert_eq!((cts_of(&conn, &live), cts_of(&conn, &gone)), (2, 2));
-    }
-    for _ in 0..2 {
-        let conn = hub_store::open(&path).unwrap();
-        assert_eq!((cts_of(&conn, &live), cts_of(&conn, &gone)), (2, 0));
-    }
-}
-
 /// Refuses, on `conn`, the WAL checkpoint and the `secure_delete` restore that follow a
 /// ciphertext deletion: an injected housekeeping failure after the commit.
 fn deny_housekeeping(conn: &mut rusqlite::Connection) {
@@ -1763,8 +1741,10 @@ fn a_terminal_state_stands_whatever_the_wal_checkpoint_gives() {
     assert_eq!(held, 4);
     let state = hub_store::fail(&mut conn, &failed, FailReason::TallyTimeout).unwrap();
     assert_eq!(state, ElectionState::Failed(FailReason::TallyTimeout));
-    let wal = std::fs::metadata(format!("{}-wal", path.display())).unwrap();
-    assert!(wal.len() > 0, "the reader kept the WAL");
+    assert!(
+        !hub_store::truncate_wal(&mut conn).unwrap(),
+        "the reader keeps the WAL"
+    );
     let secure: i64 = conn
         .query_row("PRAGMA secure_delete", [], |r| r.get(0))
         .unwrap();
@@ -2073,7 +2053,7 @@ fn a_live_legacy_suite_election_refuses_the_start() {
 }
 
 /// Refusal order: a schema 22 file is refused for any live election before the suite is read,
-/// so a live legacy-suite one is named "not finished"; once it is terminal the file moves to 23
+/// so a live legacy-suite one is named "not finished"; once it is terminal the file moves on
 /// and the suite check passes it.
 #[test]
 fn a_live_legacy_suite_election_at_schema_22_is_refused_as_unfinished() {
@@ -2099,7 +2079,7 @@ fn a_live_legacy_suite_election_at_schema_22_is_refused_as_unfinished() {
     match hub_store::open(&path) {
         Err(HubStoreError::Schema(m)) => {
             assert!(
-                m.contains("schema 22 to 23 refused") && m.contains("not finished"),
+                m.contains("schema 22 to 24 refused") && m.contains("not finished"),
                 "{m}"
             )
         }
@@ -2120,7 +2100,7 @@ fn a_live_legacy_suite_election_at_schema_22_is_refused_as_unfinished() {
     assert!(!hub_store::check_upgrade(&path).unwrap().refused());
     drop(hub_store::open(&path).unwrap());
     let after = hub_store::check_upgrade(&path).unwrap();
-    assert_eq!((after.version, after.refusal), (23, None));
+    assert_eq!((after.version, after.refusal), (24, None));
 }
 
 /// ARCH-1: an audit answer and the state that decides its caching come from one snapshot, so

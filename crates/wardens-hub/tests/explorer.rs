@@ -123,7 +123,7 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let info = ex.ok("/info", "/info").await;
     assert_eq!(info["protocolVersion"], 14);
     assert_eq!(info["envelopeVersion"], 2);
-    assert_eq!(info["hubSchemaVersion"], 23);
+    assert_eq!(info["hubSchemaVersion"], 24);
     assert_eq!(
         (info["wardens"].clone(), info["wardensConnected"].clone()),
         (3.into(), 3.into())

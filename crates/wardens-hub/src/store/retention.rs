@@ -178,8 +178,8 @@ pub fn purge_step(
     purge_step_with(conn, &files, eid, now_ms)
 }
 
-/// One purge transaction of a terminal election, `secure_delete` off: the next chunk of
-/// [`PURGE`], then the next chunk of proofs ([`purge_proofs`]), or, once nothing is left,
+/// One purge transaction of a terminal election: what [`super::purge_cts`] left (nothing in the
+/// hub, whose passes run it first), then, `secure_delete` off, the next chunk of [`PURGE`], then the next chunk of proofs ([`purge_proofs`]), or, once nothing is left,
 /// `purged_at`. Returns whether the purge has ended.
 pub fn purge_step_with(
     conn: &mut Connection,
@@ -187,11 +187,11 @@ pub fn purge_step_with(
     eid: &ElectionId,
     now_ms: i64,
 ) -> Result<bool, HubStoreError> {
+    if super::purge_cts(conn, eid, super::keys::OFFLINE_ROWS)? > 0 {
+        return Ok(false);
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let state = state_of(&tx, eid)?;
-    if !state.is_terminal() {
-        return Err(HubStoreError::InvalidState(state));
-    }
     let finished = state == ElectionState::Finished;
     for (sql, limit, finished_only) in PURGE {
         if finished_only && !finished {
@@ -376,17 +376,21 @@ pub struct Vacuumed {
 pub fn vacuum(path: &std::path::Path) -> Result<Vacuumed, HubStoreError> {
     let refuse = |why: String| HubStoreError::Schema(format!("vacuum refused: {why}"));
     let _lock = super::lock_data_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
-    let conn = super::open(path)?;
-    let live: i64 = conn.query_row(
-        &format!("SELECT count(*) FROM elections WHERE state NOT IN {TERMINAL}"),
-        [],
-        |r| r.get(0),
-    )?;
-    if live > 0 {
-        return Err(refuse(format!(
-            "{live} elections are not finished or failed"
-        )));
+    // Before `open`, which would upgrade the file: a refused vacuum leaves it as it was.
+    if path.exists() {
+        let ro = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let live: i64 = ro.query_row(
+            &format!("SELECT count(*) FROM elections WHERE state NOT IN {TERMINAL}"),
+            [],
+            |r| r.get(0),
+        )?;
+        if live > 0 {
+            return Err(refuse(format!(
+                "{live} elections are not finished or failed"
+            )));
+        }
     }
+    let mut conn = super::open(path)?;
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -400,6 +404,7 @@ pub fn vacuum(path: &std::path::Path) -> Result<Vacuumed, HubStoreError> {
             before.saturating_mul(2)
         )));
     }
+    super::keys::purge_all_cts(&mut conn)?;
     let dir = dir
         .to_str()
         .ok_or_else(|| refuse("data dir is not UTF-8".into()))?;

@@ -1,4 +1,4 @@
-//! Schemas 17 to 23 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
+//! Schemas 17 to 24 (SPEC.md "Version constants"): a real schema 16 file (`fixtures/hub-v16.db`,
 //! one election per state, written by the schema 16 store) is refused untouched while it holds
 //! an unfinished or unverified election, and once every election is finished and verified
 //! migrates in one transaction with every committee backfilled; 17 migrates to 18 and an empty
@@ -61,8 +61,8 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
     let path = v16_upgradable("migrate_v16").join("hub.db");
     assert_eq!(version(&path), 16);
     let conn = hub_store::open(&path).unwrap();
-    // And on to 23 (`a_schema_18_file_gains_the_purge_column_and_goes_back`, `bodies`, `groups`).
-    assert_eq!(version(&path), 23);
+    // And on to 24 (`a_schema_18_file_gains_the_purge_column_and_goes_back`, `bodies`, `groups`).
+    assert_eq!(version(&path), 24);
     let rows: Vec<(Vec<u8>, String)> = conn
         .prepare("SELECT params, state FROM elections ORDER BY created_at")
         .unwrap()
@@ -102,7 +102,7 @@ fn a_schema_16_file_opens_as_18_with_every_committee_backfilled() {
     drop(conn);
     // Reopening a 23 file changes nothing.
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 23);
+    assert_eq!(version(&path), 24);
 }
 
 /// The columns of `elections`, by name.
@@ -191,7 +191,7 @@ fn an_empty_queue_goes_back_to_17_and_migrates_again() {
         )
         .unwrap();
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 23);
+    assert_eq!(version(&path), 24);
     assert!(has_table(&Connection::open(&path).unwrap(), "ingest_queue"));
 }
 
@@ -259,7 +259,7 @@ fn an_unfinished_or_unverified_election_refuses_the_upgrade_untouched() {
     refused("1", 8);
     finish_and_verify(&path);
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 23);
+    assert_eq!(version(&path), 24);
     let c = Connection::open(&path).unwrap();
     assert!(has_table(&c, "election_policies"));
     assert!(!has_table(&c, "exclusion_reports"));
@@ -273,8 +273,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 #[test]
-fn versions_15_and_24_are_refused_untouched() {
-    for v in [15i64, 24] {
+fn versions_15_and_25_are_refused_untouched() {
+    for v in [15i64, 25] {
         let path = v16_copy(&format!("migrate_v{v}")).join("hub.db");
         Connection::open(&path)
             .unwrap()
@@ -459,7 +459,7 @@ fn a_schema_18_file_gains_the_purge_column_and_goes_back() {
         Err(HubStoreError::Schema(_))
     ));
     drop(hub_store::open(&path).unwrap());
-    assert_eq!(version(&path), 23);
+    assert_eq!(version(&path), 24);
     let c = Connection::open(&path).unwrap();
     assert!(election_columns(&c).contains(&"purged_at".to_string()));
     let n: i64 = c
@@ -488,12 +488,12 @@ fn the_upgrade_check_reports_and_changes_nothing() {
     let c = hub_store::check_upgrade(&path).unwrap();
     assert_eq!(
         (c.version, c.queued, c.held, c.refused()),
-        (23, 0, 0, false)
+        (24, 0, 0, false)
     );
-    assert_eq!(c.to_string(), "schema 23: nothing to do");
+    assert_eq!(c.to_string(), "schema 24: nothing to do");
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 24)
+        .pragma_update(None, "user_version", 25)
         .unwrap();
     assert!(hub_store::check_upgrade(&path).unwrap().refused());
 }
@@ -535,7 +535,7 @@ async fn a_migrating_hub_answers_its_health_and_refuses_the_rest() {
         assert_ne!(v["status"], "ok", "{v}");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert_eq!(steps, ["schema 19 to 23"]);
+    assert_eq!(steps, ["schema 19 to 24"]);
     let r = reqwest::get(format!("http://{addr}{}", routes::election(&eid)))
         .await
         .unwrap();
@@ -555,7 +555,7 @@ async fn a_migrating_hub_answers_its_health_and_refuses_the_rest() {
     );
     let (code, _) = http.get(&routes::election(&[9; 32])).await;
     assert_eq!(code, 404, "served once ready");
-    assert_eq!(version(&path), 23);
+    assert_eq!(version(&path), 24);
     hub.kill().await;
 }
 
@@ -678,7 +678,7 @@ fn migration_22_to_23_is_refused_with_a_live_election_and_leaves_the_file() {
             panic!("{e}");
         };
         assert!(
-            why.contains("schema 22 to 23") && why.contains(&hex(&V22_ELECTION)),
+            why.contains("schema 22 to 24") && why.contains(&hex(&V22_ELECTION)),
             "{why}"
         );
         assert_eq!(version(&path), 22);
@@ -699,7 +699,7 @@ fn migration_computes_body_hash_and_keeps_bytes() {
     let bodies = [body_of(1), body_of(2), body_of(3)];
     let (path, ids) = v22_with_bodies("v22_hashes", "finished", &bodies);
     let conn = hub_store::open(&path).unwrap();
-    assert_eq!(version(&path), 23);
+    assert_eq!(version(&path), 24);
     let store = wardens_hub::bodies::FileBodies::open(&path);
     for (id, bytes) in ids.iter().zip(&bodies) {
         let hash: Vec<u8> = conn
@@ -955,7 +955,7 @@ fn migration_moves_terminal_bodies_inline_rows_and_log_proofs_to_files_resumably
     assert_eq!(parts.len(), 4);
     // One body a transaction, one transaction: the open stops after the first body.
     let conn = hub_store::open_upgrading(&path, 1, Some(1)).unwrap();
-    assert_eq!(version(&path), 23);
+    assert_eq!(version(&path), 24);
     assert_eq!(hub_store::pending_files(&conn).unwrap().0, 3);
     assert_eq!(hub_store::pending_files(&conn).unwrap().1, 3);
     drop(conn);
@@ -1114,6 +1114,7 @@ fn downgrade_23_to_22_restores_every_byte() {
     let conn = hub_store::open(&path).unwrap();
     let served = logged_files(&conn, &eid);
     drop(conn);
+    hub_store::downgrade_to_23(&path).unwrap();
     hub_store::downgrade_to_22(&path, 1).unwrap();
     assert_eq!(version(&path), 22);
     let c = Connection::open(&path).unwrap();
@@ -1142,6 +1143,9 @@ fn downgrade_23_to_22_restores_every_byte() {
     )
     .unwrap();
     drop(conn);
+    let e = hub_store::downgrade_to_22(&path, 1).expect_err("24 goes back one step at a time");
+    assert!(e.to_string().contains("only a version 23 file"), "{e}");
+    hub_store::downgrade_to_23(&path).unwrap();
     let e = hub_store::downgrade_to_22(&path, 1).expect_err("refused");
     assert!(e.to_string().contains("created at schema 23"), "{e}");
     assert_eq!(version(&path), 23);

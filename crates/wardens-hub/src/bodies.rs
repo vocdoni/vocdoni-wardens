@@ -150,6 +150,8 @@ pub struct Staged {
     pub len: u64,
     pub env_len: u64,
     pub tmp: PathBuf,
+    /// The ballot's ciphertexts, masked; `None` if the writer must mask them.
+    pub cts: Option<store::MaskedCts>,
 }
 
 /// Staged bodies a request hands to the writer: whatever is still here when it drops (the
@@ -313,6 +315,7 @@ impl FileBodies {
             len: bytes.len() as u64,
             env_len,
             tmp,
+            cts: None,
         })
     }
 

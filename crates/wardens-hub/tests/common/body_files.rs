@@ -33,7 +33,7 @@ pub const ROOMY: QueueLimits = QueueLimits {
     voter_refill_ms: 0,
 };
 
-/// A store with election `eid` in `ready` (params not decoded by the store paths used here).
+/// A store with each election of `eids` in `ready` under a key of its own (params not decoded by the store paths used here).
 pub fn store_with(name: &str, eids: &[[u8; 32]]) -> (std::path::PathBuf, Connection) {
     let path = tmpdir(name).join("hub.db");
     let conn = hub_store::open(&path).unwrap();
@@ -44,8 +44,18 @@ pub fn store_with(name: &str, eids: &[[u8; 32]]) -> (std::path::PathBuf, Connect
             params![eid.as_slice(), [1u8; 32].as_slice()],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO cts_keys (election_id, key) VALUES (?1, ?2)",
+            params![eid.as_slice(), key_of(eid).as_slice()],
+        )
+        .unwrap();
     }
     (path, conn)
+}
+
+/// The ciphertext key [`store_with`] gives election `eid`.
+pub fn key_of(eid: &[u8; 32]) -> [u8; 32] {
+    wardens_crypto::h("ballot-ctx", &[eid, b"test key"])
 }
 
 /// Package `d` of voter `v` (its real `pkg-digest`), with a proof and two ciphertexts.

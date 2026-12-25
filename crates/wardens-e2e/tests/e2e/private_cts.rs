@@ -129,10 +129,19 @@ fn count(c: &Cluster, i: usize, table: &str) -> i64 {
     c.warden_db(i).query_row(&sql, [], |r| r.get(0)).unwrap()
 }
 
-/// After the terminal state: no private ciphertext row at the hub or at any warden, whose seed
-/// is destroyed. Erasure is logical (SPEC.md §15.4): stale page bytes are not checked.
-async fn assert_deleted(c: &Cluster, e: &Election) {
-    assert_eq!(hub_count(&c.hub_db_path(), "SELECT COUNT(*) FROM cts"), 0);
+/// After the terminal state: no ciphertext key at the hub, whose purge (unless `held` back) then
+/// deletes the rows, and no private ciphertext row at any warden, whose seed is destroyed. Erasure
+/// is logical (SPEC.md §15.4): stale page bytes are not checked.
+async fn assert_deleted(c: &Cluster, e: &Election, held: bool) {
+    let count_of = |t: &str| hub_count(&c.hub_db_path(), &format!("SELECT COUNT(*) FROM {t}"));
+    assert_eq!(count_of("cts_keys"), 0);
+    if !held {
+        wait_until("rows purged", sc(Duration::from_secs(30)), || {
+            let gone = count_of("cts") == 0;
+            async move { gone.then_some(()) }
+        })
+        .await;
+    }
     for i in 1..=usize::from(e.params.nu) {
         wait_until("seed destroyed", sc(Duration::from_secs(30)), || {
             let gone = !c.seed_path(i, &e.id).exists();
@@ -186,7 +195,7 @@ async fn private_ciphertexts_stay_off_public_routes_and_foreign_wardens() {
         assert_no_public_ct(&public_bodies(&c, &e, &digests).await, &cts),
         0
     );
-    assert_deleted(&c, &e).await;
+    assert_deleted(&c, &e, false).await;
     let expected = expected_tally(1, &votes, &[]);
     c.assert_verified(&e, &expected).await;
     c.shutdown().await;
@@ -234,7 +243,7 @@ async fn complaint_blobs_are_the_only_public_ciphertexts() {
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let after = assert_no_public_ct(&public_bodies(&c, &e, &digests).await, &cts);
     assert_eq!(after, during);
-    assert_deleted(&c, &e).await;
+    assert_deleted(&c, &e, true).await;
     c.assert_verified(&e, &expected_tally(1, &honest, &[]))
         .await;
     c.shutdown().await;

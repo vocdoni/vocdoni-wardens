@@ -43,6 +43,12 @@ fn store(name: &str) -> Connection {
         params![EID.as_slice(), [1u8; 32].as_slice()],
     )
     .unwrap();
+    // As an election of schema 23: its ciphertexts are stored as they are.
+    conn.execute(
+        "INSERT INTO cts_keys (election_id, key) VALUES (?1, NULL)",
+        [EID.as_slice()],
+    )
+    .unwrap();
     conn
 }
 

@@ -1049,7 +1049,7 @@ async fn submit_batch_checked(
             close_cap,
             rows: job_rows,
         };
-        match app.ingest.enqueue(job).await {
+        match app.ingest.enqueue(&app.db, job).await {
             Ok(Enqueued::Done(done)) => {
                 for (pos, o) in queued_at.into_iter().zip(done) {
                     if let Some(slot) = outcomes.get_mut(pos) {

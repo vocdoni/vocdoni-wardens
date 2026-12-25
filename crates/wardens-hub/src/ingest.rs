@@ -66,13 +66,22 @@ impl Default for Ingest {
 impl Ingest {
     /// Writes and fsyncs the job's bodies to `tmp/` (SPEC.md "Ingest queue", Storage), stores
     /// the job in the next group commit and answers once it is durable.
-    pub async fn enqueue(&self, job: EnqueueJob) -> Result<Enqueued, ApiError> {
+    pub async fn enqueue(
+        &self,
+        db: &crate::store::Db,
+        job: EnqueueJob,
+    ) -> Result<Enqueued, ApiError> {
         let (reply, rx) = oneshot::channel();
         let stopped = || api_error(ErrorCode::Unavailable, "hub is stopping");
         let (job, staged) = match self.files.get().cloned() {
             Some(files) => {
+                // A key never changes while its election is live, and the writer stores no row of
+                // one that is not. Without it here the writer masks, or finds the election closed.
+                let eid = job.eid;
+                let key = db.query(move |c| store::cts_key(c, &eid)).await;
                 let (job, staged) = tokio::task::spawn_blocking(move || {
-                    let staged = store::stage_job(&files, &job);
+                    let key = key.ok().flatten();
+                    let staged = store::stage_masked_job(&files, &job, key.as_deref());
                     (job, staged)
                 })
                 .await

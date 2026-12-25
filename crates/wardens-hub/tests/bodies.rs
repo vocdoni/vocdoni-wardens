@@ -56,6 +56,11 @@ fn store(name: &str) -> (PathBuf, Connection) {
         params![EID.as_slice(), [1u8; 32].as_slice()],
     )
     .unwrap();
+    conn.execute(
+        "INSERT INTO cts_keys (election_id, key) VALUES (?1, ?2)",
+        params![EID.as_slice(), [0x5Au8; 32].as_slice()],
+    )
+    .unwrap();
     (path, conn)
 }
 
@@ -960,14 +965,21 @@ fn a_ballots_ciphertexts_are_appended_under_its_body() {
         count(&conn, "SELECT count(*) FROM cts WHERE body_id IS NULL"),
         0
     );
-    let plan: Vec<String> = conn
-        .prepare("EXPLAIN QUERY PLAN SELECT idx, ct FROM cts WHERE body_id = ?1 ORDER BY idx")
-        .unwrap()
-        .query_map([1], |r| r.get(3))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(plan.iter().any(|p| p.contains("cts_by_body")), "{plan:?}");
+    for (sql, index) in [
+        (hub_store::BODY_CTS_SQL, "cts_by_body"),
+        (hub_store::PACKAGE_CTS_SQL, "cts_by_digest"),
+    ] {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let (mut rows, mut plan) = (stmt.raw_query(), Vec::<String>::new());
+        while let Some(r) = rows.next().unwrap() {
+            plan.push(r.get(3).unwrap());
+        }
+        assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
+        assert!(
+            !plan.iter().any(|p| p.contains("TEMP B-TREE")),
+            "a sorter would hold the key: {plan:?}"
+        );
+    }
     sound(&conn);
 }
 

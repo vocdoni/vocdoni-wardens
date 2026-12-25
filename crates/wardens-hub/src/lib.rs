@@ -662,14 +662,18 @@ impl Checkpoints {
                 _ = self.dead.wait() => return,
                 _ = tick.tick() => {}
             }
-            let truncate = self.wal.truncate_owed().is_some()
-                && tokio::time::Instant::now() >= truncate_at;
+            let truncate =
+                self.wal.truncate_owed().is_some() && tokio::time::Instant::now() >= truncate_at;
             if !truncate && !self.wal.due(store::WAL_POLICY) {
                 continue;
             }
             // Before a truncation it always runs, so the writer copies only what comes since.
             let policy = store::WalPolicy {
-                passive: if truncate { 0 } else { store::WAL_POLICY.passive },
+                passive: if truncate {
+                    0
+                } else {
+                    store::WAL_POLICY.passive
+                },
                 ..store::WAL_POLICY
             };
             let (c, w) = (conn.clone(), self.wal.clone());
@@ -826,7 +830,10 @@ impl HubHandle {
         let db = self.app.db.clone();
         let done = tokio::task::spawn_blocking(move || db.write_now(store::truncate_wal)).await;
         if !matches!(done, Ok(Ok(true))) {
-            tracing::warn!(?done, "WAL not truncated at the stop: it may hold erased bytes");
+            tracing::warn!(
+                ?done,
+                "WAL not truncated at the stop: it may hold erased bytes"
+            );
         }
     }
 
@@ -952,7 +959,9 @@ mod tests {
         let (d, stop) = (db.clone(), dead.clone());
         tasks.push(tokio::spawn(async move {
             while !stop.is_dead() {
-                let _ = d.write(|c| Ok(c.pragma_update(None, "user_version", 1)?)).await;
+                let _ = d
+                    .write(|c| Ok(c.pragma_update(None, "user_version", 1)?))
+                    .await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }));
@@ -968,7 +977,10 @@ mod tests {
             task.run(store::open_checkpointer(&path).unwrap()),
         ));
         tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(wal.truncate_owed().is_some(), "the reads defeat the bounded waits");
+        assert!(
+            wal.truncate_owed().is_some(),
+            "the reads defeat the bounded waits"
+        );
         let end = tokio::time::Instant::now() + Duration::from_secs(40);
         while wal.truncate_owed().is_some() {
             assert!(tokio::time::Instant::now() < end, "never truncated");

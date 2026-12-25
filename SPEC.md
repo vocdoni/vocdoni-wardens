@@ -501,11 +501,17 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   and a failed repair does not hold up the log. A warden that learns from the election info that
   the election is terminal fetches nothing, nor does one whose seed is destroyed or past its hard
   expiry (`end + MAX_TALLY_DEADLINE`), even before the destruction is recorded.
-- **Deletion and the lifecycle gate.** The hub deletes every private ciphertext of an election
-  (logged, held, quarantined) in the transaction that records `Finished` or any `Failed` state;
-  there is no separate timer, since the hub reaches a terminal state by `tally_deadline`, at most
-  `MAX_TALLY_DEADLINE` after the close or `end`, also after a restart. At start-up, before it serves
-  anything, an idempotent sweep deletes those of every election already terminal. A held
+- **Deletion and the lifecycle gate.** The hub stores an election's private ciphertexts (logged,
+  held, quarantined) under a random key of its own, and deletes that key in the transaction that
+  records `Finished` or any `Failed` state; once its WAL is truncated its files no longer hold that
+  key ([Secrets and backups](#154-secrets-and-backups)). The unreadable rows go in the purge
+  ([Retention](#137-retention)). A live election without its key row stores and serves nothing; a damaged key row counts as none, and
+stops no other election. An
+  election live at the upgrade to hub schema 24 has no key: its ciphertexts are stored as they are
+  and deleted in that same transaction. There is no separate timer, since the hub reaches a terminal
+  state by `tally_deadline`, at most `MAX_TALLY_DEADLINE` after the close or `end`, also after a
+  restart. At start-up, before it serves anything, the hub deletes any key of an election already
+  terminal. A held
   package's are deleted in the transaction that marks it `dropped` or `rejected`, and kept when it
   is re-admitted. Every private insert and fetch checks, in its own transaction, that the election
   is not terminal, so a delayed write never recreates rows after the deletion. A re-push to a
@@ -619,11 +625,11 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `GROUP_VERSION` | 1 | `wardens_protocol::group` | The group manifest and the rerun amendment ([Election groups](#54-election-groups)) |
-| `HUB_SCHEMA_VERSION` | 23 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of shard descriptions (`v: 4`) and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`), drops the report-based tally's table (`exclusion_reports`) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED`; 23 moves envelope and proof bytes to write-once body files (`ballot_bodies` keeps `body_hash` and lengths, `ballot_body_parts` is dropped), adds `body_unlinks`, the queue's `env_bytes`, `proofs_tree` and `freezes.proofs_root` |
+| `HUB_SCHEMA_VERSION` | 24 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only; 20 writes each admitted envelope once, into `ballot_bodies`, which the queue, log and quarantine rows reference; 21 adds the group claims of shard descriptions (`v: 4`) and the group objects (`group_claims`, `group_objects`, [Election groups](#54-election-groups)); 22 stores each election's ballot policy (`election_policies`), drops the report-based tally's table (`exclusion_reports`) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED`; 23 moves envelope and proof bytes to write-once body files (`ballot_bodies` keeps `body_hash` and lengths, `ballot_body_parts` is dropped), adds `body_unlinks`, the queue's `env_bytes`, `proofs_tree` and `freezes.proofs_root`; 24 adds each election's ciphertext key (`cts_keys`), under which the `cts` rows of elections created from then on are stored |
 | `NODE_SCHEMA_VERSION` | 18 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`); 16 stores each package's public form once per election (`package_bodies`); 17 stores each election's ballot policy (`election_policies`), drops the cached outgoing messages (`exclusion_report`, `freeze_ack`, `tally_output`, in protocol 11 encodings; every election of a migrated file is terminal) and refuses a file holding an unfinished election or one without `FLAG_VERIFIED`; 18 adds `body_hash`, `body_id`, `verified_at` and `ann_seq` to `validated` (the verified set) and `body_hash` to `packages` |
 
 A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
-a version 16 to 21 file to 22 and the warden a version 14 to 16 file to 17, each in the transaction
+a version 16 to 23 file to 24 and the warden a version 14 to 17 file to 18, each in the transaction
 that reads the version, the hub then moving its queued and held envelopes into bodies ([Signals,
 timeouts and versions](#132-signals-timeouts-and-versions)). A
 warden's database MUST NOT be replaced while it holds a live election: at start-up a seed without
@@ -1227,7 +1233,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 |---|---|
 | Stop or stall the election | No result. The hub is trusted for liveness |
 | Lose, withhold or alter a warden's private ciphertexts | Liveness only. That warden can neither open nor complain and acks no freeze or tally until it holds them; once fewer than r wardens hold every counted package's ciphertext, the election fails. No ballot is excluded and no sum is wrong |
-| Keep the private ciphertexts after the terminal state | Their privacy toward a later breach of the hub rests on its deletion ([Privacy](#153-privacy)) |
+| Keep the private ciphertexts, or their key, after the terminal state | Their privacy toward a later breach of the hub rests on its deletion of the key ([Privacy](#153-privacy)) |
 | Refuse or delay ballots | Censorship. A ballot the hub answered `Queued` and never offers stays `Queued` in its voter's status, which shows it |
 | Submit a voter's held, never-logged ballot late | It counts only if its `cast_at` is the voter's latest; a voter overrides it by casting again ([Ballot order](#64-ballot-order)). An honest hub refuses it once a later ballot of the voter is logged or held |
 | Choose which batches enter the log, and which Ready messages make the freeze | It shapes the counted set |
@@ -1284,7 +1290,8 @@ same way from the log: the hub, every warden and every verifier.
 The hub keeps every ballot it accepted and has not logged yet in a durable queue, in its own
 database: table `ingest_queue`, one row per envelope, in arrival order per election (`seq`, from
 `elections.next_seq`). A row references the envelope's body (below) and keeps its `head`, the
-package's length and `bytes`; its ciphertexts go to `cts` in the same transaction, like a logged or
+package's length and `bytes`; its ciphertexts go to `cts`, masked under the election's key
+([Secrets and backups](#154-secrets-and-backups)), in the same transaction, like a logged or
 held package's, and no other table holds one ([Custody](#25-custody)). A row leaves the
 queue in the transaction that logs it (`commit_batch`), holds it in quarantine, or refuses it; a
 refused row's ciphertexts go with it and `ingest_refused` records why (an `AdmissionError`), for
@@ -1303,7 +1310,9 @@ first byte), which holds exactly those bytes; hub.db holds none of them. A `ball
 holds the address, `len`, `env_len` and `proof_purged`, one row per address and election
 (`UNIQUE (election_id, body_hash)`; a row without an address is refused). The request handler
 writes each admitted envelope to `<election>/tmp/<body_hash hex>.<random>` and fsyncs it before it
-hands the job to the writer: on up to 8 threads per request and 16 hub-wide (each holds one body
+hands the job to the writer, and masks its ciphertexts with the election's key, read beside the
+writer (it never changes while the election is live, and the writer stores no row of an election that
+is not; it masks again itself what was not masked under the stored key): on up to 8 threads per request and 16 hub-wide (each holds one body
 copy, at most 4 MiB, outside the body budget), every file fsynced before the job leaves and each
 staged file paired with its own row by position, never by completion order; a request whose
 staging fails unlinks what it wrote. A 125-body request of 490 KB bodies stages in about 20 ms
@@ -1339,7 +1348,7 @@ package keeps its body when rejected, ballot proof included, until the purge. `e
 and `body_bytes` follow every insert, delete and purge: the bytes on disk in the body directory.
 The ciphertexts of a body go with it: `cts` holds one row per package and member in a rowid
 table, appended in arrival order and found by `body_id` (`cts_by_body`), deleted with the body
-(`ON DELETE CASCADE`) and by election at the terminal state (`cts_by_election`), so storing a
+(`ON DELETE CASCADE`) and by election in the purge that follows the terminal state (`cts_by_election`), so storing a
 ballot's ν ciphertexts appends them instead of rebalancing a leaf per ballot; rows of packages
 logged before schema 20 have no body and are found by digest (a partial index). Every reader
 reads a body by `(election_id, body_hash)` through the body store: the whole file, or the
@@ -1605,7 +1614,11 @@ files live in the data directory, so the floor counts them. A body holds at most
 request carries (`MAX_BODY_BYTES`, 64 MiB): the enqueue transaction refuses a larger envelope as
 `Malformed` and stores nothing (no honest envelope comes near: the largest proof is 1.82 MB).
 
-**Rollback.** The upgrade to hub schema 23 (refused, the file unchanged, while an election is
+**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 23` takes a version 24 file back to 23.
+It is refused while a live election created at 24, or one whose key row is lost, holds a ciphertext,
+which 23 could not read; it
+first deletes the unreadable rows of terminal elections, 8,192 a transaction (resumable). The upgrade
+to hub schema 23 (refused, the file unchanged, while an election is
 not terminal) gives every body its address in the transaction that reads the version, then moves
 the bytes of every body still in hub.db (`ballot_body_parts`) and of every package logged inline
 before schema 20 (with its `log_voters` and `log_proofs` rows) to its file, 64 MiB a
@@ -3177,7 +3190,7 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 22 for the hub, 17 for a warden),
+Both databases carry a schema version (`PRAGMA user_version`: 24 for the hub, 18 for a warden),
 and a binary refuses any other version and leaves the file as it is. The warden migrates a
 version 14 to 16 file on open, in the transaction that reads the version, by adding the
 `elections` column `purged` (version 15), the table `package_bodies`, the `packages` column
@@ -3232,7 +3245,10 @@ election that is not terminal or one without `FLAG_VERIFIED`, terminal ones incl
 with the previous build or wipe the data directory. Terminal verified elections migrate with no
 stored policy (their policy route answers 404). `--check-upgrade` reports the same refusal. From
 22 the hub moves every body into its file and re-encodes the stored freezes without `proofs_root`
-(version 23, [Ingest queue](#65-ingest-queue) "Rollback").
+(version 23, [Ingest queue](#65-ingest-queue) "Rollback"). From 23 it adds `cts_keys`, with an empty
+key for each live election, and changes the trigger that deletes ciphertexts at the terminal state
+(version 24): live elections do not stop this step, and keep their ciphertexts as stored until they
+end.
 Proof suites roll out the same way: a hub or warden refuses to start, at the current schema
 too and with the file unchanged, while it holds a live election (for a warden, one not finished
 with its seed kept) whose stored policy names a legacy suite (`LEGACY_PROOF_SUITES`), naming the
@@ -3241,8 +3257,10 @@ the current complaint version while its auditors take only the one its suite nam
 tally every such election with the
 previous build before upgrading; `wardens-hub --check-upgrade` and `warden check-upgrade` report
 the same refusal (the hub's exits non-zero). An older file is refused for any live election
-first (hub 16 to 22, warden 14 to 17), so the suite is read only at the current schema. An
-older binary refuses a newer file; `--downgrade-schema 22` takes a 23 file back to 22 while no
+first (hub 16 to 22, warden 14 to 17), so the suite is read only from hub schema 23 on and at the
+warden's current schema. An
+older binary refuses a newer file; `--downgrade-schema 23` takes a 24 file back to 23 while no live
+election created at 24 holds a ciphertext, `--downgrade-schema 22` takes a 23 file back to 22 while no
 election was created at 23, and 22 does not go back (`--downgrade-schema 21` refuses);
 `wardens-hub --data-dir <dir>
 --downgrade-schema 20` takes a version 21 file back to 20 while it holds no group object,
@@ -3508,7 +3526,7 @@ snapshots: a new election shifts the election list. Batches and ballots page by 
 #### Reads
 
 The explorer has two read-only SQLite connections of its own, apart from the four of the protocol
-API. Their authorizer allows only what a `SELECT` needs and denies any read of the `cts` table,
+API. Their authorizer allows only what a `SELECT` needs and denies any read of the `cts` and `cts_keys` tables,
 `count(*)` included, so no query written for the explorer can return a delivery ciphertext. A
 progress handler counts SQLite VM steps for each request and interrupts one that passes the
 budget (`HubConfig::explorer_work_budget`, 20,000,000 steps); the answer is 503 code 5031, not
@@ -3659,18 +3677,21 @@ After the purge a warden holds no ballot data of the election, and no longer re-
 head from its own copy: the hub's archive is the only copy ([What the hub can and cannot
 do](#63-what-the-hub-can-and-cannot-do)).
 
-The hub keeps everything an audit of the election needs. Its terminal transaction is unchanged
-(it deletes the ciphertexts and the queue with `secure_delete` on). The purge runs after it, in
+The hub keeps everything an audit of the election needs. Its terminal transaction
+deletes the key of the election's ciphertexts with `secure_delete` on (for an election live at the
+upgrade to schema 24, the ciphertexts themselves), so its size does not depend on the number of
+ballots (it grows with the number of live elections, about 10 pages at 1,000). The purge runs after it, in
 its own task: at once after each terminal transaction, at start-up once the hub serves (which
-also purges the elections that ended before schema 19) and every 60 s. In transactions of at most
+also purges the elections that ended before schema 19) and every 60 s. It first deletes the
+unreadable ciphertext rows of every ended election, with `secure_delete` on, in steps paced to hold
+the writer about 100 ms (16 to 8,192 rows, by the pace above) and never held up by custody. Then, election by election, in transactions of at most
 about 64 MiB with `secure_delete` off, each one job of the single writer followed by a pause as long
 as the job held it, so other elections' writes go in between (an election whose purge fails is
 logged and tried again in a later pass, and stops no other), it deletes the election's `ingest_refused` rows, every `quarantine` row, the
 `complaints` no frozen Ready lists, the `ready_entries` of Readys not frozen, and `running_sums`;
 for a `Finished` election also the Readys not frozen, the `rejected_partials`
 and the `warden_flags`. A `Failed` election keeps those, which show which warden was missing.
-Deleting a `quarantine` row deletes its body; the queue's bodies went with the terminal
-transaction. Last, for an election created at schema 23 (`proof_purge`), it purges the ballot
+Deleting a `quarantine` row deletes its body; the queue is empty before the close. Last, for an election created at schema 23 (`proof_purge`), it purges the ballot
 proofs the audit does not need: for a `Finished` election those of the logged packages outside
 the counted set (superseded or excluded), for a `Failed` election every one; each body is reduced
 to its envelope file ([Ingest queue](#65-ingest-queue), Storage), at most 64 MiB of proofs or 256
@@ -3738,7 +3759,7 @@ signature, which the hub stores and wardens do not).
 | 16 | 16 | 166,513 / 183,409 bytes | 171,774 bytes | 167 GB |
 | 16 | 64 | 172,657 / 189,553 bytes | 177,918 bytes | 173 GB |
 
-Until the terminal state the hub also holds `1,088·ν` bytes of private ciphertexts per logged or
+Until the purge that follows the terminal state the hub also holds `1,088·ν` bytes of private ciphertexts per logged or
 held package (5.4 GB at ν = 5 for 10^6 voters) and each warden 1,088 bytes of its own.
 Wardens store the public packages and their own ciphertexts only. The hub stores every envelope (package, voter key and signature,
 and the CSP signature in CSP mode) and every ballot proof: about 0.32 MB
@@ -4147,8 +4168,8 @@ whose package was copied: context separation protects the victim's seed from the
 seed, not from a later recovery of the KEM shared key from the published ciphertext. The voter, any
 sequencer that handles the full submission, the hub, the recipient warden and any recorder of the
 unencrypted delivery traffic (no TLS) can hold delivery ciphertexts. Privacy toward them rests on
-ML-KEM-768 hiding `K_i` (IND-CCA2) while their copies remain. The hub and the warden delete theirs
-by logical deletion only ([Secrets and backups](#154-secrets-and-backups)), and nothing makes a
+ML-KEM-768 hiding `K_i` (IND-CCA2) while their copies remain. The hub deletes the key its copies are
+stored under, and the warden its copies, by logical deletion only ([Secrets and backups](#154-secrets-and-backups)), and nothing makes a
 sequencer or a network recorder delete. A breach of a holder before deletion, or a hub that does not
 delete, gets every ciphertext it held; that is not protected against.
 
@@ -4171,7 +4192,7 @@ organizer's public key, state, window, committee size and aggregate counts (batc
 packages, voters), and per-election pages with each package's voter id, cast time and place in the
 log. It serves no hub-local timestamp, so it adds no timing channel on the hub's clock beyond the
 signed cast times. It never serves a package, a proof, a complaint or a delivery ciphertext whole,
-and its readers cannot open the `cts` table, so it does not widen the ciphertext exposure above.
+and its readers cannot open the `cts` and `cts_keys` tables, so it does not widen the ciphertext exposure above.
 A voter who checks a receipt through the light check or the `/ballots/{pkgDigest}` route tells the
 hub which package she asks about, and her address if she connects directly; the explorer keeps
 the ids in the URL fragment so the site that serves its code does not see them.
@@ -4198,26 +4219,40 @@ nothing. A live election whose
 seed is missing or does not match its key gets no custody ack and no new freeze ack.
 
 Both databases hold delivery ciphertexts until a deletion point ([Custody](#25-custody)): the hub
-every `ct_i` of each queued, logged or held package, a warden its own `ct_i`. The hub deletes an
-election's in the transaction that records `Finished` or any `Failed` state, a held package's when
-it is dropped or rejected, a queued package's when it is refused ([Ingest queue](#65-ingest-queue)),
-and at start-up those of every election already terminal; a warden deletes its own in
-the transaction that records the seed destruction, and at start-up those of every election already
-destroyed. The terminal and the destruction transaction, the refusal of a queued package after
-failed offers (`CustodyRefused`) and the end of the close drain run with `PRAGMA secure_delete = ON`,
-then `secure_delete` goes back to off. The warden then runs `PRAGMA wal_checkpoint(TRUNCATE)` once,
+every `ct_i` of each queued, logged or held package, a warden its own `ct_i`. The hub stores an
+election's XORed with a stream of a 32-byte random key ([Hashing and domain
+separation](#42-hashing-and-domain-separation)), created with the election in the same database
+(`cts_keys`), and deletes the key in the transaction that records `Finished` or any `Failed` state;
+from then on no row holds the key, and the purge deletes the rows ([Retention](#137-retention)). The
+key's table is rewritten whole at every change, so no page keeps a deleted key. The stored form has no
+integrity of its own: every user of a `ct_i` compares it with `cd_i`. For an election live at the
+upgrade to schema 24 that transaction deletes the ciphertexts instead. The hub deletes a held
+package's ciphertexts when it is dropped or rejected, and a queued package's when it is refused
+([Ingest queue](#65-ingest-queue)); a warden deletes its own in the transaction that records the seed
+destruction, and at start-up those of every election already destroyed. The terminal and the
+destruction transaction, the creation of an election, the refusal of a queued package after failed
+offers (`CustodyRefused`), the end of the close drain and the purge of the hub's ciphertext rows run
+with `PRAGMA secure_delete = ON`, then `secure_delete` goes back to off. The warden then runs `PRAGMA wal_checkpoint(TRUNCATE)` once,
 which a reader open at that moment prevents (logged). The hub's checkpoint task truncates the WAL
 afterwards, in a later job, and repeats it until it succeeds ([Ingest queue](#65-ingest-queue),
 Storage); the hub also truncates at a clean stop and at every start, before it serves. Until then the
-WAL or the database file MAY hold the deleted ciphertexts: a hub killed before that and not started
-again keeps them. A failed checkpoint is logged; it neither undoes nor fails the committed
+WAL or the database file MAY hold the deleted key or ciphertexts: a hub killed before that and not
+started again keeps the key in its WAL. A failed checkpoint is logged; it neither undoes nor fails the committed
 transaction, and the warden goes on to erase the seed file. The deletion of a held package's ciphertexts when it is
 dropped or rejected, of a queued package refused before its offer or for lack of room in the
 quarantine, and of a pending batch that is replaced, run with `secure_delete` off.
-Erasure is logical: SQLite zeroes only what that one transaction frees.
-Ciphertext bytes MAY remain in the database file afterwards, in the unallocated space of pages
-still in use and in pages freed by earlier transactions, and nobody can verify that a party erased
-what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
+
+What this gives: whoever copies the hub's files after the terminal state of an election created at
+schema 24 and that truncation can open none of its delivery ciphertexts, even if the purge never ran. A copy taken before holds
+the key and the ciphertexts of its time, and its key also opens every row, or copy of a row, that a later copy still holds: the purge deletes
+the rows, not the copies in page slack named below. This is weaker than before schema 24, where those rows were
+deleted with the state. Erasure is logical: SQLite zeroes only what one transaction frees.
+Ciphertext bytes MAY remain in the database file afterwards, in the unallocated space of pages still
+in use (a page split or merge leaves some) and in pages freed by earlier transactions: readable at a warden,
+and at a hub for an election live at the upgrade to schema 24; at a hub for any other, only with a
+copy of the key made before. The terminal transaction of an election live at that upgrade can also
+spill them to an unlinked file in the system's temporary directory. The hub's process may keep the key in memory until it stops, so a core dump or
+swap may hold it. Nobody can verify that a party erased what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
 backups, or destroyed on the same schedule.** A hub restored from a backup without its ciphertext
 store cannot serve catch-up or re-admission for a live election, which SHOULD be treated as failed.
 

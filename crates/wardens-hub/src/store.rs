@@ -31,6 +31,8 @@ mod bodies;
 pub use bodies::*;
 mod groups;
 pub use groups::*;
+mod keys;
+pub use keys::*;
 mod queue;
 pub use queue::*;
 mod retention;
@@ -495,32 +497,49 @@ pub fn parse_logged(params: &ElectionParams, bytes: &[u8]) -> Result<Package, Pa
     parse_package(params, bytes)
 }
 
-/// Stores the ciphertexts `cts[i - 1]` of package `digest` under its `body`, in the caller's
-/// transaction: appended, so a ballot's rows go to the end of the table (SPEC.md "Custody").
+/// Stores the ciphertexts `cts[i - 1]` of package `digest` under its `body`, masked under the
+/// election's key, in the caller's transaction: appended, so a ballot's rows go to the end of
+/// the table (SPEC.md "Custody"). `masked`, made before the writer ([`stage_masked_job`]), is
+/// taken only if it was made under that key.
 fn insert_cts(
     tx: &rusqlite::Transaction<'_>,
     body: i64,
     eid: &[u8],
     digest: &Digest,
     cts: &[Vec<u8>],
+    masked: Option<&MaskedCts>,
 ) -> Result<(), HubStoreError> {
+    use std::borrow::Cow;
+    let rows = match cts_key(tx, eid)? {
+        None => Cow::Borrowed(cts),
+        Some(key) => match masked.and_then(|m| m.under(&key, cts.len())) {
+            Some(rows) => Cow::Borrowed(rows),
+            None => Cow::Owned(keys::masked(&key, digest, cts)?),
+        },
+    };
     let mut stmt = tx.prepare_cached(
         "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    for (i, ct) in (1u8..).zip(cts) {
+    for (i, ct) in (1u8..).zip(rows.iter()) {
         stmt.execute(params![eid, digest.as_slice(), i, ct, body])?;
     }
     Ok(())
 }
 
+/// The statements of [`body_cts`] and [`package_cts`]. They must need no sorter: the key would
+/// enter it.
+pub const BODY_CTS_SQL: &str = "SELECT c.idx, c.ct, c.pkg_digest, k.key, k.election_id IS NOT NULL
+     FROM cts c LEFT JOIN cts_keys k ON k.election_id = c.election_id
+     WHERE c.body_id = ?1 ORDER BY c.idx";
+pub const PACKAGE_CTS_SQL: &str =
+    "SELECT c.idx, c.ct, c.pkg_digest, k.key, k.election_id IS NOT NULL
+     FROM cts c LEFT JOIN cts_keys k ON k.election_id = c.election_id
+     WHERE c.body_id IS NULL AND c.election_id = ?1 AND c.pkg_digest = ?2 ORDER BY c.idx";
+
 /// The ciphertexts `ct_1..ct_ν` of the package in `body`, in index order; see [`package_cts`].
 pub fn body_cts(conn: &Connection, body: i64, nu: u8) -> Result<Vec<Vec<u8>>, HubStoreError> {
-    let mut stmt =
-        conn.prepare_cached("SELECT idx, ct FROM cts WHERE body_id = ?1 ORDER BY idx")?;
-    let rows = stmt.query_map([body], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })?;
-    indexed_cts(rows, nu)
+    let mut stmt = conn.prepare_cached(BODY_CTS_SQL)?;
+    indexed_cts(stmt.query([body])?, nu)
 }
 
 /// The ciphertexts `ct_1..ct_ν` the hub holds for package `digest`, in index order: by the body
@@ -543,24 +562,16 @@ pub fn package_cts(
     if let Some(body) = body {
         return body_cts(conn, body, nu);
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT idx, ct FROM cts WHERE body_id IS NULL AND election_id = ?1 AND pkg_digest = ?2
-         ORDER BY idx",
-    )?;
-    let rows = stmt.query_map(params![eid.as_slice(), digest.as_slice()], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })?;
+    let mut stmt = conn.prepare_cached(PACKAGE_CTS_SQL)?;
+    let rows = stmt.query(params![eid.as_slice(), digest.as_slice()])?;
     indexed_cts(rows, nu)
 }
 
-fn indexed_cts(
-    rows: impl Iterator<Item = rusqlite::Result<(i64, Vec<u8>)>>,
-    nu: u8,
-) -> Result<Vec<Vec<u8>>, HubStoreError> {
+fn indexed_cts(mut rows: rusqlite::Rows<'_>, nu: u8) -> Result<Vec<Vec<u8>>, HubStoreError> {
     let mut out = Vec::with_capacity(usize::from(nu));
-    for (want, row) in (1i64..).zip(rows) {
-        let (idx, ct) = row?;
-        if idx != want {
+    while let Some(row) = rows.next()? {
+        let (idx, ct) = keys::unmasked(row)?;
+        if usize::try_from(idx).ok() != Some(out.len() + 1) {
             return Err(HubStoreError::Corrupt("package ciphertext index gap"));
         }
         out.push(ct);
@@ -586,11 +597,14 @@ CREATE TRIGGER IF NOT EXISTS election_policies_kept BEFORE DELETE ON election_po
 BEGIN SELECT RAISE(ABORT, 'a ballot policy is audit core and never deleted'); END;
 "#;
 
-/// Schema version kept in `PRAGMA user_version`. Versions 16 to 22 are migrated on open unless
-/// [`upgrade_refusal`] names an election; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 23;
+/// Schema version kept in `PRAGMA user_version`. Versions 16 to 23 are migrated on open, 16 to 22
+/// unless [`upgrade_refusal`] names an election; any other is refused.
+pub const HUB_SCHEMA_VERSION: i64 = 24;
 
-/// Why a schema 16 to 22 file cannot move to 23: an election not yet terminal, or one without
+/// The first schema whose upgrade keeps live elections; an older file holding one is refused.
+const LIVE_UPGRADES_FROM: i64 = 23;
+
+/// Why a schema 16 to 22 file cannot be upgraded: an election not yet terminal, or one without
 /// `FLAG_VERIFIED` (terminal included), which this build can neither serve nor read. The first
 /// such election and the count; `None` when there is none.
 pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreError> {
@@ -641,8 +655,8 @@ pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreErro
     }))
 }
 
-/// Why this build must not start on a current-schema file: a live election whose stored policy
-/// names a legacy proof suite (`wardens_ballot::validator::legacy_suite`). The first such
+/// Why this build must not start on a file of schema 23 or later: a live election whose stored
+/// policy names a legacy proof suite (`wardens_ballot::validator::legacy_suite`). The first such
 /// election, its suite and the count; `None` when there is none.
 pub fn suite_refusal(conn: &Connection) -> Result<Option<String>, HubStoreError> {
     let mut stmt = conn.prepare(&format!(
@@ -678,7 +692,7 @@ pub fn suite_refusal(conn: &Connection) -> Result<Option<String>, HubStoreError>
 }
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`: a new file gets every schema
-/// text; a 16 to 22 file is migrated in the transaction that reads its version, then its bodies
+/// text; a 16 to 23 file is migrated in the transaction that reads its version, then its bodies
 /// move ([`move_into_bodies`], [`move_into_files`]); any other version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     open_upgrading(path, MOVE_CHUNK_BYTES, None)
@@ -713,14 +727,14 @@ fn open_with(
     if path.exists() {
         let ro = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let version: i64 = ro.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if (16..HUB_SCHEMA_VERSION).contains(&version)
+        if (16..LIVE_UPGRADES_FROM).contains(&version)
             && let Some(why) = upgrade_refusal(&ro)?
         {
             return Err(HubStoreError::Schema(format!(
                 "schema {version} to {HUB_SCHEMA_VERSION} refused: {why}"
             )));
         }
-        if version == HUB_SCHEMA_VERSION
+        if (LIVE_UPGRADES_FROM..=HUB_SCHEMA_VERSION).contains(&version)
             && let Some(why) = suite_refusal(&ro)?
         {
             return Err(HubStoreError::Schema(format!("start refused: {why}")));
@@ -744,7 +758,7 @@ fn open_with(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
-    if (16..HUB_SCHEMA_VERSION).contains(&version) {
+    if (16..LIVE_UPGRADES_FROM).contains(&version) {
         // Before any change: the refused file stays byte for byte as it was.
         if let Some(why) = upgrade_refusal(&tx)? {
             return Err(HubStoreError::Schema(format!(
@@ -756,6 +770,8 @@ fn open_with(
             upgrade_room(&tx, path)?;
         }
         files_room(path)?;
+    }
+    if (16..HUB_SCHEMA_VERSION).contains(&version) {
         // Its DDL reads every row of the tables it indexes: no row count to report.
         progress.step(
             Phase::Migrating,
@@ -774,9 +790,10 @@ fn open_with(
             tx.execute_batch(HUB_SCHEMA_21)?;
             tx.execute_batch(HUB_SCHEMA_22)?;
             migrate_22_to_23(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_24)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
-        16..=22 => {
+        16..=23 => {
             if version == 16 {
                 migrate_16_to_17(&tx)?;
             }
@@ -795,7 +812,10 @@ fn open_with(
             if version <= 21 {
                 tx.execute_batch(HUB_SCHEMA_22)?;
             }
-            migrate_22_to_23(&tx)?;
+            if version <= 22 {
+                migrate_22_to_23(&tx)?;
+            }
+            migrate_23_to_24(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -826,23 +846,8 @@ fn open_with(
             "hub.db does not give purged space back; run `wardens-hub --vacuum` once, offline"
         );
     }
-    // Before anything is served: the ciphertexts of elections already terminal are deleted,
-    // whatever stopped an earlier run before it did (idempotent).
-    progress.step(
-        Phase::Starting,
-        "deleting the ciphertexts of finished elections",
-        None,
-    );
-    erasing(&mut conn, |tx| {
-        tx.execute(
-            &format!(
-                "DELETE FROM cts WHERE election_id NOT IN
-                 (SELECT election_id FROM elections WHERE state IN {LIVE_STATES})"
-            ),
-            [],
-        )?;
-        Ok(())
-    })?;
+    // Before anything is served. The rows those keys opened are the purge's.
+    keys::sweep_keys(&mut conn)?;
     // Whatever an earlier run left owed: nothing else reads the file yet.
     truncate_wal(&mut conn)?;
     Ok(conn)
@@ -1562,7 +1567,7 @@ fn insert_held(
     // Dropped on arrival, the ciphertexts it had while queued go with its queue row's body
     // below (SPEC.md "Secrets and backups"); a body written here gets them now.
     if let (Some(id), true) = (body_id, fresh_body) {
-        insert_cts(tx, id, eid.as_slice(), &q.digest, q.cts)?;
+        insert_cts(tx, id, eid.as_slice(), &q.digest, q.cts, None)?;
     }
     #[cfg(feature = "test-hooks")]
     crate::hooks::store_fault(crate::hooks::StoreFault::HoldAfterRow)?;
@@ -2159,9 +2164,9 @@ pub fn check_live_caps(
     Ok(())
 }
 
-/// Stores a new election in `KeyCeremony` with its census and its checked ballot policy, in one
-/// transaction that also counts the live elections against `caps` (`LiveCap`). An existing
-/// `election_id` is [`HubStoreError::Exists`].
+/// Stores a new election in `KeyCeremony` with its census, its checked ballot policy and a fresh
+/// ciphertext key, in one transaction that also counts the live elections against `caps`
+/// (`LiveCap`). An existing `election_id` is [`HubStoreError::Exists`].
 pub fn insert_election(
     conn: &mut Connection,
     params: &ElectionParams,
@@ -2171,9 +2176,11 @@ pub fn insert_election(
     now: i64,
     caps: LiveCaps,
 ) -> Result<(), HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    check_live_caps(&tx, &params.organizer_pk, caps)?;
-    let r = tx.execute(
+    let key = zeroize::Zeroizing::new(wardens_crypto::random_bytes::<32>());
+    // `secure_delete`, for the rewrite of the keys table.
+    secure_deleting(conn, |tx| {
+        check_live_caps(tx, &params.organizer_pk, caps)?;
+        let r = tx.execute(
         "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, organizer_pk)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
@@ -2185,36 +2192,38 @@ pub fn insert_election(
             params.organizer_pk
         ],
     );
-    match r {
-        Err(e) if is_unique_violation(&e) => return Err(HubStoreError::Exists),
-        r => {
-            r?;
+        match r {
+            Err(e) if is_unique_violation(&e) => return Err(HubStoreError::Exists),
+            r => {
+                r?;
+            }
         }
-    }
-    insert_committee(
-        &mut tx.prepare(
-            "INSERT INTO election_wardens (election_id, idx, warden_id) VALUES (?1, ?2, ?3)",
-        )?,
-        params,
-    )?;
-    {
-        let mut stmt =
-            tx.prepare("INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, ?3)")?;
-        for e in census {
-            let weight = i64::try_from(e.weight).map_err(|_| HubStoreError::Corrupt("weight"))?;
-            stmt.execute(params![
-                params.election_id.as_slice(),
-                e.voter_id.as_slice(),
-                weight
-            ])?;
+        insert_committee(
+            &mut tx.prepare(
+                "INSERT INTO election_wardens (election_id, idx, warden_id) VALUES (?1, ?2, ?3)",
+            )?,
+            params,
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, ?3)",
+            )?;
+            for e in census {
+                let weight =
+                    i64::try_from(e.weight).map_err(|_| HubStoreError::Corrupt("weight"))?;
+                stmt.execute(params![
+                    params.election_id.as_slice(),
+                    e.voter_id.as_slice(),
+                    weight
+                ])?;
+            }
         }
-    }
-    tx.execute(
-        "INSERT INTO election_policies (election_id, policy) VALUES (?1, ?2)",
-        params![params.election_id.as_slice(), policy],
-    )?;
-    tx.commit()?;
-    Ok(())
+        tx.execute(
+            "INSERT INTO election_policies (election_id, policy) VALUES (?1, ?2)",
+            params![params.election_id.as_slice(), policy],
+        )?;
+        keys::rewrite_keys(tx, |_| false, Some((&params.election_id, &key)))
+    })
 }
 
 /// The ballot policy the election was created with; `None` for one migrated from schema 21.
@@ -2407,24 +2416,21 @@ pub fn set_ready(
     Ok(())
 }
 
-/// Any non-terminal state -> `Failed{reason}`. Idempotent: a terminal election keeps its
-/// state, which is returned.
+/// Any non-terminal state -> `Failed{reason}`, deleting the election's ciphertext key. Idempotent:
+/// a terminal election keeps its state, which is returned.
 pub fn fail(
     conn: &mut Connection,
     eid: &ElectionId,
     reason: FailReason,
 ) -> Result<ElectionState, HubStoreError> {
-    // The state change deletes the election's ciphertexts (trigger `cts_gone_when_terminal`).
+    // Outside `erasing`: nothing is erased, so no truncation is owed.
+    let state = state_of(conn, eid)?;
+    if state.is_terminal() {
+        return Ok(state);
+    }
     erasing(conn, |tx| {
-        let state = state_of(tx, eid)?;
-        if state.is_terminal() {
-            return Ok(state);
-        }
         let failed = ElectionState::Failed(reason);
-        tx.execute(
-            "UPDATE elections SET state = ?2 WHERE election_id = ?1",
-            params![eid.as_slice(), failed.as_db_str()],
-        )?;
+        keys::end_election(tx, eid, failed)?;
         Ok(failed)
     })
 }
@@ -3280,13 +3286,17 @@ pub fn own_cts_of_batch(
     let rows = stmt.query_map(params![eid.as_slice(), n, index], |r| {
         Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
     })?;
+    let key = cts_key(&tx, eid.as_slice())?;
     let mut out = Vec::new();
     for row in rows {
         let (d, ct) = row?;
         // No partial answer: a package whose ciphertext is not held fails the whole fetch.
-        let Some(ct) = ct else {
+        let Some(mut ct) = ct else {
             return Ok(OwnCts::Missing);
         };
+        if let Some(key) = &key {
+            keys::mask(key, &d, i64::from(index), &mut ct)?;
+        }
         out.push((d32(d)?, ct));
     }
     Ok(OwnCts::Found(out))
@@ -3554,13 +3564,13 @@ pub fn set_theta_reached(
     )?)
 }
 
-/// `Tallying -> Finished`: stores the result and the state in one transaction.
+/// `Tallying -> Finished`: stores the result and the state and deletes the election's ciphertext
+/// key, in one transaction.
 pub fn finish(
     conn: &mut Connection,
     eid: &ElectionId,
     result: &ElectionResult,
 ) -> Result<(), HubStoreError> {
-    // The state change deletes the election's ciphertexts (trigger `cts_gone_when_terminal`).
     erasing(conn, |tx| {
         let state = state_of(tx, eid)?;
         if state != ElectionState::Tallying {
@@ -3570,11 +3580,7 @@ pub fn finish(
             "INSERT INTO results (election_id, bytes) VALUES (?1, ?2)",
             params![eid.as_slice(), encode(result)?],
         )?;
-        tx.execute(
-            "UPDATE elections SET state = ?2 WHERE election_id = ?1",
-            params![eid.as_slice(), ElectionState::Finished.as_db_str()],
-        )?;
-        Ok(())
+        keys::end_election(tx, eid, ElectionState::Finished)
     })
 }
 
