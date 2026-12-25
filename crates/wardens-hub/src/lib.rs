@@ -675,7 +675,10 @@ async fn metrics_minutes(app: AppState) {
         tokio::select! {
             biased;
             _ = app.dead.wait() => return,
-            _ = minute.tick() => app.metrics.roll_minute(),
+            _ = minute.tick() => {
+                app.metrics.roll_minute();
+                app.db.log_writer_minute();
+            }
         }
     }
 }

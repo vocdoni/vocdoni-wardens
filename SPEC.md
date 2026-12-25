@@ -3339,7 +3339,10 @@ residual bound under [Proven complaints](#10-proven-complaints).
   queue, the hub's queue, low disk, a cap passed in the enqueue transaction, the complaint and Ready answer
   budget, large-read seats; body reads count below), and the warden responses (acks, NACKs and
   the rest) dropped because their election's worker queue (1,024 commands) was full
-  (`responses_dropped`, with a `warn` at most every 10 s). A dropped ack costs its offer a
+  (`responses_dropped`, with a `warn` at most every 10 s). Each minute that held the writing
+  connection for 1 s or more, it logs the eight kinds of jobs that held it longest (named by the
+  function they are written in): jobs, time waited for the connection and held, and for an enqueue
+  its parts. A dropped ack costs its offer a
   timeout, a dropped NACK goes unseen.
 - Body reads (`GET /bodies/{body_hash}`, [Body route](#body-route)) take no database reader and no
   heavy-read seat. A committee member's fetch token holds at most 16 seats per election, ν × 16 per

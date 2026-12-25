@@ -10,6 +10,7 @@ use wardens_protocol::wire::{
 };
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
+use super::writer_jobs::phase;
 use super::{
     HubStoreError, behind, body_at, body_cts, corrupt, d32, head_of, held_cast_at, in_quarantine,
     insert_body_row, insert_cts, load_envelope, logged_cast_at, nonce_in_quarantine,
@@ -373,11 +374,15 @@ fn enqueue_tx(
     let mut out = Vec::with_capacity(jobs.len());
     for (k, job) in jobs.iter().enumerate() {
         let s = staged.get(k).map_or(&[][..], |s| &s.0[..]);
-        out.push(enqueue_job(
-            &tx, job, s, now_ms, limits, max_body, &mut total, &mut cap, links,
-        )?);
+        // The links and the ciphertexts are phases of their own within the rows'.
+        out.push(phase("rows", || {
+            enqueue_job(
+                &tx, job, s, now_ms, limits, max_body, &mut total, &mut cap, links,
+            )
+        })?);
     }
-    crate::bodies::sync_dirs(&links.dirs).map_err(|e| HubStoreError::Bodies(e.to_string()))?;
+    phase("dirs", || crate::bodies::sync_dirs(&links.dirs))
+        .map_err(|e| HubStoreError::Bodies(e.to_string()))?;
     #[cfg(feature = "test-hooks")]
     if links
         .files
@@ -385,7 +390,7 @@ fn enqueue_tx(
     {
         return Err(HubStoreError::Corrupt("simulated crash"));
     }
-    tx.commit()?;
+    phase("commit", || tx.commit())?;
     #[cfg(feature = "test-hooks")]
     if links
         .files
@@ -441,6 +446,8 @@ pub fn enqueue_group(
         for mut s in staged {
             drop(std::mem::take(&mut s.0));
         }
+    } else {
+        phase("tmp", || drop(staged));
     }
     out
 }
@@ -830,14 +837,12 @@ fn insert(
             },
         });
     }
-    insert_cts(tx, body, e, &row.digest, &row.cts)?;
+    phase("cts", || insert_cts(tx, body, e, &row.digest, &row.cts))?;
     tx.prepare_cached("DELETE FROM ingest_refused WHERE election_id = ?1 AND pkg_digest = ?2")?
         .execute(params![e, d])?;
     // The address is unlogged before its file appears there.
     links.files.add_unlogged(eid, &staged.hash);
-    let dir = links
-        .files
-        .link(staged)
+    let dir = phase("links", || links.files.link(staged))
         .map_err(|e| HubStoreError::Bodies(e.to_string()))?;
     links.linked.push((*eid, staged.hash));
     links.dirs.insert(dir);
