@@ -61,6 +61,15 @@ impl WriterJobs {
         all
     }
 
+    /// The kinds since the last logged minute, each with the names of its phases.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn kinds(&self) -> BTreeMap<&'static str, Vec<&'static str>> {
+        let all = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        (all.iter())
+            .map(|(k, t)| (*k, t.phases.keys().copied().collect()))
+            .collect()
+    }
+
     /// Logs and restarts the totals; an idle minute (under 1 s held) logs nothing.
     pub(crate) fn log_minute(&self) {
         let all = self.take();

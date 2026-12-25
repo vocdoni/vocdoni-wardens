@@ -721,7 +721,7 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Threads [`sync_dirs`] fsyncs on at most; more were no faster on a network volume. The writer's
-/// jobs and the enqueue task call it, so two calls run at a time at most.
+/// jobs, the enqueue task and the purge call it, so three calls run at a time at most.
 const SYNC_THREADS: usize = 16;
 
 /// fsyncs each directory once, many at a time: each fsync waits for a device cache flush, and

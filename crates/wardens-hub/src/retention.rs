@@ -1,6 +1,7 @@
 //! The purge of terminal elections (SPEC.md "Retention"), on its own task: at start-up once the
 //! hub serves, after each terminal transaction and every minute. Each purge transaction and each
 //! `incremental_vacuum` step is one job of the writer, so other elections' writes go in between.
+//! The envelope files of the proof purge are written off the writer.
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use wardens_protocol::ElectionId;
 use wardens_protocol::vacuum::VacuumPace;
 use wardens_protocol::wire::hex32;
 
+use crate::bodies::FileBodies;
 use crate::error::HubError;
 use crate::{AppState, now_ms, store};
 
@@ -127,6 +129,13 @@ async fn purge_cts(app: &AppState, eid: ElectionId) -> Result<(), HubError> {
 async fn purge_one(app: &AppState, eid: ElectionId) -> Result<(), HubError> {
     let (started, mut steps) = (Instant::now(), 0u32);
     let files = app.db.files().ok_or(HubError::Stopped)?;
+    match purge_proofs(app, &files, eid).await {
+        // The steps below purge the rest, then try the proofs again.
+        Err(e) if !matches!(e, HubError::Stopped) => {
+            tracing::warn!(election = %hex32(&eid), error = %e, "proofs not purged off the writer");
+        }
+        r => r?,
+    }
     loop {
         let f = files.clone();
         let (ended, held) = app
@@ -150,6 +159,36 @@ async fn pause(app: &AppState, d: Duration) -> Result<(), HubError> {
         biased;
         _ = app.dead.wait() => Err(HubError::Stopped),
         _ = tokio::time::sleep(d) => Ok(()),
+    }
+}
+
+/// Purges the ballot proofs the audit of `eid` does not need, a chunk at a time: each chunk is read
+/// on a reader and its envelope files are written and fsynced off the writer, whose job only marks
+/// the bodies and unlinks their files.
+async fn purge_proofs(
+    app: &AppState,
+    files: &std::sync::Arc<FileBodies>,
+    eid: ElectionId,
+) -> Result<(), HubError> {
+    loop {
+        let f = files.clone();
+        let next = app.db.query(move |c| store::next_proofs(c, &f, &eid));
+        let Some(mut chunk) = next.await? else {
+            return Ok(());
+        };
+        let f = files.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            chunk.write_envs(&f)?;
+            Ok::<_, store::HubStoreError>(chunk)
+        })
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))?;
+        if app.dead.is_dead() {
+            return Err(HubError::Stopped);
+        }
+        let (chunk, f) = (written?, files.clone());
+        let ((), held) = app.db.write_held(move |c| chunk.mark(c, &f)).await?;
+        pause(app, held).await?;
     }
 }
 

@@ -890,6 +890,12 @@ impl HubHandle {
         self.app.purge_wake.notify_one();
     }
 
+    /// The kinds of writer jobs since the last logged minute, with their phases.
+    #[cfg(feature = "test-hooks")]
+    pub fn writer_kinds(&self) -> std::collections::BTreeMap<&'static str, Vec<&'static str>> {
+        self.app.db.writer_kinds()
+    }
+
     /// Takes every database reader until the guard drops (`Db::hold_readers`).
     #[cfg(feature = "test-hooks")]
     pub async fn hold_readers(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
