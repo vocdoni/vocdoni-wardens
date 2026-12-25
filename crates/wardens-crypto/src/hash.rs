@@ -3,7 +3,7 @@
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::kem::SharedKey;
+use crate::kem::{CT_LEN, SharedKey};
 
 /// Prefix of every derive-key context and every signing tag.
 pub const DOMAIN_PREFIX: &str = "vocdoni-wardens v1 ";
@@ -13,6 +13,8 @@ pub const BALLOT_CTX_TAG: &str = "ballot-ctx";
 pub const LATTICE_CDT_TAG: &str = "lattice-cdt";
 /// SHAKE header kind of [`lattice_seed`]; no other wardens SHAKE input uses it.
 pub const SHAKE_KIND_SEED: u8 = 0x06;
+/// SHAKE header kind of [`mask_ct`]; no other wardens SHAKE input uses it.
+pub const SHAKE_KIND_CT_MASK: u8 = 0x10;
 
 pub type Digest = [u8; 32];
 
@@ -31,6 +33,20 @@ pub fn lattice_seed(key: &SharedKey, ctx: &Digest, index: u8) -> Zeroizing<[u8; 
     let mut seed = Zeroizing::new([0u8; 32]);
     xof.finalize_xof().read(seed.as_mut());
     seed
+}
+
+/// XORs `ct` with `SHAKE256(0x76 0x02 0x10 i ‖ key ‖ pkg_digest)`: how the hub stores warden
+/// `i`'s ciphertext of a package, and its own inverse. It does not authenticate: `cd_i` does.
+pub fn mask_ct(key: &[u8; 32], pkg_digest: &Digest, index: u8, ct: &mut [u8; CT_LEN]) {
+    let mut xof = Shake256::default();
+    xof.update(&[0x76, 0x02, SHAKE_KIND_CT_MASK, index]);
+    xof.update(key);
+    xof.update(pkg_digest);
+    let mut stream = Zeroizing::new([0u8; CT_LEN]);
+    xof.finalize_xof().read(stream.as_mut());
+    for (c, s) in ct.iter_mut().zip(stream.iter()) {
+        *c ^= s;
+    }
 }
 
 /// `H(tag, m)`: Blake3 derive-key mode with context `"vocdoni-wardens v1 " + tag`,
