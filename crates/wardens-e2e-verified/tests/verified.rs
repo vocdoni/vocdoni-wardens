@@ -435,10 +435,22 @@ async fn verified_every_theta_subset_gives_the_result() {
         async move { (got.len() == usize::from(NU)).then_some(got) }
     })
     .await;
-    assert!(
-        c.client.result(&e.id()).await.is_err(),
-        "the hub stopped after the θ-th valid aggregate"
-    );
+    // A warden stores its partial before sending it, so the hub may still be checking the θ-th.
+    let (client, id) = (&c.client, e.id());
+    wait_until(
+        "the hub to stop after the θ-th valid aggregate",
+        Duration::from_secs(60),
+        || async move {
+            match client.result(&id).await {
+                Ok(r) => {
+                    assert_eq!(r.state, ElectionState::Tallying, "finished past the stop");
+                    None
+                }
+                Err(_) => Some(()),
+            }
+        },
+    )
+    .await;
 
     let matrix = e.circuit.matrix();
     for pr in &partials {
