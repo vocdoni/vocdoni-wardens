@@ -1587,7 +1587,7 @@ data directory's filesystem plus the bytes queued, read every 5 s. If the free s
 read, the hub-wide cap is `--max-queue-bytes-total` if set, else there is none, logged at `error`.
 The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the log's copy of each
 ballot take more on disk, and the 2 GiB floor is the disk guard: below it every submission is
-`Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing. The body
+`Busy`, logged at `error` when it starts and at `info` when it ends. Over any of these a request is `Busy` and stores nothing. The body
 files live in the data directory, so the floor counts them. A body holds at most what one
 request carries (`MAX_BODY_BYTES`, 64 MiB): the enqueue transaction refuses a larger envelope as
 `Malformed` and stores nothing (no honest envelope comes near: the largest proof is 1.82 MB).
@@ -3333,7 +3333,7 @@ residual bound under [Proven complaints](#10-proven-complaints).
   and those the writer forced ([Ingest queue](#65-ingest-queue)). Each batch is logged at `debug`, and the totals
   of each minute at `info`, the writer holds with them. Since start-up it also counts its `Busy`
   answers by cause (`busy`: the body budget, admission seats, the close-time cap, the election's
-  queue, the hub's queue, a cap passed in the enqueue transaction, the complaint and Ready answer
+  queue, the hub's queue, low disk, a cap passed in the enqueue transaction, the complaint and Ready answer
   budget, large-read seats; body reads count below), and the warden responses (acks, NACKs and
   the rest) dropped because their election's worker queue (1,024 commands) was full
   (`responses_dropped`, with a `warn` at most every 10 s). A dropped ack costs its offer a

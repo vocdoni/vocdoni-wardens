@@ -173,6 +173,9 @@ impl QueueGauge {
                 "the election's ingest queue is full",
             );
         }
+        if self.low_disk.load(Ordering::SeqCst) {
+            return busy(BusyCause::LowDisk, "the hub is low on disk space");
+        }
         if self.total.load(Ordering::SeqCst) >= limits.total_bytes {
             return busy(BusyCause::HubQueue, "the hub's ingest queue is full");
         }
@@ -198,13 +201,18 @@ impl QueueGauge {
             return;
         };
         let low = free < MIN_FREE_BYTES;
-        if low {
-            tracing::error!(
+        // Read every few seconds: logged on a change only.
+        match (self.low_disk.swap(low, Ordering::SeqCst), low) {
+            (false, true) => tracing::error!(
                 free,
                 "under 2 GiB free on the hub's data directory: every submission is Busy"
-            );
+            ),
+            (true, false) => tracing::info!(
+                free,
+                "2 GiB free again on the hub's data directory: submissions resume"
+            ),
+            _ => {}
         }
-        self.low_disk.store(low, Ordering::SeqCst);
         let cap = configured.unwrap_or_else(|| {
             let queued = self.total.load(Ordering::SeqCst);
             free.saturating_add(queued) / 5 * 4
@@ -446,6 +454,8 @@ mod tests {
         assert_eq!(g.hub_cap(Some(5)), 5);
         g.set_disk(None, Some(1 << 30));
         assert_eq!(g.hub_cap(None), 0, "under the 2 GiB floor");
+        g.set_disk(None, Some(10 << 30));
+        assert_eq!(g.hub_cap(None), 8 << 30, "submissions resume");
     }
 
     /// The free space is read often enough that bulk senders cannot write the 2 GiB floor
