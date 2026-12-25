@@ -70,11 +70,16 @@ test('how it works shows the diagram, the walk through an election and the four 
 })
 
 test('every glossary term on the election page opens its help', async ({ page }) => {
+  test.slow() // every term of every page, one by one
   await page.goto('/')
   await switchHub(page, HUB)
   await openElection(page)
   for (const tab of ['Results', 'Participation', 'Committee', 'Log', 'Technical'] as const) {
     await openTab(page, tab)
+    if (tab === 'Results') {
+      // The browser's own count replaces this line, and any help open in it, when it is done.
+      await expect(page.getByTestId('result-mark')).toBeVisible()
+    }
     const terms = page.getByRole('main').locator('[data-glossary]:visible')
     await expect(terms.first()).toBeVisible()
     for (let i = 0; i < (await terms.count()); i++) {

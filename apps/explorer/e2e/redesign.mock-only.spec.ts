@@ -404,6 +404,7 @@ test('a pasted code, an old link and a wrong text', async ({ page }) => {
 })
 
 test('every glossary term opens its help, on every page', async ({ page }) => {
+  test.slow() // every term of every page, one by one
   await page.goto('/')
   await switchHub(page, hub(main))
   const board = mockElection(main, 'board').electionId
@@ -421,6 +422,10 @@ test('every glossary term opens its help, on every page', async ({ page }) => {
     `/elections/${board}?tab=technical`,
   ]) {
     await page.goto(path)
+    if (path === `/elections/${board}`) {
+      // The browser's own count replaces this line, and any help open in it, when it is done.
+      await expect(page.getByTestId('result-mark')).toBeVisible()
+    }
     const terms = page.getByRole('main').locator('[data-glossary]:visible')
     await expect(terms.first()).toBeVisible()
     for (let i = 0; i < (await terms.count()); i++) {
