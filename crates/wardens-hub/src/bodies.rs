@@ -554,12 +554,12 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Threads [`sync_dirs`] fsyncs on at most: about the directories 100 ballots touch, and few
-/// against a container's thread limit. Only the writer's jobs call it, so one call runs at a time.
-const SYNC_THREADS: usize = 96;
+/// Threads [`sync_dirs`] fsyncs on at most; more were no faster on a network volume. Only the
+/// writer's jobs call it, so one call runs at a time.
+const SYNC_THREADS: usize = 16;
 
 /// fsyncs each directory once, many at a time: each fsync waits for a device cache flush, and
-/// concurrent ones share a flush where later ones each wait for another, holding the writer.
+/// concurrent ones share a flush where sequential ones each queue behind the disk's writes.
 pub fn sync_dirs(dirs: &BTreeSet<PathBuf>) -> std::io::Result<()> {
     sync_each(dirs, sync_dir)
 }
