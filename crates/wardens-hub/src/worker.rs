@@ -2569,46 +2569,58 @@ impl Worker {
             self.app.config.max_quarantine,
             self.app.config.max_held_per_warden,
         );
-        let bodies = self.app.bodies.clone();
-        let r = self
+        // The NACK path only: the envelopes come from their bodies, read off the writer. Only this
+        // worker takes rows out of the queue, so they are still those it holds below.
+        let (bodies, b2) = (self.app.bodies.clone(), batch.clone());
+        let read = self
             .app
             .db
-            .write(move |c| {
-                let (mut out, mut cancelled, mut capped) = (Vec::new(), Vec::new(), Vec::new());
-                for pos in listed {
-                    let (Some(d), Some(voter_id), Some(nonce), Some(cts)) = (
-                        batch.digests.get(pos),
-                        batch.voter_ids.get(pos),
-                        batch.nonces.get(pos),
-                        batch.cts.get(pos),
-                    ) else {
-                        continue;
-                    };
-                    // The NACK path only: the envelope comes from its body.
-                    let Some(envelope) = readable(store::envelopes_of(c, &*bodies, &eid, &[*d]))
-                    else {
-                        continue;
-                    };
-                    let envelope = &envelope;
-                    let q = store::QuarantineIn {
-                        digest: *d,
-                        voter_id: *voter_id,
-                        nonce: *nonce,
-                        envelope,
-                        cts,
-                    };
-                    match store::hold(c, &eid, &q, index, now, max, per_warden)? {
-                        store::Hold::Held { cancelled: c } => {
-                            out.push((*d, Fate::Held));
-                            cancelled.extend(c);
-                        }
-                        store::Hold::Full => out.push((*d, Fate::Refused)),
-                        store::Hold::WardenCap => capped.push(*d),
-                    }
-                }
-                Ok((out, cancelled, capped))
+            .worker_query_bodies(move |c| {
+                let envelope = |pos: usize| {
+                    let d = b2.digests.get(pos)?;
+                    let read = store::envelopes_of(c, &*bodies, &eid, &[*d]);
+                    Some((pos, readable(read)?))
+                };
+                Ok(listed.into_iter().filter_map(envelope).collect::<Vec<_>>())
             })
             .await;
+        let r = match read {
+            Err(e) => Err(e),
+            Ok(read) if read.is_empty() => return Ok(None),
+            Ok(read) => {
+                self.app
+                    .db
+                    .write(move |c| {
+                        let packages: Vec<store::QuarantineIn> = (read.iter())
+                            .filter_map(|(pos, envelope)| {
+                                Some(store::QuarantineIn {
+                                    digest: *batch.digests.get(*pos)?,
+                                    voter_id: *batch.voter_ids.get(*pos)?,
+                                    nonce: *batch.nonces.get(*pos)?,
+                                    envelope,
+                                    cts: batch.cts.get(*pos)?,
+                                })
+                            })
+                            .collect();
+                        let held =
+                            store::hold_all(c, &eid, &packages, index, now, max, per_warden)?;
+                        let (mut out, mut cancelled, mut capped) =
+                            (Vec::new(), Vec::new(), Vec::new());
+                        for (q, held) in packages.iter().zip(held) {
+                            match held {
+                                store::Hold::Held { cancelled: c } => {
+                                    out.push((q.digest, Fate::Held));
+                                    cancelled.extend(c);
+                                }
+                                store::Hold::Full => out.push((q.digest, Fate::Refused)),
+                                store::Hold::WardenCap => capped.push(q.digest),
+                            }
+                        }
+                        Ok((out, cancelled, capped))
+                    })
+                    .await
+            }
+        };
         match r {
             Ok((out, cancelled, capped)) => {
                 self.push_resolved(cancelled);
