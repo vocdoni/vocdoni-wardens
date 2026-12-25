@@ -60,8 +60,8 @@ ael.Invariant("hub_keeps_the_audit_core") {
 ael.Invariant("body_files_are_written_once") {
     title = "Ballot body files are written once"
     category = "security"
-    statement = "A hub gives a ballot body file its address only for a row it inserted, never changes it, and unlinks an address only when no row holds it, after the commit that freed it; a crash at any point leaves no file without its row and no row without its file."
-    description = "The request writes and fsyncs a temporary file; the writer hard-links it for an inserted row and fsyncs the directory before the commit; a second submission of the same bytes unlinks only its own temporary file; the start-up sweeps what a crash left."
+    statement = "A hub never changes the bytes at a ballot body address and commits a row only once its file is at its address with the directory entry fsynced. A file gets its address in the transaction that inserts its row, or before it for a body of the enqueue group in progress. Only the writer unlinks an address: after the commit that deleted or purged its row, or, for an address that got no row, once its group's transactions have ended. A crash leaves no row without its file and, after the next start, no file without its row."
+    description = "The request writes and fsyncs a temporary file; the enqueue task hard-links its group's files and fsyncs their directories before the writer takes the group; the transaction links again what an unlink took meanwhile; the same bytes sent again replace the file by a rename; the start-up sweeps what a crash left, by the temporary names."
     scope = [ref.component("hub")]
 }
 

@@ -1,7 +1,7 @@
 //! Ballot bodies by address (SPEC.md "Ingest queue", Storage): every reader of body bytes goes
 //! through [`BodyStore`], keyed by `(election_id, body_hash)`. [`FileBodies`] keeps one
-//! write-once file per body under `<data-dir>/bodies/`; only the hub's writer creates or
-//! unlinks an address.
+//! write-once file per body under `<data-dir>/bodies/`; only the enqueue task and the hub's writer
+//! create an address, and only the writer unlinks one.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -167,6 +167,107 @@ impl Drop for StagedJob {
     }
 }
 
+/// The staged bodies of one enqueue group, linked at their addresses before the writer takes the
+/// group. Until [`LinkedGroup::finish`] its temporary files stay, also when it is dropped: they
+/// name the addresses the start-up sweep must then clear.
+pub struct LinkedGroup {
+    pub jobs: Vec<StagedJob>,
+    addresses: Vec<(ElectionId, Digest)>,
+    /// Every address was linked and its directory fsynced.
+    durable: bool,
+    /// Directories of the addresses [`LinkedGroup::clear`] unlinked, not fsynced yet.
+    unlinked: BTreeSet<PathBuf>,
+    /// An address could not be cleared: the temporary files stay for the sweep.
+    failed: bool,
+}
+
+impl LinkedGroup {
+    /// `jobs` not linked: the writer links each row it inserts.
+    pub fn unlinked(jobs: Vec<StagedJob>) -> LinkedGroup {
+        LinkedGroup {
+            jobs,
+            addresses: Vec::new(),
+            durable: false,
+            unlinked: BTreeSet::new(),
+            failed: false,
+        }
+    }
+
+    pub fn durable(&self) -> bool {
+        self.durable
+    }
+
+    /// On the writer, after the group's transactions: unlinks each address with no row to keep it
+    /// ([`clear_address`]). Every address leaves the group in progress, also one that failed, so
+    /// the body check reports its file.
+    pub fn clear(&mut self, conn: &rusqlite::Connection, files: &FileBodies) {
+        for (eid, hash) in &self.addresses {
+            match clear_address(conn, files, eid, hash) {
+                Ok(dir) => self.unlinked.extend(dir),
+                Err(e) => {
+                    self.failed = true;
+                    tracing::warn!(error = %e, "body of a refused row not unlinked: the next start does it");
+                }
+            }
+        }
+        let mut linking = files.linking();
+        for a in &self.addresses {
+            linking.remove(a);
+        }
+    }
+
+    /// Off the writer, after [`LinkedGroup::clear`]: fsyncs the directories it unlinked in, then
+    /// removes the temporary files, which until then name those addresses for the sweep.
+    pub fn finish(self, files: &FileBodies) {
+        self.finish_with(files, sync_dirs);
+    }
+
+    fn finish_with(
+        mut self,
+        files: &FileBodies,
+        sync: impl Fn(&BTreeSet<PathBuf>) -> std::io::Result<()>,
+    ) {
+        let _io = files.link_io.lock().unwrap_or_else(|p| p.into_inner());
+        if self.failed || files.stopped() {
+            return;
+        }
+        match sync(&self.unlinked) {
+            Ok(()) => self.addresses.clear(),
+            Err(e) => {
+                tracing::warn!(error = %e, "unlinked bodies not fsynced: their temporary files stay")
+            }
+        }
+        // Before the lock goes: nothing is unlinked after [`FileBodies::quiesce`].
+        drop(self);
+    }
+}
+
+impl Drop for LinkedGroup {
+    fn drop(&mut self) {
+        if !self.addresses.is_empty() {
+            for job in &mut self.jobs {
+                job.0.clear();
+            }
+        }
+    }
+}
+
+/// On the writer: unlinks the body file at an address unless a row holds it with its proof (there
+/// is no row, or its proof was purged). Returns the directory to fsync.
+fn clear_address(
+    conn: &rusqlite::Connection,
+    files: &FileBodies,
+    eid: &ElectionId,
+    hash: &Digest,
+) -> Result<Option<PathBuf>, store::HubStoreError> {
+    if matches!(store::body_at(conn, eid, hash)?, Some((_, false))) {
+        return Ok(None);
+    }
+    let dir = files.unlink(eid, hash, false).map_err(io)?;
+    files.remove_unlogged(eid, hash);
+    Ok(dir.is_dir().then_some(dir))
+}
+
 fn io(e: std::io::Error) -> store::HubStoreError {
     store::HubStoreError::Bodies(e.to_string())
 }
@@ -176,6 +277,10 @@ fn io(e: std::io::Error) -> store::HubStoreError {
 pub struct FileBodies {
     root: PathBuf,
     unlogged: Mutex<HashMap<ElectionId, HashSet<Digest>>>,
+    /// Addresses of the enqueue group being linked and stored: unlogged, with a row or not.
+    linking: Mutex<HashSet<(ElectionId, Digest)>>,
+    /// Held while a group is linked, so [`FileBodies::quiesce`] can wait for it.
+    link_io: Mutex<()>,
     /// Elections whose fan-out directories this process made durable ([`FileBodies::fan_out`]).
     fanned_out: Mutex<HashSet<ElectionId>>,
     /// The writer's dead flag: no file is linked or unlinked once it is set.
@@ -196,6 +301,8 @@ impl FileBodies {
         FileBodies {
             root: dir.join("bodies"),
             unlogged: Mutex::default(),
+            linking: Mutex::default(),
+            link_io: Mutex::default(),
             fanned_out: Mutex::default(),
             dead: OnceLock::new(),
             purge_keep: Mutex::default(),
@@ -339,16 +446,72 @@ impl FileBodies {
         self.stage_alone(eid, &bytes, env_len).map_err(io)
     }
 
-    /// Hard-links a staged file to its address (a file left there by a deleted row of the same
-    /// bytes is replaced); returns the directory to fsync.
+    /// Links and fsyncs a group's bodies at their addresses, off the writer. After an error the
+    /// group is not durable and the writer links what it inserts.
+    pub fn link_group(&self, jobs: Vec<StagedJob>) -> LinkedGroup {
+        self.link_group_with(jobs, sync_dirs)
+    }
+
+    fn link_group_with(
+        &self,
+        jobs: Vec<StagedJob>,
+        sync: impl Fn(&BTreeSet<PathBuf>) -> std::io::Result<()>,
+    ) -> LinkedGroup {
+        let _io = self.link_io.lock().unwrap_or_else(|p| p.into_inner());
+        let mut group = LinkedGroup::unlinked(jobs);
+        if self.stopped() {
+            return group;
+        }
+        let one: HashMap<(ElectionId, Digest), &Staged> = (group.jobs.iter())
+            .flat_map(|j| &j.0)
+            .map(|s| ((s.eid, s.hash), s))
+            .collect();
+        group.addresses = one.keys().copied().collect();
+        // Unlogged before a file appears there: the body route reads the file, then the set.
+        self.linking().extend(&group.addresses);
+        let link = || {
+            let mut dirs = BTreeSet::new();
+            for s in one.values() {
+                dirs.insert(self.link(s)?);
+            }
+            sync(&dirs)
+        };
+        match link() {
+            Ok(()) => group.durable = true,
+            Err(e) => tracing::warn!(error = %e, "bodies not linked before the writer"),
+        }
+        group
+    }
+
+    fn linking(&self) -> std::sync::MutexGuard<'_, HashSet<(ElectionId, Digest)>> {
+        self.linking.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// True while the enqueue group in progress has a body at this address.
+    pub(crate) fn is_linking(&self, eid: &ElectionId, hash: &Digest) -> bool {
+        self.linking().contains(&(*eid, *hash))
+    }
+
+    /// Waits for a group being linked; none is linked after it once the hub is dead.
+    pub(crate) fn quiesce(&self) {
+        drop(self.link_io.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+
+    /// Hard-links a staged file to its address, replacing at once a file already there: its row
+    /// may be live and read meanwhile. Returns the directory to fsync.
     pub fn link(&self, s: &Staged) -> std::io::Result<PathBuf> {
         let addr = self.address(&s.eid, &s.hash);
         let dir = addr.parent().map(Path::to_path_buf).unwrap_or_default();
         ensure_dir(&dir)?;
         match std::fs::hard_link(&s.tmp, &addr) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::fs::remove_file(&addr)?;
-                std::fs::hard_link(&s.tmp, &addr)?;
+                let mut again = s.tmp.clone().into_os_string();
+                again.push("+");
+                std::fs::hard_link(&s.tmp, &again)?;
+                let r = std::fs::rename(&again, &addr);
+                // Two links of one file: the rename did nothing and left this name.
+                remove_if_there(Path::new(&again))?;
+                r?;
             }
             r => r?,
         }
@@ -557,8 +720,8 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Threads [`sync_dirs`] fsyncs on at most; more were no faster on a network volume. Only the
-/// writer's jobs call it, so one call runs at a time.
+/// Threads [`sync_dirs`] fsyncs on at most; more were no faster on a network volume. The writer's
+/// jobs and the enqueue task call it, so two calls run at a time at most.
 const SYNC_THREADS: usize = 16;
 
 /// fsyncs each directory once, many at a time: each fsync waits for a device cache flush, and
@@ -674,8 +837,29 @@ impl BodyStore for FileBodies {
     }
 
     fn unlogged(&self, eid: &ElectionId, hash: &Digest) -> bool {
-        self.set().get(eid).is_some_and(|s| s.contains(hash))
+        // `linking` first: a group's row enters the set before its address leaves `linking`.
+        self.is_linking(eid, hash) || self.set().get(eid).is_some_and(|s| s.contains(hash))
     }
+}
+
+/// Clears the address each temporary file names, fsyncs those unlinks, then removes the files.
+fn sweep_tmp(
+    conn: &rusqlite::Connection,
+    files: &FileBodies,
+    sync: impl Fn(&BTreeSet<PathBuf>) -> std::io::Result<()>,
+) -> Result<(), store::HubStoreError> {
+    let left = files.tmp_files().map_err(io)?;
+    let mut dirs = BTreeSet::new();
+    for (eid, _, hash) in &left {
+        if let Some(hash) = hash {
+            dirs.extend(clear_address(conn, files, eid, hash)?);
+        }
+    }
+    sync(&dirs).map_err(io)?;
+    for (_, tmp, _) in &left {
+        std::fs::remove_file(tmp).map_err(io)?;
+    }
+    Ok(())
 }
 
 /// The start-up step before the hub serves (SPEC.md "Ingest queue", Storage): sweeps `tmp/`,
@@ -685,14 +869,7 @@ pub fn startup_sweep(
     conn: &mut rusqlite::Connection,
     files: &FileBodies,
 ) -> Result<(), store::HubStoreError> {
-    for (eid, tmp, hash) in files.tmp_files().map_err(io)? {
-        if let Some(hash) = hash
-            && store::body_at(conn, &eid, &hash)?.is_none()
-        {
-            files.unlink(&eid, &hash, false).map_err(io)?;
-        }
-        std::fs::remove_file(&tmp).map_err(io)?;
-    }
+    sweep_tmp(conn, files, sync_dirs)?;
     store::drain_unlinks(conn, files)?;
     store::refuse_missing_bodies(conn, files, crate::now_ms())?;
     files.set_unlogged(store::unlogged_bodies(conn)?);
@@ -817,6 +994,67 @@ mod tests {
             1,
             "a durable fan-out is not repeated"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A group whose directory fsync failed is not durable, so the writer links and fsyncs each row
+    /// it inserts; at the fsync every body is at its address and counts as unlogged.
+    #[test]
+    fn a_group_whose_fsync_failed_is_not_durable() {
+        let root = std::env::temp_dir().join(format!("link_group_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (files, eid) = (FileBodies::open(&root.join("hub.db")), [7u8; 32]);
+        for ok in [false, true] {
+            let staged = files.stage(&eid, b"body", 4).unwrap();
+            let hash = staged.hash;
+            let group = files.link_group_with(vec![StagedJob(vec![staged])], |dirs| {
+                assert!(files.address(&eid, &hash).is_file());
+                assert!(files.unlogged(&eid, &hash));
+                assert_eq!(dirs.len(), 1);
+                ok.then_some(()).ok_or(std::io::ErrorKind::Other.into())
+            });
+            assert_eq!(group.durable(), ok);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The temporary files outlive the unlink of a refused body until that is fsynced, after the
+    /// group and in the start-up sweep: a power loss before then leaves the sweep their names.
+    #[test]
+    fn a_refused_bodys_unlink_is_fsynced_before_its_temporary_file_goes() {
+        let root = std::env::temp_dir().join(format!("refused_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = store::open(&root.join("hub.db")).unwrap();
+        let (files, eid) = (FileBodies::of(&conn), [7u8; 32]);
+        let left = || files.tmp_files().unwrap().len();
+        let refused = |ok: bool| {
+            let staged = files.stage(&eid, b"body", 4).unwrap();
+            let address = files.address(&eid, &staged.hash);
+            let mut group = files.link_group(vec![StagedJob(vec![staged])]);
+            assert!(address.is_file());
+            group.clear(&conn, &files);
+            assert_eq!(left(), 1, "the writer leaves it");
+            let sync = |dirs: &BTreeSet<PathBuf>| {
+                assert_eq!((dirs.len(), left()), (1, 1));
+                assert!(dirs.contains(address.parent().unwrap()) && !address.exists());
+                ok.then_some(()).ok_or(std::io::ErrorKind::Other.into())
+            };
+            group.finish_with(&files, sync);
+        };
+        refused(true);
+        assert_eq!(left(), 0);
+        refused(false);
+        assert_eq!(left(), 1, "not fsynced: kept for the sweep");
+        for ok in [false, true] {
+            let swept = sweep_tmp(&conn, &files, |dirs| {
+                assert_eq!((dirs.len(), left()), (1, 1));
+                ok.then_some(()).ok_or(std::io::ErrorKind::Other.into())
+            });
+            assert_eq!((swept.is_ok(), left()), (ok, usize::from(!ok)));
+        }
+        drop(conn);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

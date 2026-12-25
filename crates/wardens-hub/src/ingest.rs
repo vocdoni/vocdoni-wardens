@@ -238,6 +238,8 @@ struct WriterStats {
     groups: u64,
     rows: u64,
     waits_ms: Vec<u64>,
+    /// Time spent linking the groups' bodies before the writer.
+    linked: Duration,
 }
 
 impl WriterStats {
@@ -321,12 +323,14 @@ pub(crate) async fn run(app: AppState) {
                 continue;
             }
             _ = report.tick() => {
+                let link_ms = std::mem::take(&mut stats.linked).as_millis() as u64;
                 let (groups, rows, p95, max) = stats.take();
                 tracing::info!(
                     enqueue_groups = groups,
                     enqueue_rows = rows,
                     writer_wait_ms_p95 = p95,
                     writer_wait_ms_max = max,
+                    link_ms,
                     "enqueue writer over the last minute (one group is one fsynced transaction)"
                 );
                 continue;
@@ -387,6 +391,16 @@ async fn commit_group(app: &AppState, group: Vec<Pending>, stats: &mut WriterSta
         app.crash();
         return;
     }
+    let started = std::time::Instant::now();
+    let link_files = files.clone();
+    let linked = tokio::task::spawn_blocking(move || link_files.link_group(staged)).await;
+    let Ok(mut group) = linked else {
+        for reply in replies {
+            let _ = reply.send(Err(api_error(ErrorCode::Unavailable, "bodies not linked")));
+        }
+        return;
+    };
+    stats.linked += started.elapsed();
     let asked = std::time::Instant::now();
     let writer_files = files.clone();
     let r = app
@@ -395,16 +409,16 @@ async fn commit_group(app: &AppState, group: Vec<Pending>, stats: &mut WriterSta
             let waited = asked.elapsed();
             let held = std::time::Instant::now();
             // A job a request could not stage (no files attached yet) stages each inserted row.
-            let outs = store::enqueue_group(c, &writer_files, &jobs, staged, now_ms(), limits);
+            let outs = store::enqueue_linked(c, &writer_files, &jobs, &mut group, now_ms(), limits);
             let held = held.elapsed();
-            Ok((outs, store::queue_totals(c), waited, held))
+            Ok(((outs, group), store::queue_totals(c), waited, held))
         })
         .await;
     #[cfg(feature = "test-hooks")]
     if files.stopped() {
         app.crash();
     }
-    let outs = match r {
+    let (outs, group) = match r {
         Ok((outs, totals, waited, held)) => {
             stats.note(rows, waited);
             app.metrics.enqueue_hold(held);
@@ -442,6 +456,8 @@ async fn commit_group(app: &AppState, group: Vec<Pending>, stats: &mut WriterSta
         }
         let _ = reply.send(Ok(out));
     }
+    // Awaited, so one group's files are gone before the next is linked.
+    let _ = tokio::task::spawn_blocking(move || group.finish(&files)).await;
 }
 
 #[cfg(test)]

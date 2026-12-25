@@ -720,16 +720,12 @@ fn hold_under_staging(name: &str, stagers: usize) -> f64 {
                 rows: (j * HOLD_ROWS..(j + 1) * HOLD_ROWS).map(proved).collect(),
             };
             let staged = hub_store::stage_job(&files, &job).unwrap();
+            let mut group = files.link_group(vec![staged]);
             let t = Instant::now();
-            let out = hub_store::enqueue_group(
-                &mut conn,
-                &files,
-                &[job],
-                vec![staged],
-                1_000_000,
-                limits,
-            );
+            let out =
+                hub_store::enqueue_linked(&mut conn, &files, &[job], &mut group, 1_000_000, limits);
             held.push(ms(t.elapsed()));
+            group.finish(&files);
             assert!(matches!(out[..], [Ok(Enqueued::Done(_))]), "{out:?}");
         }
         stop.store(true, Ordering::Relaxed);
@@ -743,9 +739,8 @@ fn hold_under_staging(name: &str, stagers: usize) -> f64 {
     p50
 }
 
-/// The enqueue group's hold while requests stage bodies beside it at the hub's staging limit:
-/// the writer's directory fsyncs share device flushes instead of each queueing behind the
-/// stagers' writes. Ignored: about 2 GB of writes; run it in release on the disk under test.
+/// The enqueue group's hold while requests stage bodies beside it at the hub's staging limit: its
+/// bodies are linked and fsynced before it, so it waits for the commit's own fsync only. Ignored: about 2 GB of writes; run it in release on the disk under test.
 #[test]
 #[ignore = "about 2 GB of writes: run in release, by hand"]
 fn enqueue_hold_beside_staging() {

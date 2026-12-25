@@ -138,6 +138,28 @@ async fn cache_headers_unlogged_logged_and_misses() {
     c.kill().await;
 }
 
+/// SPEC.md "Body route": a body refused while it is being read leaves the unlogged set before the
+/// read ends; it was never logged, so it still carries the short lifetime.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_refused_under_a_read_is_not_immutable() {
+    let store = Arc::new(Double::default());
+    let (hash, bytes) = blob(100, 1);
+    store.put(hash, BodyRead::Present(bytes));
+    store.unlogged.lock().unwrap().insert(hash);
+    store.block(hash);
+    let (c, org) = with_store("body_route_refused_read", &store, true, |_| {}).await;
+    let (a, eid) = (c.addr(), org.eid());
+    let got = tokio::spawn(async move { get_body(a, &eid, &hash, None).await });
+    wait_entered(&store, 1).await;
+    store.unlogged.lock().unwrap().remove(&hash);
+    store.release();
+    let got = got.await.unwrap();
+    assert_eq!(got.status, 200);
+    assert_eq!(got.cache_control.as_deref(), Some("public, max-age=3600"));
+    c.kill().await;
+}
+
 /// AC15 first half: what the route serves for a submitted ballot holds none of its ν
 /// ciphertexts, whatever the package's state, and is the body the batch route names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

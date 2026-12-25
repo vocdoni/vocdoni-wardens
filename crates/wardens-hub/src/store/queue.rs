@@ -16,7 +16,7 @@ use super::{
     insert_body_row, insert_cts, load_envelope, logged_cast_at, nonce_in_quarantine,
     rejected_count, stored_cast_at, voter_slots,
 };
-use crate::bodies::{BodyStore, FileBodies, Staged, StagedJob};
+use crate::bodies::{BodyStore, FileBodies, LinkedGroup, Staged, StagedJob};
 
 /// What schema 18 adds to 17: the queue, its refusal records and four `elections` columns. A new
 /// file and a migrated one both run it; `downgrade_to_17` undoes it.
@@ -300,16 +300,18 @@ pub fn stage_masked_job(
     }
 }
 
-/// What one enqueue transaction linked, undone if it rolls back, and the temporary files it
-/// staged itself.
+/// What one enqueue transaction linked itself, undone if it rolls back, and the temporary files
+/// it staged itself.
 struct Links<'a> {
     files: &'a FileBodies,
+    /// The group's staged bodies were linked and fsynced before the transaction.
+    durable: bool,
     linked: Vec<(ElectionId, Digest)>,
     dirs: std::collections::BTreeSet<std::path::PathBuf>,
     own: StagedJob,
 }
 
-/// [`enqueue_staged`] into the body files beside `conn`'s file, with no body staged before:
+/// [`enqueue_with`] into the body files beside `conn`'s file, with no body staged before:
 /// each row that is inserted stages its own.
 pub fn enqueue(
     conn: &mut Connection,
@@ -321,14 +323,26 @@ pub fn enqueue(
     enqueue_staged(conn, &files, jobs, &[], now_ms, limits)
 }
 
-/// Queues `jobs` in one IMMEDIATE transaction that decides every outcome; each inserted row's
-/// file (`staged[j]`, else staged here) is linked and fsynced before the commit, and a rollback
-/// unlinks each address it linked unless a row holds it.
+/// `jobs` in one transaction, with `staged` bodies the writer links itself ([`enqueue_with`]).
 pub fn enqueue_staged(
     conn: &mut Connection,
     files: &FileBodies,
     jobs: &[EnqueueJob],
     staged: &[StagedJob],
+    now_ms: i64,
+    limits: QueueLimits,
+) -> Result<Vec<Enqueued>, HubStoreError> {
+    enqueue_with(conn, files, jobs, (staged, false), now_ms, limits)
+}
+
+/// Queues `jobs` in one IMMEDIATE transaction that decides every outcome. Each inserted row's
+/// file (`staged[j]`, else staged here) is at its address, fsynced, before the commit: `durable`
+/// ones already are; a rollback unlinks each address linked here unless a row holds it.
+fn enqueue_with(
+    conn: &mut Connection,
+    files: &FileBodies,
+    jobs: &[EnqueueJob],
+    (staged, durable): (&[StagedJob], bool),
     now_ms: i64,
     limits: QueueLimits,
 ) -> Result<Vec<Enqueued>, HubStoreError> {
@@ -340,6 +354,7 @@ pub fn enqueue_staged(
     }
     let mut links = Links {
         files,
+        durable,
         linked: Vec::new(),
         dirs: Default::default(),
         own: StagedJob::default(),
@@ -397,8 +412,10 @@ fn enqueue_tx(
             )
         })?);
     }
-    phase("dirs", || crate::bodies::sync_dirs(&links.dirs))
-        .map_err(|e| HubStoreError::Bodies(e.to_string()))?;
+    if !links.dirs.is_empty() {
+        phase("dirs", || crate::bodies::sync_dirs(&links.dirs))
+            .map_err(|e| HubStoreError::Bodies(e.to_string()))?;
+    }
     #[cfg(feature = "test-hooks")]
     if links
         .files
@@ -428,9 +445,7 @@ pub fn enqueue_each(
     enqueue_group(conn, &files, jobs, Vec::new(), now_ms, limits)
 }
 
-/// [`enqueue_staged`] of `jobs` as one group commit; if it fails, each job in its own
-/// transaction, so a job that fails cannot fail the others. One result per job. Then every
-/// temporary file is unlinked by its own name (none after a simulated crash).
+/// [`enqueue_linked`] of `staged` bodies the writer links itself.
 pub fn enqueue_group(
     conn: &mut Connection,
     files: &FileBodies,
@@ -439,7 +454,25 @@ pub fn enqueue_group(
     now_ms: i64,
     limits: QueueLimits,
 ) -> Vec<Result<Enqueued, HubStoreError>> {
-    let out = match enqueue_staged(conn, files, jobs, &staged, now_ms, limits) {
+    let mut group = LinkedGroup::unlinked(staged);
+    let out = enqueue_linked(conn, files, jobs, &mut group, now_ms, limits);
+    group.finish(files);
+    out
+}
+
+/// `jobs` as one group commit; if it fails, each job in its own transaction, so a job that fails
+/// cannot fail the others. One result per job. Then the group is cleared ([`LinkedGroup::clear`]),
+/// but not after a simulated crash; the caller finishes it off the writer.
+pub fn enqueue_linked(
+    conn: &mut Connection,
+    files: &FileBodies,
+    jobs: &[EnqueueJob],
+    group: &mut LinkedGroup,
+    now_ms: i64,
+    limits: QueueLimits,
+) -> Vec<Result<Enqueued, HubStoreError>> {
+    let staged = (&group.jobs[..], group.durable());
+    let out = match enqueue_with(conn, files, jobs, staged, now_ms, limits) {
         Ok(out) => out.into_iter().map(Ok).collect(),
         Err(e) if jobs.len() < 2 || files.stopped() => {
             let mut out = vec![Err(e)];
@@ -451,19 +484,20 @@ pub fn enqueue_group(
             (jobs.iter().enumerate())
                 .map(|(k, j)| {
                     let one = std::slice::from_ref(j);
-                    let s = staged.get(k).map(std::slice::from_ref).unwrap_or_default();
-                    let mut one = enqueue_staged(conn, files, one, s, now_ms, limits)?;
+                    let s = staged.0.get(k).map(std::slice::from_ref);
+                    let s = (s.unwrap_or_default(), staged.1);
+                    let mut one = enqueue_with(conn, files, one, s, now_ms, limits)?;
                     one.pop().ok_or(HubStoreError::Corrupt("enqueue answer"))
                 })
                 .collect()
         }
     };
     if files.stopped() {
-        for mut s in staged {
-            drop(std::mem::take(&mut s.0));
+        for s in &mut group.jobs {
+            s.0.clear();
         }
     } else {
-        phase("tmp", || drop(staged));
+        phase("clear", || group.clear(conn, files));
     }
     out
 }
@@ -790,6 +824,7 @@ fn insert(
     seq: &mut u64,
     links: &mut Links<'_>,
 ) -> Result<SubmitOutcome, HubStoreError> {
+    let durable = links.durable && staged.is_some();
     let staged = match staged {
         Some(s) => s,
         None => {
@@ -860,10 +895,14 @@ fn insert(
         .execute(params![e, d])?;
     // The address is unlogged before its file appears there.
     links.files.add_unlogged(eid, &staged.hash);
-    let dir = phase("links", || links.files.link(staged))
-        .map_err(|e| HubStoreError::Bodies(e.to_string()))?;
-    links.linked.push((*eid, staged.hash));
-    links.dirs.insert(dir);
+    // An unlink drained since the group was linked (a deleted row of the same bytes) may have taken
+    // the file. Only the writer unlinks, so what is there now stays until the commit.
+    if !(durable && links.files.address(eid, &staged.hash).exists()) {
+        let dir = phase("links", || links.files.link(staged))
+            .map_err(|e| HubStoreError::Bodies(e.to_string()))?;
+        links.linked.push((*eid, staged.hash));
+        links.dirs.insert(dir);
+    }
     let queued = SubmitOutcome::Queued { seq: *seq };
     *seq = seq.saturating_add(1);
     Ok(queued)

@@ -1,6 +1,6 @@
 //! Hub ballot body files (SPEC.md "Ingest queue", Storage): a body is written to `tmp/` by the
-//! request, hard-linked to its address only for an inserted row, fsynced before the commit and
-//! unlinked by its temporary name after it; a rolled-back group leaves no file at an address; an
+//! request, hard-linked to its address and fsynced before the writer has its row, and unlinked by
+//! its temporary name after the commit; a row that is not inserted, or a rolled-back group, leaves no file at an address; an
 //! unlink skips an address that has a row again; the start-up sweeps what a crash left and
 //! refuses a queued row whose file is short; `--check-bodies` hashes the files.
 mod common;
@@ -8,7 +8,7 @@ mod common;
 use common::body_files::*;
 use common::*;
 use rusqlite::Connection;
-use wardens_hub::bodies::BodyRead;
+use wardens_hub::bodies::{BodyRead, BodyStore, FileBodies, LinkedGroup};
 use wardens_hub::store as hub_store;
 use wardens_protocol::wire::{AdmissionError, PackageStatus, SubmitOutcome as O};
 
@@ -141,6 +141,305 @@ fn a_failed_group_commit_leaves_no_file_at_an_address() {
         ));
     }
     assert!(files.tmp_files().unwrap().is_empty());
+}
+
+/// `jobs` staged and linked as the enqueue task does it, before the writer has them.
+fn linked(files: &FileBodies, jobs: &[hub_store::EnqueueJob]) -> LinkedGroup {
+    let staged = jobs.iter().map(|j| hub_store::stage_job(files, j).unwrap());
+    files.link_group(staged.collect())
+}
+
+fn stored(
+    conn: &mut Connection,
+    files: &FileBodies,
+    jobs: &[hub_store::EnqueueJob],
+    mut group: LinkedGroup,
+) -> Vec<hub_store::Enqueued> {
+    let out = hub_store::enqueue_linked(conn, files, jobs, &mut group, NOW, ROOMY);
+    group.finish(files);
+    out.into_iter().map(Result::unwrap).collect()
+}
+
+fn mode(dir: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// SPEC.md "Ingest queue", Storage: a group's bodies are at their addresses, unlogged, before the
+/// writer has the group, which then links none: it could not, their temporary files gone.
+#[test]
+fn the_writer_links_no_body_the_enqueue_task_linked() {
+    let (path, mut conn) = store_with("linked_before", &[EID]);
+    let files = FileBodies::of(&conn);
+    let r = row(1, 1);
+    let hash = address(&r.envelope);
+    let jobs = [job(EID, vec![r])];
+    let group = linked(&files, &jobs);
+    assert!(group.durable());
+    assert_eq!(on_disk(&files, &EID, &hash), (true, false));
+    assert!(files.unlogged(&EID, &hash), "no row yet: not logged");
+    std::fs::remove_file(&group.jobs[0].0[0].tmp).unwrap();
+    let out = stored(&mut conn, &files, &jobs, group);
+    assert_eq!(out, [hub_store::Enqueued::Done(vec![O::Queued { seq: 0 }])]);
+    assert!(files.unlogged(&EID, &hash), "queued");
+    assert!(files.tmp_files().unwrap().is_empty());
+    assert_eq!(file_problems(&path), Vec::<String>::new());
+}
+
+/// An unlink listed for a deleted row of the same bytes and drained between the link and the
+/// transaction takes the file away: the writer links it again before it commits the row.
+#[test]
+fn an_unlink_between_link_and_insert_loses_no_body() {
+    let (path, mut conn) = store_with("unlink_between", &[EID]);
+    let files = FileBodies::of(&conn);
+    let r = row(1, 1);
+    let hash = address(&r.envelope);
+    let jobs = [job(EID, vec![r])];
+    let group = linked(&files, &jobs);
+    stored(&mut conn, &files, &jobs, group);
+    hub_store::refuse(&mut conn, &EID, &[0], AdmissionError::CustodyRefused, NOW).unwrap();
+    let group = linked(&files, &jobs);
+    assert_eq!(hub_store::drain_unlinks(&mut conn, &files).unwrap(), 1);
+    assert_eq!(on_disk(&files, &EID, &hash), (false, false));
+    let out = stored(&mut conn, &files, &jobs, group);
+    assert_eq!(out, [hub_store::Enqueued::Done(vec![O::Queued { seq: 1 }])]);
+    assert!(files.unlogged(&EID, &hash));
+    assert_eq!(file_problems(&path), Vec::<String>::new());
+}
+
+/// A linked body whose row is not inserted leaves its address: one of a closed election, one
+/// whose job fails, and one of a logged package whose proof was purged (its envelope stays). A
+/// body that is queued already keeps its file.
+#[test]
+fn a_linked_body_without_its_row_leaves_no_file() {
+    const CLOSED: [u8; 32] = [0x52; 32];
+    let (path, mut conn) = store_with("linked_refused", &[EID, CLOSED]);
+    let files = FileBodies::of(&conn);
+    let (queued, logged, new, fails) = (row(1, 1), row(2, 2), row(3, 3), row(4, 4));
+    let first = [
+        job(EID, vec![queued.clone()]),
+        job(CLOSED, vec![logged.clone()]),
+    ];
+    let group = linked(&files, &first);
+    stored(&mut conn, &files, &first, group);
+    let cert = wardens_protocol::batch::CustodyCertificate {
+        election_id: CLOSED,
+        batch_no: 0,
+        prev_head: [1; 32],
+        d_b: [7; 32],
+        k: 1,
+        acks: vec![],
+    };
+    let inf = inflight(&logged);
+    hub_store::commit_batch(&mut conn, &CLOSED, &inf, &cert, &[2; 32], NOW, 10, &[]).unwrap();
+    conn.execute(
+        "UPDATE elections SET state = 'failed_tally_timeout' WHERE election_id = ?1",
+        [CLOSED.as_slice()],
+    )
+    .unwrap();
+    while !hub_store::purge_step_with(&mut conn, &files, &CLOSED, NOW).unwrap() {}
+    hub_store::drain_unlinks(&mut conn, &files).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fails BEFORE INSERT ON ingest_queue WHEN NEW.pkg_digest = x'{}'
+         BEGIN SELECT RAISE(ABORT, 'test'); END;",
+        wardens_protocol::wire::hex32(&fails.digest)
+    ))
+    .unwrap();
+    let jobs = [
+        job(EID, vec![queued.clone()]),
+        job(CLOSED, vec![logged.clone()]),
+        job(CLOSED, vec![new.clone()]),
+        job(EID, vec![fails.clone()]),
+    ];
+    let mut group = linked(&files, &jobs);
+    assert_eq!(files.tmp_files().unwrap().len(), 4);
+    let out = hub_store::enqueue_linked(&mut conn, &files, &jobs, &mut group, NOW, ROOMY);
+    group.finish(&files);
+    assert!(
+        out[3].is_err() && out[..3].iter().all(Result::is_ok),
+        "{out:?}"
+    );
+    let at = |eid: &[u8; 32], r: &hub_store::QueueIn| {
+        let hash = address(&r.envelope);
+        (on_disk(&files, eid, &hash), files.unlogged(eid, &hash))
+    };
+    assert_eq!(at(&EID, &queued), ((true, false), true));
+    assert_eq!(at(&CLOSED, &logged), ((false, true), false));
+    assert_eq!(at(&CLOSED, &new), ((false, false), false));
+    assert_eq!(at(&EID, &fails), ((false, false), false));
+    assert!(files.tmp_files().unwrap().is_empty());
+    assert_eq!(file_problems(&path), Vec::<String>::new());
+}
+
+/// A group linked and never handed to the writer (the hub stopped or died) keeps its temporary
+/// files, by which the next start finds and clears its addresses.
+#[test]
+fn a_group_the_writer_never_took_is_cleared_at_the_next_start() {
+    let (path, mut conn) = store_with("linked_dropped", &[EID]);
+    let files = FileBodies::of(&conn);
+    let r = row(1, 1);
+    let hash = address(&r.envelope);
+    drop(linked(&files, &[job(EID, vec![r])]));
+    assert_eq!(on_disk(&files, &EID, &hash), (true, false));
+    assert_eq!(files.tmp_files().unwrap().len(), 1);
+    let next = FileBodies::of(&conn);
+    wardens_hub::bodies::startup_sweep(&mut conn, &next).unwrap();
+    assert_eq!(on_disk(&files, &EID, &hash), (false, false));
+    assert!(files.tmp_files().unwrap().is_empty());
+    assert_eq!(file_problems(&path), Vec::<String>::new());
+}
+
+/// A crash with the body of a logged, purged package linked again: the next start removes the file
+/// and keeps the envelope, as the group's end would; the live check of the group skips it.
+#[test]
+fn the_start_clears_a_linked_body_whose_proof_was_purged() {
+    let (path, mut conn) = store_with("linked_purged", &[EID]);
+    let files = FileBodies::of(&conn);
+    let r = row(1, 1);
+    let hash = address(&r.envelope);
+    let jobs = [job(EID, vec![r.clone()])];
+    let group = linked(&files, &jobs);
+    stored(&mut conn, &files, &jobs, group);
+    let cert = wardens_protocol::batch::CustodyCertificate {
+        election_id: EID,
+        batch_no: 0,
+        prev_head: [1; 32],
+        d_b: [7; 32],
+        k: 1,
+        acks: vec![],
+    };
+    let inf = inflight(&r);
+    hub_store::commit_batch(&mut conn, &EID, &inf, &cert, &[2; 32], NOW, 10, &[]).unwrap();
+    conn.execute("UPDATE elections SET state = 'failed_tally_timeout'", [])
+        .unwrap();
+    while !hub_store::purge_step_with(&mut conn, &files, &EID, NOW).unwrap() {}
+    hub_store::drain_unlinks(&mut conn, &files).unwrap();
+    let group = linked(&files, &jobs);
+    assert_eq!(on_disk(&files, &EID, &hash), (true, true));
+    let live = hub_store::check_files(&conn, &files, None, true, &|| false).unwrap();
+    assert_eq!(live, Vec::<String>::new());
+    drop(group);
+    let next = FileBodies::of(&conn);
+    wardens_hub::bodies::startup_sweep(&mut conn, &next).unwrap();
+    assert_eq!(on_disk(&next, &EID, &hash), (false, true));
+    assert_eq!(file_problems(&path), Vec::<String>::new());
+}
+
+/// An address that cannot be cleared stops neither the others nor the end of the group: its file
+/// is no longer unlogged, the live check reports it, and the next start removes it.
+#[test]
+fn an_address_that_does_not_clear_leaves_the_group() {
+    const CLOSED: [u8; 32] = [0x5C; 32];
+    let (path, mut conn) = store_with("clear_fails", &[EID]);
+    let files = FileBodies::of(&conn);
+    let rows: Vec<_> = (1..=8).map(|d| row(d, d)).collect();
+    let bad = files.address(&CLOSED, &address(&rows[0].envelope));
+    let jobs = [job(CLOSED, rows.clone())];
+    let mut group = linked(&files, &jobs);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    let f = std::fs::File::options().write(true).open(&bad).unwrap();
+    f.set_modified(old).unwrap();
+    let aa = bad.parent().unwrap();
+    mode(aa, 0o500);
+    hub_store::enqueue_linked(&mut conn, &files, &jobs, &mut group, NOW, ROOMY);
+    mode(aa, 0o700);
+    group.finish(&files);
+    for r in &rows {
+        let hash = address(&r.envelope);
+        let same_dir = files.address(&CLOSED, &hash).parent() == Some(aa);
+        assert_eq!(on_disk(&files, &CLOSED, &hash).0, same_dir);
+        assert!(!files.unlogged(&CLOSED, &hash));
+    }
+    let live = hub_store::check_files(&conn, &files, None, true, &|| false).unwrap();
+    assert!(live.iter().any(|p| p.contains("no body row")), "{live:?}");
+    let next = FileBodies::of(&conn);
+    wardens_hub::bodies::startup_sweep(&mut conn, &next).unwrap();
+    assert!(!bad.exists() && next.tmp_files().unwrap().is_empty());
+    assert_eq!(file_problems(&path), Vec::<String>::new());
+}
+
+/// Bodies that cannot be linked before the writer fail no other request: the writer links what it
+/// can, and only the job of the bad directory fails.
+#[test]
+fn a_group_that_does_not_link_falls_back_to_the_writer() {
+    let (path, mut conn) = store_with("link_fails", &[EID]);
+    let files = FileBodies::of(&conn);
+    let (good, bad) = (row(1, 1), row(2, 2));
+    let jobs = [job(EID, vec![good.clone()]), job(EID, vec![bad.clone()])];
+    let staged = jobs
+        .iter()
+        .map(|j| hub_store::stage_job(&files, j).unwrap());
+    let staged = staged.collect();
+    let aa = files.address(&EID, &address(&bad.envelope));
+    let aa = aa.parent().unwrap();
+    mode(aa, 0o500);
+    let mut group = files.link_group(staged);
+    assert!(!group.durable());
+    let out = hub_store::enqueue_linked(&mut conn, &files, &jobs, &mut group, NOW, ROOMY);
+    group.finish(&files);
+    mode(aa, 0o700);
+    assert!(out[0].is_ok() && out[1].is_err(), "{out:?}");
+    assert_eq!(
+        on_disk(&files, &EID, &address(&good.envelope)),
+        (true, false)
+    );
+    assert!(files.tmp_files().unwrap().is_empty());
+    assert_eq!(file_problems(&path), Vec::<String>::new());
+}
+
+/// The same bytes sent again replace the file of a live row at once: a reader never finds the
+/// address empty.
+#[test]
+fn a_body_linked_again_is_never_missing() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (_, mut conn) = store_with("link_again", &[EID]);
+    let files = FileBodies::of(&conn);
+    let r = row(1, 1);
+    let hash = address(&r.envelope);
+    let jobs = [job(EID, vec![r])];
+    let group = linked(&files, &jobs);
+    stored(&mut conn, &files, &jobs, group);
+    let (stop, reads) = (AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(SeqCst) {
+                let got = files.read(&EID, &hash).unwrap();
+                if !matches!(got, BodyRead::Present(_)) {
+                    stop.store(true, SeqCst);
+                    panic!("the address of a live row was empty: {got:?}");
+                }
+                reads.fetch_add(1, SeqCst);
+            }
+        });
+        for _ in 0..3_000 {
+            if stop.load(SeqCst) {
+                break;
+            }
+            let group = linked(&files, &jobs);
+            stored(&mut conn, &files, &jobs, group);
+        }
+        stop.store(true, SeqCst);
+    });
+    assert!(reads.into_inner() > 1_000);
+}
+
+/// The background check of a running hub reports no file of the group in progress, however long
+/// the group waits for the writer.
+#[test]
+fn a_live_check_skips_a_group_waiting_for_the_writer() {
+    let (path, conn) = store_with("linked_check", &[EID]);
+    let files = FileBodies::of(&conn);
+    let r = row(1, 1);
+    let at = files.address(&EID, &address(&r.envelope));
+    let group = linked(&files, &[job(EID, vec![r])]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    let f = std::fs::File::options().write(true).open(at).unwrap();
+    f.set_modified(old).unwrap();
+    let reader = hub_store::open_reader(&path).unwrap();
+    let check = |f| hub_store::check_files(&reader, f, None, true, &|| false).unwrap();
+    assert_eq!(check(&files), Vec::<String>::new());
+    assert_eq!(check(&FileBodies::of(&conn)).len(), 1, "without the group");
+    drop(group);
 }
 
 /// A body deleted and queued again before the writer drains its unlink keeps its file: the
