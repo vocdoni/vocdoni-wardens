@@ -36,6 +36,7 @@ pub use queue::*;
 mod retention;
 pub use retention::*;
 mod wal;
+mod writer_jobs;
 pub use wal::*;
 
 pub const HUB_SCHEMA: &str = r#"
@@ -4198,6 +4199,8 @@ pub struct Db {
     files: Arc<std::sync::OnceLock<Arc<crate::bodies::FileBodies>>>,
     /// Set while [`drain_later`] runs, so one drainer at most.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// What held the writing connection since the last logged minute.
+    jobs: Arc<writer_jobs::WriterJobs>,
 }
 
 /// Drains `body_unlinks` a chunk at a time on the blocking pool, taking the writer's connection
@@ -4257,6 +4260,7 @@ impl Db {
             checkpoint_delay: None,
             files: Arc::default(),
             draining: Arc::default(),
+            jobs: Arc::default(),
         }
     }
 
@@ -4268,6 +4272,11 @@ impl Db {
         files.set_dead(self.dead.clone());
         let _ = self.files.set(files);
         Ok(())
+    }
+
+    /// Logs what held the writing connection since the last call, by kind of job.
+    pub fn log_writer_minute(&self) {
+        self.jobs.log_minute();
     }
 
     /// The attached body files.
@@ -4371,10 +4380,17 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
-        let conn = self.conn.clone();
+        let (conn, jobs) = (self.conn.clone(), self.jobs.clone());
         tokio::task::spawn_blocking(move || {
+            let asked = std::time::Instant::now();
             let guard = conn.lock().unwrap_or_else(|p| p.into_inner());
-            f(&guard).map_err(HubError::from)
+            let started = std::time::Instant::now();
+            writer_jobs::WriterJobs::start();
+            let out = f(&guard).map_err(HubError::from);
+            let held = started.elapsed();
+            drop(guard);
+            jobs.end(writer_jobs::kind_of::<F>(), started - asked, held);
+            out
         })
         .await
         .map_err(|e| HubError::Join(e.to_string()))?
@@ -4398,12 +4414,14 @@ impl Db {
     {
         let (conn, wal) = (self.conn.clone(), self.wal.clone());
         let (dead, draining) = (self.dead.clone(), self.draining.clone());
-        let files = self.files.get().cloned();
+        let (files, jobs) = (self.files.get().cloned(), self.jobs.clone());
         #[cfg(feature = "test-hooks")]
         let delay = self.checkpoint_delay;
         tokio::task::spawn_blocking(move || {
+            let asked = std::time::Instant::now();
             let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
             let started = std::time::Instant::now();
+            writer_jobs::WriterJobs::start();
             if dead.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(HubError::Stopped);
             }
@@ -4411,7 +4429,7 @@ impl Db {
             if let Some(files) = files
                 && !dead.load(std::sync::atomic::Ordering::SeqCst)
             {
-                match after_job(&mut guard, &files) {
+                match writer_jobs::phase("settle", || after_job(&mut guard, &files)) {
                     Ok(true) => drain_later(conn.clone(), files, dead.clone(), draining),
                     Ok(false) => {}
                     Err(e) => {
@@ -4420,7 +4438,7 @@ impl Db {
                 }
             }
             if let Some(w) = wal {
-                match forced_restart(&guard, &w, WAL_POLICY) {
+                match writer_jobs::phase("checkpoint", || forced_restart(&guard, &w, WAL_POLICY)) {
                     Err(e) => tracing::warn!(error = %e, "forced WAL checkpoint failed"),
                     #[cfg(feature = "test-hooks")]
                     Ok(true) => {
@@ -4431,7 +4449,10 @@ impl Db {
                     Ok(_) => {}
                 }
             }
-            out.map(|v| (v, started.elapsed()))
+            let held = started.elapsed();
+            drop(guard);
+            jobs.end(writer_jobs::kind_of::<F>(), started - asked, held);
+            out.map(|v| (v, held))
         })
         .await
         .map_err(|e| HubError::Join(e.to_string()))?
