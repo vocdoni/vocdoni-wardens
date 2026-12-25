@@ -1306,8 +1306,8 @@ staging fails unlinks what it wrote. A 125-body request of 490 KB bodies stages 
 instead of 70 to 80 ms. In the enqueue group the writer inserts the row after every check of
 that transaction passed; only for an inserted row it adds the address to the unlogged set (below)
 and hard-links the temporary file to the address (a file left there by a deleted row of the same
-bytes is replaced), fsyncs each touched directory once per group (16 at once, sharing device
-flushes), then commits; the 202 follows
+bytes is replaced), fsyncs each touched directory once per group (up to 96 at once, about what
+100 ballots touch, so they share device flushes), then commits; the 202 follows
 the commit, and only then is each temporary file unlinked by its own name. A row not inserted
 (`AlreadyQueued`, `AlreadyLogged`, `Full`, refused) has only its temporary file unlinked; an
 address is never unlinked on that path. When a transaction rolls back (also the group's, before
