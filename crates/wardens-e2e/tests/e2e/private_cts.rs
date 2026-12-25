@@ -201,6 +201,64 @@ async fn private_ciphertexts_stay_off_public_routes_and_foreign_wardens() {
     c.shutdown().await;
 }
 
+/// An election that ends with many ciphertext rows does not stop another: its terminal
+/// transaction deletes a key, and the other's ballots are logged while the rows are purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_goes_on_while_a_large_election_ends() {
+    let c = Cluster::start("pc-large", ClusterConfig::new(3, timeouts())).await;
+    let voters: Vec<u32> = (0..6).collect();
+    let large = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
+    let other = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
+    let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
+    c.submit(&large, build_ballots(&large.keys, &votes[..1]).await)
+        .await;
+    // Rows of 40,000 more ballots, which no package references.
+    let db = rusqlite::Connection::open(c.hub_db_path()).unwrap();
+    db.busy_timeout(Duration::from_secs(30)).unwrap();
+    db.execute(
+        "WITH RECURSIVE p(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM p WHERE k < 39999)
+         INSERT INTO cts (election_id, pkg_digest, idx, ct)
+         SELECT ?1, CAST(printf('%032d', p.k) AS BLOB), i.idx, randomblob(1088)
+         FROM p, (SELECT 1 AS idx UNION ALL SELECT 2 UNION ALL SELECT 3) i",
+        [large.id.as_slice()],
+    )
+    .unwrap();
+    let left = || -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM cts WHERE election_id = ?1",
+            [large.id.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let ballots = build_ballots(&other.keys, &votes).await;
+    c.close(&large).await;
+    let r = c
+        .wait_terminal(&large.id, sc(Duration::from_secs(60)))
+        .await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    let keys = "SELECT count(*) FROM cts_keys";
+    assert_eq!(hub_count(&c.hub_db_path(), keys), 1, "the other's key only");
+    assert!(left() > 0, "the rows outlive the terminal transaction");
+    c.submit(&other, ballots[..3].to_vec()).await;
+    assert!(left() > 0, "logged while the rows are purged");
+    wait_until("rows purged", sc(Duration::from_secs(120)), || {
+        let gone = left() == 0;
+        async move { gone.then_some(()) }
+    })
+    .await;
+    // The other's rows still open at its wardens' catch-up and tally.
+    c.submit(&other, ballots[3..].to_vec()).await;
+    c.close(&other).await;
+    let r = c
+        .wait_terminal(&other.id, sc(Duration::from_secs(60)))
+        .await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    c.assert_verified(&other, &expected_tally(1, &votes, &[]))
+        .await;
+    c.shutdown().await;
+}
+
 /// AC1 with complaints: a copied `ct_i` is published inside the complaint blobs that reject the
 /// copy, and nowhere else; the election stays auditable after the hub deletes its ciphertexts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
