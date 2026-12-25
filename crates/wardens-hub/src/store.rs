@@ -1416,8 +1416,7 @@ pub fn bit(index: u8) -> i64 {
     1i64 << (index.saturating_sub(1) & 15)
 }
 
-/// Holds a package a warden could not open, in one transaction. A queued package leaves the
-/// queue for the quarantine, or with `QuarantineFull` when there is no room.
+/// [`hold_all`] of one package.
 pub fn hold(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1427,7 +1426,40 @@ pub fn hold(
     max: usize,
     per_warden: usize,
 ) -> Result<Hold, HubStoreError> {
+    let one = std::slice::from_ref(q);
+    (hold_all(conn, eid, one, index, now, max, per_warden)?.pop())
+        .ok_or(HubStoreError::Corrupt("hold"))
+}
+
+/// Holds the packages a warden's NACK says it could not open, all in one transaction. A queued
+/// package leaves the queue for the quarantine, or with `QuarantineFull` when there is no room.
+/// One result per package, in order.
+pub fn hold_all(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    packages: &[QuarantineIn<'_>],
+    index: u8,
+    now: i64,
+    max: usize,
+    per_warden: usize,
+) -> Result<Vec<Hold>, HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let out = (packages.iter())
+        .map(|q| hold_one(&tx, eid, q, index, now, max, per_warden))
+        .collect::<Result<Vec<_>, _>>()?;
+    tx.commit()?;
+    Ok(out)
+}
+
+fn hold_one(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    q: &QuarantineIn<'_>,
+    index: u8,
+    now: i64,
+    max: usize,
+    per_warden: usize,
+) -> Result<Hold, HubStoreError> {
     let bit = bit(index);
     let state: Option<String> = tx
         .query_row(
@@ -1440,7 +1472,7 @@ pub fn hold(
         let n: i64 = tx.query_row(sql, p, |r| r.get(0))?;
         Ok(usize::try_from(n).unwrap_or(usize::MAX))
     };
-    let out = match state.as_deref() {
+    Ok(match state.as_deref() {
         Some("held") => {
             tx.execute(
                 "UPDATE quarantine SET nacked_by = nacked_by | ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
@@ -1465,15 +1497,13 @@ pub fn hold(
             &[&eid.as_slice()],
         )? >= max =>
         {
-            refuse_digest_in(&tx, eid, &q.digest, AdmissionError::QuarantineFull, now)?;
+            refuse_digest_in(tx, eid, &q.digest, AdmissionError::QuarantineFull, now)?;
             Hold::Full
         }
         None => Hold::Held {
-            cancelled: insert_held(&tx, eid, q, bit, now, false)?,
+            cancelled: insert_held(tx, eid, q, bit, now, false)?,
         },
-    };
-    tx.commit()?;
-    Ok(out)
+    })
 }
 
 /// Holds a package taken out of an offer that could not reach q because NACKs that hold

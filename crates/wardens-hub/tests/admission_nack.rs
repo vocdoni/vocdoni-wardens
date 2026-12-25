@@ -502,6 +502,43 @@ async fn a_warden_at_its_hold_cap_holds_nothing_more() {
     s.c.kill().await;
 }
 
+/// One NACK of four packages: the readable ones are held in its order up to the warden's cap, the
+/// one whose body cannot be read and the one over the cap are logged on the others' acks.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nack_of_several_packages_holds_the_readable_ones_up_to_the_cap() {
+    let mut store = None;
+    let mut s = Setup::new("nack-several", |cfg| {
+        cfg.max_held_per_warden = 2;
+        let d = common::readiness::Damaging::new(cfg);
+        cfg.bodies_override = Some(d.clone());
+        store = Some(d);
+    })
+    .await;
+    let mut b: Vec<_> = (0..5).map(|v| s.ballot(v)).collect();
+    // A NACK lists its packages in digest order.
+    b[..4].sort_by_key(|e| s.org.digest(e));
+    s.nack(0, &b[..4].iter().collect::<Vec<_>>());
+    s.c.wardens[0].set_behavior(|x| x.ack_delay = sc(Duration::from_secs(2)));
+    offered(&mut s, &b).await;
+    let unread = wardens_protocol::body::body_bytes(&BallotEnvelope {
+        validity_proof: b[1].validity_proof.clone(),
+        ..s.org.public(&b[1])
+    });
+    let unread = wardens_protocol::body::body_hash(&unread.unwrap());
+    let store = store.unwrap();
+    store.flaky.lock().unwrap().insert(unread);
+    for logs in [1, 3, 4] {
+        s.wait_status(&b[logs], "logged", logged).await;
+    }
+    assert!(store.flaky.lock().unwrap().is_empty(), "its read failed");
+    for held in [0, 2] {
+        let st = s.status(&b[held]).await;
+        assert!(matches!(st, PackageStatus::Quarantined { .. }), "{st:?}");
+    }
+    s.c.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_package_nacked_again_at_readmission_is_offered_alone() {
     let mut s = Setup::new("readmit-isolate", |cfg| {
@@ -1820,6 +1857,23 @@ async fn the_wal_starts_over_while_held_bodies_are_read() {
     s.c.wardens[0].set_behavior(|x| x.nack.clear());
     store.start();
     s.wait_status(&b[1], "re-admitted", logged).await;
+    let over = store.outcomes();
+    assert!(!over.is_empty() && over.iter().all(|o| *o), "{over:?}");
+    s.c.kill().await;
+}
+
+/// The same for the bodies of the packages a NACK lists.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wal_starts_over_while_nacked_bodies_are_read() {
+    let (mut s, store) = RestartingWal::setup("wal-nacked", |_| {}).await;
+    let b = [s.ballot(0), s.ballot(1)];
+    s.nack(0, &[&b[1]]);
+    s.c.wardens[0].set_behavior(|x| x.ack_delay = sc(Duration::from_secs(2)));
+    offered(&mut s, &b).await;
+    store.start();
+    let held = |p: &PackageStatus| matches!(p, PackageStatus::Quarantined { .. });
+    s.wait_status(&b[1], "held", held).await;
     let over = store.outcomes();
     assert!(!over.is_empty() && over.iter().all(|o| *o), "{over:?}");
     s.c.kill().await;

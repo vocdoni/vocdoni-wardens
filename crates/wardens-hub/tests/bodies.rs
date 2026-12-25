@@ -433,6 +433,44 @@ fn a_terminal_state_frees_a_large_queue_at_once() {
     sound(&conn);
 }
 
+/// SPEC.md "Ingest queue", Batches: the packages of one NACK are held in one transaction, all or
+/// none, each counting against the caps of the next.
+#[test]
+fn a_nack_holds_all_its_packages_or_none() {
+    let (_, mut conn) = store("hold_all");
+    let rows = [row(1, 1), row(2, 2), row(3, 3)];
+    enqueue(&mut conn, rows.to_vec());
+    let packages: Vec<_> = (rows.iter())
+        .map(|r| hub_store::QuarantineIn {
+            digest: r.digest,
+            voter_id: r.voter_id,
+            nonce: r.nonce,
+            envelope: &r.envelope,
+            cts: &r.cts,
+        })
+        .collect();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fails BEFORE INSERT ON quarantine WHEN NEW.pkg_digest = x'{}'
+         BEGIN SELECT RAISE(ABORT, 'test'); END;",
+        wardens_protocol::wire::hex32(&rows[1].digest)
+    ))
+    .unwrap();
+    assert!(hub_store::hold_all(&mut conn, &EID, &packages, 1, NOW, 10, 2).is_err());
+    assert_eq!(count(&conn, "SELECT count(*) FROM quarantine"), 0);
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 3);
+    conn.execute_batch("DROP TRIGGER fails").unwrap();
+    let held = hub_store::hold_all(&mut conn, &EID, &packages, 1, NOW, 10, 2).unwrap();
+    use hub_store::Hold;
+    assert!(
+        matches!(
+            held[..],
+            [Hold::Held { .. }, Hold::Held { .. }, Hold::WardenCap]
+        ),
+        "{held:?}"
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM ingest_queue"), 1);
+}
+
 /// F3, held → readmitted: the log row takes the held body, then the held row lets it go.
 #[test]
 fn a_readmitted_package_is_logged_from_its_held_body() {

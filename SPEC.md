@@ -1540,8 +1540,9 @@ sums; one that lost or gained a package (a NACK, a hold, a refusal before the of
 packages again from their bodies at the commit, and a hold or a park reads the envelopes it needs
 from the bodies too. A commit (`commit_batch`) takes its rows out of the queue in
 its transaction, and the worker forms the next batch at once, without waiting for a tick; it does
-the same after an offer whose rows all left the queue. A verified NACK moves a row to the quarantine
-in the transaction that holds or parks it (its ciphertexts stay, the quarantine owns them); a NACKed
+the same after an offer whose rows all left the queue. A verified NACK moves its rows to the quarantine
+in one transaction, all it lists or none (their envelopes are read before the writer takes it); a
+row parked moves in the transaction that parks it (its ciphertexts stay, the quarantine owns them); a NACKed
 row the quarantine has no room for is refused `QuarantineFull`. Re-admission of held packages
 alternates with queue batches. While the held packages fill the bound of [Admission-time
 complaints](#721-admission-time-complaints) no queue batch is formed, and a queued ballot's status
@@ -3409,7 +3410,7 @@ residual bound under [Proven complaints](#10-proven-complaints).
   election workers' commits and it take turns on the hub's one database writer. The workers' reads
   of their election's state do not: they have 4 read-only connections of their own, which no HTTP
   request can take, and each read is one snapshot, but for those that also read body files (a window of
-  held packages): there each statement is its own, so no snapshot stays open
+  held packages, the packages of a NACK): there each statement is its own, so no snapshot stays open
   while a file is read; only the election's worker changes those rows. A worker awaits each of its writes, so its next
   read sees them. One read stays behind the writer: before the close finds the queue empty, since
   an enqueue begun before `end` may still be committing. A worker read holds the WAL
