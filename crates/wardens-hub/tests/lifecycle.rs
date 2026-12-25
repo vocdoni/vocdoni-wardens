@@ -235,7 +235,7 @@ fn refuse_writes(c: &Cluster, column: &str) -> rusqlite::Connection {
 /// An accepted close whose store fails is tried again from the tick, with no second request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_accepted_close_survives_a_failed_store() {
-    let mut c = Cluster::start("life_close_full", 3, |_| {}).await;
+    let c = Cluster::start("life_close_full", 3, |_| {}).await;
     let mut org = Org::new(131, &ElectionSpec::new(3, 2, 2, 1, 3));
     let vks = c.ready(&mut org).await;
     let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[3])]);
@@ -260,7 +260,7 @@ async fn an_accepted_close_survives_a_failed_store() {
 /// the election stays open, and the request sent again closes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_close_request_that_cannot_be_stored_is_refused() {
-    let mut c = Cluster::start("life_close_unstored", 3, |_| {}).await;
+    let c = Cluster::start("life_close_unstored", 3, |_| {}).await;
     let mut org = Org::new(132, &ElectionSpec::new(3, 2, 2, 1, 3));
     let vks = c.ready(&mut org).await;
     let close = org.close();
