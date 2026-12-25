@@ -789,7 +789,7 @@ pub fn insert_body(
 ) -> Result<i64, HubStoreError> {
     let eid = ElectionId::try_from(eid).map_err(|_| HubStoreError::Corrupt("election_id"))?;
     let files = FileBodies::of(tx);
-    let s = files.stage_envelope(&eid, env)?;
+    let s = files.stage_envelope_alone(&eid, env)?;
     let row = tx
         .prepare_cached(
             "INSERT INTO ballot_bodies (election_id, len, env_len, body_hash)

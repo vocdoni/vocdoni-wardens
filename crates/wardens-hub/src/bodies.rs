@@ -174,6 +174,8 @@ fn io(e: std::io::Error) -> store::HubStoreError {
 pub struct FileBodies {
     root: PathBuf,
     unlogged: Mutex<HashMap<ElectionId, HashSet<Digest>>>,
+    /// Elections whose fan-out directories this process made durable ([`FileBodies::fan_out`]).
+    fanned_out: Mutex<HashSet<ElectionId>>,
     /// The writer's dead flag: no file is linked or unlinked once it is set.
     dead: OnceLock<Arc<AtomicBool>>,
     /// The terminal purge's counted set and scan position (`store::purge_step`).
@@ -192,6 +194,7 @@ impl FileBodies {
         FileBodies {
             root: dir.join("bodies"),
             unlogged: Mutex::default(),
+            fanned_out: Mutex::default(),
             dead: OnceLock::new(),
             purge_keep: Mutex::default(),
             #[cfg(feature = "test-hooks")]
@@ -268,8 +271,40 @@ impl FileBodies {
         Ok(path)
     }
 
+    /// Creates the election's 256 `<aa>` directories under one fsync, once per process, so the
+    /// writer never creates one under its transaction. The lock is held until they are durable:
+    /// a body staged meanwhile could otherwise be linked in a directory a crash loses.
+    fn fan_out(
+        &self,
+        eid: &ElectionId,
+        sync: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut done = self.fanned_out.lock().unwrap_or_else(|p| p.into_inner());
+        if done.contains(eid) {
+            return Ok(());
+        }
+        let dir = self.election_dir(eid);
+        ensure_dir(&dir)?;
+        for aa in 0..=u8::MAX {
+            match std::fs::create_dir(dir.join(hex_bytes(&[aa]))) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                r => r?,
+            }
+        }
+        sync(&dir)?;
+        done.insert(*eid);
+        Ok(())
+    }
+
     /// Writes body `bytes` (`env_len` of them the envelope) to `tmp/<hash hex>.<random>`.
     pub fn stage(&self, eid: &ElectionId, bytes: &[u8], env_len: u64) -> std::io::Result<Staged> {
+        self.fan_out(eid, sync_dir)?;
+        self.stage_alone(eid, bytes, env_len)
+    }
+
+    /// [`FileBodies::stage`] without the fan-out: for a single body under the writer's
+    /// transaction, whose [`FileBodies::link`] creates its one directory.
+    fn stage_alone(&self, eid: &ElectionId, bytes: &[u8], env_len: u64) -> std::io::Result<Staged> {
         let hash = wardens_protocol::body::body_hash(bytes);
         let tmp = self.write_tmp(eid, &hex32(&hash), bytes)?;
         Ok(Staged {
@@ -287,9 +322,18 @@ impl FileBodies {
         eid: &ElectionId,
         env: &wardens_protocol::package::BallotEnvelope,
     ) -> Result<Staged, store::HubStoreError> {
-        let bytes = wardens_protocol::body::body_bytes(env)?;
-        let env_len = bytes.len() - env.validity_proof.as_ref().map_or(0, Vec::len);
-        self.stage(eid, &bytes, env_len as u64).map_err(io)
+        let (bytes, env_len) = encoded(env)?;
+        self.stage(eid, &bytes, env_len).map_err(io)
+    }
+
+    /// [`FileBodies::stage_envelope`] without the fan-out (`stage_alone`).
+    pub(crate) fn stage_envelope_alone(
+        &self,
+        eid: &ElectionId,
+        env: &wardens_protocol::package::BallotEnvelope,
+    ) -> Result<Staged, store::HubStoreError> {
+        let (bytes, env_len) = encoded(env)?;
+        self.stage_alone(eid, &bytes, env_len).map_err(io)
     }
 
     /// Hard-links a staged file to its address (a file left there by a deleted row of the same
@@ -478,6 +522,15 @@ fn remove_if_there(p: &Path) -> std::io::Result<()> {
     }
 }
 
+/// `env`'s body bytes and how many of them are the envelope.
+fn encoded(
+    env: &wardens_protocol::package::BallotEnvelope,
+) -> Result<(Vec<u8>, u64), store::HubStoreError> {
+    let bytes = wardens_protocol::body::body_bytes(env)?;
+    let env_len = bytes.len() - env.validity_proof.as_ref().map_or(0, Vec::len);
+    Ok((bytes, env_len as u64))
+}
+
 /// Creates `dir` and its missing parents, fsyncing the parent of each one it creates.
 pub(crate) fn ensure_dir(dir: &Path) -> std::io::Result<()> {
     if dir.is_dir() {
@@ -529,6 +582,13 @@ fn sync_each(
         let others: Vec<_> = (1..threads)
             .map_while(|_| std::thread::Builder::new().spawn_scoped(s, sync).ok())
             .collect();
+        if others.len() + 1 < threads {
+            tracing::warn!(
+                threads = others.len() + 1,
+                wanted = threads,
+                "threads refused: directory fsyncs share fewer flushes"
+            );
+        }
         let mut r = sync();
         for t in others {
             let joined = t.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -695,15 +755,66 @@ mod tests {
     }
 
     /// As many directories as there are threads are fsynced at once, so they can share one flush:
-    /// each call here returns only once all of them are waiting.
+    /// each call returns only once all of them are waiting, or fails.
     #[test]
     fn a_groups_directories_are_fsynced_together() {
-        let all = std::sync::Barrier::new(SYNC_THREADS);
+        let (waiting, all) = (Mutex::new(0), std::sync::Condvar::new());
         sync_each(&dirs(SYNC_THREADS), |_| {
-            all.wait();
-            Ok(())
+            let mut n = waiting.lock().unwrap();
+            *n += 1;
+            all.notify_all();
+            let (_n, t) = all
+                .wait_timeout_while(n, std::time::Duration::from_secs(20), |n| *n < SYNC_THREADS)
+                .unwrap();
+            match t.timed_out() {
+                true => Err(std::io::ErrorKind::TimedOut.into()),
+                false => Ok(()),
+            }
         })
         .unwrap();
+    }
+
+    /// The fan-out is remembered only once its fsync succeeded, and another thread staging the
+    /// election meanwhile waits for that fsync.
+    #[test]
+    fn a_fan_out_counts_only_once_durable() {
+        use std::sync::atomic::AtomicUsize;
+        let root = std::env::temp_dir().join(format!("fan_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (files, eid) = (FileBodies::open(&root.join("hub.db")), [7u8; 32]);
+        let failed = files.fan_out(&eid, |_| Err(std::io::ErrorKind::Other.into()));
+        assert!(failed.is_err());
+
+        let (synced, syncs) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let (started, go) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let (files, synced, syncs) = (&files, &synced, &syncs);
+            s.spawn(move || {
+                files.fan_out(&eid, |dir| {
+                    assert!(dir.join("ff").is_dir(), "fsynced before it is complete");
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                    started.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    synced.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            go.recv().unwrap();
+            files
+                .fan_out(&eid, |_| {
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(synced.load(Ordering::SeqCst), "returned before the fsync");
+        });
+        assert_eq!(
+            syncs.load(Ordering::SeqCst),
+            1,
+            "a durable fan-out is not repeated"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Each directory is fsynced once, also past the thread cap, and one failure fails the call:

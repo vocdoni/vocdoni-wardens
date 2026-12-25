@@ -1303,8 +1303,10 @@ hands the job to the writer: on up to 8 threads per request and 16 hub-wide (eac
 copy, at most 4 MiB, outside the body budget), every file fsynced before the job leaves and each
 staged file paired with its own row by position, never by completion order; a request whose
 staging fails unlinks what it wrote. A 125-body request of 490 KB bodies stages in about 20 ms
-instead of 70 to 80 ms. In the enqueue group the writer inserts the row after every check of
-that transaction passed; only for an inserted row it adds the address to the unlogged set (below)
+instead of 70 to 80 ms. Staging an election's first body also creates its 256 `<aa>` directories
+under one fsync, once per process, so the writer creates none under its transaction. In the
+enqueue group the writer inserts the row after every check of that transaction passed; only for
+an inserted row it adds the address to the unlogged set (below)
 and hard-links the temporary file to the address (a file left there by a deleted row of the same
 bytes is replaced), fsyncs each touched directory once per group (up to 96 at once, about what
 100 ballots touch, so they share device flushes), then commits; the 202 follows
