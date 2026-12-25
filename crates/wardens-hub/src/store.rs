@@ -4330,6 +4330,12 @@ impl Db {
         self.jobs.log_minute();
     }
 
+    /// Test hook: the kinds of writer jobs since the last logged minute, with their phases.
+    #[cfg(feature = "test-hooks")]
+    pub fn writer_kinds(&self) -> BTreeMap<&'static str, Vec<&'static str>> {
+        self.jobs.kinds()
+    }
+
     /// The attached body files.
     pub fn files(&self) -> Option<Arc<crate::bodies::FileBodies>> {
         self.files.get().cloned()

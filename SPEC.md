@@ -1351,8 +1351,8 @@ triggers: a body goes in the transaction that deletes or clears its last referen
 the close drain, the terminal state's queue deletion, a hold dropped on arrival, a held package
 dropped, re-admitted after its log row took the body, or deleted by the purge). A row is never
 updated but by its proof purge ([Retention](#137-retention)), which a trigger allows once, on a
-terminal election that purges: the envelope is written to `<body_hash hex>.env` (temporary file,
-fsync, rename, directory fsync), then one transaction sets `proof_purged = 1` and `len =
+terminal election that purges: the purge task writes the envelope to `<body_hash hex>.env` (temporary
+file, fsync, rename, directory fsync), then one transaction sets `proof_purged = 1` and `len =
 env_len`, which lists the address, and the writer unlinks the body file after the commit. A held
 package keeps its body when rejected, ballot proof included, until the purge. `elections.body_rows`
 and `body_bytes` follow every insert, delete and purge: the bytes on disk in the body directory.
@@ -3713,11 +3713,17 @@ logged and tried again in a later pass, and stops no other), it deletes the elec
 `complaints` no frozen Ready lists, the `ready_entries` of Readys not frozen, and `running_sums`;
 for a `Finished` election also the Readys not frozen, the `rejected_partials`
 and the `warden_flags`. A `Failed` election keeps those, which show which warden was missing.
-Deleting a `quarantine` row deletes its body; the queue is empty before the close. Last, for an election created at schema 23 (`proof_purge`), it purges the ballot
+Deleting a `quarantine` row deletes its body; the queue is empty before the close. Before an election's
+rows, if it was created at schema 23 or later (`proof_purge`), the purge takes the ballot
 proofs the audit does not need: for a `Finished` election those of the logged packages outside
 the counted set (superseded or excluded), for a `Failed` election every one; each body is reduced
 to its envelope file ([Ingest queue](#65-ingest-queue), Storage), at most 64 MiB of proofs or 256
-bodies a transaction. Kept: `elections`, `election_keys`, `census`, `log_entries`, `log_packages`
+bodies a transaction. The writer does not wait for those files: a chunk is chosen on a read-only
+connection, its envelope files are written and fsynced (one fsync each, then the directories), and
+only then one job of the writer marks the bodies purged and unlinks their own files. A logged body of a
+terminal election changes by its purge alone, so nothing can change under the chunk, and a body file
+goes only after its envelope file is durable and its row marked: a crash at any point leaves at least
+one of the two, and the next pass writes the envelope file again. Kept: `elections`, `election_keys`, `census`, `log_entries`, `log_packages`
 with the `ballot_bodies` they reference and their files (every envelope, and the ballot proofs of
 the counted set; a `Failed` election keeps none), `log_voters` and `log_proofs` (empty once the
 upgrade to 23 moved them into files), `manifests`, `exclusion_sets`, `election_policies`, frozen Readys

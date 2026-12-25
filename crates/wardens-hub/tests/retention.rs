@@ -862,6 +862,66 @@ fn purge_writes_env_then_unlinks_the_body() {
     );
 }
 
+/// SPEC.md "Retention": a chunk of the proof purge is chosen on a read-only connection and its
+/// envelope files are written before the writer has it, which then writes no file. What a stop in
+/// between leaves is purged by the next pass, and a body without its envelope file keeps its proof.
+#[test]
+fn the_proof_purge_takes_the_writer_for_its_marks_only() {
+    use common::body_files::*;
+    use std::os::unix::fs::PermissionsExt;
+    let (mut conn, files, rows) = purge_store("purge_apart", "failed_tally_timeout");
+    hub_store::drain_unlinks(&mut conn, &files).unwrap();
+    let hash = address(&rows[0].envelope);
+    let reader = hub_store::open_reader(Path::new(conn.path().unwrap())).unwrap();
+    let next = |f| hub_store::next_proofs(&reader, f, &PEID).unwrap();
+    // Marked before its envelope file is written: nothing is purged.
+    next(&files).unwrap().mark(&mut conn, &files).unwrap();
+    assert_eq!(hub_store::drain_unlinks(&mut conn, &files).unwrap(), 0);
+    assert_eq!(on_disk(&files, &PEID, &hash), (true, false));
+    // Written, then stopped before the mark.
+    let files = wardens_hub::bodies::FileBodies::of(&conn);
+    next(&files).unwrap().write_envs(&files).unwrap();
+    assert_eq!(on_disk(&files, &PEID, &hash), (true, true));
+    let files = wardens_hub::bodies::FileBodies::of(&conn);
+    let mut chunk = next(&files).unwrap();
+    chunk.write_envs(&files).unwrap();
+    let aa = files.address(&PEID, &hash).parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&aa, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let marked = chunk.mark(&mut conn, &files);
+    std::fs::set_permissions(&aa, std::fs::Permissions::from_mode(0o700)).unwrap();
+    marked.unwrap();
+    assert_eq!(hub_store::drain_unlinks(&mut conn, &files).unwrap(), 1);
+    assert_eq!(on_disk(&files, &PEID, &hash), (false, true));
+    assert!(next(&files).is_none());
+    conn.execute("UPDATE elections SET state = 'ready'", [])
+        .unwrap();
+    assert!(hub_store::next_proofs(&reader, &files, &PEID).is_err());
+}
+
+/// SPEC.md "Sizing under load": over a whole election and its purge the writer links no body,
+/// fsyncs no directory of an enqueue group and writes no envelope file, and no worker reads on it.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writer_does_no_file_work_and_no_worker_read() {
+    use common::body_files::*;
+    let (c, _, _) = finished_with_exclusion("writer_kinds", 403).await;
+    wait_purged(&c.dir).await;
+    let kinds = c.hub.as_ref().unwrap().writer_kinds();
+    let all: Vec<_> = (kinds.iter())
+        .flat_map(|(k, phases)| phases.iter().map(move |p| (*k, *p)))
+        .collect();
+    assert!(all.contains(&("ingest::commit_group", "rows")), "{all:?}");
+    for phase in ["links", "dirs", "envs"] {
+        assert!(!all.iter().any(|(_, p)| *p == phase), "{phase}: {all:?}");
+    }
+    assert!(kinds.contains_key("retention::purge_proofs"), "{kinds:?}");
+    for read in ["announce", "check_rows", "close_ctx", "partial_grace_over"] {
+        let kind = format!("worker::Worker::{read}");
+        assert!(!kinds.contains_key(kind.as_str()), "{kind}");
+    }
+    c.kill().await;
+}
+
 /// `ballot_bodies_written_once` allows one update only: the proof purge (`proof_purged` 0 to 1,
 /// `len = env_len`, nothing else), once, on a terminal election that purges.
 #[test]
