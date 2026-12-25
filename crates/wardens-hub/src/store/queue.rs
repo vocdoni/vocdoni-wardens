@@ -233,10 +233,20 @@ impl Drop for Taken {
     }
 }
 
-/// Writes and fsyncs the body of every row of `job` to its election's `tmp/` on up to
-/// [`STAGE_THREADS`] threads: what the request does before it hands the job to the writer.
-/// Row `i`'s file is `staged[i]`, whichever thread wrote it; an error drops the files written.
+/// [`stage_masked_job`] with nothing masked: the writer masks what it inserts.
 pub fn stage_job(files: &FileBodies, job: &EnqueueJob) -> Result<StagedJob, HubStoreError> {
+    stage_masked_job(files, job, None)
+}
+
+/// Writes and fsyncs the body of every row of `job` to its election's `tmp/`, and masks its
+/// ciphertexts under the election's `key` if given, on up to [`STAGE_THREADS`] threads: what the
+/// request does before it hands the job to the writer.
+/// Row `i`'s file is `staged[i]`, whichever thread wrote it; an error drops the files written.
+pub fn stage_masked_job(
+    files: &FileBodies,
+    job: &EnqueueJob,
+    key: Option<&[u8; 32]>,
+) -> Result<StagedJob, HubStoreError> {
     let n = job.rows.len();
     let slots = STAGING.take(n.min(STAGE_THREADS));
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -247,7 +257,13 @@ pub fn stage_job(files: &FileBodies, job: &EnqueueJob) -> Result<StagedJob, HubS
             let Some(row) = job.rows.get(i) else {
                 return done;
             };
-            done.push((i, files.stage_envelope(&job.eid, &row.envelope)));
+            let cts = key.map(|k| super::MaskedCts::new(k, &row.digest, &row.cts));
+            let staged = cts.transpose().and_then(|cts| {
+                let mut s = files.stage_envelope(&job.eid, &row.envelope)?;
+                s.cts = cts;
+                Ok(s)
+            });
+            done.push((i, staged));
         }
     };
     let mut results: Vec<Option<Result<Staged, HubStoreError>>> = (0..n).map(|_| None).collect();
@@ -837,7 +853,9 @@ fn insert(
             },
         });
     }
-    phase("cts", || insert_cts(tx, body, e, &row.digest, &row.cts))?;
+    phase("cts", || {
+        insert_cts(tx, body, e, &row.digest, &row.cts, staged.cts.as_ref())
+    })?;
     tx.prepare_cached("DELETE FROM ingest_refused WHERE election_id = ?1 AND pkg_digest = ?2")?
         .execute(params![e, d])?;
     // The address is unlogged before its file appears there.

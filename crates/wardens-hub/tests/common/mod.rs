@@ -262,14 +262,16 @@ pub fn finish_and_verify(path: &std::path::Path) {
     .unwrap();
 }
 
-/// Turns a schema 23 file without bodies back into 22, as a hub of the previous release left
+/// Turns a file of the current schema without bodies back into 22, as a hub of the previous release left
 /// it, also with elections created at 23 (which `downgrade_to_22` refuses), so a test can reach
 /// the older downgrade steps.
 pub fn back_to_22(path: &std::path::Path) {
     rusqlite::Connection::open(path)
         .unwrap()
         .execute_batch(
-            "DROP TRIGGER ballot_bodies_purged;
+            "DROP TABLE cts_keys;
+             DROP TRIGGER cts_gone_when_terminal;
+             DROP TRIGGER ballot_bodies_purged;
              DROP TRIGGER ballot_bodies_written_once;
              DROP TRIGGER ballot_bodies_unlinked;
              DROP TRIGGER ballot_bodies_hashed;
@@ -300,6 +302,9 @@ WHEN OLD.certificate IS NOT NULL OR NEW.counted_set_digest != OLD.counted_set_di
 BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
 CREATE TRIGGER IF NOT EXISTS ballot_bodies_written_once BEFORE UPDATE ON ballot_bodies
 BEGIN SELECT RAISE(ABORT, 'a ballot body is written once'); END;
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_terminal AFTER UPDATE OF state ON elections
+WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id; END;
 "#,
         )
         .unwrap();

@@ -401,10 +401,25 @@ async fn a_clean_stop_leaves_an_empty_wal() {
     other
         .execute("UPDATE wardens SET display_name = 'x'", [])
         .unwrap();
+    // A key as a terminal transaction leaves it: deleted, its old image in the WAL.
+    let key = [0xC7u8; 32];
+    other
+        .execute("INSERT INTO cts_keys VALUES (x'01', ?1)", [key.as_slice()])
+        .unwrap();
+    other
+        .execute_batch("PRAGMA secure_delete = ON; DELETE FROM cts_keys;")
+        .unwrap();
+    let holds = || {
+        ["hub.db", "hub.db-wal"].iter().any(|f| {
+            let b = std::fs::read(dir.join(f)).unwrap();
+            b.windows(32).any(|w| w == key)
+        })
+    };
     let wal = || std::fs::metadata(dir.join("hub.db-wal")).unwrap().len();
-    assert!(wal() > 0);
+    assert!(wal() > 0 && holds());
     hub.shutdown().await;
     assert_eq!(wal(), 0);
+    assert!(!holds());
 }
 
 /// SPEC.md "Retention": the offline commands refuse a data directory a running hub holds, and a
@@ -607,7 +622,24 @@ async fn no_vacuum_step_runs_during_a_custody_round() {
     db.busy_timeout(Duration::from_secs(10)).unwrap();
     db.execute(
         "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
-         VALUES (?1, x'00', x'00', 'finished', 0)",
+         VALUES (?1, x'00', x'00', 'tallying', 0)",
+        [ended.as_slice()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO cts_keys (election_id, key) VALUES (?1, zeroblob(32))",
+        [ended.as_slice()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO cts (election_id, pkg_digest, idx, ct)
+         VALUES (?1, zeroblob(32), 1, zeroblob(1088))",
+        [ended.as_slice()],
+    )
+    .unwrap();
+    // Recorded without the store's `finish`: the purge also deletes the key left behind.
+    db.execute(
+        "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
         [ended.as_slice()],
     )
     .unwrap();
@@ -623,6 +655,16 @@ async fn no_vacuum_step_runs_during_a_custody_round() {
     wait_for(Duration::from_secs(3), || async { purged().then_some(()) })
         .await
         .expect("an ended election waited for the round to be purged");
+    for t in ["cts", "cts_keys"] {
+        let left: i64 = db
+            .query_row(
+                &format!("SELECT count(*) FROM {t} WHERE election_id = ?1"),
+                [ended.as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "{t}");
+    }
     assert_eq!(
         hub.offers_in_flight(),
         1,

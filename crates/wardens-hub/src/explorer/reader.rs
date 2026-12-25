@@ -21,7 +21,8 @@ pub const WAIT: Duration = Duration::from_secs(2);
 /// SQLite VM instructions between two calls of the progress handler.
 const PROGRESS_OPS: i32 = 1000;
 
-/// Only what a SELECT needs, and never a column of `cts` or `cts_v19` (private ciphertexts).
+/// Only what a SELECT needs, and never a column of `cts` or `cts_v19`
+/// (private ciphertexts) or `cts_keys`.
 fn authorize(ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
         AuthAction::Read { table_name, .. }
@@ -182,6 +183,7 @@ mod tests {
         let r = open_reader(&db("explorer-auth"), u64::MAX).unwrap();
         for sql in [
             "SELECT ct FROM cts",
+            "SELECT key FROM cts_keys",
             "SELECT count(*) FROM cts",
             "SELECT 1 FROM cts WHERE idx = 1",
             "SELECT * FROM CTS",

@@ -645,6 +645,7 @@ impl Cluster {
             "running_sums",
             "ingest_queue",
             "cts",
+            "cts_keys",
         ] {
             let sql = format!("SELECT count(*) FROM {t} WHERE election_id = x'{e}'");
             assert_eq!(hub_count(&hub, &sql), 0, "hub {t}");

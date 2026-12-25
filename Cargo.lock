@@ -3195,6 +3195,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "subtle",
  "thiserror",
  "tokio",
  "tokio-tungstenite",
@@ -3205,6 +3206,7 @@ dependencies = [
  "wardens-ballot",
  "wardens-crypto",
  "wardens-protocol",
+ "zeroize",
 ]
 
 [[package]]

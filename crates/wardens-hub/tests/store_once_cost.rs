@@ -220,6 +220,11 @@ fn bytes_written_per_ballot_and_writer_hold() {
         params![EID.as_slice(), [1u8; 32].as_slice()],
     )
     .unwrap();
+    conn.execute(
+        "INSERT INTO cts_keys (election_id, key) VALUES (?1, ?2)",
+        params![EID.as_slice(), [0x5Au8; 32].as_slice()],
+    )
+    .unwrap();
     let mut template = vec![0u8; PACKAGE_LEN];
     template[0] = 8;
     for (i, b) in template.iter_mut().enumerate().skip(HEADER_LEN) {
@@ -670,6 +675,11 @@ fn hold_under_staging(name: &str, stagers: usize) -> f64 {
         "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis)
          VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
         params![EID.as_slice(), [1u8; 32].as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cts_keys (election_id, key) VALUES (?1, ?2)",
+        params![EID.as_slice(), [0x5Au8; 32].as_slice()],
     )
     .unwrap();
     let files = wardens_hub::bodies::FileBodies::of(&conn);
