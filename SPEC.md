@@ -1389,7 +1389,8 @@ refreshes the WAL size the task reads, so an idle hub runs no checkpoint. A tran
 something (below, [Secrets and backups](#154-secrets-and-backups)), a finished purge and every start
 owe the WAL a truncation: the task runs a `PASSIVE` checkpoint and then, as a writer job, a `TRUNCATE` that waits
 100 ms for readers in its first 6 attempts and 1 s in the next 12, 5 s apart; after them it first
-takes the four readers of the protocol API and waits 10 s. It repeats that every 60 s until one succeeds, logs
+takes the four readers of the protocol API, then the four of the election workers, each once its read
+ends, and waits 10 s. It repeats that every 60 s until one succeeds, logs
 at `warn` once a minute while it is owed, and `walTruncateOwedMs` of the metrics gives its age.
 `wardens-hub --data-dir <dir> --check-bodies [election]`,
 offline and read-only, decodes every referenced body's envelope (of one election or all),
@@ -3393,7 +3394,16 @@ residual bound under [Proven complaints](#10-proven-complaints).
 - A submission is answered once its envelopes are checked and stored, not once they are logged; a
   full queue answers 503 `Busy` with a randomized `Retry-After`, which the SDK's `RetryPolicy`
   honours. The enqueue writer commits the envelopes of many requests in one transaction; the
-  election workers' commits and it take turns on the hub's one database writer.
+  election workers' commits and it take turns on the hub's one database writer. The workers' reads
+  of their election's state do not: they have 4 read-only connections of their own, which no HTTP
+  request can take, and each read is one snapshot, but for those that also read body files (a window of
+  held packages): there each statement is its own, so no snapshot stays open
+  while a file is read; only the election's worker changes those rows. A worker awaits each of its writes, so its next
+  read sees them. One read stays behind the writer: before the close finds the queue empty, since
+  an enqueue begun before `end` may still be committing. A worker read holds the WAL
+  from starting over for as long as its rows take to read (the longest: the whole log, once at the close)
+  and never the writer. Nothing bounds the WAL while reads, the workers' or the HTTP routes', always
+  overlap.
 - The hub and the wardens SHOULD run with `MALLOC_ARENA_MAX=2`: under constant load glibc's per-thread
   arenas grow the hub's memory.
 - One warden down at close adds up to `report_timeout` (30 s) before the hub freezes the
@@ -3409,7 +3419,7 @@ the SDK a few retries.
 
 Known scaling limits, not addressed yet: the per-batch SLH-DSA ack (a faster ack key or hub-side
 coalescing of small batches would raise it), one SQLite writer per process with fsync under its
-lock (the hub reads through 4 more read-only WAL connections; a warden has one connection), and no
+lock (the hub reads through 8 more read-only WAL connections; a warden has one connection), and no
 metrics endpoint.
 
 ### 13.5 Explorer API
@@ -4251,7 +4261,7 @@ Ciphertext bytes MAY remain in the database file afterwards, in the unallocated 
 in use (a page split or merge leaves some) and in pages freed by earlier transactions: readable at a warden,
 and at a hub for an election live at the upgrade to schema 24; at a hub for any other, only with a
 copy of the key made before. The terminal transaction of an election live at that upgrade can also
-spill them to an unlinked file in the system's temporary directory. The hub's process may keep the key in memory until it stops, so a core dump or
+spill them to an unlinked file in the system's temporary directory. The hub's process may keep the key in memory (the page caches of its connections included) until it stops, so a core dump or
 swap may hold it. Nobody can verify that a party erased what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
 backups, or destroyed on the same schedule.** A hub restored from a backup without its ciphertext
 store cannot serve catch-up or re-admission for a live election, which SHOULD be treated as failed.
@@ -4341,7 +4351,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - Staging a request's bodies runs after its admission seat is released, on at most 16 threads
   hub-wide; each holds one body copy (at most 4 MiB), so staging adds at most 64 MiB outside the
   body budget.
-- The hub's database has one writer and 4 read-only WAL connections for the protocol API.
+- The hub's database has one writer, 4 read-only WAL connections for the protocol API and 4 for
+  the election workers (about 2 MiB of page cache each).
   `GET /census`, `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large
   responses and share `--heavy-reads` seats (default 4); a request that finds none free within
   `--admission-wait-ms` gets `Busy`. Without those seats, unauthenticated reads could stall

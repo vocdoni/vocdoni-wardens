@@ -4146,6 +4146,10 @@ pub fn session_closed(
 /// Read-only connections that serve HTTP reads beside the writer.
 pub const READ_CONNECTIONS: usize = 4;
 
+/// Read-only connections for the election workers alone, so that no HTTP read can keep a worker
+/// waiting: a few, so one long read (a window of held bodies, the log at the close) blocks no other.
+pub const WORKER_CONNECTIONS: usize = 4;
+
 /// Cached prepared statements per connection. One enqueued row cycles through about 20, and an
 /// LRU cache smaller than that cycle misses on every statement (rusqlite's default is 16).
 pub const STATEMENT_CACHE: usize = 128;
@@ -4187,13 +4191,54 @@ struct Readers {
     total: u32,
 }
 
-/// The hub's single writing connection behind a mutex, and a small pool of read-only ones for
-/// the HTTP routes (SPEC.md "Sizing under load"), used only inside `spawn_blocking`. After the
-/// dead flag is set (kill, crash point, shutdown) every write is refused.
+impl Readers {
+    fn of(idle: Vec<Connection>) -> Option<Arc<Readers>> {
+        let n = idle.len();
+        (n > 0).then(|| {
+            Arc::new(Readers {
+                idle: Mutex::new(idle),
+                permits: Arc::new(tokio::sync::Semaphore::new(n)),
+                total: u32::try_from(n).unwrap_or(u32::MAX),
+            })
+        })
+    }
+
+    /// Runs `f` on the blocking pool with one connection, waiting for one to come back.
+    async fn run<T, F>(self: Arc<Self>, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        let Ok(permit) = self.permits.clone().acquire_owned().await else {
+            return Err(HubError::Stopped);
+        };
+        tokio::task::spawn_blocking(move || {
+            // A permit guarantees an idle connection. It lives in the closure and drops after
+            // the guard returns the connection, also when the caller's future is dropped first.
+            let _permit = permit;
+            let lent = Lent {
+                conn: self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop(),
+                pool: &self,
+            };
+            let conn = lent
+                .conn
+                .as_ref()
+                .ok_or(HubError::Store(HubStoreError::Corrupt("reader pool")))?;
+            f(conn).map_err(HubError::from)
+        })
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))?
+    }
+}
+
+/// The hub's single writing connection behind a mutex, and two small pools of read-only ones, for
+/// the HTTP routes and for the election workers (SPEC.md "Sizing under load"), used only inside
+/// `spawn_blocking`. After the dead flag is set (kill, crash point, shutdown) every write is refused.
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     readers: Option<Arc<Readers>>,
+    worker_readers: Option<Arc<Readers>>,
     dead: Arc<std::sync::atomic::AtomicBool>,
     /// The writer's WAL, checked after every writer job ([`forced_restart`]).
     wal: Option<Arc<WalWatch>>,
@@ -4259,6 +4304,7 @@ impl Db {
         Db {
             conn: Arc::new(Mutex::new(conn)),
             readers: None,
+            worker_readers: None,
             dead,
             wal: None,
             #[cfg(feature = "test-hooks")]
@@ -4314,16 +4360,17 @@ impl Db {
         readers: Vec<Connection>,
         dead: Arc<std::sync::atomic::AtomicBool>,
     ) -> Db {
-        let n = readers.len();
         Db {
-            readers: (n > 0).then(|| {
-                Arc::new(Readers {
-                    idle: Mutex::new(readers),
-                    permits: Arc::new(tokio::sync::Semaphore::new(n)),
-                    total: u32::try_from(n).unwrap_or(u32::MAX),
-                })
-            }),
+            readers: Readers::of(readers),
             ..Db::new(conn, dead)
+        }
+    }
+
+    /// [`Db`] with `readers` serving [`Db::worker_query`].
+    pub fn with_worker_readers(self, readers: Vec<Connection>) -> Db {
+        Db {
+            worker_readers: Readers::of(readers),
+            ..self
         }
     }
 
@@ -4351,6 +4398,16 @@ impl Db {
         r.permits.clone().acquire_many_owned(r.total).await.ok()
     }
 
+    /// Takes every reader of both pools until the guards drop, once the reads in progress end. No
+    /// read waits for a permit or the writer while it holds one, so this cannot deadlock.
+    pub async fn hold_all_readers(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let mut held = Vec::from_iter(self.hold_readers().await);
+        if let Some(r) = self.worker_readers.as_ref() {
+            held.extend(r.permits.clone().acquire_many_owned(r.total).await);
+        }
+        held
+    }
+
     /// A read on a read-only connection, which sees the last committed state and never waits
     /// for the writer; on the writer's connection when the pool is empty.
     pub async fn query<T, F>(&self, f: F) -> Result<T, HubError>
@@ -4358,32 +4415,41 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
-        let Some(readers) = self.readers.clone() else {
-            return self.read(f).await;
-        };
-        let Ok(permit) = readers.permits.clone().acquire_owned().await else {
-            return Err(HubError::Stopped);
-        };
-        let pool = readers.clone();
-        tokio::task::spawn_blocking(move || {
-            // A permit guarantees an idle connection. It lives in the closure and drops after
-            // the guard returns the connection, also when the caller's future is dropped first.
-            let _permit = permit;
-            let lent = Lent {
-                conn: pool.idle.lock().unwrap_or_else(|p| p.into_inner()).pop(),
-                pool: &pool,
-            };
-            let conn = lent
-                .conn
-                .as_ref()
-                .ok_or(HubError::Store(HubStoreError::Corrupt("reader pool")))?;
-            f(conn).map_err(HubError::from)
-        })
-        .await
-        .map_err(|e| HubError::Join(e.to_string()))?
+        match self.readers.clone() {
+            Some(readers) => readers.run(f).await,
+            None => self.read(f).await,
+        }
     }
 
-    /// Runs a read-only closure on the blocking pool.
+    /// An election worker's read, on the workers' own connections and in one snapshot, as if it
+    /// ran between two writer jobs. It sees every write the worker awaited, but not a job of
+    /// another task still running: a read that must follow one uses [`Db::read`].
+    pub async fn worker_query<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        match self.worker_readers.clone() {
+            Some(readers) => readers.run(|c| f(&*c.unchecked_transaction()?)).await,
+            None => self.read(f).await,
+        }
+    }
+
+    /// [`Db::worker_query`] for a closure that reads body files: a snapshot per statement, none
+    /// while it reads a file, so the WAL can start over meanwhile. Only for rows no other task
+    /// changes, as the bodies in a live election's queue or quarantine are to its worker.
+    pub async fn worker_query_bodies<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        match self.worker_readers.clone() {
+            Some(readers) => readers.run(f).await,
+            None => self.read(f).await,
+        }
+    }
+
+    /// Runs a read-only closure on the writer's connection, on the blocking pool.
     pub async fn read<T, F>(&self, f: F) -> Result<T, HubError>
     where
         T: Send + 'static,

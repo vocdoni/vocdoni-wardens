@@ -1708,3 +1708,119 @@ async fn a_nack_queued_behind_a_slow_complaint_acts_before_the_grace_commit() {
     );
     s.c.kill().await;
 }
+
+/// The hub's bodies, where each envelope read, once `on`, first makes the WAL start over: it can
+/// only if no read of the hub keeps a snapshot open while it reads body files.
+#[cfg(feature = "test-hooks")]
+struct RestartingWal {
+    inner: Arc<common::readiness::Damaging>,
+    path: std::path::PathBuf,
+    on: std::sync::atomic::AtomicBool,
+    /// Whether the WAL started over, per read that found frames in it.
+    over: std::sync::Mutex<Vec<bool>>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl RestartingWal {
+    async fn setup(
+        name: &str,
+        tweak: impl FnOnce(&mut wardens_hub::HubConfig),
+    ) -> (Setup, Arc<Self>) {
+        let mut store = None;
+        let s = Setup::new(name, |cfg| {
+            tweak(cfg);
+            let r = Arc::new(RestartingWal {
+                inner: common::readiness::Damaging::new(cfg),
+                path: cfg.db_path(),
+                on: Default::default(),
+                over: Default::default(),
+            });
+            cfg.bodies_override = Some(r.clone());
+            store = Some(r);
+        })
+        .await;
+        (s, store.unwrap())
+    }
+
+    fn start(&self) {
+        self.on.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The outcomes since the last call.
+    fn outcomes(&self) -> Vec<bool> {
+        std::mem::take(&mut *self.over.lock().unwrap())
+    }
+
+    fn restart(&self) {
+        let c = rusqlite::Connection::open(&self.path).unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        let (t, mut frames) = (Instant::now(), 0);
+        while t.elapsed() < Duration::from_secs(3) {
+            let r = c.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            });
+            if let Ok((busy, log)) = r {
+                frames = frames.max(log);
+                if busy == 0 {
+                    if frames > 0 {
+                        self.over.lock().unwrap().push(true);
+                    }
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.over.lock().unwrap().push(false);
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl wardens_hub::bodies::BodyStore for RestartingWal {
+    fn read(
+        &self,
+        eid: &[u8; 32],
+        hash: &Digest,
+    ) -> std::io::Result<wardens_hub::bodies::BodyRead> {
+        self.inner.read(eid, hash)
+    }
+
+    fn read_envelope(
+        &self,
+        eid: &[u8; 32],
+        hash: &Digest,
+        env_len: u64,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        if self.on.load(std::sync::atomic::Ordering::SeqCst) {
+            self.restart();
+        }
+        self.inner.read_envelope(eid, hash, env_len)
+    }
+
+    fn intact(&self, eid: &[u8; 32], hash: &Digest, len: u64) -> std::io::Result<bool> {
+        self.inner.intact(eid, hash, len)
+    }
+
+    fn unlogged(&self, eid: &[u8; 32], hash: &Digest) -> bool {
+        self.inner.unlogged(eid, hash)
+    }
+}
+
+/// SPEC.md "Sizing under load": the worker reads the bodies of held packages with no snapshot
+/// open, so the WAL can start over while it does.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wal_starts_over_while_held_bodies_are_read() {
+    let (mut s, store) = RestartingWal::setup("wal-held", |cfg| {
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(2));
+    })
+    .await;
+    let b = [s.ballot(0), s.ballot(1)];
+    s.nack(0, &[&b[1]]);
+    s.submit(&b).await.expect("the rest commits");
+    s.c.wardens[0].set_behavior(|x| x.nack.clear());
+    store.start();
+    s.wait_status(&b[1], "re-admitted", logged).await;
+    let over = store.outcomes();
+    assert!(!over.is_empty() && over.iter().all(|o| *o), "{over:?}");
+    s.c.kill().await;
+}

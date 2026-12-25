@@ -1148,6 +1148,76 @@ async fn pooled_reads_never_wait_for_the_writer() {
     assert_eq!(seen, Some(ElectionState::Ready));
 }
 
+/// SPEC.md "Sizing under load": an election worker's read waits for neither the writer nor the
+/// HTTP routes' readers, sees what the worker wrote before it, and is one snapshot, as when it
+/// ran between two writer jobs.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_read_waits_for_no_one_and_is_one_snapshot() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let path = tmpdir("worker-pool").join("hub.db");
+    let writer = hub_store::open(&path).unwrap();
+    let reader = || vec![hub_store::open_reader(&path).unwrap()];
+    let db =
+        hub_store::Db::with_readers(writer, reader(), Arc::default()).with_worker_readers(reader());
+    let insert = |c: &rusqlite::Connection, e: u8| {
+        c.execute(
+            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
+             VALUES (?1, x'00', x'00', 'ready', 0)",
+            [[e; 32].as_slice()],
+        )
+        .map(drop)
+        .map_err(HubStoreError::from)
+    };
+    let count = |c: &rusqlite::Connection| -> Result<i64, HubStoreError> {
+        Ok(c.query_row("SELECT count(*) FROM elections", [], |r| r.get(0))?)
+    };
+    let _http = db.hold_readers().await.unwrap();
+    db.write(move |c| insert(c, 1)).await.unwrap();
+    // The read below starts and ends while this job holds the writer.
+    let (held_tx, held) = channel();
+    let (end, end_rx) = channel::<()>();
+    let w = db.clone();
+    let busy = tokio::spawn(async move {
+        w.write(move |_| {
+            held_tx.send(()).unwrap();
+            let _ = end_rx.recv();
+            Ok(())
+        })
+        .await
+    });
+    tokio::task::spawn_blocking(move || held.recv().unwrap())
+        .await
+        .unwrap();
+    let seen = tokio::time::timeout(Duration::from_secs(20), db.worker_query(count))
+        .await
+        .expect("the read waited for the writer or an HTTP reader");
+    assert_eq!(seen.unwrap(), 1, "the awaited write is seen");
+    end.send(()).unwrap();
+    busy.await.unwrap().unwrap();
+    // A commit between two statements of one read is not seen by the second.
+    let (first_tx, first) = channel();
+    let (go, go_rx) = channel::<()>();
+    let r = db.clone();
+    let read = tokio::spawn(async move {
+        r.worker_query(move |c| {
+            let before = count(c)?;
+            first_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            Ok((before, count(c)?))
+        })
+        .await
+    });
+    tokio::task::spawn_blocking(move || first.recv().unwrap())
+        .await
+        .unwrap();
+    db.write(move |c| insert(c, 2)).await.unwrap();
+    go.send(()).unwrap();
+    assert_eq!(read.await.unwrap().unwrap(), (1, 1));
+    assert_eq!(db.worker_query(count).await.unwrap(), 2);
+}
+
 /// A package of `params` with random canonical commitments: all the commitment sums read.
 fn synthetic_package(params: &ElectionParams, voter: u8, nonce: u8, seed: u64) -> Vec<u8> {
     use wardens_crypto::lattice::{Commitment, T0_LEN};
