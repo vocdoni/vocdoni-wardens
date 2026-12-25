@@ -1131,6 +1131,11 @@ export interface components {
       walForcedCheckpoints: number;
       /** Format: int64 */
       walRestarts: number;
+      /**
+       * Format: int64
+       * @description How long the WAL has been owed a truncation after an erasure; 0 when none is owed.
+       */
+      walTruncateOwedMs: number;
     };
   };
   responses: never;

@@ -107,6 +107,7 @@ async fn metrics(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
     let ordering = std::sync::atomic::Ordering::Relaxed;
     view.writer.wal_checkpoints = app.wal.passive.load(ordering);
     view.writer.wal_forced_checkpoints = app.wal.forced.load(ordering);
+    view.writer.wal_truncate_owed_ms = app.wal.truncate_owed().map_or(0, crate::metrics::ms);
     view.writer.wal_restarts = app.wal.restarts.load(ordering);
     json(&view)
 }

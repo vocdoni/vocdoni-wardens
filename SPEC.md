@@ -1372,7 +1372,13 @@ since and makes the next commit start the WAL over (`wal_restarts`); after a wri
 writer forces a `RESTART` only when the WAL passes 512 MiB (`wal_forced_checkpoints`), at most one
 per 5 s. A `RESTART` never waits for a reader: it runs with a busy timeout of 0 (the writer's
 10 s is restored after it), a busy one is tried again 5 s later, and each checkpoint's result
-refreshes the WAL size the task reads, so an idle hub runs no checkpoint. `wardens-hub --data-dir <dir> --check-bodies [election]`,
+refreshes the WAL size the task reads, so an idle hub runs no checkpoint. A transaction that erases
+something (below, [Secrets and backups](#154-secrets-and-backups)), a finished purge and every start
+owe the WAL a truncation: the task runs a `PASSIVE` checkpoint and then, as a writer job, a `TRUNCATE` that waits
+100 ms for readers in its first 6 attempts and 1 s in the next 12, 5 s apart; after them it first
+takes the four readers of the protocol API and waits 10 s. It repeats that every 60 s until one succeeds, logs
+at `warn` once a minute while it is owed, and `walTruncateOwedMs` of the metrics gives its age.
+`wardens-hub --data-dir <dir> --check-bodies [election]`,
 offline and read-only, decodes every referenced body's envelope (of one election or all),
 compares its package's `pkg-digest` with its row's, checks that each body has exactly one
 referencing row and that no ciphertext row outlives its body, hashes every unpurged file
@@ -3672,7 +3678,7 @@ with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze
 `wardens` and `warden_seen` are not per election. The last transaction sets
 `elections.purged_at`; `incremental_vacuum` steps at the warden's pace and in the same bounded
 passes, each step its own writer job (its hold counts the forced WAL checkpoint that may follow
-it) and none while an election has a batch offered or being committed, then a WAL truncate give the space back, on every pass while the free list is not
+it) and none while an election has a batch offered or being committed, then an owed WAL truncation give the space back, on every pass while the free list is not
 empty. The time of every terminal
 transaction and purge is logged. Only the `no_delete` triggers of the purged tables are relaxed,
 each to terminal elections, and the complaints trigger still refuses a listed one. New hub files
@@ -4194,11 +4200,13 @@ and at start-up those of every election already terminal; a warden deletes its o
 the transaction that records the seed destruction, and at start-up those of every election already
 destroyed. The terminal and the destruction transaction, the refusal of a queued package after
 failed offers (`CustodyRefused`) and the end of the close drain run with `PRAGMA secure_delete = ON`,
-followed by `PRAGMA wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off. A reader open
-at that moment keeps the checkpoint from truncating: the truncation is then skipped and logged,
-and the WAL MAY hold the deleted ciphertexts until a later checkpoint overwrites them. A failed
-checkpoint is logged the same way; neither undoes nor fails the committed transaction, and the
-warden goes on to erase the seed file. The deletion of a held package's ciphertexts when it is
+then `secure_delete` goes back to off. The warden then runs `PRAGMA wal_checkpoint(TRUNCATE)` once,
+which a reader open at that moment prevents (logged). The hub's checkpoint task truncates the WAL
+afterwards, in a later job, and repeats it until it succeeds ([Ingest queue](#65-ingest-queue),
+Storage); the hub also truncates at a clean stop and at every start, before it serves. Until then the
+WAL or the database file MAY hold the deleted ciphertexts: a hub killed before that and not started
+again keeps them. A failed checkpoint is logged; it neither undoes nor fails the committed
+transaction, and the warden goes on to erase the seed file. The deletion of a held package's ciphertexts when it is
 dropped or rejected, of a queued package refused before its offer or for lack of room in the
 quarantine, and of a pending batch that is replaced, run with `secure_delete` off.
 Erasure is logical: SQLite zeroes only what that one transaction frees.

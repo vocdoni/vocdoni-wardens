@@ -3597,7 +3597,8 @@
           "bodyCorruptTotal",
           "walCheckpoints",
           "walRestarts",
-          "walForcedCheckpoints"
+          "walForcedCheckpoints",
+          "walTruncateOwedMs"
         ],
         "properties": {
           "bodyBytes": {
@@ -3639,6 +3640,12 @@
           "walRestarts": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "walTruncateOwedMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the WAL has been owed a truncation after an erasure; 0 when none is owed.",
             "minimum": 0
           }
         }

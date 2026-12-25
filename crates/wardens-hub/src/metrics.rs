@@ -122,6 +122,8 @@ pub struct WriterView {
     pub wal_checkpoints: u64,
     pub wal_restarts: u64,
     pub wal_forced_checkpoints: u64,
+    /// How long the WAL has been owed a truncation after an erasure; 0 when none is owed.
+    pub wal_truncate_owed_ms: u64,
 }
 
 /// The body route's pools (SPEC.md "Body route").

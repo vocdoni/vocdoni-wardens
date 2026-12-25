@@ -1,6 +1,7 @@
 //! WAL checkpoints off the writer (SPEC.md "Ingest queue", Storage): the writer never runs
 //! SQLite's automatic checkpoint; a task checkpoints in PASSIVE mode on its own connection, and
 //! RESTARTs the WAL as a writer job when PASSIVE cannot catch up; the writer forces one past a bound.
+//! After an erasure the task also truncates the WAL, retrying until no reader prevents it.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::Connection;
@@ -24,6 +25,21 @@ pub const WAL_POLICY: WalPolicy = WalPolicy {
     forced: 512 << 20,
 };
 
+thread_local! {
+    /// Set by a job that erased something; a writer job runs on one thread.
+    static ERASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes that this thread's writer job erased something the WAL may still hold.
+pub(super) fn note_erased() {
+    ERASED.set(true);
+}
+
+/// Whether this thread noted an erasure since the last call.
+pub(super) fn take_erased() -> bool {
+    ERASED.take()
+}
+
 /// What the writer's WAL hook saw, shared with the checkpoint task and the metrics route.
 #[derive(Debug, Default)]
 pub struct WalWatch {
@@ -39,9 +55,32 @@ pub struct WalWatch {
     pub page: AtomicU64,
     /// When the writer last forced a RESTART.
     pub last_forced: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Since when the WAL is owed a truncation: it may hold erased bytes until one succeeds.
+    owed_since: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl WalWatch {
+    fn owed(&self) -> std::sync::MutexGuard<'_, Option<std::time::Instant>> {
+        self.owed_since.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Owes the WAL a truncation, which the checkpoint task runs until one succeeds.
+    pub fn owe_truncate(&self) {
+        self.owed().get_or_insert_with(std::time::Instant::now);
+    }
+
+    /// Called with the writer's connection held, so a truncation in between cannot clear it.
+    pub(super) fn owe_if_erased(&self) {
+        if take_erased() {
+            self.owe_truncate();
+        }
+    }
+
+    /// How long a truncation has been owed, `None` when none is.
+    pub fn truncate_owed(&self) -> Option<std::time::Duration> {
+        self.owed().map(|t| t.elapsed())
+    }
+
     /// The WAL's size after the last commit, in bytes.
     pub fn wal_bytes(&self) -> u64 {
         (self.frames.load(Ordering::Relaxed)).saturating_mul(self.page.load(Ordering::Relaxed))
@@ -151,14 +190,60 @@ pub fn restart_wal(writer: &Connection, watch: &WalWatch) -> Result<bool, HubSto
 /// forced ones.
 pub const RESTART_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long the task waits after an attempt that took the pooled readers and failed: a read of
+/// another process holds the WAL, and each such attempt stops the hub's reads and writes.
+pub const ESCALATION_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The writer's lock wait, restored after a RESTART.
 pub const WRITER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `wal_checkpoint(RESTART)` without waiting: a reader holding the WAL makes it busy at once
 /// instead of holding the writer (SPEC.md "Ingest queue", Storage).
 fn restart(writer: &Connection, watch: &WalWatch) -> Result<bool, HubStoreError> {
-    writer.busy_timeout(std::time::Duration::ZERO)?;
-    let r = writer.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+    let sql = "PRAGMA wal_checkpoint(RESTART)";
+    checkpoint(writer, watch, sql, std::time::Duration::ZERO)
+}
+
+/// Attempts of an owed truncation that wait 100 ms for readers, and after them 1 s.
+const SHORT_WAITS: u32 = 6;
+const LONG_WAITS: u32 = 12;
+
+/// How long attempt `n` (from 0) of an owed truncation waits for readers, and whether the task
+/// first takes the pooled readers, without which reads that overlap could defeat it for ever.
+pub fn truncate_wait(n: u32) -> (std::time::Duration, bool) {
+    if n < SHORT_WAITS {
+        (std::time::Duration::from_millis(100), false)
+    } else if n < SHORT_WAITS + LONG_WAITS {
+        (std::time::Duration::from_secs(1), false)
+    } else {
+        (WRITER_BUSY_TIMEOUT, true)
+    }
+}
+
+/// An owed truncation as a writer job, waiting up to `wait` for readers; the debt is cleared
+/// only if it succeeds. Returns whether it did.
+pub fn truncate_if_owed(
+    writer: &Connection,
+    watch: &WalWatch,
+    wait: std::time::Duration,
+) -> Result<bool, HubStoreError> {
+    let done = checkpoint(writer, watch, "PRAGMA wal_checkpoint(TRUNCATE)", wait)?;
+    if done {
+        *watch.owed() = None;
+    }
+    Ok(done)
+}
+
+/// Runs the checkpoint `sql` on the writer's connection, waiting up to `wait` for readers, and
+/// refreshes `watch`; `false` when a reader kept it from completing.
+fn checkpoint(
+    writer: &Connection,
+    watch: &WalWatch,
+    sql: &str,
+    wait: std::time::Duration,
+) -> Result<bool, HubStoreError> {
+    writer.busy_timeout(wait)?;
+    let r = writer.query_row(sql, [], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -171,7 +256,7 @@ fn restart(writer: &Connection, watch: &WalWatch) -> Result<bool, HubStoreError>
         u64::try_from(log).unwrap_or(0),
         u64::try_from(done).unwrap_or(0),
     );
-    // A completed RESTART leaves nothing to copy: the next commit starts the WAL over.
+    // A completed RESTART or TRUNCATE leaves nothing to copy: the next commit starts the WAL over.
     let left = if busy == 0 { 0 } else { log };
     watch.frames.store(left, Ordering::Relaxed);
     watch
