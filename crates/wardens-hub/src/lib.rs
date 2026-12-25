@@ -542,6 +542,8 @@ async fn finish_start(
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
     let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
+    // `open` truncates too, but another process reading the file then can prevent it.
+    wal.owe_truncate();
     let bodies = bodies::open_store(&config, &db)?;
     let validator = config.validator.clone();
     let transfers = Arc::new(tokio::sync::Semaphore::new(config.transfer_budget / 1024));
@@ -605,7 +607,13 @@ async fn finish_start(
     ingest::read_disk(&app).await;
     app.track(tokio::spawn(ingest::run(app.clone())));
     app.track(tokio::spawn(metrics_minutes(app.clone())));
-    app.track(tokio::spawn(checkpoints(app.clone(), checkpointer)));
+    let task = Checkpoints {
+        dead: app.dead.clone(),
+        db: app.db.clone(),
+        wal: app.wal.clone(),
+        retry: store::RESTART_BACKOFF,
+    };
+    app.track(tokio::spawn(task.run(checkpointer)));
     let eids = app.db.read(store::non_terminal_elections).await?;
     progress.step(
         startup::Phase::Starting,
@@ -628,40 +636,111 @@ async fn finish_start(
 }
 
 /// The checkpoint task (SPEC.md "Ingest queue", Storage): every 100 ms, a PASSIVE checkpoint on
-/// its own connection once 64 MiB of WAL wait; once the WAL holds 256 MiB, a RESTART after it.
-async fn checkpoints(app: AppState, conn: rusqlite::Connection) {
-    let conn = Arc::new(Mutex::new(conn));
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-    let mut restart_at = tokio::time::Instant::now();
-    loop {
-        tokio::select! {
-            biased;
-            _ = app.dead.wait() => return,
-            _ = tick.tick() => {}
+/// its own connection once 64 MiB of WAL wait; once the WAL holds 256 MiB, a RESTART after it;
+/// after an erasure, a PASSIVE and a TRUNCATE until one succeeds.
+struct Checkpoints {
+    dead: Dead,
+    db: Db,
+    wal: Arc<store::WalWatch>,
+    /// The wait after a checkpoint a reader kept busy.
+    retry: std::time::Duration,
+}
+
+/// Least time between two warnings of a truncation still owed.
+const OWED_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Checkpoints {
+    async fn run(self, conn: rusqlite::Connection) {
+        let conn = Arc::new(Mutex::new(conn));
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+        let (mut restart_at, mut truncate_at) =
+            (tokio::time::Instant::now(), tokio::time::Instant::now());
+        let (mut attempts, mut warn_after) = (0u32, OWED_WARN_EVERY);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.dead.wait() => return,
+                _ = tick.tick() => {}
+            }
+            let truncate = self.wal.truncate_owed().is_some()
+                && tokio::time::Instant::now() >= truncate_at;
+            if !truncate && !self.wal.due(store::WAL_POLICY) {
+                continue;
+            }
+            // Before a truncation it always runs, so the writer copies only what comes since.
+            let policy = store::WalPolicy {
+                passive: if truncate { 0 } else { store::WAL_POLICY.passive },
+                ..store::WAL_POLICY
+            };
+            let (c, w) = (conn.clone(), self.wal.clone());
+            let r = tokio::task::spawn_blocking(move || {
+                let c = c.lock().unwrap_or_else(|p| p.into_inner());
+                store::passive_checkpoint(&c, &w, policy)
+            })
+            .await;
+            match r {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, "WAL checkpoint failed"),
+                Err(e) => tracing::warn!(error = %e, "WAL checkpoint task failed"),
+            }
+            if truncate {
+                if self.truncate(attempts).await {
+                    (attempts, warn_after) = (0, OWED_WARN_EVERY);
+                } else {
+                    let pause = match store::truncate_wait(attempts) {
+                        (_, true) => store::ESCALATION_BACKOFF,
+                        _ => self.retry,
+                    };
+                    attempts = attempts.saturating_add(1);
+                    truncate_at = tokio::time::Instant::now() + pause;
+                    let age = self.wal.truncate_owed().unwrap_or_default();
+                    if age >= warn_after {
+                        warn_after = age + OWED_WARN_EVERY;
+                        tracing::warn!(
+                            owed_secs = age.as_secs(),
+                            attempts,
+                            "WAL not truncated after an erasure, it may hold erased bytes: a reader holds it"
+                        );
+                    }
+                }
+                continue;
+            }
+            if store::restart_due(&self.wal, store::WAL_POLICY)
+                && tokio::time::Instant::now() >= restart_at
+            {
+                let w = self.wal.clone();
+                match self.db.write(move |c| store::restart_wal(c, &w)).await {
+                    Ok(true) => {}
+                    // A reader holds the WAL: try again later, not at every tick.
+                    Ok(false) => restart_at = tokio::time::Instant::now() + self.retry,
+                    Err(e) => tracing::warn!(error = %e, "WAL restart failed"),
+                }
+            }
         }
-        if !app.wal.due(store::WAL_POLICY) {
-            continue;
-        }
-        let (c, w) = (conn.clone(), app.wal.clone());
-        let r = tokio::task::spawn_blocking(move || {
-            let c = c.lock().unwrap_or_else(|p| p.into_inner());
-            store::passive_checkpoint(&c, &w, store::WAL_POLICY)
-        })
-        .await;
+    }
+
+    /// Attempt `n` of the owed truncation; whether it succeeded.
+    async fn truncate(&self, n: u32) -> bool {
+        let (wait, alone) = store::truncate_wait(n);
+        let _readers = if alone {
+            tokio::select! {
+                biased;
+                _ = self.dead.wait() => return false,
+                r = self.db.hold_readers() => r,
+            }
+        } else {
+            None
+        };
+        let w = self.wal.clone();
+        let r = (self.db)
+            .write(move |c| store::truncate_if_owed(c, &w, wait))
+            .await;
         match r {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "WAL checkpoint failed"),
-            Err(e) => tracing::warn!(error = %e, "WAL checkpoint task failed"),
-        }
-        if store::restart_due(&app.wal, store::WAL_POLICY)
-            && tokio::time::Instant::now() >= restart_at
-        {
-            let w = app.wal.clone();
-            match app.db.write(move |c| store::restart_wal(c, &w)).await {
-                Ok(true) => {}
-                // A reader holds the WAL: try again later, not at every tick.
-                Ok(false) => restart_at = tokio::time::Instant::now() + store::RESTART_BACKOFF,
-                Err(e) => tracing::warn!(error = %e, "WAL restart failed"),
+            Ok(done) => done,
+            Err(HubError::Stopped) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "WAL truncation failed");
+                false
             }
         }
     }
@@ -743,6 +822,12 @@ impl HubHandle {
             }
         }
         self.app.db.quiesce().await;
+        // The WAL may hold what the last jobs erased, and the hub may never start again.
+        let db = self.app.db.clone();
+        let done = tokio::task::spawn_blocking(move || db.write_now(store::truncate_wal)).await;
+        if !matches!(done, Ok(Ok(true))) {
+            tracing::warn!(?done, "WAL not truncated at the stop: it may hold erased bytes");
+        }
     }
 
     /// Simulated crash: abort every task immediately (no graceful close). Committed sqlite
@@ -828,6 +913,124 @@ impl Drop for HubHandle {
 mod tests {
     use super::*;
     use wardens_protocol::wire::{decode, encode};
+
+    /// Reads that overlap for ever defeat every bounded wait of an owed truncation; it still
+    /// succeeds, because the task then takes the pooled readers first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_owed_truncation_ends_under_overlapping_reads() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("hub-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.db");
+        let mut conn = store::open(&path).unwrap();
+        let wal = Arc::new(store::WalWatch::default());
+        store::install_wal_hook(&mut conn, wal.clone()).unwrap();
+        let readers = (0..store::READ_CONNECTIONS)
+            .map(|_| store::open_reader(&path).unwrap())
+            .collect();
+        let dead = Dead::new();
+        let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
+        let mut tasks = Vec::new();
+        // One reader is always more than 1 s from its end, and commits go on between attempts.
+        for k in 0..store::READ_CONNECTIONS as u32 {
+            let (db, dead) = (db.clone(), dead.clone());
+            tasks.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(600) * k).await;
+                while !dead.is_dead() {
+                    db.query(|c| {
+                        let tx = c.unchecked_transaction()?;
+                        tx.query_row("SELECT count(*) FROM elections", [], |r| r.get::<_, i64>(0))?;
+                        std::thread::sleep(Duration::from_millis(2400));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }
+            }));
+        }
+        let (d, stop) = (db.clone(), dead.clone());
+        tasks.push(tokio::spawn(async move {
+            while !stop.is_dead() {
+                let _ = d.write(|c| Ok(c.pragma_update(None, "user_version", 1)?)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        wal.owe_truncate();
+        let task = Checkpoints {
+            dead: dead.clone(),
+            db: db.clone(),
+            wal: wal.clone(),
+            retry: Duration::from_millis(50),
+        };
+        tasks.push(tokio::spawn(
+            task.run(store::open_checkpointer(&path).unwrap()),
+        ));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(wal.truncate_owed().is_some(), "the reads defeat the bounded waits");
+        let end = tokio::time::Instant::now() + Duration::from_secs(40);
+        while wal.truncate_owed().is_some() {
+            assert!(tokio::time::Instant::now() < end, "never truncated");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        dead.set();
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+
+    /// A read outside the pool defeats even the attempt that takes the pooled readers; the next
+    /// one waits [`store::ESCALATION_BACKOFF`], not the short pause.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_escalation_waits_before_the_next() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("hub-escalation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.db");
+        let mut conn = store::open(&path).unwrap();
+        let wal = Arc::new(store::WalWatch::default());
+        store::install_wal_hook(&mut conn, wal.clone()).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        let outside = store::open_reader(&path).unwrap();
+        outside
+            .execute_batch("BEGIN; SELECT count(*) FROM elections;")
+            .unwrap();
+        let dead = Dead::new();
+        let readers = vec![store::open_reader(&path).unwrap()];
+        let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
+        wal.owe_truncate();
+        let task = Checkpoints {
+            dead: dead.clone(),
+            db,
+            wal: wal.clone(),
+            retry: Duration::from_millis(10),
+        };
+        let task = tokio::spawn(task.run(store::open_checkpointer(&path).unwrap()));
+        // Each attempt runs one PASSIVE first: 18 bounded ones, then the escalation.
+        let end = tokio::time::Instant::now() + Duration::from_secs(60);
+        while wal.passive.load(Ordering::SeqCst) < 19 {
+            assert!(tokio::time::Instant::now() < end, "no escalation");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(store::WRITER_BUSY_TIMEOUT + Duration::from_secs(4)).await;
+        assert_eq!(wal.passive.load(Ordering::SeqCst), 19);
+        assert!(wal.truncate_owed().is_some());
+        dead.set();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn the_waits_of_an_owed_truncation_grow_to_todays() {
+        let ms = |n| {
+            let (wait, alone) = store::truncate_wait(n);
+            (wait.as_millis(), alone)
+        };
+        assert_eq!([ms(0), ms(5)], [(100, false); 2]);
+        assert_eq!([ms(6), ms(17)], [(1000, false); 2]);
+        assert_eq!([ms(18), ms(u32::MAX)], [(10_000, true); 2]);
+    }
 
     #[tokio::test]
     async fn decode_off_executor_matches_decode_on_both_sides_of_the_threshold() {

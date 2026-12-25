@@ -43,7 +43,7 @@ pub(crate) async fn run(app: AppState) {
 }
 
 /// Purges every terminal election whose purge has not ended, then goes on with the vacuum run
-/// `pace` and, once it ends, truncates the WAL. Returns the elections purged and whether the
+/// `pace` and, once it ends, owes the WAL a truncation. Returns the elections purged and whether the
 /// vacuum ended.
 pub async fn purge_all(
     app: &AppState,
@@ -70,8 +70,8 @@ pub async fn purge_all(
     let Some(freed) = give_back(app, pace).await? else {
         return Ok((todo, false));
     };
-    if (freed > 0 || !todo.is_empty()) && !app.db.write(store::truncate_wal).await? {
-        tracing::debug!("WAL not truncated after a purge: a reader holds it");
+    if freed > 0 || !todo.is_empty() {
+        app.wal.owe_truncate();
     }
     Ok((todo, true))
 }

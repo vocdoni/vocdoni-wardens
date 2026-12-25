@@ -704,10 +704,12 @@ fn refusals_and_the_sweep_zero_the_ciphertexts_they_free() {
     );
     assert!(on_disk(&bytes(), 10));
     hub_store::refuse(&mut conn, &EID, &[0], A::CustodyRefused, NOW).unwrap();
+    assert!(hub_store::truncate_wal(&mut conn).unwrap());
     let b = bytes();
     assert!(!on_disk(&b, 10) && !on_disk(&b, 11));
     assert!(on_disk(&b, 20));
     hub_store::sweep(&mut conn, &EID, A::ElectionClosed, NOW).unwrap();
+    assert!(hub_store::truncate_wal(&mut conn).unwrap());
     let b = bytes();
     for d in [20, 21, 30, 31] {
         assert!(!on_disk(&b, d), "{d}");

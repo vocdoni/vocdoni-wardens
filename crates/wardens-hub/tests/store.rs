@@ -1594,6 +1594,7 @@ fn ciphertexts_go_with_the_terminal_state_and_never_come_back() {
     assert!(bytes(&path).windows(1088).any(|w| w == [3; 1088]));
     hub_store::fail(&mut conn, &failed, FailReason::TallyTimeout).unwrap();
     assert_eq!(cts_of(&conn, &failed), 0);
+    assert!(hub_store::truncate_wal(&mut conn).unwrap());
     for d in [3u8, 4, 5] {
         assert!(!bytes(&path).windows(1088).any(|w| w == [d; 1088]), "{d}");
     }

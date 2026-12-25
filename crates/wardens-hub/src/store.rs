@@ -843,6 +843,8 @@ fn open_with(
         )?;
         Ok(())
     })?;
+    // Whatever an earlier run left owed: nothing else reads the file yet.
+    truncate_wal(&mut conn)?;
     Ok(conn)
 }
 
@@ -937,10 +939,21 @@ fn insert_committee(
     Ok(())
 }
 
-/// Runs `f` in an immediate transaction with `secure_delete` on, then truncates the WAL: what
-/// `f` frees is zeroed. Best effort: unallocated page space, remapped flash blocks, snapshots
-/// and backups keep what they hold (SPEC.md "Secrets and backups").
+/// [`secure_deleting`], after which the WAL is owed a truncation ([`WalWatch::owe_truncate`]):
+/// until then it, or the database file, may hold what `f` deleted.
 fn erasing<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, HubStoreError>,
+) -> Result<T, HubStoreError> {
+    let out = secure_deleting(conn, f)?;
+    wal::note_erased();
+    Ok(out)
+}
+
+/// Runs `f` in an immediate transaction with `secure_delete` on: what `f` frees is zeroed. Best
+/// effort: unallocated page space, remapped flash blocks, snapshots and backups keep what they
+/// hold (SPEC.md "Secrets and backups").
+fn secure_deleting<T>(
     conn: &mut Connection,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, HubStoreError>,
 ) -> Result<T, HubStoreError> {
@@ -953,21 +966,9 @@ fn erasing<T>(
             tx.commit()?;
             Ok(out)
         });
-    // The committed outcome stands whatever the housekeeping gives. Column 0 is 1 when an open
-    // reader kept the WAL from truncating: it then holds the deleted bytes until a later checkpoint.
-    if out.is_ok() {
-        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-            r.get::<_, i64>(0)
-        }) {
-            Ok(0) => {}
-            Ok(_) => {
-                tracing::warn!("WAL not truncated after a ciphertext deletion: a reader holds it")
-            }
-            Err(e) => tracing::warn!(error = %e, "WAL not truncated after a ciphertext deletion"),
-        }
-    }
+    // The committed outcome stands whatever the housekeeping gives.
     if let Err(e) = conn.pragma_update(None, "secure_delete", "OFF") {
-        tracing::warn!(error = %e, "secure_delete left on after a ciphertext deletion");
+        tracing::warn!(error = %e, "secure_delete left on after a deletion");
     }
     out
 }
@@ -4177,8 +4178,6 @@ impl Drop for Lent<'_> {
 struct Readers {
     idle: Mutex<Vec<Connection>>,
     permits: Arc<tokio::sync::Semaphore>,
-    // Read only by the `test-hooks` hold_readers.
-    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     total: u32,
 }
 
@@ -4295,7 +4294,12 @@ impl Db {
         f: impl FnOnce(&mut Connection) -> Result<T, HubStoreError>,
     ) -> Result<T, HubStoreError> {
         let mut guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        f(&mut guard)
+        wal::take_erased();
+        let out = f(&mut guard);
+        if let Some(w) = &self.wal {
+            w.owe_if_erased();
+        }
+        out
     }
 
     /// [`Db::new`] with `readers` serving [`Db::query`].
@@ -4334,9 +4338,8 @@ impl Db {
         }
     }
 
-    /// Test hook: takes every reader of the pool until the guard drops, as reads that never end
-    /// would; `None` without a pool.
-    #[cfg(feature = "test-hooks")]
+    /// Takes every reader of the pool until the guard drops, once the reads in progress end;
+    /// `None` without a pool.
     pub async fn hold_readers(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let r = self.readers.as_ref()?;
         r.permits.clone().acquire_many_owned(r.total).await.ok()
@@ -4425,7 +4428,11 @@ impl Db {
             if dead.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(HubError::Stopped);
             }
+            wal::take_erased();
             let out = f(&mut guard).map_err(HubError::from);
+            if let Some(w) = &wal {
+                w.owe_if_erased();
+            }
             if let Some(files) = files
                 && !dead.load(std::sync::atomic::Ordering::SeqCst)
             {

@@ -316,6 +316,54 @@ async fn space_freed_before_a_stop_is_given_back_at_start_up() {
     hub.kill().await;
 }
 
+/// SPEC.md "Secrets and backups": a start whose own truncation another process prevents still owes
+/// one, and the WAL is emptied once that read ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_cannot_truncate_owes_it() {
+    let dir = tmpdir("hub_start_wal");
+    let path = dir.join("hub.db");
+    let mut db = hub_store::open(&path).unwrap();
+    // No free page: a vacuum would owe a truncation of its own.
+    while hub_store::vacuum_step(&mut db, 64).unwrap() > 0 {}
+    db.execute("UPDATE elections SET state = state", [])
+        .unwrap();
+    db.execute("INSERT INTO warden_seen VALUES (zeroblob(32), NULL, 0)", [])
+        .unwrap();
+    let outside = hub_store::open_reader(&path).unwrap();
+    outside
+        .execute_batch("BEGIN; SELECT count(*) FROM elections;")
+        .unwrap();
+    let hub = start_hub(hub_config(&dir, 3)).await;
+    let wal = || std::fs::metadata(dir.join("hub.db-wal")).unwrap().len();
+    assert_eq!(count(&db, "PRAGMA freelist_count"), 0);
+    assert!(wal() > 0, "the outside read kept the WAL");
+    drop(outside);
+    wait_for(Duration::from_secs(20), || async {
+        (wal() == 0).then_some(())
+    })
+    .await
+    .expect("the WAL of a start is never truncated");
+    hub.kill().await;
+}
+
+/// SPEC.md "Secrets and backups": a clean stop truncates the WAL itself. The connection this test
+/// holds keeps SQLite from removing it, as one still closing in the hub would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clean_stop_leaves_an_empty_wal() {
+    let dir = tmpdir("hub_stop_wal");
+    let hub = start_hub(hub_config(&dir, 3)).await;
+    // Past the truncations a start owes, which would empty the WAL first.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let other = Connection::open(dir.join("hub.db")).unwrap();
+    other
+        .execute("UPDATE wardens SET display_name = 'x'", [])
+        .unwrap();
+    let wal = || std::fs::metadata(dir.join("hub.db-wal")).unwrap().len();
+    assert!(wal() > 0);
+    hub.shutdown().await;
+    assert_eq!(wal(), 0);
+}
+
 /// SPEC.md "Retention": the offline commands refuse a data directory a running hub holds, and a
 /// second hub cannot start on it; once the hub is gone they run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
