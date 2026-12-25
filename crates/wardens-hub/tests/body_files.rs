@@ -623,3 +623,22 @@ fn a_ranged_read_seeks_to_the_slice_of_the_file() {
     let other = files.read_range(&EID, &[0xEE; 32], from).unwrap();
     assert_eq!(other, RangeRead::Missing);
 }
+
+/// SPEC.md "Ingest queue", Storage: staging an election's first body creates every directory the
+/// writer may link into, also when an earlier process stopped halfway through them.
+#[test]
+fn staging_creates_the_fan_out_directories() {
+    let files = dir_files(&tmpdir("body_files_fan_out"));
+    let hex = wardens_protocol::wire::hex32(&EID);
+    let dir = files.root().join(hex);
+    std::fs::create_dir_all(dir.join("00")).unwrap();
+    let staged = files.stage(&EID, b"body", 4).unwrap();
+    for aa in 0..=u8::MAX {
+        assert!(dir.join(format!("{aa:02x}")).is_dir(), "{aa:02x}");
+    }
+    files.link(&staged).unwrap();
+    assert_eq!(
+        std::fs::read(files.address(&EID, &staged.hash)).unwrap(),
+        b"body"
+    );
+}
