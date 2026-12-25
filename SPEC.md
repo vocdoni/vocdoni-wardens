@@ -318,7 +318,8 @@ sequenceDiagram
    may vote again; its package with the highest signed `cast_at` wins ([Ballot order](#64-ballot-order)).
 
 3. **Close.** The election closes when the organizer asks or when the end time passes. If a batch
-   is still collecting acks, the close waits for it to finish. The hub stores the *final manifest*
+   is still collecting acks, the close waits for it to finish. The hub answers a close request only
+   once it is stored, and tries an accepted close again until it succeeds. It stores the *final manifest*
    (the number of batches and the log head) and sends it to the wardens, with the organizer's
    signed close request if there is one. The organizer signs `election_id || issued_at` under the
    tag `organizer-request/close-at`; a close issued before `start` is never valid, and the hub and

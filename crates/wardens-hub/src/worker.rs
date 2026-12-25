@@ -1277,8 +1277,9 @@ impl Worker {
         if held {
             tracing::error!(election = %self.eid_hex(), "closing with packages still held in quarantine (tally_deadline after the close request passed)");
         }
-        self.close_pending = false;
         self.do_close().await?;
+        // Still `Ready` if the store failed (a full disk, say): the next tick tries again.
+        self.close_pending = self.state == ElectionState::Ready;
         for w in self.close_waiters.drain(..) {
             let _ = w.send(Ok(self.state));
         }
@@ -2954,6 +2955,14 @@ impl Worker {
             .await
         {
             self.db_failed("store close request", &e)?;
+            // Not durable, so not accepted: a restart would forget it. A stored one still stands.
+            if self.close_request.is_none() {
+                let _ = reply.send(Err(api_error(
+                    ErrorCode::Internal,
+                    "the close request could not be stored; send it again",
+                )));
+                return Ok(());
+            }
         }
         self.close_request.get_or_insert((now, sig));
         self.close_pending = true;
