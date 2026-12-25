@@ -316,6 +316,49 @@ async fn space_freed_before_a_stop_is_given_back_at_start_up() {
     hub.kill().await;
 }
 
+/// SPEC.md "Retention": an election whose purge fails is left for a later pass and stops no
+/// other: the one after it is purged in the same pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_election_whose_purge_fails_does_not_stop_the_next() {
+    let dir = tmpdir("hub_purge_isolated");
+    let (bad, good) = ([0x41u8; 32], [0x42u8; 32]);
+    let db = hub_store::open(&dir.join("hub.db")).unwrap();
+    for e in [bad, good] {
+        db.execute(
+            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at)
+             VALUES (?1, x'00', x'00', 'finished', 0)",
+            [e.as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO ingest_refused VALUES (?1, zeroblob(32), x'00', 0)",
+            [e.as_slice()],
+        )
+        .unwrap();
+    }
+    db.execute_batch(&format!(
+        "CREATE TRIGGER poison BEFORE DELETE ON ingest_refused WHEN OLD.election_id = x'{}'
+         BEGIN SELECT RAISE(ABORT, 'poison'); END;",
+        "41".repeat(32)
+    ))
+    .unwrap();
+    let hub = start_hub(hub_config(&dir, 3)).await;
+    let purged = || {
+        db.prepare("SELECT purged_at IS NOT NULL FROM elections ORDER BY election_id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, bool>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    wait_for(Duration::from_secs(20), || async {
+        (purged() == [false, true]).then_some(())
+    })
+    .await
+    .expect("the second election was not purged");
+    hub.kill().await;
+}
+
 /// SPEC.md "Secrets and backups": a start whose own truncation another process prevents still owes
 /// one, and the WAL is emptied once that read ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

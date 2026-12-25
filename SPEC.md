@@ -3659,8 +3659,9 @@ The hub keeps everything an audit of the election needs. Its terminal transactio
 (it deletes the ciphertexts and the queue with `secure_delete` on). The purge runs after it, in
 its own task: at once after each terminal transaction, at start-up once the hub serves (which
 also purges the elections that ended before schema 19) and every 60 s. In transactions of at most
-about 64 MiB with `secure_delete` off, each one job of the single writer so other elections'
-writes go in between, it deletes the election's `ingest_refused` rows, every `quarantine` row, the
+about 64 MiB with `secure_delete` off, each one job of the single writer followed by a pause as long
+as the job held it, so other elections' writes go in between (an election whose purge fails is
+logged and tried again in a later pass, and stops no other), it deletes the election's `ingest_refused` rows, every `quarantine` row, the
 `complaints` no frozen Ready lists, the `ready_entries` of Readys not frozen, and `running_sums`;
 for a `Finished` election also the Readys not frozen, the `rejected_partials`
 and the `warden_flags`. A `Failed` election keeps those, which show which warden was missing.
