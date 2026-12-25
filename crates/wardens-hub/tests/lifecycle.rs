@@ -219,6 +219,62 @@ async fn ceremony_timeout_fails_election() {
     c.kill().await;
 }
 
+/// Makes hub.db refuse updates of `column` until the returned connection drops `no_write`, as a
+/// full disk would.
+fn refuse_writes(c: &Cluster, column: &str) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(c.dir.join("hub.db")).unwrap();
+    conn.busy_timeout(T).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER no_write BEFORE UPDATE OF {column} ON elections
+         BEGIN SELECT RAISE(ABORT, 'test: disk is full'); END;"
+    ))
+    .unwrap();
+    conn
+}
+
+/// An accepted close whose store fails is tried again from the tick, with no second request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_close_survives_a_failed_store() {
+    let mut c = Cluster::start("life_close_full", 3, |_| {}).await;
+    let mut org = Org::new(131, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[3])]);
+    let _ = c.http.submit_logged(&org.params, &batch).await;
+    let conn = refuse_writes(&c, "closing_at");
+    let r: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    assert_eq!(r.state, ElectionState::Ready, "accepted, not closed yet");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Ready);
+    conn.execute_batch("DROP TRIGGER no_write").unwrap();
+    c.http
+        .wait_state(&org.eid(), T, |s| s == ElectionState::Finished)
+        .await;
+    assert_eq!(result(&c, &org).await.result.unwrap().tally, vec![3]);
+    c.kill().await;
+}
+
+/// A close request the hub cannot store is an error, not an accepted close a restart would forget:
+/// the election stays open, and the request sent again closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_request_that_cannot_be_stored_is_refused() {
+    let mut c = Cluster::start("life_close_unstored", 3, |_| {}).await;
+    let mut org = Org::new(132, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let close = org.close();
+    let conn = refuse_writes(&c, "close_requested_at");
+    let (s, e) = c.http.post_err(&routes::close(&org.eid()), &close).await;
+    assert_eq!((s, e.code), (500, ErrorCode::Internal));
+    conn.execute_batch("DROP TRIGGER no_write").unwrap();
+    let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[3])]);
+    let _ = c.http.submit_logged(&org.params, &batch).await;
+    let r: CloseResponse = c.http.post_ok(&routes::close(&org.eid()), &close).await;
+    assert_eq!(r.state, ElectionState::Closing);
+    c.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scheduler_closes_at_end_and_rejects_later_batches() {
     let mut c = Cluster::start("life_sched", 3, |_| {}).await;
