@@ -501,23 +501,34 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Threads [`sync_dirs`] fsyncs on at most.
-const SYNC_THREADS: usize = 16;
+/// Threads [`sync_dirs`] fsyncs on at most: about the directories 100 ballots touch, and few
+/// against a container's thread limit. Only the writer's jobs call it, so one call runs at a time.
+const SYNC_THREADS: usize = 96;
 
-/// fsyncs each directory once, several at a time: each fsync waits for a device cache flush,
-/// and concurrent ones share a flush where sequential ones each queue behind the disk's writes.
+/// fsyncs each directory once, many at a time: each fsync waits for a device cache flush, and
+/// concurrent ones share a flush where later ones each wait for another, holding the writer.
 pub fn sync_dirs(dirs: &BTreeSet<PathBuf>) -> std::io::Result<()> {
+    sync_each(dirs, sync_dir)
+}
+
+fn sync_each(
+    dirs: &BTreeSet<PathBuf>,
+    sync_one: impl Fn(&Path) -> std::io::Result<()> + Sync,
+) -> std::io::Result<()> {
     let dirs: Vec<&PathBuf> = dirs.iter().collect();
     let threads = dirs.len().min(SYNC_THREADS);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let sync = || -> std::io::Result<()> {
         while let Some(d) = dirs.get(next.fetch_add(1, Ordering::Relaxed)) {
-            sync_dir(d)?;
+            sync_one(d)?;
         }
         Ok(())
     };
     std::thread::scope(|s| {
-        let others: Vec<_> = (1..threads).map(|_| s.spawn(sync)).collect();
+        // A thread the system refuses is no error: the others take its directories.
+        let others: Vec<_> = (1..threads)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(s, sync).ok())
+            .collect();
         let mut r = sync();
         for t in others {
             let joined = t.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -672,5 +683,47 @@ fn check_once(conn: &rusqlite::Connection, files: &FileBodies, rate: u64, stop: 
             );
         }
         Err(e) => tracing::warn!(error = %e, "body check failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirs(n: usize) -> BTreeSet<PathBuf> {
+        (0..n).map(|i| PathBuf::from(format!("{i:04}"))).collect()
+    }
+
+    /// As many directories as there are threads are fsynced at once, so they can share one flush:
+    /// each call here returns only once all of them are waiting.
+    #[test]
+    fn a_groups_directories_are_fsynced_together() {
+        let all = std::sync::Barrier::new(SYNC_THREADS);
+        sync_each(&dirs(SYNC_THREADS), |_| {
+            all.wait();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Each directory is fsynced once, also past the thread cap, and one failure fails the call:
+    /// the enqueue transaction then rolls back.
+    #[test]
+    fn a_failed_directory_fsync_fails_the_group() {
+        let seen = Mutex::new(Vec::new());
+        let n = SYNC_THREADS + 40;
+        sync_each(&dirs(n), |d| {
+            seen.lock().unwrap().push(d.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, dirs(n).into_iter().collect::<Vec<_>>());
+        let r = sync_each(&dirs(n), |d| match d == Path::new("0007") {
+            true => Err(std::io::ErrorKind::Other.into()),
+            false => Ok(()),
+        });
+        assert!(r.is_err());
     }
 }
