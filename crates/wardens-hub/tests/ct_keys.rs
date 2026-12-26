@@ -977,3 +977,75 @@ async fn a_finished_election_has_no_key_and_loses_its_rows() {
     .expect("the rows or the key are still in the files");
     c.kill().await;
 }
+
+/// Runs the test `name` of this binary alone in a process of its own, so what it measures is its
+/// own; true in that process.
+fn alone(name: &str) -> bool {
+    if std::env::var_os("HUB_TEST_ALONE").is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("HUB_TEST_ALONE", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    false
+}
+
+/// The most memory this process held since its peak was last reset, in KiB.
+fn peak_kib() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = s.lines().find_map(|l| l.strip_prefix("VmHWM:")).unwrap();
+    line.trim().trim_end_matches(" kB").parse().unwrap()
+}
+
+/// SPEC.md "Ingest queue", Storage: with statement journals in memory, a terminal state needs a
+/// bounded amount of it whatever it deletes: a full queue, or the ciphertexts of an election
+/// stored without a key.
+#[test]
+fn a_terminal_state_deletes_in_bounded_memory() {
+    if !alone("a_terminal_state_deletes_in_bounded_memory") {
+        return;
+    }
+    let (_, mut c) = store_with("ctk_memory", &[A, B]);
+    unkeyed(&c, &B);
+    // As the enqueue and the log leave them, in SQL: body files would only slow the setup.
+    let rows = 30_000;
+    let series = "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?2)";
+    for sql in [
+        "INSERT INTO ballot_bodies (id, election_id, len, env_len, body_hash)
+         SELECT k, ?1, 200, 150, randomblob(32) FROM n",
+        "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+             received_at, bytes, state, body_id, head, pkg_len, env_bytes)
+         SELECT ?1, k, randomblob(32), randomblob(32), randomblob(32), 10, 0, 200, 'queued', k,
+             randomblob(400), 100, 150 FROM n",
+        "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id)
+         SELECT ?1, randomblob(32), 1, randomblob(1088), k FROM n",
+    ] {
+        c.execute(&format!("{series} {sql}"), params![A.as_slice(), rows])
+            .unwrap();
+    }
+    c.execute(
+        &format!(
+            "{series} INSERT INTO cts (election_id, pkg_digest, idx, ct)
+             SELECT ?1, randomblob(32), 1, randomblob(1088) FROM n"
+        ),
+        params![B.as_slice(), 2 * rows],
+    )
+    .unwrap();
+    c.pragma_update(None, "temp_store", "MEMORY").unwrap();
+    for eid in [A, B] {
+        if std::fs::write("/proc/self/clear_refs", "5").is_err() {
+            eprintln!("skipped: the peak of this process's memory cannot be reset");
+            return;
+        }
+        let before = peak_kib();
+        hub_store::fail(&mut c, &eid, FailReason::TallyTimeout).unwrap();
+        let grown = peak_kib().saturating_sub(before);
+        eprintln!("grown {grown} KiB");
+        assert!(grown < 40 * 1024, "{grown} KiB more for one terminal state");
+        assert_eq!(count(&c, "cts", &eid) + count(&c, "ingest_queue", &eid), 0);
+    }
+}
