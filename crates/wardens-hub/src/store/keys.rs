@@ -184,13 +184,31 @@ pub(super) fn rewrite_keys(
     Ok(())
 }
 
+/// Queue rows one statement of [`end_election`] deletes at most. The queue's triggers give each
+/// statement a journal, which may be in memory and holds every page the statement changes.
+const END_QUEUE_ROWS: i64 = 512;
+
 /// Records the terminal `state` and deletes the election's key, under `erasing`. The key goes by
-/// statements of its own: a trigger's journal could spill its page to a temporary file.
+/// statements of its own: a trigger's journal could spill its page to a temporary file. So do the
+/// queue and the ciphertexts of an election without a key, before the state's triggers look.
 pub(super) fn end_election(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
     state: ElectionState,
 ) -> Result<(), HubStoreError> {
+    {
+        let mut queued = tx.prepare(
+            "DELETE FROM ingest_queue WHERE rowid IN (SELECT rowid FROM ingest_queue
+             WHERE election_id = ?1 ORDER BY seq LIMIT ?2)",
+        )?;
+        while queued.execute(params![eid.as_slice(), END_QUEUE_ROWS])? > 0 {}
+    }
+    // The condition of `cts_gone_when_terminal`. No trigger, so no journal.
+    tx.execute(
+        "DELETE FROM cts WHERE election_id = ?1 AND NOT EXISTS
+         (SELECT 1 FROM cts_keys WHERE election_id = ?1 AND key IS NOT NULL)",
+        params![eid.as_slice()],
+    )?;
     tx.execute(
         "UPDATE elections SET state = ?2 WHERE election_id = ?1",
         params![eid.as_slice(), state.as_db_str()],
