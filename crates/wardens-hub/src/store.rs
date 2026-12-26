@@ -4346,9 +4346,12 @@ impl Db {
     }
 
     /// Attaches the body files: the writer's connection gets the temporary trigger that notes
-    /// logged bodies, and every later job is followed by [`after_job`].
+    /// logged bodies, and every later job is followed by [`after_job`]. Its statement journals and
+    /// temporary tables stay in memory: they hold pages of the database, which must not reach the
+    /// system's temporary directory. Set first, as it drops what temporary tables there are.
     pub fn attach_files(&self, files: Arc<crate::bodies::FileBodies>) -> Result<(), HubStoreError> {
         let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pragma_update(None, "temp_store", "MEMORY")?;
         guard.execute_batch(BODY_LOGGED_TEMP)?;
         files.set_dead(self.dead.clone());
         let _ = self.files.set(files);
