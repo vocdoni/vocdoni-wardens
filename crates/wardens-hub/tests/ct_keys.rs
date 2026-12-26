@@ -1009,30 +1009,44 @@ fn a_terminal_state_deletes_in_bounded_memory() {
     if !alone("a_terminal_state_deletes_in_bounded_memory") {
         return;
     }
-    let (_, mut c) = store_with("ctk_memory", &[A, B]);
+    const C: [u8; 32] = [0xC3; 32];
+    let (_, mut c) = store_with("ctk_memory", &[A, B, C]);
     unkeyed(&c, &B);
-    // As the enqueue and the log leave them, in SQL: body files would only slow the setup.
-    let rows = 30_000;
+    // As the enqueue and the log leave them, in SQL: body files would only slow the setup. Two
+    // elections of 16 wardens queue in turn, so their rows share pages.
+    let rows = 10_000;
     let series = "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?2)";
+    let of = "CASE k % 2 WHEN 0 THEN ?1 ELSE ?3 END";
     for sql in [
-        "INSERT INTO ballot_bodies (id, election_id, len, env_len, body_hash)
-         SELECT k, ?1, 200, 150, randomblob(32) FROM n",
-        "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
-             received_at, bytes, state, body_id, head, pkg_len, env_bytes)
-         SELECT ?1, k, randomblob(32), randomblob(32), randomblob(32), 10, 0, 200, 'queued', k,
-             randomblob(400), 100, 150 FROM n",
-        "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id)
-         SELECT ?1, randomblob(32), 1, randomblob(1088), k FROM n",
+        format!(
+            "INSERT INTO ballot_bodies (id, election_id, len, env_len, body_hash)
+             SELECT k, {of}, 200, 150, randomblob(32) FROM n"
+        ),
+        format!(
+            "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
+                 received_at, bytes, state, body_id, head, pkg_len, env_bytes)
+             SELECT {of}, k, randomblob(32), randomblob(32), randomblob(32), 10, 0, 200, 'queued',
+                 k, randomblob(400), 100, 150 FROM n"
+        ),
+        format!(
+            "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id)
+             SELECT {of}, CAST(printf('%032d', k) AS BLOB), i.value,
+                 randomblob(1088), k
+             FROM n, json_each('[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]') i"
+        ),
     ] {
-        c.execute(&format!("{series} {sql}"), params![A.as_slice(), rows])
-            .unwrap();
+        c.execute(
+            &format!("{series} {sql}"),
+            params![A.as_slice(), 2 * rows, C.as_slice()],
+        )
+        .unwrap();
     }
     c.execute(
         &format!(
             "{series} INSERT INTO cts (election_id, pkg_digest, idx, ct)
              SELECT ?1, randomblob(32), 1, randomblob(1088) FROM n"
         ),
-        params![B.as_slice(), 2 * rows],
+        params![B.as_slice(), 6 * rows],
     )
     .unwrap();
     c.pragma_update(None, "temp_store", "MEMORY").unwrap();
@@ -1045,7 +1059,7 @@ fn a_terminal_state_deletes_in_bounded_memory() {
         hub_store::fail(&mut c, &eid, FailReason::TallyTimeout).unwrap();
         let grown = peak_kib().saturating_sub(before);
         eprintln!("grown {grown} KiB");
-        assert!(grown < 40 * 1024, "{grown} KiB more for one terminal state");
+        assert!(grown < 16 * 1024, "{grown} KiB more for one terminal state");
         assert_eq!(count(&c, "cts", &eid) + count(&c, "ingest_queue", &eid), 0);
     }
 }
