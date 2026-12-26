@@ -3383,8 +3383,14 @@ residual bound under [Proven complaints](#10-proven-complaints).
   the rest) dropped because their election's worker queue (1,024 commands) was full
   (`responses_dropped`, with a `warn` at most every 10 s). Each minute that held the writing
   connection for 1 s or more, it logs the eight kinds of jobs that held it longest (named by the
-  function they are written in): jobs, time waited for the connection and held, and for an enqueue
-  its parts. A dropped ack costs its offer a
+  function they are written in): jobs, time waited for the connection and held, and their parts
+  (`phases_ms`): `commit`, every commit of the kind with its WAL write and fsync, and for an enqueue `rows`,
+  with the CPU time in it (`rows_cpu`). Beside them, what the jobs' threads used while they held it: CPU time
+  (`cpu_ms`), time ready to run but without a CPU (`runqueue_ms`), I/O calls and bytes (`read_calls`,
+  `read_kib`, `write_calls`, `write_kib`), bytes fetched from a device (`device_read_kib`) and bytes made
+  dirty in the page cache (`dirtied_kib`; when a device gets them does not show). Hold less CPU, run-queue and
+  commit time is time waited for I/O or a lock. The figures of `/proc/thread-self/io` and `schedstat` are left
+  out where the system does not give them. A dropped ack costs its offer a
   timeout, a dropped NACK goes unseen.
 - Body reads (`GET /bodies/{body_hash}`, [Body route](#body-route)) take no database reader and no
   heavy-read seat. A committee member's fetch token holds at most 16 seats per election, ν × 16 per

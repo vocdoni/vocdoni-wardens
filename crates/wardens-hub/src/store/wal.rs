@@ -108,7 +108,8 @@ impl WalWatch {
 }
 
 /// Turns the automatic checkpoint of the writer's connection off and installs the hook that
-/// records each commit's WAL size in `watch` (a forced RESTART is [`forced_restart`]'s).
+/// records each commit's WAL size in `watch` (a forced RESTART is [`forced_restart`]'s). With the
+/// commit hook it also times every commit for the writer's log.
 pub fn install_wal_hook(
     conn: &mut Connection,
     watch: std::sync::Arc<WalWatch>,
@@ -118,7 +119,12 @@ pub fn install_wal_hook(
         .page
         .store(u64::try_from(page).unwrap_or(0), Ordering::Relaxed);
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    conn.commit_hook(Some(|| {
+        super::writer_jobs::commit_began();
+        false
+    }))?;
     conn.wal_hook(Some(move |_: &mut Wal, pages: std::ffi::c_int| {
+        super::writer_jobs::commit_ended();
         watch
             .frames
             .store(u64::try_from(pages).unwrap_or(0), Ordering::Relaxed);

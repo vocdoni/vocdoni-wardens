@@ -67,7 +67,7 @@ serde_json = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # The hub's free-space check of its data directory (statvfs).
-rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "time"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # STARK proofs (Plonky3)
 p3-air = "=0.8.0"
