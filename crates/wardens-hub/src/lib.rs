@@ -940,8 +940,8 @@ mod tests {
         truncated_under_overlapping_reads(false).await;
     }
 
-    /// The same when the reads that overlap are the election workers', the oldest of them always
-    /// further from its end than the longest wait: only taking their connections ends that.
+    /// The same when the reads that overlap are the election workers': only taking their
+    /// connections ends that.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_owed_truncation_ends_under_overlapping_worker_reads() {
         truncated_under_overlapping_reads(true).await;
@@ -961,11 +961,12 @@ mod tests {
         let db = Db::with_readers(conn, readers(store::READ_CONNECTIONS), dead.flag.clone())
             .with_worker_readers(readers(store::WORKER_CONNECTIONS))
             .with_wal(wal.clone());
-        // One reader is always more than 1 s (the workers': 10 s) from its end, and commits go on
+        // One reader is always more than 10 s, the longest wait, from its end, and commits go on
         // between attempts.
-        let (overlapping, apart, settled) = match workers {
-            true => (store::WORKER_CONNECTIONS, Duration::from_secs(4), 13),
-            false => (store::READ_CONNECTIONS, Duration::from_millis(600), 2),
+        let (apart, settled) = (Duration::from_secs(4), 13);
+        let overlapping = match workers {
+            true => store::WORKER_CONNECTIONS,
+            false => store::READ_CONNECTIONS,
         };
         let length = apart * overlapping as u32;
         let slow = move |c: &rusqlite::Connection| {
