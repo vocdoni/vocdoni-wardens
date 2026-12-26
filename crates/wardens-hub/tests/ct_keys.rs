@@ -1123,6 +1123,39 @@ fn an_enqueue_group_writes_no_temporary_file() {
     assert!(most < 10_000_000, "{most} bytes written for one group");
 }
 
+/// SPEC.md "Sizing under load": the writer keeps the pages of a group in its cache instead of
+/// reading them again for each ballot.
+#[test]
+fn an_enqueue_group_reads_its_pages_once() {
+    let reads = || -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+        let line = s.lines().find_map(|l| l.strip_prefix("syscr:"))?;
+        line.trim().parse().ok()
+    };
+    if reads().is_none() {
+        eprintln!("skipped: no /proc/thread-self/io");
+        return;
+    }
+    let (db, files) = writer("ctk_group_reads");
+    let mut last = 0;
+    for k in 0..12 {
+        let j = job(A, many(k * 155, 155));
+        let staged = hub_store::stage_masked_job(&files, &j, Some(&key_of(&A))).unwrap();
+        let mut group = files.link_group(vec![staged]);
+        last = db
+            .write_now(|c| {
+                let before = reads().unwrap();
+                let out = hub_store::enqueue_linked(c, &files, &[j], &mut group, NOW, ROOMY);
+                assert!(matches!(out[..], [Ok(hub_store::Enqueued::Done(_))]));
+                Ok(reads().unwrap() - before)
+            })
+            .unwrap();
+        group.finish(&files);
+    }
+    eprintln!("{last} reads for a group of 155");
+    assert!(last < 155, "{last} reads for one group");
+}
+
 /// A statement that fails half way through a transaction gives back every page it changed, with
 /// its journal in memory: what the transaction wrote before it stays, whole.
 #[test]

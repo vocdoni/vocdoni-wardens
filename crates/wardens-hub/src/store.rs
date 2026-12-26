@@ -4261,6 +4261,10 @@ impl Readers {
     }
 }
 
+/// The writer's page cache (SPEC.md "Sizing under load"): with less, a transaction writes pages to
+/// the WAL before it commits and reads them back. SQLite's default is 2,000 KiB.
+const WRITER_CACHE_KIB: i64 = 32 * 1024;
+
 /// The hub's single writing connection behind a mutex, and two small pools of read-only ones, for
 /// the HTTP routes and for the election workers (SPEC.md "Sizing under load"), used only inside
 /// `spawn_blocking`. After the dead flag is set (kill, crash point, shutdown) every write is refused.
@@ -4352,6 +4356,7 @@ impl Db {
     pub fn attach_files(&self, files: Arc<crate::bodies::FileBodies>) -> Result<(), HubStoreError> {
         let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         guard.pragma_update(None, "temp_store", "MEMORY")?;
+        guard.pragma_update(None, "cache_size", -WRITER_CACHE_KIB)?;
         guard.execute_batch(BODY_LOGGED_TEMP)?;
         files.set_dead(self.dead.clone());
         let _ = self.files.set(files);

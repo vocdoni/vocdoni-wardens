@@ -4296,7 +4296,7 @@ and at a hub for an election live at the upgrade to schema 24; at a hub for any 
 copy of the key made before. While the hub serves, its writer puts no page in a temporary file ([Ingest
 queue](#65-ingest-queue), Storage). The upgrade of the database at start and the offline commands can: their statement
 journals are unlinked files in the system's temporary directory (`--vacuum`'s are in the data directory). The hub's process may keep the key in memory (the page caches of its connections included) until it stops, and
-its writer's statement journals hold ciphertext pages there, so a core dump or swap may hold them. Nobody can verify that a party erased what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
+its connections' page caches and its writer's statement journals hold ciphertext pages there, so a core dump or swap may hold them. Nobody can verify that a party erased what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
 backups, or destroyed on the same schedule.** A hub restored from a backup without its ciphertext
 store cannot serve catch-up or re-admission for a live election, which SHOULD be treated as failed.
 
@@ -4386,7 +4386,12 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   hub-wide; each holds one body copy (at most 4 MiB), so staging adds at most 64 MiB outside the
   body budget.
 - The hub's database has one writer, 4 read-only WAL connections for the protocol API and 4 for
-  the election workers (about 2 MiB of page cache each).
+  the election workers (about 2 MiB of page cache each). The writer's page cache is 32 MiB, filled as it is
+  used: enough that an enqueue group or a batch commit of ordinary size is written to the WAL once, at its
+  commit, and that the pages many ballots share are not read again. A transaction that changes more than about
+  28 MiB spills to the WAL before it commits. Lookups of random digests, voters and nonces still read, about
+  three pages a ballot, in indexes that grow with the election. The readers keep SQLite's default: a reader
+  drops its cache whenever the writer has committed since its last read.
   `GET /census`, `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large
   responses and share `--heavy-reads` seats (default 4); a request that finds none free within
   `--admission-wait-ms` gets `Busy`. Without those seats, unauthenticated reads could stall
