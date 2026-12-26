@@ -1049,3 +1049,103 @@ fn a_terminal_state_deletes_in_bounded_memory() {
         assert_eq!(count(&c, "cts", &eid) + count(&c, "ingest_queue", &eid), 0);
     }
 }
+
+/// `n` rows of voters, digests and nonces of their own, from `from`.
+fn many(from: u32, n: u32) -> Vec<QueueIn> {
+    (from..from + n)
+        .map(|k| {
+            let h = |t: &[u8]| wardens_crypto::h("ballot-ctx", &[t, &k.to_le_bytes()]);
+            let mut r = row(1, 1);
+            r.envelope.package[..32].copy_from_slice(&h(b"d"));
+            (r.digest, r.voter_id, r.nonce) = (h(b"d"), h(b"v"), h(b"n"));
+            r.cts = vec![vec![k as u8; 1088]; 10];
+            r
+        })
+        .collect()
+}
+
+/// The writer as the hub runs it: the body files attached, no automatic checkpoint.
+fn writer(name: &str) -> (Db, Arc<FileBodies>) {
+    let (_, mut c) = store_with(name, &[A]);
+    hub_store::install_wal_hook(&mut c, Default::default()).unwrap();
+    let files = Arc::new(FileBodies::of(&c));
+    let db = Db::new(c, Default::default());
+    db.attach_files(files.clone()).unwrap();
+    (db, files)
+}
+
+/// Bytes this thread passed to `write`, `None` where the system does not count them.
+fn written() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+    let line = s.lines().find_map(|l| l.strip_prefix("wchar:"))?;
+    line.trim().parse().ok()
+}
+
+/// SPEC.md "Ingest queue", Storage: the writer writes the database and its WAL only. A statement
+/// journal in a temporary file would add over 100 MB to a group.
+#[test]
+fn an_enqueue_group_writes_no_temporary_file() {
+    let (db, files) = writer("ctk_group_bytes");
+    if written().is_none() {
+        eprintln!("skipped: no /proc/thread-self/io");
+        return;
+    }
+    let mut most = 0;
+    for k in 0..12 {
+        let j = job(A, many(k * 155, 155));
+        let staged = hub_store::stage_masked_job(&files, &j, Some(&key_of(&A))).unwrap();
+        let mut group = files.link_group(vec![staged]);
+        most = db
+            .write_now(|c| {
+                let before = written().unwrap();
+                let out = hub_store::enqueue_linked(c, &files, &[j], &mut group, NOW, ROOMY);
+                assert!(matches!(out[..], [Ok(hub_store::Enqueued::Done(_))]));
+                Ok(most.max(written().unwrap() - before))
+            })
+            .unwrap();
+        group.finish(&files);
+    }
+    eprintln!("{most} bytes at most for a group of 155");
+    assert!(most < 10_000_000, "{most} bytes written for one group");
+}
+
+/// A statement that fails half way through a transaction gives back every page it changed, with
+/// its journal in memory: what the transaction wrote before it stays, whole.
+#[test]
+fn a_failed_statement_restores_its_pages_from_memory() {
+    let (db, _) = writer("ctk_statement_rollback");
+    let all = |c: &Connection| -> Vec<Vec<u8>> {
+        ["ingest_queue", "ballot_bodies", "cts", "body_unlinks"]
+            .iter()
+            .flat_map(|t| {
+                let mut s = c.prepare(&format!("SELECT * FROM {t}")).unwrap();
+                let n = s.column_count();
+                let rows = s.query_map([], |r| {
+                    let cell = |i| Ok(format!("{:?}", r.get_ref(i)?));
+                    let row: Result<String, rusqlite::Error> = (0..n).map(cell).collect();
+                    Ok(row?.into_bytes())
+                });
+                rows.unwrap().map(Result::unwrap).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    db.write_now(|c| {
+        hub_store::enqueue(c, &[job(A, many(0, 600))], NOW, ROOMY)?;
+        c.execute_batch(
+            "CREATE TEMP TRIGGER late AFTER DELETE ON ingest_queue WHEN OLD.seq = 599
+             BEGIN SELECT RAISE(ABORT, 'late'); END;",
+        )?;
+        let tx = c.transaction()?;
+        assert!(tx.execute("DELETE FROM ingest_queue WHERE seq < 100", [])? == 100);
+        let before = all(&tx);
+        let failed = tx.execute("DELETE FROM ingest_queue", []);
+        assert!(failed.unwrap_err().to_string().contains("late"));
+        assert!(all(&tx) == before, "the failed statement left changes");
+        tx.commit()?;
+        assert!(all(c) == before);
+        let check: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        assert_eq!(check, "ok");
+        Ok(())
+    })
+    .unwrap();
+}

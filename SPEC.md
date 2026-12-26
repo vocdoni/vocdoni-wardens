@@ -1368,7 +1368,13 @@ in memory the addresses of the bodies of queued and held packages (the unlogged 
 the enqueue group in progress from before their files are linked until its addresses are cleared: the writer
 adds an inserted row's and drops it after the commit that logs or deletes its row
 (a temporary trigger of the writer's connection notes the logged ones), and the start-up rebuilds
-it from the queue and the quarantine. Measured on the hub's host (8 readers, 300 bodies/s), one
+it from the queue and the quarantine. The writer's connection keeps its statement journals and temporary
+tables in memory (`temp_store = MEMORY`), set before the hub serves: a journal holds the pages a statement
+changes, ciphertexts among them, and would otherwise go to a file in the system's temporary directory (about 100 MB for
+a group of 155 ballots at ν = 10). So no statement of the writer may change an unbounded number of rows if a
+trigger or foreign key can abort it: the terminal state deletes the queue 512 rows at a time, in its one
+transaction, and the others are bounded by a batch, a request or a purge step. The voters' rate limits are in
+memory too, about 160 bytes for each voter whose bucket is not full. Measured on the hub's host (8 readers, 300 bodies/s), one
 file per body keeps the `202` at p50 7.4 ms, p99 141.7 ms and max 536.6 ms, the writer's hold
 at p99 80.5 ms, and a start-up stats 10^6 files in 0.87 s. Reads do not hash a body; one that
 does not decode fails the read that decodes it and counts in `body_corrupt_total`, and a queued
@@ -4285,9 +4291,10 @@ deleted with the state. Erasure is logical: SQLite zeroes only what one transact
 Ciphertext bytes MAY remain in the database file afterwards, in the unallocated space of pages still
 in use (a page split or merge leaves some) and in pages freed by earlier transactions: readable at a warden,
 and at a hub for an election live at the upgrade to schema 24; at a hub for any other, only with a
-copy of the key made before. The terminal transaction of an election live at that upgrade can also
-spill them to an unlinked file in the system's temporary directory. The hub's process may keep the key in memory (the page caches of its connections included) until it stops, so a core dump or
-swap may hold it. Nobody can verify that a party erased what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
+copy of the key made before. While the hub serves, its writer puts no page in a temporary file ([Ingest
+queue](#65-ingest-queue), Storage). The upgrade of the database at start and the offline commands can: their statement
+journals are unlinked files in the system's temporary directory. The hub's process may keep the key in memory (the page caches of its connections included) until it stops, and
+its writer's statement journals hold ciphertext pages there, so a core dump or swap may hold them. Nobody can verify that a party erased what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
 backups, or destroyed on the same schedule.** A hub restored from a backup without its ciphertext
 store cannot serve catch-up or re-admission for a live election, which SHOULD be treated as failed.
 
