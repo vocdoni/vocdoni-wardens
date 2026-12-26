@@ -4496,11 +4496,11 @@ impl Db {
             let asked = std::time::Instant::now();
             let guard = conn.lock().unwrap_or_else(|p| p.into_inner());
             let started = std::time::Instant::now();
-            writer_jobs::WriterJobs::start();
+            let used = writer_jobs::WriterJobs::start();
             let out = f(&guard).map_err(HubError::from);
             let held = started.elapsed();
             drop(guard);
-            jobs.end(writer_jobs::kind_of::<F>(), started - asked, held);
+            jobs.end(writer_jobs::kind_of::<F>(), started - asked, held, used);
             out
         })
         .await
@@ -4532,7 +4532,7 @@ impl Db {
             let asked = std::time::Instant::now();
             let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
             let started = std::time::Instant::now();
-            writer_jobs::WriterJobs::start();
+            let used = writer_jobs::WriterJobs::start();
             if dead.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(HubError::Stopped);
             }
@@ -4566,7 +4566,7 @@ impl Db {
             }
             let held = started.elapsed();
             drop(guard);
-            jobs.end(writer_jobs::kind_of::<F>(), started - asked, held);
+            jobs.end(writer_jobs::kind_of::<F>(), started - asked, held, used);
             out.map(|v| (v, held))
         })
         .await

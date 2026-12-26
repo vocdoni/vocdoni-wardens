@@ -10,7 +10,7 @@ use wardens_protocol::wire::{
 };
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
-use super::writer_jobs::phase;
+use super::writer_jobs::{phase, phase_cpu};
 use super::{
     HubStoreError, behind, body_at, body_cts, corrupt, d32, head_of, held_cast_at, in_quarantine,
     insert_body_row, insert_cts, load_envelope, logged_cast_at, nonce_in_quarantine,
@@ -406,7 +406,7 @@ fn enqueue_tx(
     for (k, job) in jobs.iter().enumerate() {
         let s = staged.get(k).map_or(&[][..], |s| &s.0[..]);
         // The links and the ciphertexts are phases of their own within the rows'.
-        out.push(phase("rows", || {
+        out.push(phase_cpu("rows", "rows_cpu", || {
             enqueue_job(
                 &tx, job, s, now_ms, limits, max_body, &mut total, &mut cap, links,
             )
@@ -423,7 +423,7 @@ fn enqueue_tx(
     {
         return Err(HubStoreError::Corrupt("simulated crash"));
     }
-    phase("commit", || tx.commit())?;
+    tx.commit()?;
     #[cfg(feature = "test-hooks")]
     if links
         .files
