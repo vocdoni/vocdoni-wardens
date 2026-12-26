@@ -1372,9 +1372,11 @@ it from the queue and the quarantine. The writer's connection keeps its statemen
 tables in memory (`temp_store = MEMORY`), set before the hub serves: a journal holds the pages a statement
 changes, ciphertexts among them, and would otherwise go to a file in the system's temporary directory (about 100 MB for
 a group of 155 ballots at ν = 10). So no statement of the writer may change an unbounded number of rows if a
-trigger or foreign key can abort it: the terminal state deletes the queue 512 rows at a time, in its one
-transaction, and the others are bounded by a batch, a request or a purge step. The voters' rate limits are in
-memory too, about 160 bytes for each voter whose bucket is not full. Measured on the hub's host (8 readers, 300 bodies/s), one
+trigger or foreign key can abort it: the terminal state deletes the queue 128 rows at a time (and the
+ciphertexts of an election without a key 8,192), in its one
+transaction, and the others are bounded by a batch, a request or a purge step. Its sorts are in memory as well, and
+bounded the same way. The voters' rate limits are in
+memory too, about 170 bytes for each voter whose bucket is not full; SQLite reuses that memory but does not give it back. Measured on the hub's host (8 readers, 300 bodies/s), one
 file per body keeps the `202` at p50 7.4 ms, p99 141.7 ms and max 536.6 ms, the writer's hold
 at p99 80.5 ms, and a start-up stats 10^6 files in 0.87 s. Reads do not hash a body; one that
 does not decode fails the read that decodes it and counts in `body_corrupt_total`, and a queued
@@ -3390,7 +3392,7 @@ residual bound under [Proven complaints](#10-proven-complaints).
   (`responses_dropped`, with a `warn` at most every 10 s). Each minute that held the writing
   connection for 1 s or more, it logs the eight kinds of jobs that held it longest (named by the
   function they are written in): jobs, time waited for the connection and held, and their parts
-  (`phases_ms`): `commit`, every commit of the kind with its WAL write and fsync, and for an enqueue `rows`,
+  (`phases_ms`): `commit`, every commit of the kind (the pages still in the cache written to the WAL, and its fsync), and for an enqueue `rows`,
   with the CPU time in it (`rows_cpu`). Beside them, what the jobs' threads used while they held it: CPU time
   (`cpu_ms`), time ready to run but without a CPU (`runqueue_ms`), I/O calls and bytes (`read_calls`,
   `read_kib`, `write_calls`, `write_kib`), bytes fetched from a device (`device_read_kib`) and bytes made
@@ -4293,7 +4295,7 @@ in use (a page split or merge leaves some) and in pages freed by earlier transac
 and at a hub for an election live at the upgrade to schema 24; at a hub for any other, only with a
 copy of the key made before. While the hub serves, its writer puts no page in a temporary file ([Ingest
 queue](#65-ingest-queue), Storage). The upgrade of the database at start and the offline commands can: their statement
-journals are unlinked files in the system's temporary directory. The hub's process may keep the key in memory (the page caches of its connections included) until it stops, and
+journals are unlinked files in the system's temporary directory (`--vacuum`'s are in the data directory). The hub's process may keep the key in memory (the page caches of its connections included) until it stops, and
 its writer's statement journals hold ciphertext pages there, so a core dump or swap may hold them. Nobody can verify that a party erased what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
 backups, or destroyed on the same schedule.** A hub restored from a backup without its ciphertext
 store cannot serve catch-up or re-admission for a live election, which SHOULD be treated as failed.

@@ -186,7 +186,10 @@ pub(super) fn rewrite_keys(
 
 /// Queue rows one statement of [`end_election`] deletes at most. The queue's triggers give each
 /// statement a journal, which may be in memory and holds every page the statement changes.
-const END_QUEUE_ROWS: i64 = 512;
+const END_QUEUE_ROWS: i64 = 128;
+
+/// Ciphertext rows one statement of [`end_election`] deletes at most: SQLite lists them in memory.
+const END_CTS_ROWS: i64 = 8_192;
 
 /// Records the terminal `state` and deletes the election's key, under `erasing`. The key goes by
 /// statements of its own: a trigger's journal could spill its page to a temporary file. So do the
@@ -204,11 +207,15 @@ pub(super) fn end_election(
         while queued.execute(params![eid.as_slice(), END_QUEUE_ROWS])? > 0 {}
     }
     // The condition of `cts_gone_when_terminal`. No trigger, so no journal.
-    tx.execute(
-        "DELETE FROM cts WHERE election_id = ?1 AND NOT EXISTS
-         (SELECT 1 FROM cts_keys WHERE election_id = ?1 AND key IS NOT NULL)",
-        params![eid.as_slice()],
-    )?;
+    let keyed = tx
+        .prepare("SELECT 1 FROM cts_keys WHERE election_id = ?1 AND key IS NOT NULL")?
+        .exists(params![eid.as_slice()])?;
+    if !keyed {
+        let mut cts = tx.prepare(
+            "DELETE FROM cts WHERE id IN (SELECT id FROM cts WHERE election_id = ?1 LIMIT ?2)",
+        )?;
+        while cts.execute(params![eid.as_slice(), END_CTS_ROWS])? > 0 {}
+    }
     tx.execute(
         "UPDATE elections SET state = ?2 WHERE election_id = ?1",
         params![eid.as_slice(), state.as_db_str()],
