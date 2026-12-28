@@ -112,7 +112,7 @@ impl Layout {
                 // The masks are written as K-pairs at `g.offset + k` and
                 // `g.offset + g.len/2 + k` (`ballot::write_k_at`); every coefficient must
                 // land inside G.
-                if crate::claims::widths_for(&lay, &p.mode).total > lay.g.len / 2 {
+                if crate::statement::claims::widths_for(&lay, &p.mode).total > lay.g.len / 2 {
                     return Err(LayoutError::MaskSpace);
                 }
                 return Ok(lay);
@@ -440,7 +440,7 @@ mod tests {
         let f = fixture_with_census(16, 9, mode, 20, 6, 6, 2);
         let lay = Layout::new(&f.policy, B16).unwrap();
         assert_eq!(lay.n, 1 << 17);
-        let widths = crate::claims::widths_for(&lay, &f.policy.mode);
+        let widths = crate::statement::claims::widths_for(&lay, &f.policy.mode);
         assert!(
             widths.total <= lay.g.len / 2,
             "masks need {} K-slots, G holds {}",

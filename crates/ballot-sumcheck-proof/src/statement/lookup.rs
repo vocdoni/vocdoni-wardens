@@ -1,11 +1,77 @@
-//! The `R` range check as a LogUp lookup (STATEMENT.md "Checks").
-//! `h = 1/(α − w)` on the `R` prefix; `ht = mu/(α − T)` on `HT` (256 live entries). The table
-//! `T` is the lift of `[−127, 127]` plus `0` at index 255 (as `T_range`).
+//! The `R` range check as a LogUp lookup (STATEMENT.md "Checks" §ZC-G, §ZC-T, §SC-SUM).
+//! `h(g) = 1/((α − w_{2g})(α − w_{2g+1}))` on the live pairs of `R`; `ht_v = mu_v/(α − T_v)`
+//! on `HT` (256 live entries). The table `T` is the lift of `[−127, 127]` plus `0` at index
+//! 255 (as `T_range`). The constraint closures of the three lookup sumchecks live here so the
+//! prover and the verifier evaluate one definition.
 
 use p3_field::{Field, PrimeCharacteristicRing};
 use wardens_crypto::lattice::BOUND;
 
 use crate::field::{F, K, i8_to_f};
+use crate::statement::claims::k_unit;
+
+/// ZC-G constraint on the group columns `[h_lo, h_hi, w_even, w_odd]`:
+/// `(h_lo + u·h_hi)·(α − w_even)·(α − w_odd) − 1` (STATEMENT.md "Checks" §ZC-G). `active`
+/// is the check's kill switch (`groups::on`), read by the caller.
+pub fn zc_g_closure(alpha: K, active: bool) -> impl Fn(&[K]) -> Vec<K> + Clone {
+    let u = k_unit();
+    move |c: &[K]| -> Vec<K> {
+        if !active {
+            return vec![K::ZERO];
+        }
+        let h = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
+        let w_e = c.get(2).copied().unwrap_or(K::ZERO);
+        let w_o = c.get(3).copied().unwrap_or(K::ZERO);
+        vec![h * (alpha - w_e) * (alpha - w_o) - K::ONE]
+    }
+}
+
+/// SC-SUM summand on the same group columns: `(h_lo + u·h_hi)·(2α − w_even − w_odd)`, the two
+/// LogUp terms of a pair over their shared inverse (STATEMENT.md "Checks" §SC-SUM).
+pub fn sc_sum_closure(alpha: K, active: bool) -> impl Fn(&[K]) -> Vec<K> + Clone {
+    let u = k_unit();
+    move |c: &[K]| -> Vec<K> {
+        if !active {
+            return vec![K::ZERO];
+        }
+        let h = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
+        let w_e = c.get(2).copied().unwrap_or(K::ZERO);
+        let w_o = c.get(3).copied().unwrap_or(K::ZERO);
+        vec![h * (alpha.double() - w_e - w_o)]
+    }
+}
+
+/// ZC-T constraint on the HT columns `[ht_lo, ht_hi, mu, T]`: `(ht_lo + u·ht_hi)·(α − T) − mu`
+/// (STATEMENT.md "Checks" §ZC-T).
+pub fn zc_t_closure(alpha: K, active: bool) -> impl Fn(&[K]) -> Vec<K> + Clone {
+    let u = k_unit();
+    move |c: &[K]| -> Vec<K> {
+        if !active {
+            return vec![K::ZERO];
+        }
+        let ht = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
+        let mu = c.get(2).copied().unwrap_or(K::ZERO);
+        let t = c.get(3).copied().unwrap_or(K::ZERO);
+        vec![ht * (alpha - t) - mu]
+    }
+}
+
+/// The public `T` column over the HT block of `block_len` entries: `table` on the live
+/// entries, then the table repeated so the non-live half is well defined (STATEMENT.md
+/// "Checks" §ZC-T). Both sides build it; the verifier evaluates its MLE at `σ_T`.
+pub fn ht_table_column(block_len: usize) -> Vec<K> {
+    let t = table();
+    (0..block_len)
+        .map(|i| t.get(i % TABLE_LEN).copied().unwrap_or(K::ZERO))
+        .collect()
+}
+
+/// `act_T` over the HT block: one on the `TABLE_LEN` live entries, zero after.
+pub fn ht_act(block_len: usize) -> Vec<K> {
+    (0..block_len)
+        .map(|i| if i < TABLE_LEN { K::ONE } else { K::ZERO })
+        .collect()
+}
 
 /// Length of the lookup table (STATEMENT.md "Checks"): 256 entries, placed at `HT`'s address.
 pub const TABLE_LEN: usize = 256;

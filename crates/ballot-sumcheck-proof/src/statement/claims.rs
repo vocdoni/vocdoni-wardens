@@ -7,10 +7,10 @@
 
 use p3_field::PrimeCharacteristicRing;
 
-use crate::ballot::{MaskWidths, ZC_T_S, ZcFShape, mask_widths};
 use crate::field::{F, K, base_to_k};
-use crate::layout::{Block, Layout};
 use crate::mle::block_prefix_mle_at;
+use crate::statement::ballot::{MaskWidths, ZC_T_S, ZcFShape, mask_widths};
+use crate::statement::layout::{Block, Layout};
 use wardens_ballot::mode::BallotMode;
 
 /// One linear claim on `w`. `Point` uses `eq(z, ·)` (sum = 1); `Sparse` is a weighted index

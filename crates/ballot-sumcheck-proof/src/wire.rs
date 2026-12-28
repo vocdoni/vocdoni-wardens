@@ -286,14 +286,14 @@ pub fn minimal_lengths() -> ExpectedLengths {
 /// Expected lengths derived from the layout and mode (STATEMENT.md "Checks"). ZC-F is
 /// always present, ZC-P only when `unique_values`, ZC-S always present; degree is 4.
 pub fn expected_lengths(
-    layout: &crate::layout::Layout,
+    layout: &crate::statement::layout::Layout,
     mode: &wardens_ballot::mode::BallotMode,
 ) -> ExpectedLengths {
-    let d = crate::ballot::BALLOT_ZC_DEGREE;
+    let d = crate::statement::ballot::BALLOT_ZC_DEGREE;
     let fb = layout.v.len.trailing_zeros() as usize;
     let sb = layout.s.len.trailing_zeros() as usize;
     let pb = layout.dif.map(|b| b.len.trailing_zeros() as usize);
-    let shape = crate::ballot::ZcFShape::new(mode);
+    let shape = crate::statement::ballot::ZcFShape::new(mode);
     let n_f_cols = shape.num_cols();
     let n_s_cols = 1usize;
     let log_n = layout.n.trailing_zeros() as usize;
@@ -307,10 +307,10 @@ pub fn expected_lengths(
     final_evals_per_zc.push(n_s_cols);
     // ZC-G: `log N − 1` rounds of degree `ZC_G_DEGREE`, four columns (h_lo, h_hi, w_even,
     // w_odd).
-    rounds_per_zc.push((log_n - 1) * (crate::ballot::ZC_G_DEGREE + 1));
+    rounds_per_zc.push((log_n - 1) * (crate::statement::ballot::ZC_G_DEGREE + 1));
     final_evals_per_zc.push(4);
     // ZC-T: 9 rounds, four columns (ht_lo, ht_hi, mu, T) — T is public but still a slot.
-    rounds_per_zc.push(crate::ballot::ZC_T_S * (d + 1));
+    rounds_per_zc.push(crate::statement::ballot::ZC_T_S * (d + 1));
     final_evals_per_zc.push(4);
     // SC-SUM: `log N − 1` rounds, the four group columns again.
     rounds_per_zc.push((log_n - 1) * (d + 1));

@@ -58,7 +58,7 @@ the wire, layout, PCS and policy ones plus `IdentityFailed`, `CommitDecode` and
 
 ## §Witness vector
 
-One `w ∈ F^N` laid out in aligned blocks (`src/layout.rs::Layout::new`). Every block
+One `w ∈ F^N` laid out in aligned blocks (`src/statement/layout.rs::Layout::new`). Every block
 starts at a multiple of its own power-of-two size, so its MLE is `w̃` with the block's
 prefix bits fixed. `act_X` is the public `0/1` indicator of the live rows of block `X`.
 Every block opened at a point (all but `R` and `G`) has at least two pads past its live
@@ -99,7 +99,7 @@ in round 1 (§Zero knowledge).
 Each `ZC-X` is a sumcheck of `Σ_x act_X(x)·C_X(x) = 0` over the Boolean hypercube,
 Libra-masked with a random polynomial of the same shape (`src/zerocheck.rs::prove`).
 Degree is the total degree in the K-variables of the constraint evaluation. `d` indices
-in the table refer to the block-shape cases of `src/layout.rs::value_bits` (`d = 0`, `d
+in the table refer to the block-shape cases of `src/statement/layout.rs::value_bits` (`d = 0`, `d
 = 1`, `vhi` absent).
 
 | ID | Constraint | Degree |
@@ -116,7 +116,7 @@ for every check but `ZC-G`, which runs at `ZC_G_DEGREE = 5`: the degree-3 pair c
 times `eq` and `act`). Each check's Libra mask is drawn at that same degree, so no round
 coefficient comes from the witness alone (§Zero knowledge).
 
-`act_` tables and closures live in `src/ballot.rs`; mask coefficients come from block `G`
+`act_` tables and closures live in `src/statement/ballot.rs`; mask coefficients come from block `G`
 and are committed alongside `w` in round 1, so the mask sums `G_S` are opened by the
 transcript, not by the PCS. ZC-G, ZC-T and SC-SUM read `h` through its two halves
 (`h_lo(g) = h[g]`, `h_hi(g) = h[N/2 + g]`) and `w` through the even and odd rows of each
@@ -172,7 +172,7 @@ round and no degree gate: the sumcheck binds the claims to the committed columns
 The uniform `R` in the batch masks the round polynomials (two fresh evaluations of `R̃` per
 round, the same rank argument as the PCS reveals) and the pads mask the opened values.
 
-Claim kinds (`src/claims.rs`) and their U-LIN sub-labels:
+Claim kinds (`src/statement/claims.rs`) and their U-LIN sub-labels:
 
 - `U-LIN/BAL-COST`, `U-LIN/BAL-MIN`, `U-LIN/BAL-MAX`: the three ballot linear claims over
   the `S` block (public cost, min and max bounds on `v` and the sum).
@@ -425,7 +425,7 @@ Three independent masking sources cover three disjoint reveal sets.
   each queried codeword position as `R̃(x, x², …)`). The sumcheck identities tie
   consecutive rounds, `δ_R` and the opened value (`2·log N + 1` relations the verifier
   knows, which hold for the `w` and `h` parts identically), so the free observations
-  number `count − (2·log N + 1)`; `statement_tests::zk_mask_rank_is_full` builds the `eq`
+  number `count − (2·log N + 1)`; `statement::tests::zk_mask_rank_is_full` builds the `eq`
   vectors at `N = 2^10` with 8 queries of 4 positions and checks their rank over `K` is
   exactly that.
 - Aligned pads (`PADW`, `h`'s random block, `MU`'s 256 free rows, the two pads of every
@@ -434,9 +434,9 @@ Three independent masking sources cover three disjoint reveal sets.
   the reveal is `Σ_live eq(σ,x)·w_x + eq(σ,x_1)·p_1 + eq(σ,x_2)·p_2`, two base equations in
   two uniform base unknowns, solvable for every choice of the live entries whenever the
   `2×2` matrix of `(eq(σ,x_1), eq(σ,x_2))` over `F` is invertible (asserted by `Layout`,
-  `statement_tests::zk_every_opened_block_has_two_pads`; the invertibility and the
+  `statement::tests::zk_every_opened_block_has_two_pads`; the invertibility and the
   every-candidate consistency on a real proof by
-  `statement_tests::zk_block_reveals_are_consistent_with_every_candidate`).
+  `statement::tests::zk_block_reveals_are_consistent_with_every_candidate`).
 
 Honest-verifier zero-knowledge is the claim: on an honest witness, the proof's reveal is
 statistically close to a simulation from the public values alone. The simulator works
@@ -470,7 +470,7 @@ honest transcript would:
 
 Each step's reveal is exactly uniform (or determined by earlier reveals through public
 relations), so the simulation is perfect up to the Merkle commitments, which hide
-computationally. `statement_tests::zk_revealed_values_are_fresh` checks that two proofs
+computationally. `statement::tests::zk_revealed_values_are_fresh` checks that two proofs
 of the same witness differ in every opened value, mask sum and query. The prover is not
 constant time; see §Not constant time.
 
@@ -500,7 +500,7 @@ data are not reachable and stay. Field samples use Goldilocks's rejection-sampli
 ## §Tests
 
 Every ID has at least one `neg_*` and one `kill_*` test, read from the registry of
-`src/statement_tests.rs::every_check_has_neg_and_kill`.
+`src/statement/tests.rs::every_check_has_neg_and_kill`.
 
 | ID | Negative tests | Kill tests |
 |---|---|---|

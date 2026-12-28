@@ -16,7 +16,7 @@ use rand::rngs::StdRng;
 use wardens_ballot::mode::BallotMode;
 
 use crate::field::{F, K, base_to_k, k_to_base};
-use crate::layout::Layout;
+use crate::statement::layout::Layout;
 use crate::zerocheck::Mask;
 
 /// Why the ballot fill failed. Shape only; tampered values do not fail, they just produce
@@ -69,7 +69,7 @@ impl ZcFShape {
     /// Derives the shape from the mode.
     pub fn new(mode: &BallotMode) -> Self {
         let d = mode.max_value.saturating_sub(mode.min_value);
-        let (lo_bits, hi_bits) = crate::layout::value_bits(mode);
+        let (lo_bits, hi_bits) = crate::statement::layout::value_bits(mode);
         let range = match d {
             0 => RangeShape::Zero,
             1 => RangeShape::One,

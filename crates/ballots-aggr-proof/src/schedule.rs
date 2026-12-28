@@ -3,10 +3,10 @@
 //! A pure function of the source policy, layout and backend, shared by prover and verifier,
 //! so the fold table's preprocessed columns are fixed before any proof exists.
 
-use ballot_sumcheck_proof::ballot::{BALLOT_ZC_DEGREE, ZC_G_DEGREE, ZC_T_S};
-use ballot_sumcheck_proof::layout::Layout;
 use ballot_sumcheck_proof::pcs::Pcs;
 use ballot_sumcheck_proof::prover::Prover;
+use ballot_sumcheck_proof::statement::ballot::{BALLOT_ZC_DEGREE, ZC_G_DEGREE, ZC_T_S};
+use ballot_sumcheck_proof::statement::layout::Layout;
 use ballot_sumcheck_proof::sumcheck::SumcheckTrace;
 use ballot_sumcheck_proof::verifier::VerifyRecord;
 

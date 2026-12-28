@@ -11,8 +11,8 @@ use wardens_ballot::testing::fixture_with_census;
 
 use crate::config::{B4, B16};
 use crate::field::{F, K};
-use crate::layout::Layout;
 use crate::prover::{SumcheckProver, VerifyError, with_tamper};
+use crate::statement::layout::Layout;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 
 // --- AC1: policy branches ---------------------------------------------------------------
@@ -749,7 +749,7 @@ const KILL_EXCEPTIONS: &[&str] = &["PCS"];
 /// AGENTS.md "Testing rules").
 #[test]
 fn every_check_has_neg_and_kill() {
-    let statement = include_str!("../STATEMENT.md");
+    let statement = include_str!("../../STATEMENT.md");
     let expected = [
         "ZC-F",
         "ZC-P",
@@ -771,12 +771,12 @@ fn every_check_has_neg_and_kill() {
     }
     // Every registered name is a `#[test]` of this crate.
     let sources = [
-        include_str!("prover.rs"),
-        include_str!("statement_tests.rs"),
-        include_str!("pcs/fri.rs"),
-        include_str!("pcs/basefold.rs"),
-        include_str!("pcs/ligero.rs"),
-        include_str!("pcs/whir.rs"),
+        include_str!("../prover.rs"),
+        include_str!("tests.rs"),
+        include_str!("../pcs/fri.rs"),
+        include_str!("../pcs/basefold.rs"),
+        include_str!("../pcs/ligero.rs"),
+        include_str!("../pcs/whir.rs"),
     ];
     for (id, negs, kills) in NEG_KILL_REGISTRY {
         for name in negs.iter().chain(kills.iter()) {
@@ -1029,7 +1029,7 @@ fn neg_map_vote_swap_against_t1_is_refused() {
 /// random blocks cover the backend's reveals plus two pads per point opening.
 #[test]
 fn zk_every_opened_block_has_two_pads() {
-    use crate::layout::{PADS, POINT_OPENINGS};
+    use crate::statement::layout::{PADS, POINT_OPENINGS};
     let f = fixture_with_census(5, 3, bench_mode(), 10, 4, 4, 0xC0_03);
     for profile in crate::config::ALL_PROFILES {
         let lay = Layout::new(&f.policy, profile).expect(profile.name);
@@ -1068,8 +1068,8 @@ fn zk_every_opened_block_has_two_pads() {
 /// revealed value for any live entries. One pad left a base equation that picked the ballot.
 #[test]
 fn zk_block_reveals_are_consistent_with_every_candidate() {
-    use crate::claims::eq_index;
     use crate::field::{base_to_k, k_to_base};
+    use crate::statement::claims::eq_index;
     let f = bench_fixture(0xC0_04);
     let (_, pkg, w) = f.ballot(
         0,
@@ -1117,7 +1117,7 @@ fn zk_block_reveals_are_consistent_with_every_candidate() {
 /// the witness alone (STATEMENT.md "Zero knowledge").
 #[test]
 fn every_mask_degree_covers_its_round_degree() {
-    use crate::ballot::{BALLOT_ZC_DEGREE, ZC_G_DEGREE, fill_ballot_masks};
+    use crate::statement::ballot::{BALLOT_ZC_DEGREE, ZC_G_DEGREE, fill_ballot_masks};
     let f = bench_fixture(0xC0_05);
     let lay = Layout::new(&f.policy, B16).unwrap();
     let l_w = lay.n.trailing_zeros() as usize;
@@ -1134,7 +1134,7 @@ fn every_mask_degree_covers_its_round_degree() {
     for (m, s) in [
         (&masks.zc_f, lay.v.len.trailing_zeros() as usize),
         (&masks.zc_s, lay.s.len.trailing_zeros() as usize),
-        (&masks.zc_t, crate::ballot::ZC_T_S),
+        (&masks.zc_t, crate::statement::ballot::ZC_T_S),
         (&masks.sc_sum, l_w - 1),
     ] {
         assert_eq!(m.d, BALLOT_ZC_DEGREE);
@@ -1162,17 +1162,17 @@ fn layout_helpers_and_bounded_match_the_circuit() {
             ..bench_mode()
         };
         assert_eq!(
-            crate::layout::value_bits(&mode),
+            crate::statement::layout::value_bits(&mode),
             wardens_circuit::tables::ballot::value_bits(&mode)
         );
         assert_eq!(
-            crate::layout::cost_bits(&mode, 10),
+            crate::statement::layout::cost_bits(&mode, 10),
             wardens_circuit::tables::ballot::cost_bits(&mode, 10)
         );
     }
     assert_eq!(
-        include_str!("bounded.rs"),
-        include_str!("../../wardens-circuit/src/bounded.rs")
+        include_str!("../bounded.rs"),
+        include_str!("../../../wardens-circuit/src/bounded.rs")
     );
 }
 
@@ -1242,10 +1242,12 @@ fn consistent_candidates(
     votes: &[u64],
     seed: u64,
 ) -> (usize, usize) {
-    use crate::ballot::fill_ballot_blocks;
-    use crate::claims::{eq_index, zc_f_column_blocks, zc_p_column_blocks, zc_s_column_blocks};
     use crate::field::k_to_base;
-    use crate::layout::Block;
+    use crate::statement::ballot::fill_ballot_blocks;
+    use crate::statement::claims::{
+        eq_index, zc_f_column_blocks, zc_p_column_blocks, zc_s_column_blocks,
+    };
+    use crate::statement::layout::Block;
     let f = fixture_with_census(5, 3, mode, weight.max(1), 4, 4, seed);
     let p = SumcheckProver::new(f.policy.clone()).unwrap();
     let (_, pkg, w) = f.ballot(0, votes, weight, &mut StdRng::seed_from_u64(seed));

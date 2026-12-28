@@ -10,25 +10,28 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::ballot::{
-    BALLOT_ZC_DEGREE, BallotMasks, ZC_G_DEGREE, ZC_T_S, ZcFShape, fill_ballot_blocks,
-    fill_ballot_masks, fill_random_pads, zc_f_act, zc_f_closure, zc_p_act, zc_p_closure, zc_s_act,
-    zc_s_closure,
-};
-use crate::claims::{
-    ZcRecord, build_claims, mask_k_offsets, zc_f_column_blocks, zc_p_column_blocks,
-    zc_s_column_blocks,
-};
 use crate::config::{B16, Profile};
 use crate::field::{F, K, fp_to_f, i8_to_f, wipe_f, wipe_k};
-use crate::layout::{Block, Layout, LayoutError};
 use crate::linear::{c_over_n, e_w_coeffs, qg_decomposition};
-use crate::linmap::{log_y, tabulate_m_rho, y_tilde_at};
-use crate::lookup::{TABLE_LEN, table as lookup_table};
 use crate::mle::{inv_mobius, mobius};
 use crate::pcs::fri::FriPcs;
 use crate::pcs::merkle::{fold_table, round_poly};
 use crate::pcs::{Pcs, PcsError, Point};
+use crate::statement::ballot::{
+    BALLOT_ZC_DEGREE, BallotMasks, ZC_G_DEGREE, ZC_T_S, ZcFShape, fill_ballot_blocks,
+    fill_ballot_masks, fill_random_pads, zc_f_act, zc_f_closure, zc_p_act, zc_p_closure, zc_s_act,
+    zc_s_closure,
+};
+use crate::statement::claims::{
+    ZcRecord, build_claims, mask_k_offsets, zc_f_column_blocks, zc_p_column_blocks,
+    zc_s_column_blocks,
+};
+use crate::statement::layout::{Block, Layout, LayoutError};
+use crate::statement::linmap::{log_y, tabulate_m_rho, y_tilde_at};
+use crate::statement::lookup::{
+    TABLE_LEN, ht_act, ht_table_column, sc_sum_closure, table as lookup_table, zc_g_closure,
+    zc_t_closure,
+};
 use crate::transcript::Transcript;
 use crate::wire::{Binding, Proof, WireError, WireK, WireZeroCheck, decode_proof, encode_proof};
 use crate::witness::{WitnessError, check_witness};
@@ -89,7 +92,7 @@ pub enum ProveError {
     #[error("entropy: {0}")]
     Entropy(String),
     #[error(transparent)]
-    Claims(#[from] crate::claims::ClaimsError),
+    Claims(#[from] crate::statement::claims::ClaimsError),
 }
 
 /// Why a proof is rejected.
@@ -110,7 +113,7 @@ pub enum VerifyError {
     #[error("zero-check {0} rejected the proof")]
     ZeroCheck(&'static str),
     #[error(transparent)]
-    Claims(#[from] crate::claims::ClaimsError),
+    Claims(#[from] crate::statement::claims::ClaimsError),
 }
 
 // Test-only hook that lets a unit test mutate `w_vec` after the ballot blocks are filled,
@@ -281,7 +284,7 @@ impl<P: Pcs> Prover<P> {
         fill_ballot_blocks(&self.layout, &self.params.mode, weight, &votes, &mut w_vec).map_err(
             |e| {
                 ProveError::Ulin(match e {
-                    crate::ballot::BallotFillError::VoteCount => "vote count mismatch",
+                    crate::statement::ballot::BallotFillError::VoteCount => "vote count mismatch",
                 })
             },
         )?;
@@ -402,7 +405,7 @@ impl<P: Pcs> Prover<P> {
             &zc_t_record,
             &sc_sum_record,
         )?;
-        let h_claims = crate::claims::build_h_claims(
+        let h_claims = crate::statement::claims::build_h_claims(
             &self.layout,
             &zc_g_record,
             &zc_t_record,
@@ -925,16 +928,7 @@ fn run_zc_g(
     let lambda: K = tp.sample_k();
     let (mask_sum, mask_s) = (masks.zc_g.sum(), masks.zc_g.s);
     let active = crate::groups::on("ZC-G");
-    let u = k_unit();
-    let closure = move |c: &[K]| -> Vec<K> {
-        if !active {
-            return vec![K::ZERO];
-        }
-        let h = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
-        let w_e = c.get(2).copied().unwrap_or(K::ZERO);
-        let w_o = c.get(3).copied().unwrap_or(K::ZERO);
-        vec![h * (alpha - w_e) * (alpha - w_o) - K::ONE]
-    };
+    let closure = zc_g_closure(alpha, active);
     let (zp, sigma) = zerocheck::prove(
         cols,
         &act_k,
@@ -957,7 +951,7 @@ fn run_zc_g(
         final_evals: zp.final_evals.clone(),
         mask_sum,
         columns: vec![],
-        mask_base_k: crate::claims::widths_for(layout, mode).l_off,
+        mask_base_k: crate::statement::claims::widths_for(layout, mode).l_off,
         mask_s,
         mask_d: 5,
         sumcheck_final_value: zp.sumcheck.final_value,
@@ -994,15 +988,7 @@ fn run_sc_sum(
     let lambda: K = tp.sample_k();
     let (mask_sum, mask_s) = (masks.sc_sum.sum(), masks.sc_sum.s);
     let active = crate::groups::on("SC-SUM");
-    let closure = move |c: &[K]| -> Vec<K> {
-        if !active {
-            return vec![K::ZERO];
-        }
-        let h = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
-        let w_e = c.get(2).copied().unwrap_or(K::ZERO);
-        let w_o = c.get(3).copied().unwrap_or(K::ZERO);
-        vec![h * (alpha.double() - w_e - w_o)]
-    };
+    let closure = sc_sum_closure(alpha, active);
     let claim_base = if active { lookup_sum } else { K::ZERO };
     let (zp, sigma) = zerocheck::prove_sum(
         cols,
@@ -1028,7 +1014,7 @@ fn run_sc_sum(
             final_evals: zp.final_evals.clone(),
             mask_sum,
             columns: vec![],
-            mask_base_k: crate::claims::widths_for(layout, mode).sum_off,
+            mask_base_k: crate::statement::claims::widths_for(layout, mode).sum_off,
             mask_s,
             mask_d: 4,
             sumcheck_final_value: zp.sumcheck.final_value,
@@ -1058,17 +1044,8 @@ fn run_zc_t(
     let ht_lo = col(&|i| hcol.get(ht_off + i).copied().unwrap_or(F::ZERO));
     let ht_hi = col(&|i| hcol.get(half + ht_off + i).copied().unwrap_or(F::ZERO));
     let mu_col = col(&|i| w_vec.get(layout.mu.offset + i).copied().unwrap_or(F::ZERO));
-    // Public table column: first 256 entries from `lookup::table`, pad to 512 with the extra
-    // zero slot 255 repeated (STATEMENT.md "Checks" §ZC-T).
-    let t_table = lookup_table();
-    let t_col: Vec<K> = (0..block_len)
-        .map(|i| t_table.get(i % TABLE_LEN).copied().unwrap_or(K::ZERO))
-        .collect();
-    let mut act_f = vec![F::ZERO; block_len];
-    for cell in act_f.iter_mut().take(TABLE_LEN) {
-        *cell = F::ONE;
-    }
-    let act_k: Vec<K> = act_f.into_iter().map(K::from).collect();
+    let t_col = ht_table_column(block_len);
+    let act_k = ht_act(block_len);
     tp.label(b"ZC-T");
     let s = ZC_T_S;
     let tau: Vec<K> = tp.sample_k_vec(s);
@@ -1076,16 +1053,7 @@ fn run_zc_t(
     let lambda: K = tp.sample_k();
     let (mask_sum, mask_s) = (masks.zc_t.sum(), masks.zc_t.s);
     let active = crate::groups::on("ZC-T");
-    let u = k_unit();
-    let closure = move |c: &[K]| -> Vec<K> {
-        if !active {
-            return vec![K::ZERO];
-        }
-        let ht = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
-        let mu = c.get(2).copied().unwrap_or(K::ZERO);
-        let t = c.get(3).copied().unwrap_or(K::ZERO);
-        vec![ht * (alpha - t) - mu]
-    };
+    let closure = zc_t_closure(alpha, active);
     let (zp, sigma) = zerocheck::prove(
         vec![ht_lo, ht_hi, mu_col, t_col],
         &act_k,
@@ -1107,8 +1075,8 @@ fn run_zc_t(
         sigma,
         final_evals: zp.final_evals.clone(),
         mask_sum,
-        columns: crate::claims::zc_t_column_blocks(layout),
-        mask_base_k: crate::claims::widths_for(layout, mode).t_off,
+        columns: crate::statement::claims::zc_t_column_blocks(layout),
+        mask_base_k: crate::statement::claims::widths_for(layout, mode).t_off,
         mask_s,
         mask_d: 4,
         sumcheck_final_value: zp.sumcheck.final_value,
@@ -1222,7 +1190,7 @@ fn fill_a(layout: &Layout, w: &PackageWitness, w_vec: &mut [F]) {
 /// entry in `[−127, 127]`. Out-of-range entries (a tampered witness) stay uncounted on
 /// purpose, so the lookup sum is nonzero and the verifier refuses. R pads do not count.
 fn fill_mu_from_r(layout: &Layout, w_vec: &mut [F]) -> Result<(), ProveError> {
-    use crate::lookup::{TABLE_LEN, mu_index};
+    use crate::statement::lookup::{TABLE_LEN, mu_index};
     use p3_field::PrimeField64;
     let mut mults = vec![0u64; TABLE_LEN];
     let r_off = layout.r.offset;

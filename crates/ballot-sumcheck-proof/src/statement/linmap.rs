@@ -12,10 +12,10 @@ use wardens_ballot::public::{PV_T0, pv_t1};
 use wardens_crypto::lattice::{D, PSI, RANK, ROWS, intt};
 
 use crate::field::{F, K, fp_to_f};
-use crate::layout::Layout;
 #[cfg(test)]
 use crate::mle::evaluate_k_at_k;
 use crate::mle::{eq_table, evaluate_f_at_k};
+use crate::statement::layout::Layout;
 
 /// `ψ^(2·bitrev8(e)+1)`, the point slot `e` of the NTT holds.
 fn omega(e: usize) -> F {
@@ -513,7 +513,7 @@ mod tests {
 
     use super::*;
     use crate::config::B16;
-    use crate::layout::Layout;
+    use crate::statement::layout::Layout;
     use crate::witness::check_witness;
 
     fn bench_mode() -> BallotMode {
