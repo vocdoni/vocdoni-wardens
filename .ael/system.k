@@ -220,6 +220,27 @@ ael.Component("complaint") {
     uses = [ref.component("circuit"), ref.component("ballot"), ref.component("protocol"), ref.component("crypto")]
 }
 
+ael.Component("sumcheck_proof") {
+    title = "Sumcheck ballot proof"
+    statement = "Proves the ballot STARK's statement with a sumcheck argument over a hash-based polynomial commitment (FRI, Basefold, Ligero or WHIR), as a benchmark outside the protocol."
+    runtime = "in_process_rust_crate"
+    uses = [ref.component("ballot"), ref.component("protocol"), ref.component("crypto")]
+}
+
+ael.Component("shard_proof") {
+    title = "Ballot shard proof"
+    statement = "Replays the verification of k sumcheck ballot proofs in one batch STARK per shard; a proof of concept whose transcript, terminal identities and openings are not in-circuit yet."
+    runtime = "in_process_rust_crate"
+    uses = [ref.component("sumcheck_proof"), ref.component("ballot"), ref.component("protocol")]
+}
+
+ael.Component("root_proof") {
+    title = "Ballot root proof"
+    statement = "Verifies n shard proofs in one more batch STARK, the second recursion level; a proof of concept whose openings and challenges are not bound in-circuit yet."
+    runtime = "in_process_rust_crate"
+    uses = [ref.component("shard_proof"), ref.component("sumcheck_proof")]
+}
+
 ael.Component("daemons") {
     title = "Production daemons"
     statement = "Builds the only hub and warden binaries, injecting the ballot STARK validator and complaint proofs; policies arrive with CreateElection."
@@ -476,6 +497,9 @@ impl.Bind(ref.component("ballot")) {owns = [impl.glob("crates/wardens-ballot/**"
 impl.Bind(ref.component("circuit")) {owns = [impl.glob("crates/wardens-circuit/**")]}
 impl.Bind(ref.component("complaint")) {owns = [impl.glob("crates/wardens-complaint/**")]}
 impl.Bind(ref.component("daemons")) {owns = [impl.glob("crates/wardens-daemons/**")]}
+impl.Bind(ref.component("sumcheck_proof")) {owns = [impl.glob("crates/ballot-sumcheck-proof/**")]}
+impl.Bind(ref.component("shard_proof")) {owns = [impl.glob("crates/ballots-aggr-proof/**")]}
+impl.Bind(ref.component("root_proof")) {owns = [impl.glob("crates/ballots-root-proof/**")]}
 impl.Bind(ref.component("sdk")) {owns = [impl.glob("crates/wardens-sdk/**")]}
 impl.Bind(ref.component("sdk_wasm")) {owns = [impl.glob("crates/wardens-sdk-wasm/**")]}
 impl.Bind(ref.component("browser_prover")) {owns = [impl.glob("crates/wardens-wasm/**")]}
