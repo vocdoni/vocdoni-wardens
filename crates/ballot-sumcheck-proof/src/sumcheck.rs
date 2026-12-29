@@ -22,9 +22,9 @@ pub struct Proof {
     pub final_value: K,
 }
 
-/// What a verified sumcheck exposed, for an outer proof that re-checks the same folds
-/// (`crates/ballots-aggr-proof`): the claim, every round's `d+1` evaluations, the round
-/// challenges the transcript drew and the final value.
+/// What a verified sumcheck exposed, for an outer verifier that re-checks the same folds:
+/// the claim, every round's `d+1` evaluations, the round challenges the transcript drew and
+/// the final value.
 #[derive(Clone, Debug)]
 pub struct SumcheckTrace {
     pub label: &'static [u8],

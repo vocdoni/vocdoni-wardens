@@ -32,7 +32,7 @@ use crate::transcript::Transcript;
 use crate::wire::Binding;
 use crate::zerocheck::gamma_powers;
 
-/// What a verification exposed, for the aggregate proof (`crates/ballots-aggr-proof`):
+/// What a verification exposed, for an outer verifier that replays the sumchecks:
 /// every sumcheck in transcript order (`ZC-F`, `ZC-P` if `unique`, `ZC-S`, `ZC-G`, `ZC-T`,
 /// `SC-SUM`, and `collapse` with a multilinear backend), with its rounds and challenges.
 #[derive(Clone, Debug, Default)]

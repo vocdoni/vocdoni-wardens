@@ -263,8 +263,8 @@ column at `deg ≤ N` or better, which is what `U-LIN-DEG` needs.
    statement part of the public values (`public_values(policy, pkg, weight)`): the 16 words
    of `paramsDigest` and `pkgDigest`, with a length word, then the weight. `t0` and `t1` are
    not absorbed: `pkgDigest` covers the package that carries them, and the verifier reads
-   them from that package, so the challenges bind them through the digest. The outer proof of
-   `crates/ballots-aggr-proof` replays the transcript without hashing them;
+   them from that package, so the challenges bind them through the digest, and a verifier
+   that replays the transcript never hashes them;
 2. `commit_w`, the Libra mask sums `G_S`, the linear-map point `ρ`;
 3. for each ZC in order `F, P (if unique), S`: `τ`, `γ`, `λ`, its round polynomials
    (one `d+1`-tuple per round, each absorbed before drawing the round challenge) and
