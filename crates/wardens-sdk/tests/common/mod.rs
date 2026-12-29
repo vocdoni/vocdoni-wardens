@@ -1,37 +1,46 @@
 //! Deterministic offline fixtures: a complete finished election built in memory from protocol
-//! objects (ceremony, two batches with certificates, reports, set, partials, result), plus a
-//! minimal fake hub for the HTTP-facing tests.
+//! objects (ceremony, two batches with certificates and fake ballot proofs, Readys with their
+//! complaints, set, freeze certificate over the counted bodies, partials, result), plus a minimal
+//! fake hub for the HTTP-facing tests that serves each proof from the body route.
 #![allow(dead_code)]
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::testing::{TEST_MAX_WEIGHT, fake_proof_of, test_mode, test_policy};
 use wardens_crypto::lattice::{Matrix, OpeningSum};
 use wardens_crypto::{Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, share};
 use wardens_protocol::batch::{
-    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
+    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next,
 };
+use wardens_protocol::body::{body_bytes, body_hash};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
+use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, prove_complaint};
+use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::error::TallyError;
-use wardens_protocol::freeze::counted_set_digest;
+use wardens_protocol::freeze::{
+    Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest, freeze_ack_body,
+};
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, build_package, build_package_from_shares, check_share,
-    parse_package, pkg_digest,
+    BallotEnvelope, FullPackage, PackageLayout, build_package, build_package_from_shares,
+    check_full_share, full_pkg_digest, parse_full_package,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, Eligibility, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, sign_create, voter_id, warden_id,
 };
+use wardens_protocol::proofs::ProofsTree;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::tally::{
-    Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, counted_set, partial_body, tally_partials,
+    Abstain, CommitmentSums, ElectionResult, ExclusionSet, FinalManifest, LoggedPackage,
+    PartialResult, counted_set, final_digests, partial_body, tally_partials,
 };
 use wardens_protocol::wire::{ExclusionsResponse, ResultResponse};
-use wardens_sdk::ElectionData;
+use wardens_sdk::{ElectionData, TallyEvidence, VerifiedElectionData};
 
 pub fn rng(seed: u64) -> ChaCha20Rng {
     ChaCha20Rng::seed_from_u64(seed)
@@ -40,7 +49,8 @@ pub fn rng(seed: u64) -> ChaCha20Rng {
 pub const NU: u8 = 3;
 pub const THETA: u8 = 2;
 pub const NF: u8 = 2;
-pub const MAX_VALUE: u64 = 10;
+/// The lane maximum of the test policy (`wardens_ballot::testing::test_mode`), one field a lane.
+pub const MAX_VALUE: u64 = TEST_MAX_WEIGHT;
 
 fn warden_key_bytes() -> &'static Vec<Vec<u8>> {
     static KEYS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
@@ -72,10 +82,11 @@ pub enum Last {
     /// Warden 3's shares are moved off the polynomial: three consistent-looking aggregates that
     /// fail the cross-check.
     OffPolynomial,
-    /// Field 0 is shared as `1009`, past `max_value`; every share is on one polynomial.
+    /// Field 0 is shared as `9 + 4·MAX_VALUE`, past `max_value`, as an unsound proof would let
+    /// through: the tally passes `max_value * min(N, Σ K)`. Every share is on one polynomial.
     OverMax,
-    /// Field 0 is shared as `24`: the tally (32) passes `max_value * min(N, Σ K)` = 40 but not
-    /// `max_value * |C|` = 30.
+    /// Field 0 is shared so that the tally (`3·MAX_VALUE + 15`) passes `max_value * min(N, Σ K)`
+    /// but not `max_value * |C|`.
     SlightlyOver,
 }
 
@@ -83,8 +94,8 @@ impl Last {
     /// What voter 3 adds to field 0 past its vote.
     fn excess(self) -> u64 {
         match self {
-            Last::OverMax => 1000,
-            Last::SlightlyOver => 15,
+            Last::OverMax => 4 * MAX_VALUE,
+            Last::SlightlyOver => 3 * MAX_VALUE - 2,
             _ => 0,
         }
     }
@@ -97,6 +108,8 @@ pub struct Election {
     pub seeds: Vec<KemSeed>,
     pub trusted: TrustedWardens,
     pub params: ElectionParams,
+    /// The test policy of `params` (one field a lane, fake ballot proofs).
+    pub policy: StarkElectionParams,
     /// The organizer's create signature over the params of the committee `0..NU`.
     pub organizer_sig: Vec<u8>,
     pub matrix: Matrix,
@@ -107,6 +120,10 @@ pub struct Election {
     pub counted: Vec<LoggedPackage>,
     pub csd: Digest,
     pub data: ElectionData,
+    /// The freeze request and certificate, and warden 3's complaint against voter 2.
+    pub evidence: TallyEvidence,
+    /// Checks the fixture's test complaints.
+    pub complaints: DecapsComplaintVerifier,
     /// The tally the counted ballots' values give (`Failed(Inconsistent)` publishes none).
     pub expected_tally: Vec<u64>,
     /// CSP mode: the key that signed every logged envelope's credential (weight 1).
@@ -131,25 +148,47 @@ pub fn opening_sum(
     matrix: &Matrix,
     seed: &KemSeed,
     index: u8,
-    pkgs: &[Package],
+    pkgs: &[FullPackage],
 ) -> OpeningSum {
     let dk = KemDecapsKey::from_seed(seed);
     let mut sum = OpeningSum::new(usize::from(params.num_fields));
     for p in pkgs {
-        sum.add(&check_share(params, matrix, index, &dk, p).unwrap())
+        sum.add(&check_full_share(params, matrix, index, &dk, p).unwrap())
             .unwrap();
     }
     sum
 }
 
 /// The parsed packages of `e`'s counted set.
-pub fn counted_packages(e: &Election) -> Vec<Package> {
+pub fn counted_packages(e: &Election) -> Vec<FullPackage> {
     e.counted
         .iter()
         .map(|c| {
             let bytes = &e.batch_packages[c.batch_no as usize][c.position as usize];
-            parse_package(&e.params, bytes).unwrap()
+            parse_full_package(&e.params, bytes).unwrap()
         })
+        .collect()
+}
+
+/// The packages of batch `n` as the hub serves them.
+pub fn served_packages(e: &Election, n: usize) -> Vec<Vec<u8>> {
+    e.data.batches[n]
+        .iter()
+        .map(|x| x.package.clone())
+        .collect()
+}
+
+/// The public forms of full-form `packages`.
+pub fn public_of(params: &ElectionParams, packages: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    (packages.iter())
+        .map(|p| wardens_protocol::package::public_form(params, p).unwrap())
+        .collect()
+}
+
+/// `pkgDigest` of each of the full-form `packages`.
+pub fn digests_of(params: &ElectionParams, packages: &[Vec<u8>]) -> Vec<Digest> {
+    (packages.iter())
+        .map(|p| full_pkg_digest(params, p).unwrap())
         .collect()
 }
 
@@ -266,7 +305,7 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         max_value: MAX_VALUE,
         start: 1_000,
         end: 2_000,
-        flags: 0,
+        flags: FLAG_VERIFIED,
         organizer_pk,
         eligibility: Eligibility::Census {
             root: census_root(&census).unwrap(),
@@ -287,10 +326,13 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         census.clear();
         csp
     });
+    // The rules follow the voter cap, so the policy follows the eligibility.
+    test_policy(&mut params);
     let organizer_sig = sign_create(&params, &organizer, &mut rng(8)).unwrap();
     params.committee = (first..first + usize::from(NU))
         .map(|i| warden_id(&warden_sk(i).public_key()))
         .collect();
+    let policy = StarkElectionParams::new(params.clone(), test_mode(NF), TEST_MAX_WEIGHT).unwrap();
     // The fixture counts the log whatever the cap; the verifier is what checks it.
     let mut uncapped = params.clone();
     uncapped.eligibility = Eligibility::Census {
@@ -356,7 +398,7 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
     let mut head = verified.genesis;
     for (n, pkgs) in batch_packages.iter().enumerate() {
         let n = n as u32;
-        let d_b = batch_digest(&params.election_id, &package_digests(pkgs));
+        let d_b = batch_digest(&params.election_id, &digests_of(&params, pkgs));
         let k = pkgs.len() as u32;
         // Acks from wardens 1 and 2 (q = 2) in batch 0, from all three in batch 1.
         let signers: Vec<u8> = if n == 0 { vec![1, 2] } else { vec![1, 2, 3] };
@@ -400,60 +442,128 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         manifest_head: head,
     };
 
-    // Wardens open every package; warden 3 reports the corrupted one.
-    let dks: Vec<KemDecapsKey> = seeds.iter().map(KemDecapsKey::from_seed).collect();
-    let mut reports = Vec::new();
-    for i in 1..=NU {
-        let mut bad = Vec::new();
-        for pkgs in &batch_packages {
-            for p in pkgs {
-                let pkg = parse_package(&params, p).unwrap();
-                if check_share(&params, &matrix, i, &dks[usize::from(i) - 1], &pkg).is_err() {
-                    bad.push(pkg_digest(p));
-                }
-            }
-        }
-        reports.push(
-            ExclusionReport::create(
-                params.election_id,
-                i,
-                head,
-                bad,
-                &wardens[usize::from(i) - 1],
-                &mut r,
-            )
-            .unwrap(),
-        );
-    }
-    let set = ExclusionSet::from_reports(params.election_id, head, &reports);
-    assert_eq!(set.excluded.len(), 1);
-
     let mut logged = Vec::new();
+    let mut parsed = Vec::new();
     for (b, pkgs) in batch_packages.iter().enumerate() {
         for (pos, p) in pkgs.iter().enumerate() {
-            let pkg = parse_package(&params, p).unwrap();
+            let pkg = parse_full_package(&params, p).unwrap();
             logged.push(LoggedPackage {
                 batch_no: b as u32,
                 position: pos as u32,
                 voter_id: pkg.voter_id,
-                digest: pkg_digest(p),
+                digest: pkg.digest(),
                 cast_at: pkg.cast_at,
             });
+            parsed.push(pkg);
         }
     }
+    // Each warden's Ready: the final packages it cannot open, each with a test complaint. Only
+    // warden 3 lists one, voter 2's corrupted package.
+    let dks: Vec<KemDecapsKey> = seeds.iter().map(KemDecapsKey::from_seed).collect();
+    let finals = final_digests(&uncapped, &logged).unwrap();
+    let mut complaints = std::collections::BTreeMap::new();
+    let readys: Vec<Ready> = (1..=NU)
+        .map(|i| {
+            let k = usize::from(i - 1);
+            let ek = &key_set.keys[k].ek;
+            let entries = (logged.iter().zip(&parsed))
+                .filter(|(l, pkg)| {
+                    finals.contains(&l.digest)
+                        && check_full_share(&params, &matrix, i, &dks[k], pkg).is_err()
+                })
+                .map(|(l, pkg)| {
+                    let proof = prove_complaint(
+                        &TagComplaintProver,
+                        &params,
+                        &matrix,
+                        i,
+                        &seeds[k],
+                        ek,
+                        pkg,
+                        pkg.ct(i).unwrap(),
+                    )
+                    .unwrap();
+                    complaints.insert((i, l.digest), proof.clone());
+                    ReadyEntry {
+                        digest: l.digest,
+                        proof_digest: complaint_digest(&proof),
+                    }
+                })
+                .collect();
+            Ready::create(&manifest, i, entries, &wardens[k], &mut r).unwrap()
+        })
+        .collect();
+    let set = ExclusionSet::from_digests(
+        params.election_id,
+        head,
+        readys.iter().flat_map(|r| r.digests().copied()),
+    );
+    assert_eq!(set.excluded.len(), 1);
+
     let counted = counted_set(&uncapped, &logged, &set.as_set()).unwrap();
     let csd = counted_set_digest(&params.election_id, &counted);
     // Final packages: voter 0 [1, 2], voter 1 re-votes votes[3] = [7, 8], voter 2 is excluded,
-    // voter 3 [9, 10] (field 0 is 1009 with `OverMax`).
+    // voter 3 [9, 10] (field 0 moved by `last.excess()`).
     let over = last.excess();
     let expected_tally = vec![1 + 7 + 9 + over, 2 + 8 + 10];
-    let pkgs: Vec<Package> = counted
+    let pkgs: Vec<FullPackage> = counted
         .iter()
         .map(|lp| {
             let bytes = &batch_packages[lp.batch_no as usize][lp.position as usize];
-            parse_package(&params, bytes).unwrap()
+            parse_full_package(&params, bytes).unwrap()
         })
         .collect();
+    let mut sums = CommitmentSums::new(&params);
+    for p in &pkgs {
+        sums.add(p).unwrap();
+    }
+    let mut sr = rng(99);
+    let batches: Vec<Vec<BallotEnvelope>> = batch_packages
+        .iter()
+        .map(|pkgs| {
+            pkgs.iter()
+                .map(|p| {
+                    let mut env = signed_by_its_voter(&params, &voters, p, &mut sr);
+                    env.validity_proof = fake_proof_of(&params, p);
+                    if let Some(csp) = &csp {
+                        let vid: [u8; 32] = p[33..65].try_into().unwrap();
+                        let tuple = credential_tuple(&params.election_id, &vid, 1);
+                        env.csp_sig = Some(csp.sign(st::CSP_CREDENTIAL, &tuple, &mut sr).unwrap());
+                    }
+                    // Served as the hub logs it: the public form.
+                    env.package = public_of(&params, std::slice::from_ref(p)).remove(0);
+                    env
+                })
+                .collect()
+        })
+        .collect();
+    let proofs_root = ProofsTree::new(counted.iter().map(|lp| {
+        let env = &batches[lp.batch_no as usize][lp.position as usize];
+        (lp.digest, body_of(env).0)
+    }))
+    .root();
+    let freeze = Freeze {
+        election_id: params.election_id,
+        batch_count: log.len() as u32,
+        manifest_head: head,
+        exclusion_digest: set.exclusion_digest,
+        counted_set_digest: csd,
+        sums_digest: sums.digest(&params.election_id),
+        proofs_root: Some(proofs_root),
+    };
+    let freeze_acks = (1..=NU)
+        .map(|i| {
+            FreezeAck::create(freeze.clone(), i, &wardens[usize::from(i - 1)], &mut r).unwrap()
+        })
+        .collect();
+    let request = FreezeRequest {
+        manifest: manifest.clone(),
+        set: set.clone(),
+        readys,
+        counted_set_digest: csd,
+        sums_digest: freeze.sums_digest,
+        proofs_root,
+    };
     let mut partials = Vec::new();
     for i in 1..=NU {
         let k = usize::from(i) - 1;
@@ -493,23 +603,6 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         partials,
         abstains: Vec::<Abstain>::new(),
     };
-    let mut sr = rng(99);
-    let batches = batch_packages
-        .iter()
-        .map(|pkgs| {
-            pkgs.iter()
-                .map(|p| {
-                    let mut env = signed_by_its_voter(&voters, p, &mut sr);
-                    if let Some(csp) = &csp {
-                        let vid: [u8; 32] = p[33..65].try_into().unwrap();
-                        let tuple = credential_tuple(&params.election_id, &vid, 1);
-                        env.csp_sig = Some(csp.sign(st::CSP_CREDENTIAL, &tuple, &mut sr).unwrap());
-                    }
-                    env
-                })
-                .collect()
-        })
-        .collect();
     let data = ElectionData {
         key_set: key_set.clone(),
         organizer_sig: organizer_sig.clone(),
@@ -517,13 +610,19 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         log,
         batches,
         manifest,
-        exclusions: ExclusionsResponse {
-            frozen_reports: reports,
-            late_reports: Vec::new(),
-            set: Some(set),
-        },
+        exclusions: ExclusionsResponse { set: Some(set) },
         result,
     };
+    let evidence = TallyEvidence {
+        request: Some(request),
+        complaints,
+        certificate: Some(FreezeCertificate {
+            freeze,
+            acks: freeze_acks,
+        }),
+    };
+    let complaints =
+        DecapsComplaintVerifier::new(lookup_in(seeds.iter().map(|s| *s.as_bytes()).collect()));
     Election {
         organizer,
         voters,
@@ -531,6 +630,7 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         seeds,
         trusted,
         params,
+        policy,
         organizer_sig,
         matrix,
         key_set,
@@ -539,17 +639,69 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         counted,
         csd,
         data,
+        evidence,
+        complaints,
         expected_tally,
         csp,
     }
 }
 
+impl Election {
+    /// The served data with its freeze evidence.
+    pub fn vdata(&self) -> VerifiedElectionData {
+        VerifiedElectionData {
+            data: self.data.clone(),
+            evidence: self.evidence.clone(),
+        }
+    }
+
+    /// `data` with this election's evidence, checked offline without ballot proofs.
+    pub fn check(
+        &self,
+        data: &ElectionData,
+    ) -> Result<wardens_sdk::VerifiedOutcome, wardens_sdk::VerifyError> {
+        self.check_with(data, &self.evidence)
+    }
+
+    /// `data` and `evidence` checked offline without ballot proofs.
+    pub fn check_with(
+        &self,
+        data: &ElectionData,
+        evidence: &TallyEvidence,
+    ) -> Result<wardens_sdk::VerifiedOutcome, wardens_sdk::VerifyError> {
+        let d = VerifiedElectionData {
+            data: data.clone(),
+            evidence: evidence.clone(),
+        };
+        wardens_sdk::verify_verified_election_data(
+            &d,
+            &self.params.election_id,
+            &self.trusted,
+            &self.complaints,
+            None,
+        )
+    }
+}
+
+/// The envelopes of `batch` as the hub serves them (the public form).
 pub fn envelopes(e: &Election, batch: usize) -> Vec<BallotEnvelope> {
     e.data.batches[batch].clone()
 }
 
+/// The envelopes of `batch` as their voters submitted them (the full form, same signature).
+pub fn submitted(e: &Election, batch: usize) -> Vec<BallotEnvelope> {
+    (e.data.batches[batch].iter())
+        .zip(&e.batch_packages[batch])
+        .map(|(env, full)| BallotEnvelope {
+            package: full.clone(),
+            ..env.clone()
+        })
+        .collect()
+}
+
 /// `package` signed by the voter its header names.
 fn signed_by_its_voter(
+    params: &ElectionParams,
     voters: &[UserSigningKey],
     package: &[u8],
     r: &mut rand::rngs::ChaCha20Rng,
@@ -558,7 +710,37 @@ fn signed_by_its_voter(
         .iter()
         .find(|v| voter_id(v.public_key().as_bytes()).as_slice() == &package[33..65])
         .expect("a census voter");
-    BallotEnvelope::sign(package.to_vec(), v, r).unwrap()
+    BallotEnvelope::sign(params, package.to_vec(), v, r).unwrap()
+}
+
+/// The address and bytes of `env`'s body (its proof included), as the hub stores it.
+pub fn body_of(env: &BallotEnvelope) -> (Digest, Vec<u8>) {
+    let bytes = body_bytes(env).unwrap();
+    (body_hash(&bytes), bytes)
+}
+
+/// `ev` as a protocol 12 hub serves it: a freeze without `proofs_root`, its acks signed by
+/// `wardens` (committee order) under `freeze-ack-sums`.
+pub fn legacy_evidence(ev: &TallyEvidence, wardens: &[WardenSigningKey]) -> TallyEvidence {
+    let mut freeze = ev.certificate.as_ref().unwrap().freeze.clone();
+    freeze.proofs_root = None;
+    let acks = (1..=wardens.len() as u8)
+        .map(|i| {
+            let body = freeze_ack_body(&freeze, i);
+            let sk = &wardens[usize::from(i - 1)];
+            FreezeAck {
+                freeze: freeze.clone(),
+                index: i,
+                sig: sk
+                    .sign(st::FREEZE_ACK_SUMS, &body, &mut rng(70 + u64::from(i)))
+                    .unwrap(),
+            }
+        })
+        .collect();
+    TallyEvidence {
+        certificate: Some(FreezeCertificate { freeze, acks }),
+        ..ev.clone()
+    }
 }
 
 pub fn distinct(xs: &[[u8; 32]]) -> bool {
@@ -580,8 +762,16 @@ pub async fn serve(handler: Handler) -> String {
     serve_with(handler, None).await
 }
 
+/// `(method, path, lowercased request head, body) -> (status, body)`.
+pub type HeadHandler = Arc<dyn Fn(&str, &str, &str, &[u8]) -> (u16, Vec<u8>) + Send + Sync>;
+
 /// `serve`, adding `Retry-After: <secs>` to every 503 when `retry_after` is set.
 pub async fn serve_with(handler: Handler, retry_after: Option<u64>) -> String {
+    serve_heads(Arc::new(move |m, p, _, b| handler(m, p, b)), retry_after).await
+}
+
+/// `serve_with` whose handler also reads the request head (headers included).
+pub async fn serve_heads(handler: HeadHandler, retry_after: Option<u64>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -620,7 +810,13 @@ pub async fn serve_with(handler: Handler, retry_after: Option<u64>) -> String {
                 let mut it = head.split_whitespace();
                 let method = it.next().unwrap_or("").to_string();
                 let path = it.next().unwrap_or("").to_string();
-                let (status, body) = h(&method, &path, &buf[head_end..head_end + content_len]);
+                let lower = head.to_lowercase();
+                let (status, body) = h(
+                    &method,
+                    &path,
+                    &lower,
+                    &buf[head_end..head_end + content_len],
+                );
                 let extra = match retry_after {
                     Some(secs) if status == 503 => format!("retry-after: {secs}\r\n"),
                     _ => String::new(),
@@ -654,7 +850,7 @@ pub fn static_routes(routes: HashMap<String, (u16, Vec<u8>)>) -> Handler {
 /// Batch requests a [`serve_election`] hub answered.
 pub type Fetches = Arc<std::sync::atomic::AtomicUsize>;
 
-/// A hub serving `data` (and a verified election's `evidence`) on every read route, with
+/// A hub serving `data` (and its freeze `evidence`) on every read route, with
 /// `organizer_sig` in `GET /election`. Counts the batch requests.
 pub async fn serve_election(
     data: &ElectionData,
@@ -672,6 +868,43 @@ pub async fn serve_election(
         inner(meth, path, body)
     });
     (serve(handler).await, fetches)
+}
+
+/// `e`'s routes as its hub serves them once finished: [`election_routes`] with its freeze
+/// evidence and its ballot policy, and the counted route of each counted package.
+pub fn hub_routes(e: &Election) -> HashMap<String, (u16, Vec<u8>)> {
+    use wardens_protocol::counted::CountedTree;
+    use wardens_protocol::wire::{CountedBody, CountedProofResponse, encode, routes};
+    let id = e.params.election_id;
+    let mut m = election_routes(&e.data, Some(&e.evidence));
+    m.insert(
+        format!("GET {}", routes::policy(&id)),
+        (200, e.policy.encode()),
+    );
+    let pairs: Vec<(Digest, Digest)> = e
+        .counted
+        .iter()
+        .map(|lp| {
+            let env = &e.data.batches[lp.batch_no as usize][lp.position as usize];
+            (lp.digest, body_of(env).0)
+        })
+        .collect();
+    let tree = ProofsTree::new(pairs.iter().copied());
+    let counted = CountedTree::new(pairs.iter().map(|(d, _)| *d));
+    for (d, h) in &pairs {
+        let r = CountedProofResponse {
+            proof: counted.prove(d),
+            body: Some(CountedBody {
+                body_hash: *h,
+                proofs_path: tree.path(d).unwrap(),
+            }),
+        };
+        m.insert(
+            format!("GET {}", routes::counted(&id, d)),
+            (200, encode(&r).unwrap()),
+        );
+    }
+    m
 }
 
 /// The routes of [`serve_election`].
@@ -724,28 +957,48 @@ pub fn election_routes(
     put(routes::result(&id), encode(&data.result).unwrap());
     for (entry, envelopes) in data.log.iter().zip(&data.batches) {
         let n = entry.batch_no;
+        let bodies: Vec<(Digest, Vec<u8>)> = envelopes.iter().map(body_of).collect();
+        let body_hashes: Vec<Digest> = bodies.iter().map(|(h, _)| *h).collect();
+        let bare: Vec<BallotEnvelope> = envelopes
+            .iter()
+            .map(|e| BallotEnvelope {
+                validity_proof: None,
+                ..e.clone()
+            })
+            .collect();
         let full = BatchResponse {
             entry: entry.clone(),
-            envelopes: envelopes.clone(),
+            envelopes: bare.clone(),
+            body_hashes: body_hashes.clone(),
         };
-        let bare = BatchPackagesResponse {
+        let packages = BatchPackagesResponse {
             entry: entry.clone(),
-            envelopes: envelopes
-                .iter()
-                .map(|e| BallotEnvelope {
-                    validity_proof: None,
-                    ..e.clone()
-                })
-                .collect(),
+            envelopes: bare,
+            body_hashes,
         };
         put(routes::batch(&id, n), encode(&full).unwrap());
-        put(routes::batch_packages(&id, n), encode(&bare).unwrap());
+        put(routes::batch_packages(&id, n), encode(&packages).unwrap());
+        // An envelope held without its proof has no body on the hub.
+        for ((h, bytes), e) in bodies.into_iter().zip(envelopes) {
+            if e.validity_proof.is_some() {
+                put(routes::body(&id, &h), bytes);
+            }
+        }
     }
+    let certificate = evidence.and_then(|e| e.certificate.clone());
+    // A protocol 12 hub's summary has no proofs root.
+    let legacy = certificate
+        .as_ref()
+        .is_some_and(|c| c.freeze.proofs_root.is_none());
     let freeze = FreezeResponse {
         summary: evidence
             .and_then(|e| e.request.as_ref())
-            .map(FreezeSummary::of),
-        certificate: evidence.and_then(|e| e.certificate.clone()),
+            .map(FreezeSummary::of)
+            .map(|s| FreezeSummary {
+                proofs_root: s.proofs_root.filter(|_| !legacy),
+                ..s
+            }),
+        certificate,
     };
     put(routes::freeze(&id), encode(&freeze).unwrap());
     if let Some(ev) = evidence {
@@ -769,4 +1022,192 @@ pub fn election_routes(
         }
     }
     m
+}
+
+// ------------------------------------------------------------------ protocol 12 transcripts
+
+/// The protocol 12 encodings of the responses protocol 14 changed.
+mod v12 {
+    use serde::{Deserialize, Serialize};
+    use wardens_crypto::Digest;
+    use wardens_protocol::batch::LogEntryInfo;
+    use wardens_protocol::counted::CountedProof;
+    use wardens_protocol::package::BallotEnvelope;
+    use wardens_protocol::tally::{ExclusionSet, FinalManifest};
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Batch {
+        pub entry: LogEntryInfo,
+        pub envelopes: Vec<BallotEnvelope>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Digests {
+        pub entry: LogEntryInfo,
+        pub digests: Vec<Digest>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Freeze {
+        pub election_id: [u8; 32],
+        pub batch_count: u32,
+        pub manifest_head: Digest,
+        pub exclusion_digest: Digest,
+        pub counted_set_digest: Digest,
+        pub sums_digest: Digest,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Ack {
+        pub freeze: Freeze,
+        pub index: u8,
+        pub sig: Vec<u8>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Certificate {
+        pub freeze: Freeze,
+        pub acks: Vec<Ack>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Summary {
+        pub manifest: FinalManifest,
+        pub set: ExclusionSet,
+        pub ready_indices: Vec<u8>,
+        pub counted_set_digest: Digest,
+        pub sums_digest: Digest,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct FreezeResponse {
+        pub summary: Option<Summary>,
+        pub certificate: Option<Certificate>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Counted {
+        pub proof: CountedProof,
+    }
+
+    impl Freeze {
+        pub fn upgraded(self) -> wardens_protocol::freeze::Freeze {
+            wardens_protocol::freeze::Freeze {
+                election_id: self.election_id,
+                batch_count: self.batch_count,
+                manifest_head: self.manifest_head,
+                exclusion_digest: self.exclusion_digest,
+                counted_set_digest: self.counted_set_digest,
+                sums_digest: self.sums_digest,
+                proofs_root: None,
+            }
+        }
+    }
+}
+
+/// A transcript recorded from a protocol 12 hub, re-encoded as a protocol 14 hub serves the same
+/// election after its upgrade (plan P5): batches without proofs, with each body's address (and
+/// route, for a proof the recording holds; `GET /batches/{n}` from its packages route, as the two
+/// are one now), the freeze without `proofs_root`, the counted route without a body. A response
+/// that already decodes under protocol 14 is kept as it is.
+pub fn upgrade_protocol_12(t: &mut wardens_sdk::Transcript) {
+    use wardens_protocol::freeze::{FreezeAck, FreezeCertificate};
+    use wardens_protocol::wire::{
+        BatchDigestsResponse, BatchPackagesResponse, BatchResponse, CountedProofResponse,
+        FreezeResponse, decode, encode,
+    };
+    fn fresh<T: serde::de::DeserializeOwned + serde::Serialize>(b: &[u8]) -> bool {
+        decode::<T>(b).is_ok()
+    }
+    let mut bodies = Vec::new();
+    for (path, (status, body)) in t.responses.iter_mut() {
+        if *status != 200 {
+            continue;
+        }
+        let last = path.rsplit('/').next().unwrap_or("");
+        let batch = path.contains("/batches/");
+        if batch && (last == "packages" || last.parse::<u32>().is_ok()) {
+            if fresh::<BatchResponse>(body) {
+                continue;
+            }
+            let old: v12::Batch = decode(body).unwrap();
+            let body_hashes = old.envelopes.iter().map(|e| body_of(e).0).collect();
+            for e in old.envelopes.iter().filter(|e| e.validity_proof.is_some()) {
+                let id = &old.entry.cert.election_id;
+                let (h, bytes) = body_of(e);
+                bodies.push((wardens_protocol::wire::routes::body(id, &h), bytes));
+            }
+            let envelopes = (old.envelopes.into_iter())
+                .map(|e| BallotEnvelope {
+                    validity_proof: None,
+                    ..e
+                })
+                .collect();
+            *body = if last == "packages" {
+                encode(&BatchPackagesResponse {
+                    entry: old.entry,
+                    envelopes,
+                    body_hashes,
+                })
+            } else {
+                encode(&BatchResponse {
+                    entry: old.entry,
+                    envelopes,
+                    body_hashes,
+                })
+            }
+            .unwrap();
+        } else if batch && last == "digests" && !fresh::<BatchDigestsResponse>(body) {
+            // A protocol 12 recording has no body addresses to list.
+            let old: v12::Digests = decode(body).unwrap();
+            let body_hashes = vec![[0; 32]; old.digests.len()];
+            *body = encode(&BatchDigestsResponse {
+                entry: old.entry,
+                digests: old.digests,
+                body_hashes,
+            })
+            .unwrap();
+        } else if last == "freeze" && !fresh::<FreezeResponse>(body) {
+            let old: v12::FreezeResponse = decode(body).unwrap();
+            let summary = old.summary.map(|s| wardens_protocol::wire::FreezeSummary {
+                manifest: s.manifest,
+                set: s.set,
+                ready_indices: s.ready_indices,
+                counted_set_digest: s.counted_set_digest,
+                sums_digest: s.sums_digest,
+                proofs_root: None,
+            });
+            let certificate = old.certificate.map(|c| FreezeCertificate {
+                freeze: c.freeze.upgraded(),
+                acks: (c.acks.into_iter())
+                    .map(|a| FreezeAck {
+                        freeze: a.freeze.upgraded(),
+                        index: a.index,
+                        sig: a.sig,
+                    })
+                    .collect(),
+            });
+            *body = encode(&FreezeResponse {
+                summary,
+                certificate,
+            })
+            .unwrap();
+        } else if path.contains("/counted/") && !fresh::<CountedProofResponse>(body) {
+            let old: v12::Counted = decode(body).unwrap();
+            *body = encode(&CountedProofResponse {
+                proof: old.proof,
+                body: None,
+            })
+            .unwrap();
+        }
+    }
+    for (path, bytes) in bodies {
+        t.responses.insert(path, (200, bytes));
+    }
+    let packages: Vec<(String, (u16, Vec<u8>))> = (t.responses.iter())
+        .filter_map(|(p, r)| Some((p.strip_suffix("/packages")?.to_string(), r.clone())))
+        .collect();
+    for (path, r) in packages {
+        t.responses.entry(path).or_insert(r);
+    }
 }

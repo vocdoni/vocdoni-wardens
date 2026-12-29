@@ -3,32 +3,34 @@
 use std::collections::HashSet;
 
 use thiserror::Error;
-use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, UserPublicKey};
+use wardens_crypto::{Ciphertext, USER_PK_LEN, USER_SIG_LEN, UserPublicKey};
 
 use crate::error::PackageError;
 use crate::package::{
-    BallotEnvelope, CLOCK_SKEW, ENVELOPE_VERSION, Package, parse_header, parse_package, pkg_digest,
+    BallotEnvelope, CLOCK_SKEW, ENVELOPE_VERSION, Package, PackageForm, parse_full_package,
+    parse_header_of, parse_package, pkg_digest,
 };
 use crate::params::{Census, ElectionParams, Eligibility, voter_id};
 use crate::tags::sig as st;
 use crate::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
-use crate::wire::{AdmissionError, MAX_BATCH_BYTES, MAX_PROOF_BYTES, batch_bytes};
+use crate::wire::{AdmissionError, MAX_BATCH_BYTES, MAX_PROOF_BYTES, batch_public_bytes};
 use crate::{Digest, VoterId};
 
 /// An envelope whose voter is eligible and signed its package; `package.weight` is the
-/// voter's census or credential weight.
+/// voter's census or credential weight. `package` is the public form whatever form was checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Eligible {
     pub package: Package,
     pub digest: Digest,
+    /// The ciphertexts of a full-form package, in warden order; empty for the public form.
+    pub cts: Vec<Ciphertext>,
 }
 
 /// Why a warden refuses an offered or caught-up batch.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BatchCheckError {
-    #[error("verified election and no ballot validator configured")]
-    NoValidator,
-    #[error("batch of {bytes} bytes, over MAX_BATCH_BYTES")]
+    /// The envelopes without their proofs (`batch_public_bytes`) are over `MAX_BATCH_BYTES`.
+    #[error("batch of {bytes} public bytes, over MAX_BATCH_BYTES")]
     TooLarge { bytes: usize },
     #[error("package {position}: {error:?}")]
     Refused {
@@ -54,16 +56,19 @@ enum Fail {
 /// Order, cheapest refusal first (SPEC section 5.2): envelope version, package header, voter key
 /// length, voter id, census membership or credential presence and length, weight, `cast_at` in
 /// `[start, end + CLOCK_SKEW]`, the CSP credential, then the package body, and last the voter
-/// signature. The clock bound is [`check_cast_at`], at the parties that have a clock.
+/// signature. The clock bound is [`check_cast_at`], at the parties that have a clock. `form` is
+/// the full form at submission and the public form everywhere else; the signature is over the
+/// digest of the public form either way.
 pub fn check_eligibility(
     params: &ElectionParams,
     census: Option<&Census>,
     env: &BallotEnvelope,
+    form: PackageForm,
 ) -> Result<Eligible, AdmissionError> {
     if env.version != ENVELOPE_VERSION {
         return Err(AdmissionError::Malformed);
     }
-    let header = parse_header(params, &env.package).map_err(|e| match e {
+    let header = parse_header_of(params, form, &env.package).map_err(|e| match e {
         PackageError::WrongElection => AdmissionError::WrongElection,
         _ => AdmissionError::Malformed,
     })?;
@@ -91,7 +96,7 @@ pub fn check_eligibility(
             (header.weight, Some((csp_pk, sig)))
         }
     };
-    if header.weight != weight || (!params.verified() && weight != 1) {
+    if header.weight != weight {
         return Err(AdmissionError::WeightMismatch);
     }
     if header.cast_at < params.start || header.cast_at > params.end.saturating_add(CLOCK_SKEW) {
@@ -103,13 +108,27 @@ pub fn check_eligibility(
             .verify(&header.election_id, &header.voter_id, weight, sig)
             .map_err(|_| AdmissionError::BadCredential)?;
     }
-    let package = parse_package(params, &env.package).map_err(|_| AdmissionError::Malformed)?;
-    let digest = pkg_digest(&env.package);
+    let (package, cts) = match form {
+        PackageForm::Public => (parse_package(params, &env.package), Vec::new()),
+        PackageForm::Full => match parse_full_package(params, &env.package) {
+            Ok(f) => (Ok(f.package), f.cts),
+            Err(e) => (Err(e), Vec::new()),
+        },
+    };
+    let package = package.map_err(|_| AdmissionError::Malformed)?;
+    let digest = match form {
+        PackageForm::Public => pkg_digest(&env.package),
+        PackageForm::Full => package.digest(),
+    };
     let pk =
         UserPublicKey::from_bytes(&env.voter_pk).map_err(|_| AdmissionError::BadVoterSignature)?;
     pk.verify(st::BALLOT, &digest, &env.voter_sig)
         .map_err(|_| AdmissionError::BadVoterSignature)?;
-    Ok(Eligible { package, digest })
+    Ok(Eligible {
+        package,
+        digest,
+        cts,
+    })
 }
 
 /// The hub's admission and a warden's custody: a `cast_at` more than [`CLOCK_SKEW`] ahead of
@@ -121,15 +140,15 @@ pub fn check_cast_at(cast_at: u64, now: u64) -> Result<(), AdmissionError> {
     Ok(())
 }
 
-/// The validity proof of an eligible envelope, checked with the weight its package binds. A
-/// verified election needs a proof of at most `MAX_PROOF_BYTES`.
+/// The validity proof of an eligible envelope, checked with the weight its package binds: a
+/// proof of at most `MAX_PROOF_BYTES` is required.
 pub fn check_proof(
     params: &ElectionParams,
     validator: &dyn BallotValidator,
     eligible: &Eligible,
     proof: Option<&[u8]>,
 ) -> Result<(), ValidityError> {
-    if params.verified() && proof.is_none_or(|p| p.len() > MAX_PROOF_BYTES) {
+    if proof.is_none_or(|p| p.len() > MAX_PROOF_BYTES) {
         return Err(ValidityError::Invalid(
             "missing proof, or over MAX_PROOF_BYTES".into(),
         ));
@@ -143,24 +162,25 @@ pub fn check_envelope(
     census: Option<&Census>,
     validator: &dyn BallotValidator,
     env: &BallotEnvelope,
+    form: PackageForm,
 ) -> Result<Eligible, AdmissionError> {
-    let eligible = check_eligibility(params, census, env)?;
+    let eligible = check_eligibility(params, census, env, form)?;
     check_proof(params, validator, &eligible, env.validity_proof.as_deref())
         .map_err(|_| AdmissionError::InvalidProof)?;
     Ok(eligible)
 }
 
-/// Warden check of a batch: at most `MAX_BATCH_BYTES`, every envelope eligible, no repeat, and
-/// in a verified election every proof valid; the lowest failing position is reported.
-/// Unverified proofs are skipped, so a warden never refuses what a hub with a stricter injected
-/// validator admitted.
+/// Warden check of a batch: public bytes at most `MAX_BATCH_BYTES`, every envelope eligible, no
+/// repeat, and every proof valid; the lowest failing position is reported. `validator = None`
+/// skips the proofs, for an auditor that chose not to check them; a warden always passes one.
 pub fn check_batch(
     params: &ElectionParams,
     census: Option<&Census>,
     validator: Option<&dyn BallotValidator>,
     envelopes: &[BallotEnvelope],
+    form: PackageForm,
 ) -> Result<(), BatchCheckError> {
-    check_batch_digests(params, census, validator, envelopes).map(|_| ())
+    check_batch_digests(params, census, validator, envelopes, form).map(|_| ())
 }
 
 /// [`check_batch`] on at most `threads` threads (the caller's included).
@@ -169,9 +189,10 @@ pub fn check_batch_on(
     census: Option<&Census>,
     validator: Option<&dyn BallotValidator>,
     envelopes: &[BallotEnvelope],
+    form: PackageForm,
     threads: usize,
 ) -> Result<(), BatchCheckError> {
-    check_batch_digests_on(params, census, validator, envelopes, threads).map(|_| ())
+    check_batch_digests_on(params, census, validator, envelopes, form, threads).map(|_| ())
 }
 
 /// [`check_batch`], returning each package's digest (recomputed here from its bytes) so a caller
@@ -181,9 +202,10 @@ pub fn check_batch_digests(
     census: Option<&Census>,
     validator: Option<&dyn BallotValidator>,
     envelopes: &[BallotEnvelope],
+    form: PackageForm,
 ) -> Result<Vec<Digest>, BatchCheckError> {
     let threads = crate::parallel::threads(MAX_PROOF_THREADS);
-    check_batch_digests_on(params, census, validator, envelopes, threads)
+    check_batch_digests_on(params, census, validator, envelopes, form, threads)
 }
 
 /// [`check_batch`] that skips the per-envelope checks (eligibility, signature, proof) where
@@ -194,17 +216,13 @@ pub fn check_batch_known(
     census: Option<&Census>,
     validator: Option<&dyn BallotValidator>,
     envelopes: &[BallotEnvelope],
+    form: PackageForm,
     known: &[bool],
 ) -> Result<(), BatchCheckError> {
-    let bytes = batch_bytes(envelopes);
+    let bytes = batch_public_bytes(envelopes);
     if bytes > MAX_BATCH_BYTES {
         return Err(BatchCheckError::TooLarge { bytes });
     }
-    let validator = match validator {
-        Some(v) if params.verified() => Some(v),
-        None if params.verified() => return Err(BatchCheckError::NoValidator),
-        _ => None,
-    };
     let known = |i: usize| known.len() == envelopes.len() && known.get(i) == Some(&true);
     let positions: Vec<usize> = (0..envelopes.len()).collect();
     let threads = crate::parallel::threads(MAX_PROOF_THREADS);
@@ -213,11 +231,13 @@ pub fn check_batch_known(
             .get(i)
             .ok_or(Fail::Refused(AdmissionError::Malformed))?;
         if known(i) {
-            let header = parse_header(params, &env.package)
+            let header = parse_header_of(params, form, &env.package)
                 .map_err(|_| Fail::Refused(AdmissionError::Malformed))?;
-            return Ok((pkg_digest(&env.package), header.voter_id, header.nonce));
+            let digest = crate::package::pkg_digest_of(params, form, &env.package)
+                .map_err(|_| Fail::Refused(AdmissionError::Malformed))?;
+            return Ok((digest, header.voter_id, header.nonce));
         }
-        let e = check_eligibility(params, census, env).map_err(Fail::Refused)?;
+        let e = check_eligibility(params, census, env, form).map_err(Fail::Refused)?;
         if let Some(v) = validator {
             check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
         }
@@ -250,19 +270,15 @@ pub fn check_batch_digests_on(
     census: Option<&Census>,
     validator: Option<&dyn BallotValidator>,
     envelopes: &[BallotEnvelope],
+    form: PackageForm,
     threads: usize,
 ) -> Result<Vec<Digest>, BatchCheckError> {
-    let bytes = batch_bytes(envelopes);
+    let bytes = batch_public_bytes(envelopes);
     if bytes > MAX_BATCH_BYTES {
         return Err(BatchCheckError::TooLarge { bytes });
     }
-    let validator = match validator {
-        Some(v) if params.verified() => Some(v),
-        None if params.verified() => return Err(BatchCheckError::NoValidator),
-        _ => None,
-    };
     let checked = crate::parallel::map(envelopes, threads, |env| {
-        let e = check_eligibility(params, census, env).map_err(Fail::Refused)?;
+        let e = check_eligibility(params, census, env, form).map_err(Fail::Refused)?;
         if let Some(v) = validator {
             check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
         }

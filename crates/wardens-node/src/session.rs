@@ -31,7 +31,7 @@ use crate::config::{NodeTimeouts, WardenConfig};
 use crate::error::NodeError;
 use crate::hub_api::{HttpHubApi, HubApi};
 use crate::metrics::Snapshot;
-use crate::reconcile::{CatchUpOutcome, LiveHint};
+use crate::reconcile::{CatchUpOutcome, FailureStreak, LiveHint};
 use crate::{Node, blocking, election_of, identity, store};
 
 /// Bit 63 marks warden-initiated frame ids (preflight F1 rule 2).
@@ -121,6 +121,76 @@ impl Out {
     }
 }
 
+/// The live session's sending side, shared by the session loop and [`HttpHubApi`]: the
+/// warden-initiated frames and the answers awaited for them. A new or lost session cancels every
+/// awaited answer.
+pub struct SessionLink {
+    outbound: Mutex<Option<Out>>,
+    next_id: AtomicU64,
+    awaited: Mutex<HashMap<u64, oneshot::Sender<HubToWarden>>>,
+    /// The last session's fetch token, sent on complaint and Ready reads (SPEC.md "Limits").
+    token: Mutex<Option<[u8; 32]>>,
+}
+
+impl Default for SessionLink {
+    fn default() -> Self {
+        SessionLink {
+            outbound: Mutex::default(),
+            next_id: AtomicU64::new(1),
+            awaited: Mutex::default(),
+            token: Mutex::default(),
+        }
+    }
+}
+
+impl SessionLink {
+    pub(crate) fn token(&self) -> Option<[u8; 32]> {
+        *lock(&self.token)
+    }
+
+    fn set_outbound(&self, out: Option<Out>) {
+        *lock(&self.outbound) = out;
+        lock(&self.awaited).clear();
+    }
+
+    fn is_live(&self) -> bool {
+        lock(&self.outbound).is_some()
+    }
+
+    /// Sends a warden-initiated frame on the live session; dropped without one (the next
+    /// reconciliation re-sends stored bytes).
+    pub(crate) fn send_initiated(&self, msg: WardenToHub) {
+        if let Some(out) = lock(&self.outbound).as_ref() {
+            let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
+            out.send(Frame { id, msg });
+        }
+    }
+
+    /// Sends a warden-initiated frame and waits for the hub's answer (`None`: no session, the
+    /// session ended, or no answer within `timeout`).
+    pub(crate) async fn send_awaited(
+        &self,
+        msg: WardenToHub,
+        timeout: Duration,
+    ) -> Option<HubToWarden> {
+        let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        lock(&self.awaited).insert(id, tx);
+        let out = lock(&self.outbound).clone();
+        let sent = out.is_some_and(|out| out.send(Frame { id, msg }));
+        let answer = if sent {
+            tokio::time::timeout(timeout, rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        lock(&self.awaited).remove(&id);
+        answer
+    }
+}
+
 /// Bytes of a queued push, given back to the inbound budget when the job is dropped.
 struct InboundBytes {
     budget: Arc<AtomicUsize>,
@@ -147,8 +217,8 @@ enum Job {
         reply: Reply,
         /// `None` for an injected push, which is not counted.
         bytes: Option<InboundBytes>,
-        /// Unix seconds when the session read it: a custody offer's deadline is judged at it.
-        received: u64,
+        /// A routed custody offer's batch and routing number (`Shared::latest_offers`).
+        offer: Option<(u32, u64)>,
     },
     Reconcile,
     /// Upload the proved complaints the hub has not accepted yet.
@@ -170,15 +240,17 @@ struct Shared<A: HubApi> {
     /// Elections whose catch-up ran on the current session; cleared when the session changes.
     synced: Mutex<HashSet<ElectionId>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
-    /// Sender of the live session, if any (warden-initiated frames).
-    outbound: Mutex<Option<Out>>,
-    next_id: AtomicU64,
-    /// Warden-initiated frames whose answer someone awaits (complaint uploads).
-    awaited: Mutex<HashMap<u64, oneshot::Sender<HubToWarden>>>,
+    /// The live session's sender and the warden-initiated frames awaiting an answer (complaint
+    /// uploads, catch-up fetches), shared with the hub API.
+    link: Arc<SessionLink>,
     /// Complaint uploads answered `NotFound`: tries so far and the next try.
     upload_retry: Mutex<HashMap<(ElectionId, Digest), (u32, tokio::time::Instant)>>,
     /// Wire bytes of the pushes held in election queues (`MAX_INBOUND_BYTES`).
     inbound: Arc<AtomicUsize>,
+    /// Per election, the batch and routing number of the newest custody offer queued: an older
+    /// offer of that batch still queued is skipped (SPEC.md "Custody", superseded offers).
+    latest_offers: Mutex<HashMap<ElectionId, (u32, u64)>>,
+    offer_seq: AtomicU64,
 }
 
 impl<A: HubApi + 'static> Shared<A> {
@@ -198,36 +270,25 @@ impl<A: HubApi + 'static> Shared<A> {
 
     fn set_outbound(&self, out: Option<Out>) {
         lock(&self.synced).clear();
-        *lock(&self.outbound) = out;
+        self.link.set_outbound(out);
     }
 
-    /// Sends a warden-initiated frame on the live session; dropped without one (the next
-    /// reconciliation re-sends stored bytes).
+    /// Drops the session's entries of an election that has no more work (SPEC.md "Retention").
+    fn forget(&self, eid: &ElectionId) {
+        lock(&self.synced).remove(eid);
+        lock(&self.latest_offers).remove(eid);
+        lock(&self.upload_retry).retain(|(e, _), _| e != eid);
+        lock(&self.node.core.upload_sigs).retain(|(e, _), _| e != eid);
+    }
+
     fn send_initiated(&self, msg: WardenToHub) {
-        if let Some(out) = lock(&self.outbound).as_ref() {
-            let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
-            out.send(Frame { id, msg });
-        }
+        self.link.send_initiated(msg);
     }
 
-    /// Sends a warden-initiated frame and waits for the hub's answer (`None`: no session, or no
-    /// answer within the HTTP timeout).
     async fn send_awaited(&self, msg: WardenToHub) -> Option<HubToWarden> {
-        let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
-        lock(&self.awaited).insert(id, tx);
-        let out = lock(&self.outbound).clone();
-        let sent = out.is_some_and(|out| out.send(Frame { id, msg }));
-        let answer = if sent {
-            tokio::time::timeout(self.timeouts.http_timeout, rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            None
-        };
-        lock(&self.awaited).remove(&id);
-        answer
+        self.link
+            .send_awaited(msg, self.timeouts.http_timeout)
+            .await
     }
 
     /// Queues one reconciliation of `eid` unless one is pending.
@@ -284,6 +345,8 @@ impl<A: HubApi + 'static> Shared<A> {
                     ),
                     _ => true,
                 };
+                // A paused upload and a `NotFound` tried again keep their signature.
+                let mut settled = !pause;
                 if mark && !pause {
                     let not_found = matches!(
                         &answer,
@@ -299,11 +362,15 @@ impl<A: HubApi + 'static> Shared<A> {
                         e.1 = tokio::time::Instant::now() + Duration::from_secs(1 << e.0.min(8));
                         e.0 >= UPLOAD_NOT_FOUND_TRIES
                     };
-                    if !not_found || give_up {
+                    settled = !not_found || give_up;
+                    if settled {
                         lock(&self.upload_retry).remove(&(eid, *d));
                         let ok = matches!(answer, Some(HubToWarden::Ok));
                         let _ = self.node.complaint_uploaded(&eid, *d, !ok).await;
                     }
+                }
+                if settled {
+                    self.node.upload_settled(&eid, d);
                 }
                 (answer, pause)
             });
@@ -332,9 +399,23 @@ impl<A: HubApi + 'static> Shared<A> {
             workers.push(handle);
             tx
         });
+        let offer = match &job {
+            Job::Push { offer, .. } => *offer,
+            _ => None,
+        };
         // Sent under the `queues` lock: a worker releasing its queue relies on it.
         match tx.try_send(job) {
-            Ok(()) => true,
+            Ok(()) => {
+                // Recorded once queued, so a dropped offer never makes an older one skipped.
+                if let Some(o) = offer {
+                    let mut latest = lock(&self.latest_offers);
+                    let e = latest.entry(eid).or_insert(o);
+                    if o.1 > e.1 {
+                        *e = o;
+                    }
+                }
+                true
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::warn!(
                     election = %hex32(&eid),
@@ -345,6 +426,41 @@ impl<A: HubApi + 'static> Shared<A> {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
+    }
+
+    /// Queues hub push `msg` on its election's worker as the session reader does, a custody offer
+    /// numbered as the newest of its batch; `false` if it was dropped.
+    fn enqueue_push(
+        self: &Arc<Self>,
+        eid: ElectionId,
+        msg: HubToWarden,
+        reply: Reply,
+        bytes: Option<InboundBytes>,
+    ) -> bool {
+        let offer = match &msg {
+            HubToWarden::CustodyOffer { batch_no, .. } => Some((
+                *batch_no,
+                self.offer_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            )),
+            _ => None,
+        };
+        let msg = Box::new(msg);
+        self.enqueue(
+            eid,
+            Job::Push {
+                msg,
+                reply,
+                bytes,
+                offer,
+            },
+        )
+    }
+
+    /// True if a custody offer of batch `n` routed after number `seq` is queued for `eid`.
+    fn superseded(&self, eid: &ElectionId, n: u32, seq: u64) -> bool {
+        lock(&self.latest_offers)
+            .get(eid)
+            .is_some_and(|&(b, s)| b == n && s > seq)
     }
 
     /// Queues one reconciliation per non-terminal election (at most one pending each).
@@ -367,10 +483,29 @@ impl<A: HubApi + 'static> Shared<A> {
 
     /// Routes one hub frame (after the handshake) of `len` wire bytes.
     fn route(self: &Arc<Self>, frame: Frame<HubToWarden>, len: usize, out: &Out) {
-        if matches!(frame.msg, HubToWarden::Ok | HubToWarden::Error { .. })
-            && let Some(tx) = lock(&self.awaited).remove(&frame.id)
-        {
-            let _ = tx.send(frame.msg);
+        // An awaited answer goes straight to its waiter from the reader, so a job blocked on a
+        // catch-up fetch never waits behind its own election's queue (SPEC.md "Custody").
+        let answer = matches!(
+            frame.msg,
+            HubToWarden::Ok | HubToWarden::Error { .. } | HubToWarden::Ciphertexts { .. }
+        );
+        let frame = if answer {
+            let Frame { id, msg } = frame;
+            match lock(&self.link.awaited).remove(&id) {
+                Some(tx) => {
+                    let _ = tx.send(msg);
+                    return;
+                }
+                None => Frame { id, msg },
+            }
+        } else {
+            frame
+        };
+        if matches!(frame.msg, HubToWarden::Ciphertexts { .. }) {
+            tracing::warn!(
+                id = frame.id,
+                "ciphertexts nobody awaits on this session; dropped"
+            );
             return;
         }
         if matches!(frame.msg, HubToWarden::Ok | HubToWarden::Error { .. }) {
@@ -385,6 +520,17 @@ impl<A: HubApi + 'static> Shared<A> {
                 id = frame.id,
                 "push with an id outside the hub id space; dropped"
             );
+            return;
+        }
+        // A hint: recorded and handed to the fetcher at once, never behind the election's
+        // queue, and never answered.
+        if let HubToWarden::EnvelopesAvailable {
+            election_id,
+            first_seq,
+            items,
+        } = frame.msg
+        {
+            self.node.on_announce(election_id, first_seq, items);
             return;
         }
         if let Some(e) = crate::custody::oversized_offer(&frame.msg) {
@@ -411,18 +557,11 @@ impl<A: HubApi + 'static> Shared<A> {
                     budget: self.inbound.clone(),
                     len,
                 };
-                self.enqueue(
-                    eid,
-                    Job::Push {
-                        msg: Box::new(frame.msg),
-                        reply: Reply::Socket {
-                            id: frame.id,
-                            out: out.clone(),
-                        },
-                        bytes: Some(bytes),
-                        received: crate::now_secs(),
-                    },
-                );
+                let reply = Reply::Socket {
+                    id: frame.id,
+                    out: out.clone(),
+                };
+                self.enqueue_push(eid, frame.msg, reply, Some(bytes));
             }
             None => {
                 out.send(Frame {
@@ -450,6 +589,8 @@ async fn worker<A: HubApi + 'static>(
     eid: ElectionId,
     mut rx: mpsc::Receiver<Job>,
 ) {
+    // Goes with the worker: a released election starts the count over.
+    let mut streak = FailureStreak::default();
     loop {
         let job = tokio::select! {
             j = rx.recv() => match j {
@@ -459,11 +600,16 @@ async fn worker<A: HubApi + 'static>(
             _ = sh.halted() => return,
         };
         match job {
+            // Safe unanswered: the hub counts acks of the current `D_b` and silence on the current
+            // offer only, and the newer offer holds every package left that a NACK would name.
             Job::Push {
-                msg,
-                reply,
-                bytes,
-                received,
+                offer: Some((n, seq)),
+                ..
+            } if sh.superseded(&eid, n, seq) => {
+                tracing::debug!(election = %hex32(&eid), batch_no = n, "custody offer superseded by a queued one; skipped");
+            }
+            Job::Push {
+                msg, reply, bytes, ..
             } => {
                 // After the close, a reconciliation sends the Ready or progress and uploads
                 // the complaints the hub lacks.
@@ -472,7 +618,7 @@ async fn worker<A: HubApi + 'static>(
                     HubToWarden::TallyStart { .. } | HubToWarden::FreezeRequest { .. }
                 );
                 sh.node
-                    .handle_push_then(*msg, received, |r| match reply {
+                    .handle_push_then(*msg, |r| match reply {
                         Reply::Socket { id, out } => {
                             if let Some(msg) = r {
                                 out.send(Frame { id, msg });
@@ -491,11 +637,11 @@ async fn worker<A: HubApi + 'static>(
             Job::Upload => sh.upload_complaints(eid).await,
             Job::Reconcile => {
                 lock(&sh.reconcile_queued).remove(&eid);
-                let hint = lock(&sh.outbound).is_some().then(|| LiveHint {
+                let hint = sh.link.is_live().then(|| LiveHint {
                     synced: lock(&sh.synced).contains(&eid),
                     queued: rx.len(),
                 });
-                let (msgs, outcome) = sh.node.reconcile_hinted(&eid, hint).await;
+                let (msgs, outcome) = sh.node.reconcile_counted(&eid, hint, &mut streak).await;
                 {
                     let mut synced = lock(&sh.synced);
                     match outcome {
@@ -507,6 +653,17 @@ async fn worker<A: HubApi + 'static>(
                         }
                         CatchUpOutcome::DeferredBusy => {}
                     }
+                }
+                if outcome == CatchUpOutcome::DeferredLag {
+                    // The push may be lost: the log entry is fetched `commit_wait` from now at
+                    // the latest (SPEC.md "Custody").
+                    let s = sh.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = tokio::time::sleep(s.timeouts.commit_wait) => s.queue_reconcile(eid),
+                            _ = s.halted() => {}
+                        }
+                    });
                 }
                 for msg in msgs {
                     sh.send_initiated(msg);
@@ -532,6 +689,8 @@ async fn worker<A: HubApi + 'static>(
             let mut queues = lock(&sh.queues);
             if rx.is_empty() && !rx.is_closed() {
                 queues.remove(&eid);
+                drop(queues);
+                sh.forget(&eid);
                 return;
             }
         }
@@ -694,8 +853,16 @@ async fn connect_and_auth<A: HubApi + 'static>(
     match accepted {
         Frame {
             id: 0,
-            msg: HubToWarden::SessionAccepted { warden_id },
-        } if warden_id == sh.node.warden_id() => Ok((sink, stream)),
+            msg:
+                HubToWarden::SessionAccepted {
+                    warden_id,
+                    fetch_token,
+                },
+        } if warden_id == sh.node.warden_id() => {
+            sh.node.core.session_accepted(fetch_token);
+            *lock(&sh.link.token) = Some(fetch_token);
+            Ok((sink, stream))
+        }
         Frame {
             msg: HubToWarden::Error { code, detail },
             ..
@@ -762,17 +929,31 @@ fn jitter(d: Duration) -> Duration {
     d.mul_f64(0.8 + 0.4 * r)
 }
 
+/// The reconnect delay after `cur`: doubled, at most `max`.
+fn next_backoff(cur: Duration, max: Duration) -> Duration {
+    cur.saturating_mul(2).min(max)
+}
+
 async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     let mut backoff = sh.timeouts.backoff_min;
+    // Warn once per distinct failure so a hub that stays down does not spam every retry.
+    let mut last_err: Option<String> = None;
     while !sh.is_halted() {
         let attempt = async {
             match connect_and_auth(&sh).await {
                 Ok((sink, stream)) => {
+                    last_err = None;
                     run_session(&sh, sink, stream).await;
                     true
                 }
                 Err(e) => {
-                    tracing::debug!(error = %e, "hub session not established");
+                    let msg = e.to_string();
+                    if last_err.as_deref() == Some(msg.as_str()) {
+                        tracing::debug!(error = %msg, "hub session not established");
+                    } else {
+                        tracing::warn!(error = %msg, "hub session not established");
+                        last_err = Some(msg);
+                    }
                     false
                 }
             }
@@ -790,7 +971,7 @@ async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
             _ = tokio::time::sleep(jitter(backoff)) => {}
             _ = sh.halted() => break,
         }
-        backoff = (backoff * 2).min(sh.timeouts.backoff_max);
+        backoff = next_backoff(backoff, sh.timeouts.backoff_max);
     }
     sh.set_outbound(None);
 }
@@ -838,6 +1019,37 @@ async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     }
 }
 
+/// Longest sleep of the purge task between passes.
+pub const PURGE_POLL: Duration = Duration::from_secs(60);
+
+/// Wait before the next pass of a vacuum cut short.
+pub const VACUUM_RETRY: Duration = Duration::from_secs(1);
+
+/// Purges destroyed elections on its own task (SPEC.md "Retention"): at start-up, after each
+/// destruction and every [`PURGE_POLL`], or [`VACUUM_RETRY`] while a vacuum is unfinished; then
+/// drops their session entries, whether or not they still have a worker.
+async fn purge_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
+    loop {
+        let s = sh.clone();
+        let mut wait = PURGE_POLL;
+        match blocking(move || s.node.core.purge_destroyed(&|| !s.is_halted())).await {
+            Ok((done, vacuum_left)) => {
+                done.iter().for_each(|eid| sh.forget(eid));
+                if vacuum_left {
+                    wait = VACUUM_RETRY;
+                }
+            }
+            Err(NodeError::Stopped) => return,
+            Err(e) => tracing::warn!(error = %e, "purge failed; retrying"),
+        }
+        tokio::select! {
+            _ = sh.node.core.purge_wake.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+            _ = sh.halted() => return,
+        }
+    }
+}
+
 /// Longest sleep of the expiry timer, so a new election's deadline is seen in time.
 pub const EXPIRY_POLL: Duration = Duration::from_secs(5);
 
@@ -870,28 +1082,29 @@ async fn expiry_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 /// elections, then runs the session loop (connect, auth, reconcile, handle pushes, reconnect
 /// with backoff) until shutdown.
 pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
+    config.validate()?;
     let ws_url = config.ws_url()?;
+    // wss needs a process default provider; an already installed one is kept.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     identity::create_data_dir(&config.data_dir)?;
+    let lock = store::lock_data_dir(&config.data_dir)?;
     let sk = identity::load_or_create(&config.data_dir)?;
     let api = HttpHubApi::new(&config.hub_url, config.timeouts.http_timeout)?;
+    let link = api.link();
     let node = Node::open(
         &config.data_dir,
         sk,
         api,
         config.trusted.clone(),
         config.timeouts.clone(),
+        config.proofs.clone(),
     )?
-    .with_validator(config.validator.clone())
-    .with_complaints(
-        config.complaint_prover.clone(),
-        config.complaint_verifier.clone(),
-    )
-    .with_proving_slots(config.proving_slots);
+    .with_proving_slots(config.proving_slots)
+    .with_body_mirrors(config.body_mirrors.clone());
     #[cfg(feature = "test-hooks")]
     let node = node.with_hooks(config.hooks.clone());
     let node = blocking(move || {
         node.destroy_terminal_on_startup()?;
-        node.log_unservable_verified()?;
         Ok(node)
     })
     .await?;
@@ -905,23 +1118,25 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         reconcile_queued: Mutex::default(),
         synced: Mutex::default(),
         workers: Mutex::default(),
-        outbound: Mutex::default(),
-        next_id: AtomicU64::new(1),
-        awaited: Mutex::default(),
+        link,
         upload_retry: Mutex::default(),
         inbound: Arc::default(),
+        latest_offers: Mutex::default(),
+        offer_seq: AtomicU64::new(0),
     });
     let main = vec![
         tokio::spawn(session_loop(sh.clone())),
         tokio::spawn(reconcile_timer(sh.clone())),
         tokio::spawn(progress_ticker(sh.clone())),
         tokio::spawn(expiry_timer(sh.clone())),
+        tokio::spawn(purge_timer(sh.clone())),
     ];
     Ok(WardenHandle {
         warden_id,
         data_dir: config.data_dir,
         shared: sh,
         main,
+        _lock: lock,
     })
 }
 
@@ -930,6 +1145,8 @@ pub struct WardenHandle {
     pub data_dir: PathBuf,
     shared: Arc<Shared<HttpHubApi>>,
     main: Vec<JoinHandle<()>>,
+    /// The data directory's lock, released with the handle.
+    _lock: std::fs::File,
 }
 
 impl WardenHandle {
@@ -977,10 +1194,46 @@ impl WardenHandle {
         let _ = rx.wait_for(|v| *v).await;
     }
 
+    /// The fetch token of the current (or last) session.
+    #[cfg(feature = "test-hooks")]
+    pub fn fetch_token(&self) -> [u8; 32] {
+        self.shared.node.core.fetch_token()
+    }
+
+    /// Elections with body state ([`Node::body_state_elections`]).
+    #[cfg(feature = "test-hooks")]
+    pub fn body_state_elections(&self) -> [usize; 4] {
+        self.shared.node.body_state_elections()
+    }
+
+    /// Store reads of announced elections not known live ([`Node::announce_lookups`]).
+    #[cfg(feature = "test-hooks")]
+    pub fn announce_lookups(&self) -> u64 {
+        self.shared.node.announce_lookups()
+    }
+
     /// Elections that currently hold a worker task and a queue.
     #[cfg(feature = "test-hooks")]
     pub fn election_queues(&self) -> usize {
         lock(&self.shared.queues).len()
+    }
+
+    /// Marks `eid` synced and gives it a complaint upload retry, as a live session would.
+    #[cfg(feature = "test-hooks")]
+    pub fn mark_session_state(&self, eid: ElectionId) {
+        lock(&self.shared.synced).insert(eid);
+        let at = tokio::time::Instant::now();
+        lock(&self.shared.upload_retry).insert((eid, [0; 32]), (1, at));
+    }
+
+    /// The session's `synced` and upload retry entries of `eid`.
+    #[cfg(feature = "test-hooks")]
+    pub fn session_entries(&self, eid: &ElectionId) -> usize {
+        let synced = usize::from(lock(&self.shared.synced).contains(eid));
+        synced
+            + (lock(&self.shared.upload_retry).keys())
+                .filter(|(e, _)| e == eid)
+                .count()
     }
 
     /// Queues a push on its election's queue as the session reader does (never waits, the
@@ -995,7 +1248,7 @@ impl WardenHandle {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
                 bytes: None,
-                received: crate::now_secs(),
+                offer: None,
             },
         ))
     }
@@ -1013,10 +1266,59 @@ impl WardenHandle {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
                 bytes: None,
-                received: crate::now_secs(),
+                offer: None,
             },
         );
         rx.await.unwrap_or(None)
+    }
+}
+
+/// Test hook: the per-election queues of a session over `node`, with no socket and no timers.
+#[cfg(feature = "test-hooks")]
+pub struct ElectionQueues<A: HubApi + 'static> {
+    shared: Arc<Shared<A>>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl<A: HubApi + 'static> ElectionQueues<A> {
+    pub fn new(node: Node<A>, timeouts: NodeTimeouts) -> Self {
+        let shared = Arc::new(Shared {
+            node,
+            ws_url: String::new(),
+            timeouts,
+            stop: watch::Sender::new(false),
+            queues: Mutex::default(),
+            reconcile_queued: Mutex::default(),
+            synced: Mutex::default(),
+            workers: Mutex::default(),
+            link: Arc::default(),
+            upload_retry: Mutex::default(),
+            inbound: Arc::default(),
+            latest_offers: Mutex::default(),
+            offer_seq: AtomicU64::new(0),
+        });
+        ElectionQueues { shared }
+    }
+
+    /// Queues `msg` as the session reader queues a hub push; the answer's receiver, which errs
+    /// if the push is dropped or skipped unanswered. `None` for a push without an election.
+    pub fn push(&self, msg: HubToWarden) -> Option<oneshot::Receiver<Option<WardenToHub>>> {
+        let eid = election_of(&msg)?;
+        let (tx, rx) = oneshot::channel();
+        (self.shared).enqueue_push(eid, msg, Reply::Direct(tx), None);
+        Some(rx)
+    }
+
+    pub fn node(&self) -> &Node<A> {
+        &self.shared.node
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl<A: HubApi + 'static> Drop for ElectionQueues<A> {
+    fn drop(&mut self) {
+        self.shared.stop.send_replace(true);
+        self.shared.abort_workers();
     }
 }
 
@@ -1076,6 +1378,20 @@ mod tests {
         assert!(reserve(&b, 40, 100));
         assert!(!reserve(&b, 1, 100));
         assert_eq!(b.load(Ordering::Acquire), 100);
+    }
+
+    #[test]
+    fn reconnect_delays_double_up_to_the_cap_of_5_s() {
+        let t = NodeTimeouts::default();
+        assert_eq!(t.backoff_max, Duration::from_secs(5));
+        let mut d = t.backoff_min;
+        // However long the hub is away, a warden sleeps at most about 6 s between attempts.
+        for _ in 0..1000 {
+            assert!(jitter(d) <= t.backoff_max.mul_f64(1.2));
+            d = next_backoff(d, t.backoff_max);
+        }
+        assert_eq!(d, t.backoff_max);
+        assert_eq!(next_backoff(Duration::MAX, t.backoff_max), t.backoff_max);
     }
 
     #[test]

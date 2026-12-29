@@ -236,8 +236,9 @@ pub struct CustodyCertificate {
 }
 
 impl CustodyCertificate {
-    /// D6.9 (signature part): every ack matches the certificate fields and verifies, and the
-    /// acks cover >= q **distinct** committee positions. Duplicated signers count once.
+    /// D6.9 (signature part): at most ν acks, each matching the certificate fields, and the
+    /// first ack of each committee position verifies; they cover >= q **distinct** positions.
+    /// A repeated position counts once and its signature is not checked.
     pub fn verify(
         &self,
         params: &ElectionParams,
@@ -249,13 +250,22 @@ impl CustodyCertificate {
         if self.k == 0 {
             return Err(CustodyError::EmptyBatch);
         }
+        // Count first: an honest certificate holds at most one ack per member, so a longer list
+        // costs no signature check.
+        if self.acks.len() > usize::from(params.nu) {
+            return Err(CustodyError::TooManyAcks {
+                got: self.acks.len(),
+                nu: params.nu,
+            });
+        }
         let mut positions = BTreeSet::new();
         for ack in &self.acks {
             if !ack.matches(self) {
                 return Err(CustodyError::AckMismatch);
             }
-            ack.verify(params, trusted)?;
-            positions.insert(ack.index);
+            if positions.insert(ack.index) {
+                ack.verify(params, trusted)?;
+            }
         }
         if positions.len() < usize::from(params.quorum_q) {
             return Err(CustodyError::InsufficientQuorum {
@@ -273,10 +283,21 @@ impl CustodyCertificate {
         trusted: &TrustedWardens,
         packages: &[Vec<u8>],
     ) -> Result<(), CustodyError> {
-        if u32::try_from(packages.len()).ok() != Some(self.k) {
+        self.verify_with_digests(params, trusted, &package_digests(packages))
+    }
+
+    /// D6.9 with the batch's package digests in position order (`GET /batches/{n}/digests`):
+    /// `K` and `D_b` from the digests, then [`Self::verify`].
+    pub fn verify_with_digests(
+        &self,
+        params: &ElectionParams,
+        trusted: &TrustedWardens,
+        digests: &[Digest],
+    ) -> Result<(), CustodyError> {
+        if u32::try_from(digests.len()).ok() != Some(self.k) {
             return Err(CustodyError::CountMismatch);
         }
-        if batch_digest(&self.election_id, &package_digests(packages)) != self.d_b {
+        if batch_digest(&self.election_id, digests) != self.d_b {
             return Err(CustodyError::DigestMismatch);
         }
         self.verify(params, trusted)

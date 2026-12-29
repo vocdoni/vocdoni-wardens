@@ -8,12 +8,14 @@ use wardens_crypto::{
     KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, ballot_ctx, h, signing_message,
 };
 use wardens_protocol::batch::*;
+use wardens_protocol::body::{body_bytes, body_hash};
 use wardens_protocol::ceremony::*;
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::freeze::{Freeze, FreezeAck, counted_set_digest, freeze_ack_body};
 use wardens_protocol::package::*;
 use wardens_protocol::params::Eligibility;
 use wardens_protocol::params::*;
+use wardens_protocol::proofs::{ProofsTree, leaf};
 use wardens_protocol::session::*;
 use wardens_protocol::tally::*;
 
@@ -62,7 +64,7 @@ fn generate() -> String {
         max_value: 10,
         start: 1_000,
         end: 2_000,
-        flags: 0,
+        flags: FLAG_VERIFIED,
         organizer_pk,
         eligibility: Eligibility::Census {
             root: census_root(&census).unwrap(),
@@ -95,20 +97,20 @@ fn generate() -> String {
     let matrix = Matrix::for_election(&eid).unwrap();
     let package =
         build_package(&vks, &matrix, &vid, 1, vks.params.start, &[4, 9], &mut rng).unwrap();
-    let pd = pkg_digest(&package);
-    let env = BallotEnvelope::sign(package.clone(), &voters[0], &mut rng).unwrap();
+    let parsed = parse_full_package(&params, &package).unwrap();
+    let public = parsed.package.to_bytes();
+    let pd = pkg_digest(&public);
+    let env = BallotEnvelope::sign(&params, package.clone(), &voters[0], &mut rng).unwrap();
     let d_b = batch_digest(&eid, &[pd]);
     let head0 = log_head_next(&vks.genesis, 0, &d_b);
     let ack = CustodyAck::create(eid, 0, vks.genesis, d_b, 1, 1, &wardens[0], &mut rng).unwrap();
     let challenge = [0x5A; 32];
     let (_, session_sig) = answer_challenge(&challenge, &wardens[0], &mut rng).unwrap();
-    let report = ExclusionReport::create(eid, 2, head0, vec![pd], &wardens[1], &mut rng).unwrap();
-    let set = ExclusionSet::from_reports(eid, head0, std::slice::from_ref(&report));
+    let set = ExclusionSet::from_digests(eid, head0, [pd]);
     let abstain =
         Abstain::create(eid, 2, head0, set.exclusion_digest, &wardens[1], &mut rng).unwrap();
-    let parsed = parse_package(&params, &package).unwrap();
     let dk1 = KemDecapsKey::from_seed(&seeds[0]);
-    let opening = check_share(&params, &matrix, 1, &dk1, &parsed).unwrap();
+    let opening = check_full_share(&params, &matrix, 1, &dk1, &parsed).unwrap();
     let mut sum = OpeningSum::new(2);
     sum.add(&opening).unwrap();
     let logged = LoggedPackage {
@@ -134,7 +136,7 @@ fn generate() -> String {
     let close = sign_close(&eid, params.start, &organizer, &mut rng).unwrap();
 
     let mut o = Out(vec![
-        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, params v5, package v6). name hex".into(),
+        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, params v5, package v8). name hex".into(),
     ]);
     // Hash table rows.
     o.put("canonical_params", &params.canonical());
@@ -148,6 +150,8 @@ fn generate() -> String {
     parsed.commitments[0].write(&mut c1);
     o.put("commitment.1", &c1);
     o.put("package", &package);
+    o.put("kem_ct.1", &parsed.package.cds[0]);
+    o.put("package_public", &public);
     o.put("pkg_digest", &pd);
     o.put("batch_digest", &d_b);
     o.put("key_set_digest", &vks.key_set_digest);
@@ -186,11 +190,6 @@ fn generate() -> String {
     );
     o.sig("ack", &ack_body(&eid, 0, &vks.genesis, &d_b, 1), &ack.sig);
     o.sig(
-        "exclusion-report",
-        &exclusion_report_body(&eid, 2, &head0, &report.bad),
-        &report.sig,
-    );
-    o.sig(
         "abstain",
         &abstain_body(&eid, 2, &head0, &set.exclusion_digest),
         &abstain.sig,
@@ -220,18 +219,47 @@ fn generate() -> String {
     o.sig("csp-credential", &tuple, &csp_sig);
     let mut sums = CommitmentSums::new(&params);
     sums.add(&parsed).unwrap();
-    let freeze = Freeze {
+    // The protocol 12 freeze, which wardens no longer create: signed here directly.
+    let legacy = Freeze {
         election_id: eid,
         batch_count: 1,
         manifest_head: head0,
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: counted,
         sums_digest: sums.digest(&eid),
+        proofs_root: None,
+    };
+    let legacy_body = freeze_ack_body(&legacy, 1);
+    let legacy_ack = FreezeAck {
+        freeze: legacy.clone(),
+        index: 1,
+        sig: wardens[0]
+            .sign("freeze-ack-sums", &legacy_body, &mut rng)
+            .unwrap(),
+    };
+    o.put("commitment_sums_digest", &legacy.sums_digest);
+    o.sig("freeze-ack-sums", &legacy_body, &legacy_ack.sig);
+    // Protocol 13: the body address of the envelope (public form, a stand-in proof) and the
+    // proofs root, over the counted package and over three fixed leaves.
+    let public_env = BallotEnvelope {
+        package: public.clone(),
+        validity_proof: Some(vec![0xB5; 64]),
+        ..env.clone()
+    };
+    let body = body_bytes(&public_env).unwrap();
+    let bh = body_hash(&body);
+    o.put("body", &body);
+    o.put("body_hash", &bh);
+    o.put("proofs_leaf", &leaf(&pd, &bh));
+    let three = ProofsTree::new((1..=3u8).map(|i| ([i; 32], [i + 0x10; 32])));
+    o.put("proofs_root_3", &three.root());
+    let freeze = Freeze {
+        proofs_root: Some(ProofsTree::new([(pd, bh)]).root()),
+        ..legacy.clone()
     };
     let freeze_ack = FreezeAck::create(freeze.clone(), 1, &wardens[0], &mut rng).unwrap();
-    o.put("commitment_sums_digest", &freeze.sums_digest);
     o.sig(
-        "freeze-ack-sums",
+        "freeze-ack-proofs",
         &freeze_ack_body(&freeze, 1),
         &freeze_ack.sig,
     );
@@ -247,9 +275,9 @@ fn generate() -> String {
     )
     .unwrap();
     ack.verify(&params, &trusted).unwrap();
-    report.verify(&params, &trusted).unwrap();
     abstain.verify(&params, &trusted).unwrap();
     partial.verify(&params, &trusted).unwrap();
+    legacy_ack.verify(&params, &trusted).unwrap();
     freeze_ack.verify(&params, &trusted).unwrap();
     CspPublicKey::from_user_key(&csp.public_key())
         .verify(&eid, &vid, 1, &csp_sig)
@@ -290,12 +318,32 @@ fn d3_vector_decoders_reject_short_long_and_non_canonical() {
     assert!(ElectionParams::decode_canonical(&canon[..canon.len() - 1]).is_err());
     assert!(ElectionParams::decode_canonical(&[canon.as_slice(), &[0]].concat()).is_err());
     let pkg = get("package");
-    assert_eq!(pkg_digest(&pkg).to_vec(), get("pkg_digest"));
-    parse_package(&params, &pkg).unwrap();
-    assert!(parse_package(&params, &pkg[..pkg.len() - 1]).is_err());
-    assert!(parse_package(&params, &[pkg.as_slice(), &[0]].concat()).is_err());
+    let public = get("package_public");
+    // Both forms give the same digest; each decoder refuses the other form.
+    assert_eq!(pkg_digest(&public).to_vec(), get("pkg_digest"));
+    assert_eq!(
+        full_pkg_digest(&params, &pkg).unwrap().to_vec(),
+        get("pkg_digest")
+    );
+    let full = parse_full_package(&params, &pkg).unwrap();
+    assert_eq!(full.cds[0].to_vec(), get("kem_ct.1"));
+    assert_eq!(kem_ct_digest(&full.cts[0]).to_vec(), get("kem_ct.1"));
+    assert_eq!(parse_package(&params, &public).unwrap(), full.package);
+    assert!(parse_package(&params, &pkg).is_err());
+    assert!(parse_full_package(&params, &public).is_err());
+    for form in [pkg.as_slice(), public.as_slice()] {
+        assert!(parse_package(&params, &form[..form.len() - 1]).is_err());
+        assert!(parse_full_package(&params, &form[..form.len() - 1]).is_err());
+        assert!(parse_package(&params, &[form, &[0]].concat()).is_err());
+        assert!(parse_full_package(&params, &[form, &[0]].concat()).is_err());
+    }
+    let layout = PackageLayout::new(&params);
     let mut nc = pkg.clone();
-    let t0 = PackageLayout::new(&params).t0_range(1).unwrap().start;
+    let t0 = layout.t0_range(1).unwrap().start;
+    nc[t0..t0 + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(parse_full_package(&params, &nc).is_err());
+    let mut nc = public.clone();
+    let t0 = layout.public_t0_range(1).unwrap().start;
     nc[t0..t0 + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(parse_package(&params, &nc).is_err());
 }

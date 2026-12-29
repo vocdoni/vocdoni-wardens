@@ -8,7 +8,7 @@ use wardens_sdk::SdkError;
 
 use crate::harness::*;
 
-fn assert_not_open(r: Result<wardens_protocol::wire::BatchCommittedResponse, SdkError>) {
+fn assert_not_open(r: Result<crate::harness::cluster::Committed, SdkError>) {
     match r {
         Err(SdkError::Api(e)) => assert_eq!(e.code, ErrorCode::NotOpen, "{e:?}"),
         other => panic!("expected NotOpen, got {other:?}"),
@@ -36,14 +36,16 @@ async fn ac_e03_close_by_organizer_and_by_scheduler() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
     .await;
     let voters: Vec<u32> = (0..12).collect();
     // A: closed by the organizer long before its end. B: closed by the scheduler at its end.
-    let a = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 3, 600), &voters).await;
-    let b = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 3, 20), &voters).await;
+    let a = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 600), &voters).await;
+    let b = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 20), &voters).await;
     let votes_a: Vec<Vote> = voters
         .iter()
         .map(|n| (*n, vec![u64::from(n % 4), 1]))
@@ -94,4 +96,14 @@ async fn ac_e03_close_by_organizer_and_by_scheduler() {
     assert_eq!(manifest.batch_count, 1);
     c.assert_verified(&b, &expected_b).await;
     c.shutdown().await;
+}
+
+/// The hub's longest close drain ends 10 s before the wardens stop acking ballots received after
+/// `end` (SPEC.md "Ingest queue"), so a drained batch is never refused for lateness.
+#[test]
+fn the_close_drain_ends_inside_the_wardens_close_skew() {
+    assert_eq!(
+        wardens_hub::config::MAX_CLOSE_DRAIN.as_secs() + 10,
+        wardens_node::tally::CLOSE_SKEW
+    );
 }

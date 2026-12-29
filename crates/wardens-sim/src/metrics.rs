@@ -9,7 +9,7 @@ use wardens_crypto::lattice::{
 };
 use wardens_crypto::{Fp, KemDecapsKey, KemSeed, os_rng};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{build_package, check_share, parse_package};
+use wardens_protocol::package::{build_package, check_full_share, parse_full_package};
 use wardens_protocol::params::{ElectionParams, Eligibility, PARAMS_VERSION};
 
 /// Nearest-rank percentile (`p` in 0..=100) of `samples`; 0.0 for an empty slice.
@@ -52,13 +52,46 @@ pub struct AggregateBench {
     pub check_ms: f64,
 }
 
+/// The wardens' body counters (`WardenHandle::metrics`), summed over the running wardens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WardenBodies {
+    pub wardens: usize,
+    /// The sum of every warden's snapshot: labeled fetches, failures and the verified set.
+    pub sum: wardens_node::metrics::Snapshot,
+}
+
+impl WardenBodies {
+    pub fn add(&mut self, s: &wardens_node::metrics::Snapshot) {
+        let t = &mut self.sum;
+        self.wardens += 1;
+        t.bodies_fetched_total += s.bodies_fetched_total;
+        t.body_fetch_failures_total += s.body_fetch_failures_total;
+        for (a, b) in t.bodies_fetched.iter_mut().zip(s.bodies_fetched) {
+            *a += b;
+        }
+        for (ra, rb) in t.body_fetch_failures.iter_mut().zip(s.body_fetch_failures) {
+            for (a, b) in ra.iter_mut().zip(rb) {
+                *a += b;
+            }
+        }
+        t.verified_set_entries += s.verified_set_entries;
+        t.verified_set_evictions_total += s.verified_set_evictions_total;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metrics {
     pub package_bytes: usize,
     pub envelope_bytes: usize,
     pub build_ms: Vec<f64>,
+    /// Bytes of each ballot's validity proof.
+    pub proof_bytes: Vec<usize>,
+    /// Wall time of building every ballot, on all build threads.
+    pub build_wall_secs: f64,
     pub open_nodes: Option<OpenTime>,
     pub open_bench: Option<OpenTime>,
+    /// In-process runs only: a separate warden process opens no metrics socket.
+    pub warden_bodies: Option<WardenBodies>,
     pub aggregate_bench: Option<AggregateBench>,
     pub ack_ms: Vec<f64>,
     pub ballots: usize,
@@ -168,9 +201,9 @@ pub fn check_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) ->
     for _ in 0..n {
         let votes: Vec<u64> = (0..nf).map(|_| rng.random_range(0..=max_value)).collect();
         let bytes = build_package(&keys, &matrix, &[3; 32], 1, params.start, &votes, &mut rng)?;
-        let pkg = parse_package(&params, &bytes)?;
+        let pkg = parse_full_package(&params, &bytes)?;
         let t = Instant::now();
-        let opened = check_share(&params, &matrix, 1, dk, &pkg)?;
+        let opened = check_full_share(&params, &matrix, 1, dk, &pkg)?;
         samples.push(t.elapsed().as_secs_f64() * 1e6);
         drop(opened);
     }

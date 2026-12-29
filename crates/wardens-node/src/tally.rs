@@ -18,15 +18,16 @@ use wardens_crypto::lattice::{LatticeError, Matrix, OpeningSum};
 use wardens_crypto::{Digest, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry, sign_upload};
+use wardens_protocol::error::OpenError;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::kem_ct_digest;
 use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
-    Abstain, CommitmentSums, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, counted_set, final_digests,
+    Abstain, CommitmentSums, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
+    counted_set, final_digests,
 };
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{ErrorCode, FreezeSummary, WardenToHub, decode, encode, hex32};
@@ -40,6 +41,23 @@ use crate::{Core, Node, Outcome, blocking, locked, now_secs};
 
 /// Complaint proofs fetched and checked at once while checking a freeze request.
 const COMPLAINT_CHECKS: usize = 4;
+
+/// Wait before the one retry of a complaint read the hub answered `Busy` or `Unavailable`, or
+/// did not answer: the shortest `Busy` `Retry-After`.
+const COMPLAINT_RETRY: std::time::Duration =
+    std::time::Duration::from_secs(*wardens_protocol::wire::BUSY_RETRY_AFTER_SECS.start());
+
+/// A read that may succeed later: it says nothing about the complaint.
+fn unfetched(e: &NodeError) -> bool {
+    matches!(
+        e,
+        NodeError::Unreachable(_)
+            | NodeError::Hub {
+                code: ErrorCode::Busy | ErrorCode::Unavailable,
+                ..
+            }
+    )
+}
 
 /// Seconds a warden's clock may run behind the hub's: without the organizer's signature it
 /// accepts a close from `params.end - CLOSE_SKEW` on, so the hub can close at most this early.
@@ -60,13 +78,45 @@ fn publish(
     core.with_db(|c| store::publish_once(c, eid, kind, sign))
 }
 
+/// A stored package's `(batch_no, position)`, with its public bytes and this warden's own
+/// ciphertext if it holds both.
+type Stored = ((u32, u32), Option<(Vec<u8>, Vec<u8>)>);
+
+/// What one thread's part of a chunk gives at the tally.
+enum Reopened {
+    Sum(OpeningSum),
+    /// A package is missing or no longer opens: the caller abstains.
+    Unopened,
+    /// The own ciphertexts at these `(batch_no, position)` no longer bind to their `cd_i`.
+    Unbound(Vec<(u32, u32)>),
+}
+
+/// Refuses, so the caller retries after a repair, while this warden lacks the own ciphertext of
+/// a counted package: unavailability is never an abstain or a smaller sum (SPEC.md "Custody").
+fn require_own_cts(
+    core: &Core,
+    row: &ElectionRow,
+    counted: &[LoggedPackage],
+) -> Result<(), NodeError> {
+    let eid = row.election_id;
+    let missing = core.with_db(|c| store::missing_own_cts(c, &eid, counted))?;
+    if missing > 0 {
+        // Destruction deletes them too: say so rather than ask for a repair.
+        core.check_seed_live(row)?;
+        return Err(NodeError::refused(
+            ErrorCode::InvalidState,
+            format!("{missing} own ciphertexts of the counted set are missing here"),
+        ));
+    }
+    Ok(())
+}
+
 /// Counted packages read and opened per round at the tally: bounds the openings held at once.
 pub const REOPEN_CHUNK: usize = 256;
 
-/// Re-opens every counted package from this warden's slot (R3: no per-package secret is stored),
-/// pipelined: the next chunk is read while one is opened and summed in parallel, each thread
-/// summing its own part. `None` if a package is missing or no longer opens (the caller
-/// abstains); all zeroize on drop.
+/// Re-opens every counted package from this warden's slot (R3), pipelined, each thread summing
+/// its own part; all zeroize on drop. `None` if a package is missing or does not open (abstain);
+/// an own ciphertext that no longer binds is dropped and the tally refused (SPEC.md "Custody").
 fn reopen_sum(
     core: &Core,
     row: &ElectionRow,
@@ -83,14 +133,18 @@ fn reopen_sum(
         |e: LatticeError| NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"));
     std::thread::scope(|s| {
         // One chunk ahead at most, so at most three chunks are held at once.
-        let (bytes_tx, bytes_rx) = sync_channel::<Result<Vec<Option<Vec<u8>>>, NodeError>>(1);
+        let (bytes_tx, bytes_rx) = sync_channel::<Result<Vec<Stored>, NodeError>>(1);
         s.spawn(move || {
             for chunk in counted.chunks(REOPEN_CHUNK) {
                 let read = core.check_seed_live(row).and_then(|()| {
                     core.with_db(|c| {
                         chunk
                             .iter()
-                            .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
+                            .map(|p| {
+                                let bytes = store::package_bytes(c, eid, p.batch_no, p.position)?;
+                                let ct = store::own_ct(c, eid, p.batch_no, p.position)?;
+                                Ok(((p.batch_no, p.position), bytes.zip(ct)))
+                            })
                             .collect::<Result<Vec<_>, _>>()
                     })
                 });
@@ -115,19 +169,51 @@ fn reopen_sum(
             let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(threads).max(1)).collect();
             let sums = wardens_protocol::parallel::map(&parts, threads, |part| {
                 let mut sum = OpeningSum::new(lanes);
-                for b in part.iter() {
-                    let opened = b
-                        .as_deref()
-                        .and_then(|b| crate::open_own_slot(params, matrix, index, &dk, b));
-                    let Some(opening) = opened else {
-                        return Ok(None);
+                // Goes on past a fault, so one attempt finds every unbound row of the part.
+                let (mut unbound, mut unopened) = (Vec::new(), false);
+                for (at, b) in part.iter() {
+                    let opened = match b {
+                        Some((b, ct)) => crate::open_own_slot(params, matrix, index, &dk, b, ct),
+                        None => Ok(None),
                     };
-                    sum.add(&opening)?;
+                    match opened {
+                        Ok(Some(opening)) => sum.add(&opening)?,
+                        Err(OpenError::CtMismatch) => unbound.push(*at),
+                        Ok(None) | Err(_) => unopened = true,
+                    }
                 }
-                Ok(Some(sum))
+                Ok(if !unbound.is_empty() {
+                    Reopened::Unbound(unbound)
+                } else if unopened {
+                    Reopened::Unopened
+                } else {
+                    Reopened::Sum(sum)
+                })
             });
+            let mut outcomes = Vec::with_capacity(sums.len());
             for part in sums {
-                let Some(part) = part.map_err(summing)? else {
+                outcomes.push(part.map_err(summing)?);
+            }
+            // A binding fault is repairable, so it goes before an abstain, which is final.
+            let unbound: Vec<(u32, u32)> = (outcomes.iter())
+                .flat_map(|p| match p {
+                    Reopened::Unbound(at) => at.as_slice(),
+                    _ => &[],
+                })
+                .copied()
+                .collect();
+            if !unbound.is_empty() {
+                core.with_db(|c| {
+                    (unbound.iter()).try_for_each(|(n, pos)| store::drop_own_ct(c, eid, *n, *pos))
+                })?;
+                tracing::warn!(election = %hex32(eid), rows = unbound.len(), "own ciphertexts no longer bind; dropped for a repair");
+                return Err(NodeError::refused(
+                    ErrorCode::InvalidState,
+                    "an own ciphertext of the counted set no longer binds here",
+                ));
+            }
+            for part in outcomes {
+                let Reopened::Sum(part) = part else {
                     return Ok(None);
                 };
                 sum.merge(&part).map_err(summing)?;
@@ -137,34 +223,60 @@ fn reopen_sum(
     })
 }
 
-/// The commitment sums of `counted`, from this warden's own copies of the packages, read a
-/// chunk at a time and parsed in parallel: what its freeze ack signs (SPEC.md "Light receipt
-/// check"). Runs on the blocking pool.
+/// The commitment sums of `counted` from this warden's copies of the packages, which its freeze
+/// ack signs (SPEC.md "Light receipt check"), on the blocking pool. An own ciphertext that no
+/// longer binds refuses the ack and is dropped for a repair (SPEC.md "Custody").
 fn commitment_sums(
     core: &Core,
     row: &ElectionRow,
     counted: &[LoggedPackage],
 ) -> Result<CommitmentSums, NodeError> {
     let (eid, params) = (&row.election_id, &row.params);
+    let slot = usize::from(row.my_index).checked_sub(1);
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     let mut sums = CommitmentSums::new(params);
+    let mut unbound = Vec::new();
     for chunk in counted.chunks(REOPEN_CHUNK) {
-        let bytes = core.with_db(|c| {
+        let rows = core.with_db(|c| {
             chunk
                 .iter()
-                .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
-                .collect::<Result<Vec<_>, _>>()
+                .map(|p| {
+                    let bytes = store::package_bytes(c, eid, p.batch_no, p.position)?;
+                    Ok((bytes, store::own_ct(c, eid, p.batch_no, p.position)?))
+                })
+                .collect::<Result<Vec<_>, StoreError>>()
         })?;
-        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| {
-            b.as_deref().map(|b| parse_package(params, b))
+        let parsed = wardens_protocol::parallel::map(&rows, threads, |(b, ct)| {
+            b.as_deref().map(|b| {
+                crate::parse_stored(params, b).map(|pkg| {
+                    let ct = ct.as_deref().map(wardens_crypto::Ciphertext::from_slice);
+                    let cd = slot.and_then(|i| pkg.cds.get(i));
+                    let bound =
+                        matches!((ct, cd), (Some(Ok(ct)), Some(cd)) if kem_ct_digest(&ct) == *cd);
+                    (pkg, bound || core.ct_check_off())
+                })
+            })
         });
-        for pkg in parsed {
-            let pkg = pkg
+        for (pkg, p) in parsed.into_iter().zip(chunk) {
+            let (pkg, bound) = pkg
                 .ok_or_else(|| NodeError::Verify("a counted package is missing here".into()))?
                 .map_err(|e| NodeError::Verify(format!("counted package: {e}")))?;
+            if !bound {
+                unbound.push((p.batch_no, p.position));
+            }
             sums.add(&pkg)
                 .map_err(|e| NodeError::Verify(format!("commitment sums: {e}")))?;
         }
+    }
+    if !unbound.is_empty() {
+        core.with_db(|c| {
+            (unbound.iter()).try_for_each(|(n, pos)| store::drop_own_ct(c, eid, *n, *pos))
+        })?;
+        tracing::warn!(election = %hex32(eid), rows = unbound.len(), "own ciphertexts no longer bind; dropped for a repair, no freeze ack");
+        return Err(NodeError::refused(
+            ErrorCode::InvalidState,
+            "an own ciphertext of the counted set no longer binds here",
+        ));
     }
     Ok(sums)
 }
@@ -191,13 +303,12 @@ fn tamper(core: &Core, sum: &mut OpeningSum, lanes: usize) -> Result<(), NodeErr
         .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))
 }
 
-/// The tally inputs of one publication; in a verified election, the counted set of the acked
-/// freeze.
+/// The tally inputs of one publication, with the counted set of the acked freeze.
 struct TallyInputs {
     manifest_head: Digest,
     exclusion_digest: Digest,
     excluded: Vec<Digest>,
-    acked_counted_set: Option<Digest>,
+    acked_counted_set: Digest,
 }
 
 /// D7.5 over the counted set, then D7.8 publish-once: the aggregate opening of the counted set
@@ -226,11 +337,12 @@ fn tally_and_publish(
     let counted = counted_set(&row.params, &packages, &x)
         .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?;
     let counted_set = counted_set_digest(&eid, &counted);
-    if acked_counted_set.is_some_and(|acked| acked != counted_set) {
+    if acked_counted_set != counted_set {
         return Err(NodeError::Verify(
             "local counted set differs from the acked freeze".into(),
         ));
     }
+    require_own_cts(core, row, &counted)?;
     // D7.5 sit-out rule: any counted package not `ok` here (bad, unopened or missing).
     let all_ok = counted
         .iter()
@@ -347,12 +459,6 @@ fn ready_or_progress(
         }
     }
     if missing > 0 {
-        if core.complaint_prover.is_none() {
-            return Err(NodeError::refused(
-                ErrorCode::InvalidState,
-                "no complaint prover configured; no Ready",
-            ));
-        }
         locked(&core.proving_at_close).insert(eid);
         core.kick_prover(eid);
         let at = u64::try_from(crate::now_ms()).unwrap_or(0);
@@ -389,6 +495,17 @@ impl<A: HubApi> Node<A> {
                 .await
             }
         };
+        // A destroyed election's log is purged: it is at no manifest (SPEC.md "Retention").
+        if self
+            .core
+            .db(move |c| store::secrets_destroyed(c, &eid))
+            .await?
+        {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "the election's seed is destroyed; its log is not kept",
+            ));
+        }
         if at(self).await? {
             return Ok(());
         }
@@ -457,6 +574,7 @@ impl<A: HubApi> Node<A> {
             .db(move |c| {
                 // Rechecked under the DB lock, so no commit lands between the check and the bind.
                 let at = store::election(c, &eid)?
+                    .filter(|r| !r.secrets_destroyed)
                     .and_then(|r| r.genesis)
                     .map(|g| store::committed_count_and_head(c, &eid, &g))
                     .transpose()?;
@@ -500,102 +618,30 @@ impl<A: HubApi> Node<A> {
         self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)
             .await?;
         self.open_all(eid).await?;
+        // SPEC.md "Custody": the Ready is signed once, so not over packages left unopened for
+        // want of their own ciphertext; the next poll repairs the row first, then retries.
+        let (core, row2) = (self.core.clone(), row.clone());
+        blocking(move || {
+            let log = core.with_db(|c| store::logged_packages(c, &eid))?;
+            let unopened: Vec<LoggedPackage> =
+                (log.into_iter().filter(|(_, s)| s.is_none()).map(|(p, _)| p)).collect();
+            require_own_cts(&core, &row2, &unopened)
+        })
+        .await?;
         let core = self.core.clone();
         let manifest = m.clone();
         let msg = blocking(move || {
-            let msg = if row.params.verified() {
-                ready_or_progress(&core, &row, &manifest)?
-            } else {
-                let bad = core.with_db(|c| store::bad_digests(c, &eid))?;
-                let (head, index) = (manifest.manifest_head, row.my_index);
-                let r = ExclusionReport::create(eid, index, head, bad, &core.sk, &mut os_rng())?;
-                WardenToHub::ExclusionReport(r)
-            };
+            let msg = ready_or_progress(&core, &row, &manifest)?;
             // Progress is not stored: the next call reports the count then.
             if matches!(msg, WardenToHub::Progress(_)) {
                 return Ok(msg);
             }
             let bytes = core.with_db(|c| store::store_report(c, &eid, &encode(&msg)?))?;
-            tracing::info!(election = %hex32(&eid), "Ready or exclusion report stored");
+            tracing::info!(election = %hex32(&eid), "Ready stored");
             Ok(decode(&bytes)?)
         })
         .await?;
         Ok(Outcome::Reply(msg))
-    }
-
-    pub(crate) async fn on_exclusion_set(&self, set: &ExclusionSet) -> Result<Outcome, NodeError> {
-        let eid = set.election_id;
-        let row = self
-            .core
-            .db(move |c| store::election(c, &eid))
-            .await?
-            .ok_or_else(|| NodeError::refused(ErrorCode::NotFound, "unknown election"))?;
-        if row.params.verified() {
-            return Err(NodeError::refused(
-                ErrorCode::InvalidState,
-                "a verified election tallies only under a freeze certificate",
-            ));
-        }
-        set.check()
-            .map_err(|e| NodeError::refused(ErrorCode::BadRequest, e.to_string()))?;
-        let s = set.clone();
-        let bound = self
-            .core
-            .db(move |c| {
-                // Preflight F9: without a bound manifest the set is refused and binds nothing.
-                let Some(manifest) = store::bound_manifest(c, &eid)? else {
-                    return Ok(None);
-                };
-                if store::is_halted(c, &eid)? {
-                    return Ok(Some((manifest, Binding::Conflict)));
-                }
-                let b = store::bind_exclusion(c, &s)?;
-                if b != Binding::Conflict && row.hub_state != ElectionState::Tallying {
-                    store::set_hub_state(c, &eid, ElectionState::Tallying)?;
-                }
-                Ok(Some((manifest, b)))
-            })
-            .await?;
-        let Some(((batch_count, _), binding)) = bound else {
-            return Err(NodeError::refused(
-                ErrorCode::InvalidState,
-                "no manifest bound; exclusion set refused",
-            ));
-        };
-        if binding == Binding::Conflict {
-            return Err(conflicting(
-                "exclusion set differs from the bound one; election halted",
-            ));
-        }
-        if let Some(bytes) = self.core.db(move |c| store::stored_output(c, &eid)).await? {
-            return Ok(Outcome::Reply(decode(&bytes)?));
-        }
-        let (manifest_head, exclusion_digest, excluded) = self
-            .core
-            .db(move |c| store::bound_tally_inputs(c, &eid))
-            .await?
-            .ok_or(NodeError::Store(StoreError::Corrupt("bound tally inputs")))?;
-        self.ensure_at_manifest(eid, batch_count, manifest_head)
-            .await?;
-        self.open_all(eid).await?;
-
-        let core = self.core.clone();
-        let inputs = TallyInputs {
-            manifest_head,
-            exclusion_digest,
-            excluded,
-            acked_counted_set: None,
-        };
-        let bytes = blocking(move || tally_and_publish(&core, &row, inputs)).await?;
-        #[cfg(feature = "test-hooks")]
-        if self
-            .core
-            .crash_at(crate::hooks::NodeCrashPoint::AfterOutputCommit)
-        {
-            return Ok(Outcome::Silent);
-        }
-        tracing::info!(election = %hex32(&eid), "tally output published");
-        Ok(Outcome::Reply(decode(&bytes)?))
     }
 
     async fn verified_row(&self, eid: ElectionId) -> Result<ElectionRow, NodeError> {
@@ -604,12 +650,6 @@ impl<A: HubApi> Node<A> {
             .db(move |c| store::election(c, &eid))
             .await?
             .ok_or_else(|| NodeError::refused(ErrorCode::NotFound, "unknown election"))?;
-        if !row.params.verified() {
-            return Err(NodeError::refused(
-                ErrorCode::InvalidState,
-                "not a verified election",
-            ));
-        }
         Ok(row)
     }
 
@@ -693,8 +733,9 @@ impl<A: HubApi> Node<A> {
             .await
     }
 
-    /// The upload of this warden's stored complaint against `digest`.
-    pub(crate) async fn complaint_message(
+    /// The upload of this warden's stored complaint against `digest`. Signed once per upload
+    /// in progress: retries re-send the signature kept until [`Node::upload_settled`].
+    pub async fn complaint_message(
         &self,
         eid: &ElectionId,
         digest: Digest,
@@ -710,10 +751,18 @@ impl<A: HubApi> Node<A> {
         let (Some(index), Some(proof)) = found else {
             return Ok(None);
         };
+        let kept = locked(&self.core.upload_sigs).get(&(id, digest)).cloned();
         // Signed, so the hub refuses this warden only on its own word (ADV-05).
         let core = self.core.clone();
         blocking(move || {
-            let sig = sign_upload(&id, index, &digest, &proof, &core.sk, &mut os_rng())?;
+            let sig = match kept {
+                Some(sig) => sig,
+                None => {
+                    let sig = sign_upload(&id, index, &digest, &proof, &core.sk, &mut os_rng())?;
+                    locked(&core.upload_sigs).insert((id, digest), sig.clone());
+                    sig
+                }
+            };
             Ok(Some(WardenToHub::Complaint {
                 election_id: id,
                 index,
@@ -723,6 +772,11 @@ impl<A: HubApi> Node<A> {
             }))
         })
         .await
+    }
+
+    /// The upload against `digest` got a final answer: its kept signature is dropped.
+    pub(crate) fn upload_settled(&self, eid: &ElectionId, digest: &Digest) {
+        locked(&self.core.upload_sigs).remove(&(*eid, *digest));
     }
 
     /// The hub's freeze request: its summary and each Ready fetched on its own, once the
@@ -793,6 +847,21 @@ impl<A: HubApi> Node<A> {
             let opens = counted
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
+            // The proofs root binds the bodies this warden checked (SPEC.md "Verified tally").
+            let hashes = core.with_db(|c| store::body_hashes(c, &eid, &counted))?;
+            let pairs = (counted.iter().zip(hashes))
+                .map(|(p, h)| Some((p.digest, h?)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    NodeError::refused(
+                        ErrorCode::InvalidState,
+                        "a counted package has no body address stored here",
+                    )
+                })?;
+            r.check_proofs_root(&pairs).map_err(|e| {
+                NodeError::refused(ErrorCode::BadRequest, format!("freeze request: {e}"))
+            })?;
+            require_own_cts(&core, &row2, &counted)?;
             // r acks then vouch for the sums a light check uses (SPEC.md "Light receipt check").
             freeze
                 .check_sums(&commitment_sums(&core, &row2, &counted)?)
@@ -828,14 +897,23 @@ impl<A: HubApi> Node<A> {
             .map(|(d, listings)| {
                 let (eks, params, matrix) = (eks.clone(), row.params.clone(), matrix.clone());
                 async move {
-                    let mut last = None;
+                    let (mut last, mut not_fetched) = (None, None);
                     for (i, e) in listings {
                         let key = (eid, i, e.digest, e.proof_digest);
                         if locked(&self.core.checked_complaints).contains(&key) {
                             return Ok(());
                         }
-                        let proof = match self.api.complaint(&eid, i, &e.digest).await {
+                        let mut got = self.api.complaint(&eid, i, &e.digest).await;
+                        if got.as_ref().is_err_and(unfetched) {
+                            tokio::time::sleep(COMPLAINT_RETRY).await;
+                            got = self.api.complaint(&eid, i, &e.digest).await;
+                        }
+                        let proof = match got {
                             Ok(p) => p,
+                            Err(err) if unfetched(&err) => {
+                                not_fetched = Some(err.to_string());
+                                continue;
+                            }
                             Err(err) => {
                                 last = Some(err.to_string());
                                 continue;
@@ -853,13 +931,13 @@ impl<A: HubApi> Node<A> {
                                     store::committed_package_by_digest(c, &eid, &e.digest)
                                 })?
                                 .ok_or_else(|| NodeError::Verify("not in this log".into()))?;
-                            let pkg = parse_package(&params, &bytes)
+                            let pkg = crate::parse_stored(&params, &bytes)
                                 .map_err(|x| NodeError::Verify(x.to_string()))?;
                             let ek = usize::from(i)
                                 .checked_sub(1)
                                 .and_then(|k| eks.get(k))
                                 .ok_or_else(|| NodeError::Verify("index".into()))?;
-                            let verifier = core.complaint_verifier.as_deref();
+                            let verifier = Some(&*core.complaint_verifier);
                             check_entry(&params, &matrix, i, &e, ek, &pkg, &proof, verifier)
                                 .map_err(|x| NodeError::Verify(x.to_string()))?;
                             locked(&core.checked_complaints).insert(key);
@@ -870,6 +948,16 @@ impl<A: HubApi> Node<A> {
                             Ok(()) => return Ok(()),
                             Err(err) => last = Some(err.to_string()),
                         }
+                    }
+                    // A listing not read may hold the valid complaint: the reconcile timer retries.
+                    if let Some(err) = not_fetched {
+                        return Err(NodeError::refused(
+                            ErrorCode::Busy,
+                            format!(
+                                "freeze request: complaint for excluded package {} not read: {err}",
+                                hex32(&d)
+                            ),
+                        ));
                     }
                     Err(NodeError::refused(
                         ErrorCode::BadRequest,
@@ -1069,9 +1157,16 @@ impl<A: HubApi> Node<A> {
             manifest_head,
             exclusion_digest,
             excluded,
-            acked_counted_set: Some(freeze.counted_set_digest),
+            acked_counted_set: freeze.counted_set_digest,
         };
         let bytes = blocking(move || tally_and_publish(&core, &row, inputs)).await?;
+        #[cfg(feature = "test-hooks")]
+        if self
+            .core
+            .crash_at(crate::hooks::NodeCrashPoint::AfterOutputCommit)
+        {
+            return Ok(Outcome::Silent);
+        }
         tracing::info!(election = %hex32(&eid), "verified tally output published");
         Ok(Outcome::Reply(decode(&bytes)?))
     }

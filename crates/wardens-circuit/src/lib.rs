@@ -6,6 +6,8 @@ pub mod bounded;
 pub mod bus;
 pub mod circuit;
 pub mod config;
+#[cfg(test)]
+mod cost_tests;
 pub mod groups;
 pub mod ring;
 #[cfg(any(test, feature = "security"))]

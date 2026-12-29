@@ -1,0 +1,12 @@
+# The JavaScript side of the repository: the web explorer and the TypeScript SDK it is built on.
+packages:
+  - apps/*
+  - packages/*
+
+# esbuild's postinstall links the binary that vite, rollup-plugin-esbuild and `chakra typegen` call.
+allowBuilds:
+  esbuild: true
+
+# @typescript-eslint 6.x pins minimatch 9.0.3, which has a ReDoS advisory fixed in 9.0.7.
+overrides:
+  "minimatch@9.0.3": 9.0.7

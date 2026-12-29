@@ -1,13 +1,16 @@
-//! Batch admission (D6.2, AC-E11): per-envelope checks before anything is offered to wardens.
+//! Admission (D6.2, AC-E11): per-envelope checks before anything is queued or offered to wardens.
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wardens_protocol::admission::{check_cast_at, check_eligibility, check_proof};
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::package::{BallotEnvelope, PackageForm};
 use wardens_protocol::params::{Census, ElectionParams};
+use wardens_protocol::tally::CommitmentSums;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::AdmissionError;
 use wardens_protocol::{Digest, VoterId};
+
+use crate::store::QueueIn;
 
 /// Upper bound on one batch's admission threads: the ballot-proof check's ceiling
 /// (`MAX_PROOF_THREADS`), so both follow the machine up to the same cap.
@@ -15,123 +18,168 @@ const MAX_ADMIT_THREADS: usize = wardens_protocol::validator::MAX_PROOF_THREADS;
 /// The smallest envelope count worth a thread.
 const MIN_CHUNK: usize = 8;
 
-/// An admitted batch, in submission order. Each envelope keeps its voter key and signature,
-/// which every warden checks again; `digests`, `voter_ids` and `nonces` follow its order.
+/// A batch in custody, in submission order: per package its voter-signed `cast_at`, digest,
+/// body address, voter, nonce and ciphertexts `ct_1..ct_ν`, which only the hub keeps (SPEC.md
+/// "Custody"). The envelopes stay in their bodies; `sums` is their commitment sums if known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedBatch {
-    pub envelopes: Vec<BallotEnvelope>,
+    pub cast_ats: Vec<u64>,
     pub digests: Vec<Digest>,
+    pub body_hashes: Vec<Digest>,
     pub voter_ids: Vec<VoterId>,
     pub nonces: Vec<[u8; 32]>,
+    pub cts: Vec<Vec<Vec<u8>>>,
+    /// The commitment sums of exactly these packages; `None` once one is removed or added
+    /// unsummed, and the commit then sums the packages again from their bodies.
+    pub sums: Option<CommitmentSums>,
 }
 
 impl AdmittedBatch {
     pub fn with_capacity(n: usize) -> AdmittedBatch {
         AdmittedBatch {
-            envelopes: Vec::with_capacity(n),
+            cast_ats: Vec::with_capacity(n),
             digests: Vec::with_capacity(n),
+            body_hashes: Vec::with_capacity(n),
             voter_ids: Vec::with_capacity(n),
             nonces: Vec::with_capacity(n),
+            cts: Vec::with_capacity(n),
+            sums: None,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.envelopes.len()
+        self.digests.len()
     }
 
-    /// Keeps the envelopes for which `keep(digest)` holds, in order.
+    /// Keeps the packages for which `keep(digest)` holds, in order; a removal drops `sums`.
     pub fn retain(&mut self, keep: impl Fn(&Digest) -> bool) {
         let n = self.len();
         let old = std::mem::replace(self, AdmittedBatch::with_capacity(n));
         let rows = old
-            .envelopes
+            .cast_ats
             .into_iter()
-            .zip(old.digests)
-            .zip(old.voter_ids.into_iter().zip(old.nonces));
-        for ((env, d), (vid, nonce)) in rows {
+            .zip(old.digests.into_iter().zip(old.body_hashes))
+            .zip(old.voter_ids.into_iter().zip(old.nonces))
+            .zip(old.cts);
+        for (((at, (d, h)), (vid, nonce)), cts) in rows {
             if keep(&d) {
-                self.push(env, d, vid, nonce);
+                self.push(at, d, h, vid, nonce, cts);
             }
         }
+        if self.len() == n {
+            self.sums = old.sums;
+        }
     }
 
+    /// Appends one package; `sums` is left as it is, so the caller sets or drops it.
     pub fn push(
         &mut self,
-        env: BallotEnvelope,
+        cast_at: u64,
         digest: Digest,
+        body_hash: Digest,
         voter_id: VoterId,
         nonce: [u8; 32],
+        cts: Vec<Vec<u8>>,
     ) {
-        self.envelopes.push(env);
+        self.cast_ats.push(cast_at);
         self.digests.push(digest);
+        self.body_hashes.push(body_hash);
         self.voter_ids.push(voter_id);
         self.nonces.push(nonce);
+        self.cts.push(cts);
     }
 
-    /// Test hook of a dishonest hub that skips admission: nothing is checked.
+    /// Test hook of a dishonest hub that skips admission: each envelope is queued unchecked, its
+    /// full-form package split into the public form and its ciphertexts; one that does not parse
+    /// is kept as is, under the digest of its raw bytes, with no ciphertext.
     #[cfg(feature = "test-hooks")]
-    pub fn unchecked(envelopes: Vec<BallotEnvelope>) -> AdmittedBatch {
-        let mut b = AdmittedBatch::with_capacity(envelopes.len());
-        for env in envelopes {
-            b.push_unchecked(env);
-        }
-        b
-    }
-
-    /// Test hook: appends `env` with its digest, voter id and nonce read from its bytes.
-    #[cfg(feature = "test-hooks")]
-    pub fn push_unchecked(&mut self, env: BallotEnvelope) {
-        let field = |at: usize| {
-            env.package
-                .get(at..at + 32)
-                .and_then(|s| s.try_into().ok())
-                .unwrap_or([0; 32])
-        };
-        let (vid, nonce) = (field(33), field(65));
-        let digest = wardens_protocol::package::pkg_digest(&env.package);
-        self.push(env, digest, vid, nonce);
+    pub fn unchecked(params: &ElectionParams, envelopes: Vec<BallotEnvelope>) -> Vec<QueueIn> {
+        envelopes
+            .into_iter()
+            .map(|mut env| {
+                let field = |at: usize| {
+                    env.package
+                        .get(at..at + 32)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 32])
+                };
+                let (voter_id, nonce) = (field(33), field(65));
+                let (digest, cts) =
+                    match wardens_protocol::package::parse_full_package(params, &env.package) {
+                        Ok(full) => {
+                            env.package = full.package.to_bytes();
+                            let cts = full.cts.iter().map(|c| c.as_bytes().to_vec()).collect();
+                            (full.package.digest(), cts)
+                        }
+                        Err(_) => (
+                            wardens_protocol::package::pkg_digest(&env.package),
+                            Vec::new(),
+                        ),
+                    };
+                QueueIn {
+                    cast_at: wardens_protocol::package::header_cast_at(&env.package).unwrap_or(0),
+                    digest,
+                    voter_id,
+                    nonce,
+                    envelope: env,
+                    cts,
+                }
+            })
+            .collect()
     }
 }
 
-/// `check_envelope`, with a `cast_at` at most `CLOCK_SKEW` ahead of `now` (unix seconds), on
-/// every envelope, then in-batch duplicates (DuplicatePackage, ReusedNonce) in order, so the
-/// outcome does not depend on the thread count. `census` is `None` in CSP mode; the voter cap is
-/// the worker's. CPU-bound: run it in `spawn_blocking`.
-pub fn admit_owned(
+/// `check_envelope` (`cast_at` at most `CLOCK_SKEW` past `now`) on each envelope, then repeats
+/// within the request in order, whatever the thread count: per envelope what the queue stores, or
+/// why it is refused. `census` is `None` in CSP mode. CPU-bound: run it in `spawn_blocking`.
+pub fn admit_each(
     params: &ElectionParams,
     census: Option<&Census>,
     validator: &dyn BallotValidator,
     envelopes: Vec<BallotEnvelope>,
     now: u64,
-) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
+) -> Vec<Result<QueueIn, AdmissionError>> {
     let checked = check_all(params, census, validator, &envelopes, now);
-    let mut errors = Vec::new();
-    let mut batch = AdmittedBatch::with_capacity(envelopes.len());
     let mut seen_digests = HashSet::new();
     let mut seen_nonces = HashSet::new();
-    for (pos, (env, res)) in envelopes.into_iter().zip(checked).enumerate() {
-        let pos = u32::try_from(pos).unwrap_or(u32::MAX);
-        match res {
-            Err(e) => errors.push((pos, e)),
-            Ok((digest, vid, nonce)) => {
-                if !seen_digests.insert(digest) {
-                    errors.push((pos, AdmissionError::DuplicatePackage));
-                } else if !seen_nonces.insert((vid, nonce)) {
-                    errors.push((pos, AdmissionError::ReusedNonce));
-                } else {
-                    batch.push(env, digest, vid, nonce);
-                }
+    let mut out = Vec::with_capacity(envelopes.len());
+    for (mut env, res) in envelopes.into_iter().zip(checked) {
+        out.push(res.and_then(|a| {
+            if !seen_digests.insert(a.digest) {
+                return Err(AdmissionError::DuplicatePackage);
             }
-        }
+            if !seen_nonces.insert((a.voter_id, a.nonce)) {
+                return Err(AdmissionError::ReusedNonce);
+            }
+            // The envelope goes on in the public form, nothing else changed; the ciphertexts
+            // stay with the hub (SPEC.md "Custody").
+            env.package = a.public;
+            Ok(QueueIn {
+                digest: a.digest,
+                voter_id: a.voter_id,
+                nonce: a.nonce,
+                cast_at: a.cast_at,
+                envelope: env,
+                cts: a.cts,
+            })
+        }));
     }
-    if errors.is_empty() {
-        Ok(batch)
-    } else {
-        Err(errors)
-    }
+    out
 }
 
-type Checked = Result<(Digest, VoterId, [u8; 32]), AdmissionError>;
+/// What admission keeps of one envelope that passed: its digest, voter id, nonce and `cast_at`,
+/// its package's public form and its ciphertexts.
+#[derive(Debug, PartialEq, Eq)]
+struct Admitted {
+    digest: Digest,
+    voter_id: VoterId,
+    nonce: [u8; 32],
+    cast_at: u64,
+    public: Vec<u8>,
+    cts: Vec<Vec<u8>>,
+}
+
+type Checked = Result<Admitted, AdmissionError>;
 
 /// Extra admission threads alive across all batches, capped at the core count so concurrent
 /// admissions neither oversubscribe the cores nor multiply OS threads per batch.
@@ -211,11 +259,18 @@ fn check_one(
     env: &BallotEnvelope,
     now: u64,
 ) -> Checked {
-    let e = check_eligibility(params, census, env)?;
+    let e = check_eligibility(params, census, env, PackageForm::Full)?;
     check_cast_at(e.package.cast_at, now)?;
     check_proof(params, validator, &e, env.validity_proof.as_deref())
         .map_err(|_| AdmissionError::InvalidProof)?;
-    Ok((e.digest, e.package.voter_id, e.package.nonce))
+    Ok(Admitted {
+        digest: e.digest,
+        voter_id: e.package.voter_id,
+        nonce: e.package.nonce,
+        cast_at: e.package.cast_at,
+        public: e.package.to_bytes(),
+        cts: e.cts.iter().map(|c| c.as_bytes().to_vec()).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -224,8 +279,8 @@ mod tests {
 
     #[test]
     fn every_envelope_is_checked_once_in_order() {
+        use wardens_ballot::testing::DigestBoundProof;
         use wardens_protocol::params::{Eligibility, PARAMS_VERSION};
-        use wardens_protocol::validator::NoProofValidator;
         let params = ElectionParams {
             version: PARAMS_VERSION,
             election_id: [1; 32],
@@ -259,9 +314,12 @@ mod tests {
             .collect();
         let one: Vec<_> = envs
             .iter()
-            .map(|e| check_one(&params, None, &NoProofValidator, e, 0))
+            .map(|e| check_one(&params, None, &DigestBoundProof::new(), e, 0))
             .collect();
-        assert_eq!(check_all(&params, None, &NoProofValidator, &envs, 0), one);
+        assert_eq!(
+            check_all(&params, None, &DigestBoundProof::new(), &envs, 0),
+            one
+        );
     }
 
     #[test]

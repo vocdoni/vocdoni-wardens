@@ -1,4 +1,4 @@
-//! Close, exclusion and tally (D7): manifest, reports, exclusion set, selection, partials,
+//! Close, exclusion and tally (D7): manifest, exclusion set, selection, partials,
 //! interpolation and the consistency check.
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,34 +31,6 @@ fn sorted_unique(xs: &[Digest]) -> bool {
     xs.windows(2).all(|w| matches!(w, [a, b] if a < b))
 }
 
-/// Body of tag `exclusion-report`: `election_id || i || manifest_head || count || bad sorted`.
-pub fn exclusion_report_body(
-    election_id: &ElectionId,
-    index: u8,
-    manifest_head: &Digest,
-    bad: &[Digest],
-) -> Vec<u8> {
-    let mut w = Writer::with_capacity(69 + 32 * bad.len());
-    w.raw(election_id)
-        .u8(index)
-        .raw(manifest_head)
-        .len_prefix(bad.len());
-    for d in bad {
-        w.raw(d);
-    }
-    w.finish()
-}
-
-/// `ExclusionReport` (D7.2): the reporting warden's `bad_transport` pkgDigests, sorted.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExclusionReport {
-    pub election_id: ElectionId,
-    pub index: u8,
-    pub manifest_head: Digest,
-    pub bad: Vec<Digest>,
-    pub sig: Vec<u8>,
-}
-
 pub(crate) fn verify_warden_sig(
     params: &ElectionParams,
     trusted: &TrustedWardens,
@@ -70,53 +42,6 @@ pub(crate) fn verify_warden_sig(
     let member = params.member(index).ok_or(TallyError::BadIndex(index))?;
     let pk = trusted.get(member).ok_or(TallyError::UntrustedSigner)?;
     pk.verify(tag, body, sig).map_err(TallyError::Signature)
-}
-
-impl ExclusionReport {
-    pub fn create<R: CryptoRng + ?Sized>(
-        election_id: ElectionId,
-        index: u8,
-        manifest_head: Digest,
-        mut bad: Vec<Digest>,
-        sk: &WardenSigningKey,
-        rng: &mut R,
-    ) -> Result<ExclusionReport, wardens_crypto::CryptoError> {
-        bad.sort_unstable();
-        bad.dedup();
-        let body = exclusion_report_body(&election_id, index, &manifest_head, &bad);
-        let sig = sk.sign(st::EXCLUSION_REPORT, &body, rng)?;
-        Ok(ExclusionReport {
-            election_id,
-            index,
-            manifest_head,
-            bad,
-            sig,
-        })
-    }
-
-    pub fn verify(
-        &self,
-        params: &ElectionParams,
-        trusted: &TrustedWardens,
-    ) -> Result<(), TallyError> {
-        if self.election_id != params.election_id || !sorted_unique(&self.bad) {
-            return Err(TallyError::MismatchedInputs);
-        }
-        let body = exclusion_report_body(
-            &self.election_id,
-            self.index,
-            &self.manifest_head,
-            &self.bad,
-        );
-        verify_warden_sig(
-            params,
-            trusted,
-            self.index,
-            st::EXCLUSION_REPORT,
-            &body,
-            &self.sig,
-        )
-    }
 }
 
 /// `exclusion_digest = H("exclusion", election_id || manifest_head || count || X sorted)`.
@@ -139,43 +64,7 @@ pub struct ExclusionSet {
 }
 
 impl ExclusionSet {
-    /// `X` = union of the reports frozen by the hub (reports must already be verified).
-    pub fn from_reports(
-        election_id: ElectionId,
-        manifest_head: Digest,
-        reports: &[ExclusionReport],
-    ) -> ExclusionSet {
-        Self::from_reports_min(election_id, manifest_head, reports, 1)
-    }
-
-    /// `X` = digests named by at least `min_reports` distinct report indices; a repeated index
-    /// counts once.
-    pub fn from_reports_min(
-        election_id: ElectionId,
-        manifest_head: Digest,
-        reports: &[ExclusionReport],
-        min_reports: usize,
-    ) -> ExclusionSet {
-        let mut by: BTreeMap<Digest, BTreeSet<u8>> = BTreeMap::new();
-        for r in reports {
-            for d in &r.bad {
-                by.entry(*d).or_default().insert(r.index);
-            }
-        }
-        let excluded: Vec<Digest> = by
-            .into_iter()
-            .filter(|(_, who)| who.len() >= min_reports)
-            .map(|(d, _)| d)
-            .collect();
-        ExclusionSet {
-            exclusion_digest: exclusion_digest(&election_id, &manifest_head, &excluded),
-            election_id,
-            manifest_head,
-            excluded,
-        }
-    }
-
-    /// `X` = the given digests (verified mode: the union of the frozen Ready lists).
+    /// `X` = the given digests: the union of the frozen Ready lists.
     pub fn from_digests(
         election_id: ElectionId,
         manifest_head: Digest,

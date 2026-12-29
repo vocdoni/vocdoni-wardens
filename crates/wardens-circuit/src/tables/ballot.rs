@@ -1081,7 +1081,8 @@ mod tests {
         let terminal = |p: &Proved, i: usize| p.proof.lookup_terminals[i].map(|t| t.0);
         let unmasked = |p: &Proved, i: usize| {
             let pvs = vec![vec![]; airs.len()];
-            unmasked_terminal(&airs, i, &p.traces, &pvs, &p.proof, &p.pd.common)
+            let public = PublicConfig::new();
+            unmasked_terminal(&public, &airs, i, &p.traces, &pvs, &p.proof, &p.pd.common)
         };
 
         let on = prove_verify(&airs, traces.clone(), Some(&RingValues::seeded(2, 11))).unwrap();

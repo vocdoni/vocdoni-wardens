@@ -1,0 +1,34 @@
+[package]
+name = "wardens-daemons"
+description = "The wardens-hub and warden daemons, with the ballot STARK validator and the complaint proofs injected"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Multithreaded complaint proving; release builds enable it. Not default, so workspace tests
+# stay single-threaded.
+parallel = ["wardens-complaint/parallel"]
+
+[dependencies]
+wardens-ballot.workspace = true
+wardens-circuit.workspace = true
+wardens-complaint.workspace = true
+wardens-hub.workspace = true
+wardens-node.workspace = true
+wardens-protocol.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal"] }
+hex.workspace = true
+blake3.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+wardens-crypto.workspace = true
+wardens-ballot = { workspace = true, features = ["testing"] }
+wardens-sdk.workspace = true
+rand.workspace = true

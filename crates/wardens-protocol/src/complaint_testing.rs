@@ -22,7 +22,7 @@ pub fn complaint_tag(
     ctx: &Digest,
     claim: &ComplaintClaim,
 ) -> Vec<u8> {
-    let claim = encode_complaint(claim, &[]);
+    let claim = encode_complaint(claim, ct, &[]);
     h(
         "test-complaint",
         &[&[index], ek, ct.as_bytes(), ctx, &claim],

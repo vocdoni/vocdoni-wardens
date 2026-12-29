@@ -23,6 +23,7 @@ p3-fri.workspace = true
 p3-goldilocks.workspace = true
 p3-lookup.workspace = true
 p3-matrix.workspace = true
+p3-maybe-rayon = "=0.8.0"
 p3-merkle-tree.workspace = true
 p3-symmetric.workspace = true
 p3-uni-stark.workspace = true
@@ -38,6 +39,8 @@ p3-security = { workspace = true, optional = true }
 security = ["dep:p3-security"]
 # Exposes `blind::unmasked_terminal` to other crates' tests.
 test-utils = []
+# Multithreaded Plonky3, as release builds unify it in; for the concurrent-provers test.
+parallel = ["p3-maybe-rayon/parallel"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
@@ -47,3 +50,4 @@ wardens-ballot = { workspace = true, features = ["testing"] }
 p3-security.workspace = true
 p3-keccak.workspace = true
 p3-keccak-air.workspace = true
+rayon = "1.12"

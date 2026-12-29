@@ -1,5 +1,7 @@
 //! A bounded pool of scoped threads for proof checks (ballot proofs, complaints).
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, PoisonError};
 
 /// The machine's parallelism, at most `max` and at least 1.
@@ -10,9 +12,24 @@ pub fn threads(max: usize) -> usize {
         .max(1)
 }
 
+/// [`first_failure`] on wasm32, which spawns no thread: in order, on the caller's thread, which
+/// is where every failed spawn would leave the work anyway.
+#[cfg(target_arch = "wasm32")]
+pub fn first_failure<T: Sync, E: Send>(
+    items: &[T],
+    _threads: usize,
+    check: impl Fn(&T) -> Result<(), E> + Sync,
+) -> Result<(), (usize, E)> {
+    for (i, item) in items.iter().enumerate() {
+        check(item).map_err(|e| (i, e))?;
+    }
+    Ok(())
+}
+
 /// Runs `check` on every item on up to `threads` threads and returns the error of the lowest
 /// failing position, which does not depend on scheduling: positions are handed out in order,
 /// and a thread stops only past a known failure, so every lower position is still checked.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn first_failure<T: Sync, E: Send>(
     items: &[T],
     threads: usize,
@@ -50,7 +67,15 @@ pub fn first_failure<T: Sync, E: Send>(
     }
 }
 
+/// [`map`] on wasm32, on the caller's thread alone; the threaded body would only carry dead
+/// spawn code into each instantiation.
+#[cfg(target_arch = "wasm32")]
+pub fn map<T: Sync, R: Send>(items: &[T], _threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    items.iter().map(f).collect()
+}
+
 /// `f` of every item, in order, on up to `threads` threads (the caller's included).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let n = threads.clamp(1, items.len().max(1));
     let size = items.len().div_ceil(n).max(1);

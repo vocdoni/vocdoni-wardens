@@ -55,11 +55,13 @@ async fn ac_e18_sdk_refuses_bad_key_sets() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
     .await;
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0]).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &[0]).await;
     let info = c.client().election(&e.id).await.unwrap();
     let trusted = c.trusted();
 

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
-use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::cost::OverBudget;
+use wardens_ballot::params::{PROOF_SUITE, StarkElectionParams};
 use wardens_ballot::public::{LayoutError, public_values};
 use wardens_crypto::lattice::Matrix;
 use wardens_protocol::package::{Package, PackageWitness, pkg_digest};
@@ -14,8 +15,7 @@ use wardens_protocol::tags::hash::BALLOT_HEDGE;
 use zeroize::Zeroizing;
 
 use crate::blind::{self, RingValues};
-use crate::config::{Config, ConfigError, ProverConfig, PublicConfig, Val};
-use crate::ring::PACK;
+use crate::config::{Config, ConfigError, ProverConfig, PublicConfig, Val, ballot_profile};
 use crate::stark::{self, StarkError};
 use crate::statement::{CircuitError, Statement};
 use crate::tables::{Table, fill_ring};
@@ -43,8 +43,14 @@ pub enum ProveError {
     SelfCheck,
     #[error("package: {0}")]
     Build(String),
+    /// Proofs of a legacy suite are verified, never made.
+    #[error("the election's proof suite is verification only")]
+    LegacySuite,
     #[error("public values: {0}")]
     Layout(#[from] LayoutError),
+    /// The policy's estimated prover memory is over the browser budget (`wardens_ballot::cost`).
+    #[error(transparent)]
+    Budget(#[from] OverBudget),
     /// Every attempt drew a LogUp `beta` in the base field (each about 2^-64).
     #[error("lookup challenge in the base field on every attempt")]
     BaseFieldChallenge,
@@ -130,7 +136,7 @@ pub struct ElectionCircuit {
 
 impl ElectionCircuit {
     /// Validates the policy, expands the election's matrix and builds the statement and its
-    /// setup.
+    /// setup under the profile of the policy's suite.
     pub fn new(params: StarkElectionParams) -> Result<ElectionCircuit, CircuitError> {
         params.validate()?;
         let matrix = Arc::new(Matrix::for_election(&params.wardens.election_id)?);
@@ -151,15 +157,15 @@ impl ElectionCircuit {
         &self.matrix
     }
 
-    /// Statement and setup from the policy and the matrix, public config only: LogUp packing
-    /// budget `PACK` on T_ntt, the bus widths and the multiplicity height bound.
+    /// Statement and setup from the policy and the matrix, public config only: T_ntt's LogUp
+    /// packing budget of the layout, the bus widths and the multiplicity height bound.
     pub(crate) fn setup(
         params: &StarkElectionParams,
         matrix: Arc<Matrix>,
     ) -> Result<Setup, CircuitError> {
         let statement = Statement::new(params, matrix)?;
         let pd = stark::setup_with_budgets(
-            &PublicConfig::new(),
+            &public_config(params)?,
             &statement.tables,
             &statement.heights,
             &budgets(&statement.tables),
@@ -217,9 +223,13 @@ impl ElectionCircuit {
         self.prove_checked(cfg, pkg, w, weight, &mut Clock::new(&no_clock))
     }
 
-    /// The native checks: package of this election and weight in `[1, max_weight]`.
+    /// The native checks: a current suite, package of this election and weight in
+    /// `[1, max_weight]`.
     fn check(&self, pkg: &Package, weight: u64) -> Result<(), ProveError> {
         let p = &self.params;
+        if p.suite() != PROOF_SUITE {
+            return Err(ProveError::LegacySuite);
+        }
         if pkg.election_id != p.wardens.election_id {
             return Err(ProveError::Package);
         }
@@ -251,9 +261,10 @@ impl ElectionCircuit {
         drop(bw);
         clock.phases.trace_ms += clock.lap();
         let mut cfg = cfg.hedged_by(&mix);
+        let public = public_config(&self.params)?;
         for _ in 0..PROVE_ATTEMPTS {
             let proof = stark::prove(&cfg, &s.pd, &st.tables, &traces.0, &pvs)?;
-            if blind::ring_hides(&st.tables, &pvs, &proof, &s.pd.common) {
+            if blind::ring_hides(&public, &st.tables, &pvs, &proof, &s.pd.common) {
                 return Ok(Proved { proof, traces });
             }
             cfg = ProverConfig::hedged(&mix)?;
@@ -289,7 +300,7 @@ impl ElectionCircuit {
     pub fn verify(&self, pkg: &Package, weight: u64, proof: &[u8]) -> Result<(), VerifyError> {
         let st = &self.cached.statement;
         let pvs = self.instance_pvs(st, pkg, weight)?;
-        let proof = decode_proof_for(proof, st.tables.len())?;
+        let proof = decode_proof_for(proof, st.tables.len(), proof_version(&self.params))?;
         self.verify_pvs(&pvs, &proof)
     }
 
@@ -302,19 +313,25 @@ impl ElectionCircuit {
     ) -> Result<(), VerifyError> {
         let s = &self.cached;
         let st = &s.statement;
-        stark::verify(
-            &PublicConfig::new(),
-            &s.pd.common,
-            &st.tables,
-            &st.heights,
-            proof,
-            pvs,
-        )?;
-        if !blind::ring_hides(&st.tables, pvs, proof, &s.pd.common) {
+        // One config for both: the ring replay must follow the profile the proof was checked under.
+        let public = public_config(&self.params)?;
+        stark::verify(&public, &s.pd.common, &st.tables, &st.heights, proof, pvs)?;
+        if !blind::ring_hides(&public, &st.tables, pvs, proof, &s.pd.common) {
             return Err(VerifyError::BaseFieldChallenge);
         }
         Ok(())
     }
+}
+
+/// The ballot proof version of the policy's suite, its first byte (`wire` asserts it).
+fn proof_version(params: &StarkElectionParams) -> u8 {
+    params.suite()[0]
+}
+
+/// The public config of the policy's suite; a suite without a ballot profile here fails.
+pub(crate) fn public_config(params: &StarkElectionParams) -> Result<PublicConfig, CircuitError> {
+    let profile = ballot_profile(proof_version(params)).ok_or(CircuitError::Suite)?;
+    Ok(PublicConfig::ballot(profile))
 }
 
 /// The hedge of the ballot prover's randomness: the witness (seeds and Shamir coefficients) and
@@ -332,11 +349,14 @@ fn hedge_mix(pkg: &Package, w: &PackageWitness) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(wardens_crypto::h_secret(BALLOT_HEDGE, &[&buf, &digest]))
 }
 
-/// LogUp packing budget per table: `PACK` on T_ntt, so its 256 range lookups per row share fewer
-/// aux columns; the free budget elsewhere.
+/// LogUp packing budget per table: the layout's on T_ntt, so its 256 range lookups per row share
+/// fewer aux columns; the free budget elsewhere.
 pub(crate) fn budgets(tables: &[Table]) -> Vec<usize> {
     (tables.iter())
-        .map(|t| if matches!(t, Table::Ntt(_)) { PACK } else { 0 })
+        .map(|t| match t {
+            Table::Ntt(a) => a.layout().pack,
+            _ => 0,
+        })
         .collect()
 }
 
@@ -413,6 +433,45 @@ mod prover_tests {
         }
         let res = circuit().prove(&cfg, &pkg, &w, WEIGHT + 1);
         assert!(matches!(res, Err(ProveError::Witness(_))), "{res:?}");
+    }
+
+    /// The recorded `0xB5` (P16x4) and `0xB6` (P64x4) proofs pass the blind-ring replay under
+    /// their own profile's config, which `verify` selects from the policy's suite, and so verify.
+    #[test]
+    fn a_legacy_proof_verifies_through_the_ring_replay() {
+        use wardens_ballot::validator::policy_of;
+        use wardens_protocol::package::parse_package;
+        use wardens_protocol::params::ElectionParams;
+
+        use crate::config::LEGACY_BALLOTS;
+
+        let recorded: [[&[u8]; 4]; 2] = [
+            [
+                include_bytes!("../tests/fixtures/p16x4.params"),
+                include_bytes!("../tests/fixtures/p16x4.policy"),
+                include_bytes!("../tests/fixtures/p16x4.package"),
+                include_bytes!("../tests/fixtures/p16x4.proof"),
+            ],
+            [
+                include_bytes!("../tests/fixtures/b6c6.params"),
+                include_bytes!("../tests/fixtures/b6c6.policy"),
+                include_bytes!("../tests/fixtures/b6c6.package"),
+                include_bytes!("../tests/fixtures/b6c6.proof"),
+            ],
+        ];
+        for ([params, policy, package, bytes], legacy) in recorded.into_iter().zip(LEGACY_BALLOTS) {
+            let params = ElectionParams::decode_canonical(params).unwrap();
+            let policy = policy_of(&params, policy).unwrap();
+            let pkg = parse_package(&params, package).unwrap();
+            let c = ElectionCircuit::new(policy).unwrap();
+            let public = public_config(c.params()).unwrap();
+            assert_eq!(public.profile(), legacy.fri);
+            let (st, common) = (&c.cached.statement, &c.cached.pd.common);
+            let pvs = c.instance_pvs(st, &pkg, 1).unwrap();
+            let proof = decode_proof_for(bytes, st.tables.len(), legacy.version).unwrap();
+            assert!(blind::ring_hides(&public, &st.tables, &pvs, &proof, common));
+            c.verify(&pkg, 1, bytes).unwrap();
+        }
     }
 
     /// A base-field LogUp `beta` (forced: a real one has probability about 2^-64) is never emitted:

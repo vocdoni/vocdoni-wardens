@@ -5,7 +5,7 @@
 
 use core::borrow::{Borrow, BorrowMut};
 
-use p3_air::{Air, BaseAir, WindowAccess};
+use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_keccak::KeccakF;
 use p3_keccak_air::{KeccakAir, KeccakCols, NUM_KECCAK_COLS, NUM_ROUNDS, U64_LIMBS};
@@ -54,12 +54,20 @@ pub struct Sink {
     pub used: usize,
 }
 
+/// Fixed column `t = row`; main `x` with `x = t_next − 1` on every transition, the only toy
+/// table that reads a preprocessed next row.
+#[derive(Clone, Debug)]
+pub struct Ramp {
+    pub height: usize,
+}
+
 #[derive(Clone, Debug)]
 pub enum Table {
     Producer(Producer),
     Consumer(Consumer),
     Keccak(KeccakTable),
     Sink(Sink),
+    Ramp(Ramp),
 }
 
 impl Table {
@@ -69,11 +77,12 @@ impl Table {
             Self::Producer(_) | Self::Consumer(_) => 2,
             Self::Keccak(_) => NUM_KECCAK_COLS,
             Self::Sink(s) => s.width,
+            Self::Ramp(_) => 1,
         }
     }
 
     const fn inner_preprocessed_width(&self) -> usize {
-        matches!(self, Self::Producer(_) | Self::Sink(_)) as usize
+        matches!(self, Self::Producer(_) | Self::Sink(_) | Self::Ramp(_)) as usize
     }
 
     const fn height(&self) -> usize {
@@ -81,15 +90,16 @@ impl Table {
             Self::Producer(Producer { height })
             | Self::Consumer(Consumer { height })
             | Self::Keccak(KeccakTable { height })
-            | Self::Sink(Sink { height, .. }) => *height,
+            | Self::Sink(Sink { height, .. })
+            | Self::Ramp(Ramp { height }) => *height,
         }
     }
 
     fn inner_preprocessed<F: Field>(&self) -> Option<RowMajorMatrix<F>> {
         match self {
-            Self::Producer(p) => Some(RowMajorMatrix::new_col(
-                (0..p.height as u64).map(F::from_u64).collect(),
-            )),
+            Self::Producer(Producer { height }) | Self::Ramp(Ramp { height }) => Some(
+                RowMajorMatrix::new_col((0..*height as u64).map(F::from_u64).collect()),
+            ),
             Self::Sink(s) => Some(RowMajorMatrix::new_col(
                 (0..s.height).map(|r| F::from_bool(r < s.used)).collect(),
             )),
@@ -129,7 +139,10 @@ impl<F: Field> BaseAir<F> for Table {
     }
 
     fn preprocessed_next_row_columns(&self) -> Vec<usize> {
-        vec![]
+        match self {
+            Self::Ramp(_) => vec![0],
+            _ => vec![],
+        }
     }
 }
 
@@ -176,6 +189,13 @@ where
                 let fields: Vec<AB::Var> = main.current_slice()[..s.width].to_vec();
                 let sel = builder.preprocessed().current_slice()[0];
                 builder.push_interaction(s.bus, fields, -Count::bounded(sel.into(), 1));
+            }
+            Self::Ramp(_) => {
+                let x = builder.main().current_slice()[0];
+                let t_next = builder.preprocessed().next_slice()[0];
+                builder
+                    .when_transition()
+                    .assert_eq(x.into() + AB::Expr::ONE, t_next);
             }
         }
         blind::eval_ring(builder, self.inner_width(), self.inner_preprocessed_width());
@@ -352,6 +372,25 @@ mod tests {
         let w = batch.traces[1].width;
         batch.traces[1].values[5 * w + 1] += Val::ONE;
         assert_rejected(&batch);
+    }
+
+    /// Under compact openings (the ballot config) the verifier evaluates a preprocessed next row
+    /// itself: the ramp proves and verifies, and a row off by one is refused.
+    #[test]
+    fn preprocessed_next_row_is_evaluated_by_compact_openings() {
+        assert!(PublicConfig::new().compact());
+        let mut batch = cube_batch();
+        let height = 256;
+        let ramp = RowMajorMatrix::new_col((0..height as u64).map(Val::from_u64).collect());
+        batch.push(Table::Ramp(Ramp { height }), ramp);
+        prove_and_verify(&batch).unwrap();
+        let w = batch.traces[2].width;
+        batch.traces[2].values[7 * w] += Val::ONE;
+        match catch_unwind(AssertUnwindSafe(|| prove_and_verify(&batch))) {
+            Err(_) if cfg!(debug_assertions) => {}
+            Ok(Err(StarkError::Verify(e))) => assert!(e.contains("OodEvaluationMismatch"), "{e}"),
+            other => panic!("not refused: {:?}", other.map(|r| r.map(|_| ()))),
+        }
     }
 
     #[test]

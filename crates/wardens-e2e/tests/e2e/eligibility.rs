@@ -6,29 +6,28 @@ use std::time::Duration;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode};
-use wardens_sdk::SdkError;
+use wardens_sdk::{Fate, SdkError};
 
 use crate::harness::*;
-use crate::verified::{timeouts, verified_cluster};
+use crate::verified::verified_cluster;
 
-/// Nothing logged and nothing stored by any of the three wardens.
-async fn nothing_logged(c: &Cluster, e: &Election) {
-    assert!(c.client().log(&e.id).await.unwrap().entries.is_empty());
+/// `env` refused `CustodyRefused` and stored by none of the three wardens.
+fn refused_everywhere(c: &Cluster, e: &Election, env: &BallotEnvelope, fate: &Fate) {
+    assert_eq!(*fate, Fate::Refused(AdmissionError::CustodyRefused));
+    let digest = wardens_sdk::receipt(&e.params, env).unwrap();
     for i in 1..=3 {
-        let stored: i64 = c
-            .warden_db(i)
-            .query_row("SELECT COUNT(*) FROM packages", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(stored, 0, "warden {i} stored an ineligible ballot");
-        assert!(c.warden_metrics(i).batches_refused >= 1, "warden {i}");
+        assert!(
+            !c.warden_holds(i, &digest),
+            "warden {i} stored an ineligible ballot"
+        );
     }
 }
 
-fn insufficient_custody(r: Result<impl std::fmt::Debug, SdkError>) {
-    match r {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
+/// `env` with the fake proof of its package at census `weight`.
+fn proven(e: &Election, env: &BallotEnvelope, weight: u64) -> BallotEnvelope {
+    let mut env = env.clone();
+    env.validity_proof = Some(proof_for(&e.params, &env.package, weight));
+    env
 }
 
 /// A census voter's ballot with a valid proof, which the voter never signed.
@@ -47,37 +46,23 @@ async fn a_hub_that_skips_admission_gets_no_ack_for_an_unsigned_ballot() {
         },
     )
     .await;
-    let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 1, 600);
-    spec.verified = true;
+    let spec = c.spec(&[1, 2, 3], 2, 2, 1, 600);
     let e = c.create(spec, &[0, 1, 2]).await;
-    let mut ballots = with_proofs(build_ballots(&e.keys, &[(0, vec![1]), (1, vec![1])]).await);
+    let mut ballots = build_ballots(&e.keys, &[(0, vec![1]), (1, vec![1])]).await;
     ballots[1] = unsigned(ballots[1].clone());
-    insufficient_custody(c.try_submit(&e, ballots).await);
-    nothing_logged(&c, &e).await;
-    c.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unverified_election_is_checked_the_same_way() {
-    let c = Cluster::start(
-        "elig-skip-unverified",
-        ClusterConfig {
-            skip_admission: true,
-            ..ClusterConfig::new(3, timeouts(Duration::from_secs(5)))
-        },
-    )
-    .await;
-    let e = c
-        .create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1, 2])
-        .await;
-    let mut ballots = build_ballots(&e.keys, &[(0, vec![1]), (2, vec![1])]).await;
-    ballots[0] = unsigned(ballots[0].clone());
-    insufficient_custody(c.try_submit(&e, ballots).await);
-    nothing_logged(&c, &e).await;
-    // A voter outside the census, signing its own ballot, is refused too.
+    // Every warden fails the unsigned body: the hub refuses it with no offer; the signed one is
+    // logged alone.
+    let fates = c.settle(&e, ballots.clone()).await;
+    assert!(
+        matches!(fates[0], Fate::Logged { batch_no: 0, .. }),
+        "{fates:?}"
+    );
+    refused_everywhere(&c, &e, &ballots[1], &fates[1]);
+    // A voter outside the census, signing its own proven ballot, is refused too.
     let outsider = build_ballots(&e.keys, &[(7, vec![1])]).await;
-    insufficient_custody(c.try_submit(&e, outsider).await);
-    assert!(c.client().log(&e.id).await.unwrap().entries.is_empty());
+    let fates = c.settle(&e, outsider.clone()).await;
+    refused_everywhere(&c, &e, &outsider[0], &fates[0]);
+    assert_eq!(c.client().log(&e.id).await.unwrap().entries.len(), 1);
     c.shutdown().await;
 }
 
@@ -87,16 +72,10 @@ async fn an_unverified_election_is_checked_the_same_way() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn census_weights_bind_the_ballot_proofs_and_weigh_in_the_tally() {
     let c = Cluster::start("elig-weights", verified_cluster(3, Duration::from_secs(20))).await;
-    let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 3, 600);
-    spec.verified = true;
+    let spec = c.spec(&[1, 2, 3], 2, 2, 1, 600);
     let e = c.create_weighted(spec, &[(0, 1), (1, 3)]).await;
     let ballots = build_weighted_ballots(&e.keys, &[(0, vec![1]), (1, vec![3])], &[(1, 3)]).await;
-    let proven = |env: &BallotEnvelope, weight| {
-        let mut env = env.clone();
-        env.validity_proof = Some(test_proof_for(&env.package, weight));
-        env
-    };
-    let light = proven(&ballots[1], 1);
+    let light = proven(&e, &ballots[1], 1);
     match c.try_submit(&e, vec![light.clone()]).await {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
@@ -106,13 +85,13 @@ async fn census_weights_bind_the_ballot_proofs_and_weigh_in_the_tally() {
     }
     // The package of the weight-3 voter at weight 1, proven for 1: refused before the proof.
     let unweighted = build_ballots(&e.keys, &[(1, vec![3])]).await;
-    match c.try_submit(&e, vec![proven(&unweighted[0], 1)]).await {
+    match c.try_submit(&e, vec![proven(&e, &unweighted[0], 1)]).await {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.batch_errors, vec![(0, AdmissionError::WeightMismatch)]);
         }
         other => panic!("expected BatchRejected, got {other:?}"),
     }
-    let honest = vec![proven(&ballots[0], 1), proven(&ballots[1], 3)];
+    let honest = vec![proven(&e, &ballots[0], 1), proven(&e, &ballots[1], 3)];
     c.submit(&e, honest).await;
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
@@ -129,11 +108,12 @@ async fn census_weights_bind_the_ballot_proofs_and_weigh_in_the_tally() {
         },
     )
     .await;
-    let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 3, 600);
-    spec.verified = true;
+    let spec = c.spec(&[1, 2, 3], 2, 2, 1, 600);
     let e = c.create_weighted(spec, &[(0, 1), (1, 3)]).await;
     let ballots = build_weighted_ballots(&e.keys, &[(1, vec![3])], &[(1, 3)]).await;
-    insufficient_custody(c.try_submit(&e, vec![proven(&ballots[0], 1)]).await);
-    nothing_logged(&c, &e).await;
+    let light = proven(&e, &ballots[0], 1);
+    let fates = c.settle(&e, vec![light.clone()]).await;
+    refused_everywhere(&c, &e, &light, &fates[0]);
+    assert!(c.client().log(&e.id).await.unwrap().entries.is_empty());
     c.shutdown().await;
 }

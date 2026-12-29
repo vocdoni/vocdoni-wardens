@@ -1,6 +1,7 @@
 //! Public values layout of the T_prod instance (circuit STATEMENT.md §Public values).
 //!
-//! One field element each: params_digest as 8 words; the package digest as 8 words; every
+//! One field element each: params_digest as 8 words; the package digest (over the public form)
+//! as 8 words; every
 //! warden's `t0` in NTT form as in the package (warden, row, slot order); `t1_{i,l}`
 //! warden-major; the voter's eligibility weight. A word is the little-endian u32 of 4 consecutive
 //! bytes.
@@ -11,8 +12,9 @@ use crate::params::StarkElectionParams;
 
 /// Offset of the params_digest words.
 pub const PV_PARAMS_DIGEST: usize = 0;
-/// Offset of the words of `pkg_digest` over the package bytes, the digest the hub computes.
-/// No constraint reads them: only the transcript binds them, and with them the ciphertexts.
+/// Offset of the words of `pkg_digest` over the public package bytes, the digest the hub
+/// computes. No constraint reads them: only the transcript binds them, and with them each
+/// `cd_i`, never a ciphertext (SPEC.md "Why ML-KEM and the seed are not in the circuit").
 pub const PV_PKG_DIGEST: usize = 8;
 /// Offset of `t0_1[0][0]`.
 pub const PV_T0: usize = 16;
@@ -22,7 +24,7 @@ pub const PV_T0: usize = 16;
 pub enum LayoutError {
     #[error("package is for another election")]
     WrongElection,
-    #[error("package has the wrong number of ciphertexts")]
+    #[error("package has the wrong number of ciphertext digests")]
     CtCount,
     #[error("package has the wrong number or shape of commitments")]
     Commitments,
@@ -70,7 +72,7 @@ pub fn public_values(
     if pkg.election_id != p.wardens.election_id {
         return Err(LayoutError::WrongElection);
     }
-    if pkg.cts.len() != nu {
+    if pkg.cds.len() != nu {
         return Err(LayoutError::CtCount);
     }
     let shaped = |c: &Commitment| c.t0.len() == T0_LEN && c.t1.len() == lanes;

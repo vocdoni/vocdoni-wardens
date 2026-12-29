@@ -97,8 +97,27 @@ impl FakeWsHub {
         };
         assert_eq!(p, protocol, "the warden sends its protocol version");
         let id = verify_session(&challenge, &slh_pk, &sig, &self.registry).unwrap();
-        send(&mut ws, 0, HubToWarden::SessionAccepted { warden_id: id }).await;
+        send(
+            &mut ws,
+            0,
+            HubToWarden::SessionAccepted {
+                warden_id: id,
+                fetch_token: [0x5A; 32],
+            },
+        )
+        .await;
         (ws, id)
+    }
+}
+
+impl FakeWsHub {
+    /// Accepts the next warden connection without the handshake.
+    async fn accept_raw(&self) -> Ws {
+        let tcp = timeout(WAIT, self.sessions.lock().await.recv())
+            .await
+            .expect("warden connected")
+            .unwrap();
+        tokio_tungstenite::accept_async(tcp).await.unwrap()
     }
 }
 
@@ -134,7 +153,7 @@ fn config(name: &str, hub_url: String) -> WardenConfig {
     let key = dir.join(wardens_node::identity::IDENTITY_FILE);
     std::fs::write(&key, warden_sk(0).to_bytes().as_slice()).unwrap();
     std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let mut c = WardenConfig::with_defaults(hub_url, dir, trusted_all());
+    let mut c = WardenConfig::with_defaults(hub_url, dir, trusted_all(), plain_proofs());
     c.timeouts = NodeTimeouts {
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(200),
@@ -151,19 +170,83 @@ async fn start(name: &str) -> (FakeWsHub, WardenHandle) {
     (hub, handle)
 }
 
+/// Spec "Warden: fetch, verify, record": a body mirror is `https` unless its host is loopback;
+/// the warden refuses to start with any other, before it touches its data directory.
+#[tokio::test]
+async fn a_plain_http_mirror_is_refused_unless_loopback() {
+    let url = |u: &str| wardens_node::config::Url::parse(u).unwrap();
+    let mut c = config("mirror_refused", "http://127.0.0.1:9".into());
+    for ok in [
+        "https://mirror.example/",
+        "http://127.0.0.1:8800/",
+        "http://127.8.0.1/",
+        "http://[::1]:8800/",
+        "http://localhost:8800/",
+    ] {
+        c.body_mirrors = vec![url(ok)];
+        assert!(c.validate().is_ok(), "{ok}");
+    }
+    for bad in [
+        "http://mirror.example/",
+        "http://10.0.0.1/",
+        "http://[::2]/",
+        "ftp://localhost/",
+    ] {
+        c.body_mirrors = vec![url("https://mirror.example/"), url(bad)];
+        assert!(
+            matches!(c.validate(), Err(NodeError::Config(m)) if m.contains("https")),
+            "{bad}"
+        );
+    }
+    std::fs::remove_dir_all(&c.data_dir).unwrap();
+    let dir = c.data_dir.clone();
+    assert!(matches!(run(c).await, Err(NodeError::Config(_))));
+    assert!(!dir.exists(), "refused before the data directory");
+}
+
 #[test]
 fn ws_url_is_derived_from_the_hub_url() {
     let c = WardenConfig::with_defaults(
         "http://127.0.0.1:8700/".into(),
         "x".into(),
         TrustedWardens::default(),
+        plain_proofs(),
     );
     assert_eq!(
         c.ws_url().unwrap(),
         "ws://127.0.0.1:8700/v1/wardens/session"
     );
-    let c = WardenConfig::with_defaults("ftp://h".into(), "x".into(), TrustedWardens::default());
+    let c = WardenConfig::with_defaults(
+        "https://hub.example/".into(),
+        "x".into(),
+        TrustedWardens::default(),
+        plain_proofs(),
+    );
+    assert_eq!(c.ws_url().unwrap(), "wss://hub.example/v1/wardens/session");
+    let c = WardenConfig::with_defaults(
+        "ftp://h".into(),
+        "x".into(),
+        TrustedWardens::default(),
+        plain_proofs(),
+    );
     assert!(c.ws_url().is_err());
+}
+
+/// A `wss` dial reaches the TCP connect (refused here); without TLS it fails earlier with
+/// "TLS support not compiled in".
+#[tokio::test]
+async fn wss_is_dialed_with_tls_compiled_in() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let err = tokio_tungstenite::connect_async(format!("wss://127.0.0.1:{port}/"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, tokio_tungstenite::tungstenite::Error::Io(_)),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -229,6 +312,39 @@ async fn session_authenticates_and_answers_pushes_with_the_push_id() {
     assert_eq!(r.msg, WardenToHub::ElectionKey(key), "stored key re-sent");
     handle.shutdown().await;
     assert!(closed(&mut ws).await, "shutdown closes the session");
+}
+
+/// A hub challenging at another protocol, the previous one (13) among them, gets no
+/// `SessionAuth`: the warden closes the socket and tries again later.
+#[tokio::test]
+async fn a_hub_of_another_protocol_gets_no_session_auth() {
+    let (hub, handle) = start("session_old_protocol").await;
+    for protocol in [13, wardens_protocol::wire::PROTOCOL_VERSION + 1] {
+        let mut ws = hub.accept_raw().await;
+        let challenge = [0x5A; 32];
+        send(
+            &mut ws,
+            0,
+            HubToWarden::Challenge {
+                challenge,
+                protocol,
+            },
+        )
+        .await;
+        loop {
+            match timeout(WAIT, ws.next()).await.expect("closed in time") {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Binary(b))) => {
+                    panic!("answered a protocol {protocol} hub: {b:?}")
+                }
+                Some(Ok(_)) => continue,
+            }
+        }
+    }
+    // A hub of its own protocol is still accepted.
+    let (_ws, id) = hub.accept().await;
+    assert_eq!(id, handle.warden_id);
+    handle.kill().await;
 }
 
 #[tokio::test]
@@ -428,6 +544,71 @@ async fn terminal_election_releases_its_queue_and_a_later_push_is_still_handled(
     handle.kill().await;
 }
 
+/// SPEC.md "Retention": the purge task deletes a destroyed election's data, and the session
+/// keeps no entry of it once its worker is released.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_destroyed_election_is_purged_and_leaves_no_session_entry() {
+    let url = http_server(census_route).await;
+    let handle = run(config("session_purge", url)).await.unwrap();
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 46);
+    let r = handle.inject_push(e.ceremony_request()).await;
+    assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
+    handle.mark_session_state(e.eid());
+    assert_eq!(handle.session_entries(&e.eid()), 2);
+    let db = rusqlite::Connection::open(handle.data_dir.join(wardens_node::DB_FILE)).unwrap();
+    let census = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("SELECT COUNT(*) FROM census", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert!(census(&db) > 0);
+    past_retention(&handle.data_dir);
+    let r = handle
+        .inject_push(HubToWarden::Finished {
+            election_id: e.eid(),
+        })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    wait_queues(&handle, 0).await;
+    timeout(WAIT, async {
+        while db
+            .query_row("SELECT purged FROM elections", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            != 1
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("purged by the purge task");
+    assert_eq!(census(&db), 0);
+    assert_eq!(handle.session_entries(&e.eid()), 0);
+    handle.kill().await;
+}
+
+/// SPEC.md "Secrets and backups": `warden vacuum` and `downgrade-schema` refuse a data
+/// directory a running warden holds, and run once it is gone.
+#[tokio::test]
+async fn the_offline_commands_refuse_a_running_warden() {
+    let url = http_server(census_route).await;
+    let handle = run(config("session_lock", url)).await.unwrap();
+    let dir = handle.data_dir.clone();
+    for r in [
+        wardens_node::vacuum(&dir).map(|_| ()),
+        wardens_node::downgrade_schema(&dir, None).map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                r,
+                Err(NodeError::Store(wardens_node::store::StoreError::InUse(_)))
+            ),
+            "{r:?}"
+        );
+    }
+    handle.kill().await;
+    wardens_node::vacuum(&dir).unwrap();
+}
+
 /// Ruling S7: a full election queue drops the incoming push without waiting (the session
 /// reader never blocks) and memory stays bounded; once drained, pushes are handled again.
 #[cfg(feature = "test-hooks")]
@@ -475,7 +656,8 @@ async fn hanging_http_server() -> String {
             tokio::spawn(async move {
                 let mut head = [0u8; 2048];
                 let n = tcp.peek(&mut head).await.unwrap_or(0);
-                if String::from_utf8_lossy(&head[..n]).contains("/census") {
+                let head = String::from_utf8_lossy(&head[..n]);
+                if head.contains("/census") || head.contains("/policy") {
                     answer_http(tcp, census_route).await;
                 } else {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -557,15 +739,19 @@ async fn answer_http(mut tcp: TcpStream, route: fn(&str) -> (u16, Vec<u8>)) {
 }
 
 /// Seeds of the elections whose ceremony these tests run; their censuses depend only on it.
-const CEREMONY_SEEDS: [u64; 5] = [40, 41, 42, 44, 45];
+const CEREMONY_SEEDS: [u64; 7] = [40, 41, 42, 44, 45, 46, 47];
 
-/// `GET /census` of the elections of [`CEREMONY_SEEDS`]; anything else is 404.
+/// `GET /census` and `GET /policy` of the elections of [`CEREMONY_SEEDS`]; anything else is
+/// 404.
 fn census_route(path: &str) -> (u16, Vec<u8>) {
     for seed in CEREMONY_SEEDS {
         let e = election(&[0, 1, 2], 2, 2, 1, 2, seed);
         if path == wardens_protocol::wire::routes::census(&e.eid()) {
             let body = wardens_protocol::wire::CensusResponse { census: e.census };
             return (200, encode(&body).unwrap());
+        }
+        if path == wardens_protocol::wire::routes::policy(&e.eid()) {
+            return (200, e.policy_bytes());
         }
     }
     let e = ApiError {
@@ -610,7 +796,10 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
                 batch_errors: vec![],
             };
             (404, encode(&e).unwrap())
-        } else if path == format!("{base}/exclusions") {
+        } else if path == format!("{base}/log?from=3") {
+            let log = wardens_protocol::wire::LogResponse { entries: vec![] };
+            (200, encode(&log).unwrap())
+        } else if path == format!("{base}/policy") {
             let e = ApiError {
                 code: ErrorCode::InvalidState,
                 detail: "x".into(),
@@ -626,11 +815,176 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
     assert_eq!(api.election(&eid()).await.unwrap(), info_fixture());
     assert_eq!(api.manifest(&eid()).await.unwrap(), None);
     assert!(matches!(
-        api.exclusions(&eid()).await,
+        api.policy(&eid()).await,
         Err(NodeError::Hub {
             code: ErrorCode::InvalidState,
             ..
         })
     ));
-    assert!(matches!(api.log(&eid()).await, Err(NodeError::Http(_))));
+    assert!(api.log(&eid(), 3).await.unwrap().entries.is_empty());
+    assert!(matches!(api.log(&eid(), 0).await, Err(NodeError::Http(_))));
+}
+
+/// A hub that does not answer is `Unreachable` (an outage, logged once); an answer the warden
+/// cannot use stays `Http` (the test above).
+#[tokio::test]
+async fn a_hub_that_does_not_answer_is_unreachable() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let api = HttpHubApi::new(&format!("http://{addr}"), Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        api.election(&eid()).await,
+        Err(NodeError::Unreachable(_))
+    ));
+}
+
+/// Spec "Warden: fetch, verify, record": `EnvelopesAvailable` is handled outside the election's
+/// queue. A catch-up stalls that queue on a hub read; the announcement of the held election is
+/// still handed to the fetcher, whose report (the hub has no body: `Unavailable`) comes back.
+#[tokio::test]
+async fn envelopes_available_bypasses_the_election_queue() {
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 47);
+    let (hub, url) = stalling_hub().await;
+    let handle = run(config("announce_bypass", url)).await.unwrap();
+    let (mut ws, _) = hub.accept().await;
+    send(&mut ws, 1, e.ceremony_request()).await;
+    assert!(matches!(
+        recv(&mut ws).await.msg,
+        WardenToHub::ElectionKey(_)
+    ));
+    let committed = HubToWarden::BatchCommitted {
+        election_id: e.eid(),
+        batch_no: 0,
+        d_b: [0; 32],
+        log_head: [0; 32],
+    };
+    send(&mut ws, 2, committed).await;
+    let item = ([0xD1; 32], [0xB1; 32], 1000, 1);
+    let announce = HubToWarden::EnvelopesAvailable {
+        election_id: e.eid(),
+        first_seq: 1,
+        items: vec![item],
+    };
+    send(&mut ws, 3, announce).await;
+    let r = timeout(Duration::from_secs(5), recv(&mut ws))
+        .await
+        .expect("a report while the catch-up is stalled");
+    assert!(r.id & (1 << 63) != 0, "warden-initiated");
+    assert_eq!(
+        r.msg,
+        WardenToHub::EnvelopesChecked {
+            election_id: e.eid(),
+            verified: vec![],
+            failed: vec![(item.0, ErrorCode::Unavailable)],
+        }
+    );
+    handle.kill().await;
+}
+
+/// A hub answering the ceremony's census and policy reads and the body route ([`census_route`])
+/// and holding every other request until the warden goes away.
+async fn stalling_hub() -> (FakeWsHub, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut head = [0u8; 2048];
+                let n = tcp.peek(&mut head).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&head[..n]).to_lowercase();
+                let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                if text.contains("upgrade: websocket") {
+                    let _ = tx.send(tcp);
+                } else if census_route(&path).0 == 200 || path.contains("/bodies/") {
+                    answer_http(tcp, census_route).await;
+                } else {
+                    let mut buf = [0u8; 1024];
+                    while tcp.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                }
+            });
+        }
+    });
+    let hub = FakeWsHub {
+        sessions: tokio::sync::Mutex::new(rx),
+        registry: trusted_all(),
+    };
+    (hub, url)
+}
+
+/// SPEC.md "Limits": a hub flooding announcements leaves the warden bounded. 10^5 of elections
+/// it does not hold cost at most the look-ups' rate in store reads and leave no state; 100 in a
+/// second of a held one are taken at `MAX_PUSHES_PER_SEC`, after a burst of twice that.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_announcement_flood_leaves_the_warden_bounded() {
+    let (hub, handle) = start("announce_flood").await;
+    let (mut ws, _) = hub.accept().await;
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 47);
+    send(&mut ws, 1, e.ceremony_request()).await;
+    assert!(matches!(
+        recv(&mut ws).await.msg,
+        WardenToHub::ElectionKey(_)
+    ));
+    let t0 = std::time::Instant::now();
+    for i in 0..100_000u64 {
+        let mut eid = [0xE7; 32];
+        eid[..8].copy_from_slice(&i.to_be_bytes());
+        let msg = HubToWarden::EnvelopesAvailable {
+            election_id: eid,
+            first_seq: 1,
+            items: vec![(eid, eid, 1000, 1)],
+        };
+        let bytes = encode(&Frame { id: 10 + i, msg }).unwrap();
+        ws.feed(Message::Binary(bytes.into())).await.unwrap();
+    }
+    ws.flush().await.unwrap();
+    let start = std::time::Instant::now();
+    for i in 0..100u32 {
+        let mut d = [0xC3; 32];
+        d[..4].copy_from_slice(&i.to_be_bytes());
+        let msg = HubToWarden::EnvelopesAvailable {
+            election_id: e.eid(),
+            first_seq: 1,
+            items: vec![(d, d, 1000, 1 + u64::from(i))],
+        };
+        send(&mut ws, 200_000 + u64::from(i), msg).await;
+        tokio::time::sleep(Duration::from_millis(9)).await;
+    }
+    let span = start.elapsed().as_secs_f64();
+    let mut taken = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        let Message::Binary(b) = m else { continue };
+        let f: Frame<WardenToHub> = decode(&b).unwrap();
+        if let WardenToHub::EnvelopesChecked {
+            election_id,
+            verified,
+            failed,
+        } = f.msg
+        {
+            assert_eq!(election_id, e.eid(), "only the held election is reported");
+            taken += verified.len() + failed.len();
+        }
+    }
+    let most = 8 + (4.0 * span).ceil() as usize + 1;
+    assert!(
+        (1..=most).contains(&taken),
+        "{taken} of 100 taken in {span} s"
+    );
+    let lookups = handle.announce_lookups();
+    let budget = 8 + 4 * (t0.elapsed().as_secs() + 1);
+    assert!(
+        lookups <= budget,
+        "{lookups} store reads of unknown elections"
+    );
+    let [gate, offers, fetcher, sink] = handle.body_state_elections();
+    assert_eq!(gate, 1, "only the held election");
+    assert!(
+        offers <= 1 && fetcher <= 1 && sink <= 1,
+        "{offers} {fetcher} {sink}"
+    );
+    handle.kill().await;
 }

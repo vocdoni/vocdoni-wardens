@@ -13,7 +13,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
 use wardens_ballot::keccak_ref::keccak_f1600;
 use wardens_circuit::blind::{BLIND_RING, unmasked_terminal};
-use wardens_circuit::config::{LOG_BLOWUP, MIN_TABLE_HEIGHT};
+use wardens_circuit::config::MIN_TABLE_HEIGHT;
 use wardens_circuit::stark::StarkError;
 use wardens_crypto::{KemDecapsKey, KemSeed};
 use zeroize::Zeroizing;
@@ -26,6 +26,7 @@ use crate::keccak::*;
 use crate::native::tests::{differential_ciphertexts, encaps, keypair};
 use crate::native::*;
 use crate::proof::*;
+use wardens_circuit::config::FriProfile;
 
 const INDEX: u8 = 2;
 const CTX: [u8; 32] = [0xC7; 32];
@@ -518,8 +519,11 @@ fn wire_is_strict() {
     let (p, proof) = proved();
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
-    // The ballot versions and the reserved complaint bytes.
-    for version in [wardens_circuit::wire::PROOF_VERSION, 0x16, 0x63, 0x64, 0xC4] {
+    // The ballot versions, the reserved complaint bytes and the legacy complaint version.
+    use wardens_circuit::wire::{LEGACY_PROOF_VERSIONS, PROOF_VERSION};
+    let [c5, c7] = LEGACY_COMPLAINT_PROOF_VERSIONS;
+    let [b5, b6] = LEGACY_PROOF_VERSIONS;
+    for version in [PROOF_VERSION, b5, b6, 0x16, 0x63, 0x64, 0xC4, c5, c7] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -541,11 +545,60 @@ fn wire_is_strict() {
     ));
 }
 
-/// A valid proof relabelled with a reserved complaint version, `0x64` or `0xC4` (batch PoW 1).
+/// Each commitment, of the batch and of every FRI round, re-encoded with half or twice the
+/// profile's 32 cap digests (p3 reads only those it indexes) is refused by the decoder.
+#[test]
+fn a_commitment_with_extra_cap_digests_is_refused() {
+    type Proof = p3_batch_stark::BatchProof<wardens_circuit::config::Config>;
+    type Cap = p3_batch_stark::config::Commitment<wardens_circuit::config::Config>;
+    let (p, proof) = proved();
+    let honest = decode_proof(proof).unwrap();
+    let rounds = honest.opening_proof.1.commit_phase_commits.len();
+    let mut slots: Vec<fn(&mut Proof) -> &mut Cap> = vec![
+        |p| &mut p.commitments.main,
+        |p| &mut p.commitments.quotient_chunks,
+        |p| p.commitments.random.as_mut().unwrap(),
+    ];
+    if honest.commitments.permutation.is_some() {
+        slots.push(|p| p.commitments.permutation.as_mut().unwrap());
+    }
+    slots.extend((0..rounds).map(|k| -> fn(&mut Proof) -> &mut Cap {
+        match k {
+            0 => |p| &mut p.opening_proof.1.commit_phase_commits[0],
+            _ => |p| p.opening_proof.1.commit_phase_commits.last_mut().unwrap(),
+        }
+    }));
+    for (i, slot) in slots.iter().enumerate() {
+        for len in [16, 64] {
+            let mut padded = decode_proof(proof).unwrap();
+            let cap = slot(&mut padded);
+            let mut digests = cap.roots().to_vec();
+            digests.resize(len, [7u8; 32]);
+            *cap = Cap::new(digests);
+            let bytes = encode_proof(&padded).unwrap();
+            assert!(
+                matches!(
+                    decode_proof(&bytes),
+                    Err(ComplaintError::Wire(
+                        "a commitment is not the profile's cap"
+                    ))
+                ),
+                "slot {i}, {len} digests"
+            );
+            assert!(verify_public(p, &bytes).is_err());
+        }
+    }
+}
+
+/// A valid proof relabelled with a reserved complaint version, `0x64` or `0xC4` (batch PoW 1), or
+/// with the legacy `0xC5`, which only a `0xC5`-suite election takes, refusing its 32-digest caps.
 #[test]
 fn old_complaint_proof_version_is_refused() {
     let (p, proof) = proved();
-    for v in [0x64, 0xC4] {
+    for v in [0x64, 0xC4]
+        .into_iter()
+        .chain(LEGACY_COMPLAINT_PROOF_VERSIONS)
+    {
         let mut old = proof.clone();
         old[0] = v;
         assert!(matches!(
@@ -553,15 +606,49 @@ fn old_complaint_proof_version_is_refused() {
             Err(ComplaintError::Wire("unsupported version"))
         ));
     }
+    let mut old = proof.clone();
+    old[0] = LEGACY_COMPLAINT_PROOF_VERSIONS[0];
+    let suite = wardens_ballot::params::LEGACY_PROOF_SUITES[1];
+    let (ek, ct) = (&p.pk.ek, &p.ct.bytes);
+    let res = verify_complaint_of_suite(suite, ek, ct, p.index, &p.ctx, &p.claim, &old);
+    assert!(
+        matches!(
+            res,
+            Err(ComplaintError::Wire(
+                "a commitment is not the profile's cap"
+            ))
+        ),
+        "{res:?}"
+    );
+    // At `0xC7`, P64x4 with the same caps, the version is bound in the statement digest.
+    old[0] = LEGACY_COMPLAINT_PROOF_VERSIONS[1];
+    let suite = wardens_ballot::params::LEGACY_PROOF_SUITES[3];
+    let res = verify_complaint_of_suite(suite, ek, ct, p.index, &p.ctx, &p.claim, &old);
+    assert!(res.is_err(), "{res:?}");
 }
 
-/// The wardens blob cap is the proof cap plus the claim (tag and 32-byte seed), so a largest
-/// proof fits a blob and nothing larger is stored.
+/// The statement's claim bytes stay `0x01` and `0x02`, inside the statement digest, whatever the
+/// outer tags of the wardens blob (`0x03`, `0x04`) are.
+#[test]
+fn statement_claim_bytes_are_pinned() {
+    assert_eq!(Claim::Seed([7; 32]).tag(), 0x01);
+    assert_eq!(Claim::Malformed.tag(), 0x02);
+    assert_eq!(wardens_protocol::complaint::BLOB_SEED, 0x03);
+    assert_eq!(wardens_protocol::complaint::BLOB_MALFORMED, 0x04);
+}
+
+/// The wardens blob cap is the proof cap plus the tag, the 1,088-byte ciphertext and the 32-byte
+/// seed, so a largest proof fits a blob and nothing larger is stored.
 #[test]
 fn blob_cap_is_proof_cap_plus_claim() {
     assert_eq!(
         wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES,
-        MAX_COMPLAINT_PROOF_BYTES + 33
+        MAX_COMPLAINT_PROOF_BYTES + 1 + 1088 + 32
+    );
+    assert_eq!(wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES, 4_195_425);
+    assert_eq!(
+        wardens_protocol::wire::MAX_COMPLAINT_INNER_PROOF_BYTES,
+        MAX_COMPLAINT_PROOF_BYTES
     );
     const {
         assert!(
@@ -617,7 +704,9 @@ fn terminals_are_masked() {
         (0..3)
             .map(|i| {
                 let published = proof.lookup_terminals[i].as_ref().map(|t| t.0);
-                let own = unmasked_terminal(&st.tables, i, &t, &st.pvs, &proof, &pd.common);
+                let public = st.profile.public_config();
+                let own =
+                    unmasked_terminal(&public, &st.tables, i, &t, &st.pvs, &proof, &pd.common);
                 assert!(own.is_some() && published.is_some(), "table {i}");
                 (published, own)
             })
@@ -631,33 +720,189 @@ fn terminals_are_masked() {
     }
 }
 
-/// The complaint profile's 45 queries and 14-bit batch PoW give 100 proven list-decoding bits
-/// (and 107 conjectured); a query fewer, or the ballot's 2-bit PoW, does not.
+/// The complaint profile is P32x4 at 36 queries and PoW 20 / 8 / 20: every commitment is a cap of
+/// 32 digests, and the legacy profiles stay P16 at 45 queries, 14-bit batch PoW, cap 0 (`0xC5`)
+/// and P64x4 at 30 queries and PoW 20 / 9 / 21 (`0xC7`).
+#[test]
+fn complaint_profile_is_p32x4() {
+    let shape = |c: &ComplaintProfile| {
+        let f = c.fri;
+        let p = (
+            f.log_blowup,
+            f.max_log_arity,
+            f.log_final_poly_len,
+            f.num_queries,
+        );
+        (
+            c.version,
+            f.name,
+            p,
+            f.query_pow_bits,
+            f.commit_pow_bits,
+            c.batch_pow_bits,
+        )
+    };
+    assert_eq!(
+        (shape(&COMPLAINT), COMPLAINT.fri.cap_height),
+        ((0xC6, "P32x4", (5, 2, 4, 36), 20, 8, 20), 5)
+    );
+    let legacy = LEGACY_COMPLAINTS.map(|c| (shape(&c), c.fri.cap_height));
+    assert_eq!(
+        legacy,
+        [
+            ((0xC5, "P16", (4, 1, 0, 45), 16, 0, 14), 0),
+            ((0xC7, "P64x4", (6, 2, 4, 30), 20, 9, 21), 5)
+        ]
+    );
+    let fri = public_config().profile();
+    assert_eq!(fri, COMPLAINT.fri);
+    let proof = decode_proof(&proved().1).unwrap();
+    let (c, fri) = (&proof.commitments, &proof.opening_proof.1);
+    let caps = [
+        Some(&c.main),
+        c.permutation.as_ref(),
+        Some(&c.quotient_chunks),
+    ];
+    let caps = caps.into_iter().chain([c.random.as_ref()]).flatten();
+    for cap in caps.chain(&fri.commit_phase_commits) {
+        assert_eq!(cap.num_roots(), 32);
+    }
+    // One commit PoW per round; the shorter tables join the folding at rounds of their own.
+    assert_eq!(
+        fri.commit_pow_witnesses.len(),
+        fri.commit_phase_commits.len()
+    );
+    assert_eq!(fri.commit_phase_commits.len(), 4);
+}
+
+/// The statements of every supported shape: a seed and a malformed claim, by the first and the
+/// last warden index (`MAX_NU`). The index is an AIR constant, so all share one shape.
+fn supported_statements() -> Vec<(String, Statement, Vec<p3_lookup::Lookups<Val>>)> {
+    let max = wardens_protocol::params::MAX_NU;
+    let mut out = Vec::new();
+    for (what, kind) in [("seed", Kind::Honest), ("malformed", Kind::Garbage)] {
+        let p = fx(kind).p;
+        for index in [1, max] {
+            let p = Public { index, ..p.clone() };
+            let st = Statement::new(&p).unwrap();
+            let lookups = st.setup().unwrap().common.lookups;
+            assert_eq!(st.heights, [256, 128, 512], "{what} {index}");
+            out.push((format!("{what}/i{index}"), st, lookups));
+        }
+    }
+    out
+}
+
+/// At every supported shape the complaint profile keeps conjectured >= 100 bits and proven >= 100
+/// under DKT26 and both BCHKS25 readings (weakest round), DKT26 equal to Plonky3's figure; a query
+/// fewer, or a bit less PoW at any site, fails. The legacy `0xC5` profile clears DKT26 only, the
+/// `0xC7` one all three.
 #[test]
 fn complaint_keeps_100_bits() {
-    let st = Statement::new(&proved().0).unwrap();
-    assert_eq!(st.heights, [256, 128, 512]);
-    assert_eq!((COMPLAINT_NUM_QUERIES, COMPLAINT_BATCH_POW_BITS), (45, 14));
-    let lookups = st.setup().unwrap().common.lookups;
-    let at = |pow, queries| crate::security::bits_with(&st, &lookups, pow, queries);
-    let b = at(COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES);
+    use wardens_circuit::config::fri_parameters_of;
+    use wardens_circuit::security::{bounds, measured_instance_at};
+
+    use crate::security::{MCAS, MIN_PROVEN_BITS, bits_with};
+    let fewer = ComplaintProfile {
+        fri: FriProfile {
+            num_queries: COMPLAINT.fri.num_queries - 1,
+            ..COMPLAINT.fri
+        },
+        ..COMPLAINT
+    };
+    let less_batch_pow = ComplaintProfile {
+        batch_pow_bits: COMPLAINT.batch_pow_bits - 1,
+        ..COMPLAINT
+    };
+    let fri = |query_pow_bits, commit_pow_bits| ComplaintProfile {
+        fri: FriProfile {
+            query_pow_bits,
+            commit_pow_bits,
+            ..COMPLAINT.fri
+        },
+        ..COMPLAINT
+    };
+    let (q, c) = (COMPLAINT.fri.query_pow_bits, COMPLAINT.fri.commit_pow_bits);
+    // Each knob a bit lower fails somewhere: queries, query, commit and batch PoW.
+    let short = [fewer, fri(q - 1, c), fri(q, c - 1), less_batch_pow];
+    let mut fails = [false; 4];
+    let mut worst = [(f64::MAX, f64::MAX); 3];
+    for (label, st, lookups) in supported_statements() {
+        let b = bits_with(&st, &lookups, &COMPLAINT);
+        let legacy = bits_with(&st, &lookups, &LEGACY_COMPLAINTS[0]);
+        eprintln!("{label}: {b}\n{label} legacy: {legacy}");
+        assert!(b.meets_thresholds(), "{label}: {b}");
+        let fri = fri_parameters_of(COMPLAINT.fri, (), COMPLAINT.batch_pow_bits);
+        let lb = COMPLAINT.fri.log_blowup;
+        let i = measured_instance_at(&st.tables, &st.heights, &lookups, lb);
+        let (_, p3, ..) = bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
+        // Pinned: every batched column more lowers the batch term.
+        assert_eq!(i.shape.num_batched_functions, 11_977, "{label}");
+        assert!(
+            (b.proven[0].weakest - p3).abs() < 1e-9,
+            "{label}: DKT26 {p3}"
+        );
+        for (w, p) in worst.iter_mut().zip(&b.proven) {
+            *w = (w.0.min(p.weakest), w.1.min(p.summed));
+        }
+        assert!(
+            legacy.proven[0].weakest >= MIN_PROVEN_BITS,
+            "{label}: {legacy}"
+        );
+        assert!(!legacy.meets_thresholds(), "{label}: {legacy}");
+        let c7 = bits_with(&st, &lookups, &LEGACY_COMPLAINTS[1]);
+        assert!(c7.meets_thresholds(), "{label} 0xC7: {c7}");
+        for (f, p) in fails.iter_mut().zip(&short) {
+            *f |= !bits_with(&st, &lookups, p).meets_thresholds();
+        }
+    }
     eprintln!(
-        "{} complaint profile: {b}",
-        wardens_circuit::config::PROFILE
+        "worst proven {:?}: {:.2} / {:.2} / {:.2} (summed {:.2} / {:.2} / {:.2})",
+        MCAS, worst[0].0, worst[1].0, worst[2].0, worst[0].1, worst[1].1, worst[2].1
     );
-    assert!(b.proven >= 100.0 && b.conjectured >= 100.0, "{b}");
-    let fewer_queries = at(COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES - 1);
-    assert!(fewer_queries.proven < 100.0, "{fewer_queries}");
-    let ballot_pow = at(2, COMPLAINT_NUM_QUERIES);
-    assert!(ballot_pow.proven < 100.0, "{ballot_pow}");
-    // Zero knowledge needs the tables tall enough for the queries and two opening points.
-    const { assert!(2 * (COMPLAINT_NUM_QUERIES + 4) <= MIN_TABLE_HEIGHT) };
+    assert_eq!(
+        fails, [true; 4],
+        "queries, query, commit and batch PoW a step lower"
+    );
+    // SPEC §11's figures, weakest round and union bound, under DKT26 and both BCHKS25 readings.
+    let pinned = [(105.05, 103.05), (101.99, 100.69), (100.20, 97.94)];
+    for (mca, (w, p)) in MCAS.iter().zip(worst.iter().zip(pinned)) {
+        assert!(
+            (w.0 - p.0).abs() < 0.01 && (w.1 - p.1).abs() < 0.01,
+            "{mca:?}: {w:?}"
+        );
+    }
+}
+
+/// Zero knowledge at the profile's queries: every table is at least `2 · (queries + 2 · 2)` rows
+/// (two opening points), and FRI reveals the final polynomial and `arity - 1` siblings per query
+/// and round, at most the `2 · tallest` unknowns of the random codeword.
+#[test]
+fn hiding_budget_holds_for_both_profiles() {
+    let st = Statement::new(&proved().0).unwrap();
+    let tallest = *st.heights.iter().max().unwrap();
+    for c in [COMPLAINT, LEGACY_COMPLAINTS[0], LEGACY_COMPLAINTS[1]] {
+        let p = c.fri;
+        assert!(
+            2 * (p.num_queries + 2 * 2) <= MIN_TABLE_HEIGHT,
+            "{}",
+            p.name
+        );
+        assert!(st.heights.iter().all(|&h| h >= MIN_TABLE_HEIGHT));
+        let bits = (2 * tallest).ilog2() as usize - p.log_final_poly_len;
+        let per_query = (bits / p.max_log_arity) * ((1 << p.max_log_arity) - 1)
+            + (1 << (bits % p.max_log_arity))
+            - 1;
+        let revealed = (1 << p.log_final_poly_len) + p.num_queries * per_query;
+        assert!(revealed <= 2 * tallest, "{}: {revealed}", p.name);
+    }
 }
 
 /// Both relations, Seed and Malformed (their only difference is the claim's constraints), from
 /// the real AIRs, the setup's packed lookups and the deployed grinding: finite conjectured bits
-/// `>= 100` and proven list-decoding bits `>= 100`, the measured quotient chunks are the ones a
-/// proof commits, and one FRI query fewer fails. Individual-proof classical estimates only.
+/// `>= 100` and proven list-decoding bits `>= 100` under each accounting, the measured quotient
+/// chunks are the ones a proof commits, and one FRI query fewer fails. Individual-proof classical
+/// estimates only.
 #[test]
 fn security_report_meets_thresholds() {
     use crate::security::{MIN_CONJECTURED_BITS, MIN_PROVEN_BITS, bits, bits_with};
@@ -666,24 +911,33 @@ fn security_report_meets_thresholds() {
         let b = bits(&st).unwrap();
         eprintln!(
             "{} complaint {what}: {b}; heights {:?}",
-            wardens_circuit::config::PROFILE,
-            st.heights
+            COMPLAINT.fri.name, st.heights
         );
         assert!(b.meets_thresholds(), "{what}: {b}");
         assert!(b.conjectured >= MIN_CONJECTURED_BITS && b.conjectured.is_finite());
-        assert!(b.proven >= MIN_PROVEN_BITS && b.proven.is_finite());
-        assert!(b.quotient_chunks <= 1 << LOG_BLOWUP, "{what}: {b}");
+        for p in b.proven {
+            assert!(
+                p.weakest >= MIN_PROVEN_BITS && p.weakest.is_finite(),
+                "{what}: {b}"
+            );
+        }
+        assert!(
+            b.quotient_chunks <= 1 << COMPLAINT.fri.log_blowup,
+            "{what}: {b}"
+        );
         let committed = (decode_proof(proof).unwrap().opened_values.instances.iter())
             .map(|i| i.base_opened_values.quotient_chunks.len())
             .max();
         assert_eq!(committed, Some(b.quotient_chunks), "{what}");
         let lookups = st.setup().unwrap().common.lookups;
-        let fewer = bits_with(
-            &st,
-            &lookups,
-            COMPLAINT_BATCH_POW_BITS,
-            COMPLAINT_NUM_QUERIES - 1,
-        );
+        let fewer = ComplaintProfile {
+            fri: FriProfile {
+                num_queries: COMPLAINT.fri.num_queries - 1,
+                ..COMPLAINT.fri
+            },
+            ..COMPLAINT
+        };
+        let fewer = bits_with(&st, &lookups, &fewer);
         assert!(
             !fewer.meets_thresholds(),
             "{what}, one query fewer: {fewer}"
@@ -709,14 +963,17 @@ fn constraint_degree_at_most_3() {
     }
 }
 
-/// A table whose quotient outgrows `2^LOG_BLOWUP` chunks would verify with no low-degree
+/// A table whose quotient outgrows `2^log_blowup` chunks would verify with no low-degree
 /// guarantee (circuit `tests/quotient_rate.rs`).
 #[test]
 fn quotient_chunks_fit_the_fri_rate() {
     let proof = decode_proof(&proved().1).unwrap();
     for (i, inst) in proof.opened_values.instances.iter().enumerate() {
         let chunks = inst.base_opened_values.quotient_chunks.len();
-        assert!(chunks <= 1 << LOG_BLOWUP, "table {i}: {chunks}");
+        assert!(
+            chunks <= 1 << COMPLAINT.fri.log_blowup,
+            "table {i}: {chunks}"
+        );
     }
 }
 

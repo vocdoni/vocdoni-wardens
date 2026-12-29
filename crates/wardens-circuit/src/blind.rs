@@ -148,14 +148,15 @@ pub fn with_ring_disabled<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// The LogUp challenges of every instance, `[prefix(bus), beta]` per lookup, replayed from the
-/// public data of an accepted proof exactly as `verify_batch` draws them.
+/// public data of an accepted proof exactly as `verify_batch` draws them under `public`, the
+/// config of the proof's own profile.
 pub(crate) fn lookup_challenges<A: BaseAir<Val>>(
+    public: &PublicConfig,
     airs: &[A],
     pvs: &[Vec<Val>],
     proof: &BatchProof<Config>,
     common: &CommonData<Config>,
 ) -> Option<Vec<Vec<Challenge>>> {
-    let public = PublicConfig::new();
     let cfg = public.inner();
     let preprocessed_widths = (0..airs.len())
         .map(|k| {
@@ -189,15 +190,17 @@ pub(crate) fn lookup_challenges<A: BaseAir<Val>>(
     challenges.ok()
 }
 
-/// Whether the ring hides the terminals of an accepted proof: false when the shared combiner
-/// `beta` lies in `F_p` (probability about 2^-64), or when no challenge can be replayed.
+/// Whether the ring hides the terminals of an accepted proof, replayed under `public`, the
+/// verifier's config of the proof: false when the shared combiner `beta` lies in `F_p`
+/// (probability about 2^-64), or when no challenge can be replayed.
 pub fn ring_hides<A: BaseAir<Val>>(
+    public: &PublicConfig,
     airs: &[A],
     pvs: &[Vec<Val>],
     proof: &BatchProof<Config>,
     common: &CommonData<Config>,
 ) -> bool {
-    let challenges = lookup_challenges(airs, pvs, proof, common);
+    let challenges = lookup_challenges(public, airs, pvs, proof, common);
     let beta = challenges
         .as_ref()
         .and_then(|c| c.iter().find_map(|i| i.get(1)));
@@ -238,6 +241,7 @@ pub(crate) fn with_base_field_beta<R>(times: usize, f: impl FnOnce() -> R) -> (R
 /// knows or guesses the witness recomputes from the proof's public challenges.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn unmasked_terminal<A>(
+    public: &PublicConfig,
     airs: &[A],
     i: usize,
     traces: &[RowMajorMatrix<Val>],
@@ -250,7 +254,7 @@ where
 {
     use p3_lookup::{Kind, LookupProtocol};
 
-    let challenges = lookup_challenges(airs, pvs, proof, common)?;
+    let challenges = lookup_challenges(public, airs, pvs, proof, common)?;
     let blind = Kind::Global(BLIND_BUS.into());
     let mut lookups = Vec::new();
     let mut pairs = Vec::new();
@@ -344,6 +348,7 @@ mod tests {
         let on = prove_batch(&batch, &ProverConfig::seeded(1)).unwrap();
         for i in 0..batch.airs.len() {
             let unmasked = unmasked_terminal(
+                &PublicConfig::new(),
                 &batch.airs,
                 i,
                 &batch.traces,
@@ -361,6 +366,7 @@ mod tests {
             let off = prove_batch(&batch, &ProverConfig::seeded(1)).unwrap();
             for i in 0..batch.airs.len() {
                 let unmasked = unmasked_terminal(
+                    &PublicConfig::new(),
                     &batch.airs,
                     i,
                     &batch.traces,

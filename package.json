@@ -1,0 +1,17 @@
+{
+  "name": "vocdoni-wardens-js",
+  "private": true,
+  "description": "pnpm workspace of the wardens explorer and its TypeScript SDK",
+  "license": "BUSL-1.1",
+  "packageManager": "pnpm@11.15.1",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "scripts/sdk-wasm-build.sh production && node \"$npm_execpath\" --filter @vocdoni/wardens-sdk build && node \"$npm_execpath\" -r build:app",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "gen:api": "pnpm --filter @vocdoni/wardens-sdk gen:api",
+    "gen:api:check": "pnpm --filter @vocdoni/wardens-sdk gen:api:check"
+  }
+}

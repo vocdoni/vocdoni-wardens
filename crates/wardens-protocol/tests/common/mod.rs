@@ -9,8 +9,8 @@ use wardens_crypto::{KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens,
-    census_root, compute_election_id, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
+    TrustedWardens, census_root, compute_election_id, voter_id, warden_id,
 };
 
 pub fn rng(seed: u64) -> ChaCha20Rng {
@@ -77,7 +77,7 @@ pub fn base_params(
         max_value: 10,
         start: 1_000,
         end: 2_000,
-        flags: if theta == 1 { FLAG_ALLOW_THETA_ONE } else { 0 },
+        flags: FLAG_VERIFIED | if theta == 1 { FLAG_ALLOW_THETA_ONE } else { 0 },
         organizer_pk,
         eligibility: Eligibility::Census {
             root: census_root(&unit_census(census)).unwrap(),

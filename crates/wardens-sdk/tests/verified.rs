@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use common::{
-    forge_partial, opening_sum, rng, shifted_randomness, shifted_sums, trusted_all, voter_sk,
-    warden_sk,
+    digests_of, forge_partial, opening_sum, rng, shifted_randomness, shifted_sums, trusted_all,
+    voter_sk, warden_sk,
 };
 use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, h};
 use wardens_protocol::batch::{
-    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
+    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
 use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, prove_complaint};
@@ -25,12 +25,14 @@ use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
+    BallotEnvelope, FullPackage, Package, PackageLayout, build_package, check_full_share,
+    parse_full_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
     census_root, compute_election_id, sign_create, voter_id, warden_id,
 };
+use wardens_protocol::proofs::ProofsTree;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, CommitmentSums, Consistency, ElectionResult, ExclusionSet, FinalManifest,
@@ -41,8 +43,7 @@ use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse}
 use wardens_sdk::{
     ElectionData, HubClient, LightEvidence, NotCounted, ReceiptError, SdkError, TallyEvidence,
     VerifiedElectionData, VerifyError, fetch_verified_key_set, verify_ballot_counted,
-    verify_ballot_counted_light_data, verify_election_data, verify_verified_election,
-    verify_verified_election_data,
+    verify_ballot_counted_light_data, verify_verified_election, verify_verified_election_data,
 };
 
 const NU: u8 = 3;
@@ -75,6 +76,18 @@ impl BallotValidator for TagValidator {
         (proof == Some(ballot_tag(p, weight).as_slice()))
             .then_some(())
             .ok_or(ValidityError::Invalid("tag".into()))
+    }
+
+    fn serves(&self, _: &ElectionParams) -> Result<(), ValidityError> {
+        Ok(())
+    }
+
+    fn max_weight(&self, _: &ElectionParams) -> Option<u64> {
+        Some(HEAVY)
+    }
+
+    fn check_census(&self, _: &ElectionParams, _: &[CensusEntry]) -> Result<(), ValidityError> {
+        Ok(())
     }
 }
 
@@ -203,7 +216,7 @@ fn build(variant: Variant) -> Fixture {
     let mut head = vks.genesis;
     for (n, pkgs) in batches.iter().enumerate() {
         let n = n as u32;
-        let d_b = batch_digest(&params.election_id, &package_digests(pkgs));
+        let d_b = batch_digest(&params.election_id, &digests_of(&params, pkgs));
         let k = pkgs.len() as u32;
         let acks = (1..=NU)
             .map(|i| {
@@ -239,12 +252,12 @@ fn build(variant: Variant) -> Fixture {
     let mut parsed = Vec::new();
     for (n, pkgs) in batches.iter().enumerate() {
         for (pos, p) in pkgs.iter().enumerate() {
-            let pkg = parse_package(&params, p).unwrap();
+            let pkg = parse_full_package(&params, p).unwrap();
             logged.push(LoggedPackage {
                 batch_no: n as u32,
                 position: pos as u32,
                 voter_id: pkg.voter_id,
-                digest: pkg_digest(p),
+                digest: pkg.digest(),
                 cast_at: pkg.cast_at,
             });
             parsed.push(pkg);
@@ -268,7 +281,7 @@ fn build(variant: Variant) -> Fixture {
                 .zip(&parsed)
                 .filter(|(l, pkg)| {
                     finals.contains(&l.digest)
-                        && check_share(&params, &matrix, i, &dks[k], pkg).is_err()
+                        && check_full_share(&params, &matrix, i, &dks[k], pkg).is_err()
                 })
                 .map(|(l, pkg)| {
                     let proof = prove_complaint(
@@ -279,6 +292,7 @@ fn build(variant: Variant) -> Fixture {
                         &seeds[k],
                         ek,
                         pkg,
+                        pkg.ct(i).unwrap(),
                     )
                     .unwrap();
                     let e = ReadyEntry {
@@ -300,7 +314,7 @@ fn build(variant: Variant) -> Fixture {
     assert_eq!(set.excluded.len(), if empty { 4 } else { 1 });
     let counted = counted_set(&uncapped, &logged, &set.as_set()).unwrap();
     let csd = counted_set_digest(&params.election_id, &counted);
-    let counted_pkgs: Vec<Package> = counted
+    let counted_pkgs: Vec<FullPackage> = counted
         .iter()
         .map(|c| parsed[logged.iter().position(|l| l == c).unwrap()].clone())
         .collect();
@@ -308,6 +322,37 @@ fn build(variant: Variant) -> Fixture {
     for p in &counted_pkgs {
         sums.add(p).unwrap();
     }
+    // As the hub serves them: signed by their voters, with each proof for the census weight.
+    let mut sr = rng(14);
+    let weight = |v: &[u8; 32]| {
+        census
+            .iter()
+            .find(|c| c.voter_id == *v)
+            .map_or(1, |c| c.weight)
+    };
+    let envelopes: Vec<Vec<BallotEnvelope>> = batches
+        .iter()
+        .map(|pkgs| {
+            pkgs.iter()
+                .map(|p| {
+                    let pkg = parse_full_package(&params, p).unwrap();
+                    let v = voters
+                        .iter()
+                        .find(|v| voter_id(v.public_key().as_bytes()) == pkg.voter_id)
+                        .unwrap();
+                    let mut env = BallotEnvelope::sign(&params, p.clone(), v, &mut sr).unwrap();
+                    env.validity_proof = Some(ballot_tag(&pkg, weight(&pkg.voter_id)));
+                    env.package = pkg.package.to_bytes();
+                    env
+                })
+                .collect()
+        })
+        .collect();
+    let proofs_root = ProofsTree::new(counted.iter().map(|c| {
+        let env = &envelopes[c.batch_no as usize][c.position as usize];
+        (c.digest, common::body_of(env).0)
+    }))
+    .root();
     let freeze = Freeze {
         election_id: params.election_id,
         batch_count: 2,
@@ -315,6 +360,7 @@ fn build(variant: Variant) -> Fixture {
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: csd,
         sums_digest: sums.digest(&params.election_id),
+        proofs_root: Some(proofs_root),
     };
     let acks = (1..=NU)
         .map(|i| {
@@ -354,43 +400,16 @@ fn build(variant: Variant) -> Fixture {
         readys,
         counted_set_digest: csd,
         sums_digest: freeze.sums_digest,
+        proofs_root,
     };
-    // As the hub serves them: signed by their voters, with each proof for the census weight.
-    let weight = |v: &[u8; 32]| {
-        census
-            .iter()
-            .find(|c| c.voter_id == *v)
-            .map_or(1, |c| c.weight)
-    };
-    let batches: Vec<Vec<BallotEnvelope>> = batches
-        .iter()
-        .map(|pkgs| {
-            pkgs.iter()
-                .map(|p| {
-                    let pkg = parse_package(&params, p).unwrap();
-                    let v = voters
-                        .iter()
-                        .find(|v| voter_id(v.public_key().as_bytes()) == pkg.voter_id)
-                        .unwrap();
-                    let mut env = BallotEnvelope::sign(p.clone(), v, &mut r).unwrap();
-                    env.validity_proof = Some(ballot_tag(&pkg, weight(&pkg.voter_id)));
-                    env
-                })
-                .collect()
-        })
-        .collect();
     let data = ElectionData {
         key_set,
         organizer_sig,
         census,
         log,
-        batches,
+        batches: envelopes,
         manifest,
-        exclusions: ExclusionsResponse {
-            frozen_reports: Vec::new(),
-            late_reports: Vec::new(),
-            set: Some(set),
-        },
+        exclusions: ExclusionsResponse { set: Some(set) },
         result: ResultResponse {
             state: ElectionState::Finished,
             result: Some(ElectionResult {
@@ -483,15 +502,22 @@ fn a_verified_election_verifies_and_can_be_audited() {
         Some(&TagValidator),
     );
     assert_eq!(audited.unwrap().tally, vec![2]);
-    // Without its freeze evidence, the plain check refuses it.
-    assert_eq!(
-        verify_election_data(&f.data.data, &f.params.election_id, &f.trusted),
-        Err(VerifyError::MissingFreezeRequest)
-    );
+    // Without its freeze evidence, the check refuses it.
+    let bare = VerifiedElectionData {
+        data: f.data.data.clone(),
+        evidence: TallyEvidence {
+            request: None,
+            complaints: BTreeMap::new(),
+            certificate: None,
+        },
+    };
+    assert_eq!(check(&bare), Err(VerifyError::MissingFreezeRequest));
 }
 
+/// The audit checks the proof of every counted package and no other: a counted package held
+/// without its proof is `BodyMissing`, one with a bad proof `BallotProof`.
 #[test]
-fn the_ballot_audit_needs_every_valid_proof() {
+fn the_ballot_audit_needs_every_valid_counted_proof() {
     let f = fixture();
     let audit = |d: &VerifiedElectionData| {
         verify_verified_election_data(
@@ -506,14 +532,25 @@ fn the_ballot_audit_needs_every_valid_proof() {
     for e in missing.data.batches.iter_mut().flatten() {
         e.validity_proof = None;
     }
-    assert_eq!(audit(&missing), Err(VerifyError::MissingBallotProofs));
+    // Voter 1's package (batch 0, position 1) is the first counted one in log order.
+    let first = f.logged[1].digest;
+    assert_eq!(f.counted.iter().filter(|d| **d == first).count(), 1);
+    assert_eq!(
+        audit(&missing),
+        Err(VerifyError::BodyMissing { digest: first })
+    );
     // The plain check needs no proof.
     assert_eq!(check(&missing).unwrap().tally, vec![2]);
     let mut short = f.data.clone();
     short.data.batches[1][1].validity_proof = None;
-    assert_eq!(audit(&short), Err(VerifyError::MissingBallotProofs));
+    assert_eq!(
+        audit(&short),
+        Err(VerifyError::BodyMissing {
+            digest: f.logged[4].digest
+        })
+    );
     let mut bad = f.data.clone();
-    bad.data.batches[0][2].validity_proof = Some(vec![0; 32]);
+    bad.data.batches[0][1].validity_proof = Some(vec![0; 32]);
     assert!(matches!(
         audit(&bad),
         Err(VerifyError::BallotProof { batch_no: 0, .. })
@@ -521,12 +558,17 @@ fn the_ballot_audit_needs_every_valid_proof() {
     // Voter 3 (batch 1, position 1) weighs HEAVY: a proof made for weight 1 fails.
     let mut light = f.data.clone();
     let env = &mut light.data.batches[1][1];
-    let pkg = parse_package(&f.params, &env.package).unwrap();
+    let pkg = wardens_protocol::package::parse_package(&f.params, &env.package).unwrap();
     env.validity_proof = Some(ballot_tag(&pkg, 1));
     assert!(matches!(
         audit(&light),
         Err(VerifyError::BallotProof { batch_no: 1, .. })
     ));
+    // Outside the counted set (superseded, excluded) a proof is neither needed nor read.
+    let mut purged = f.data.clone();
+    purged.data.batches[0][0].validity_proof = None;
+    purged.data.batches[0][2].validity_proof = Some(vec![0; 32]);
+    assert_eq!(audit(&purged).unwrap().tally, vec![2]);
 }
 
 /// Eligibility is checked for every logged package without any validator: a replaced
@@ -657,9 +699,9 @@ fn exactly_theta_valid_aggregates_give_the_tally() {
 }
 
 /// θ partials, one a validly signed lie whose tally is the published one: no cross-check exists,
-/// and the aggregate check refuses it, in a verified and in an unverified election.
+/// and the aggregate check refuses it, in this fixture's election and in the shared one.
 #[test]
-fn forged_aggregate_is_rejected_in_both_modes() {
+fn forged_aggregate_is_rejected_in_both_fixtures() {
     let f = fixture();
     let plain = common::election();
     for lie in [lie_in_s, lie_in_r] {
@@ -672,7 +714,7 @@ fn forged_aggregate_is_rejected_in_both_modes() {
         let mut d = plain.data.clone();
         let i = theta_with_a_lie(&mut d.result, &plain.params, lie);
         assert!(matches!(
-            verify_election_data(&d, &plain.params.election_id, &plain.trusted),
+            plain.check(&d),
             Err(VerifyError::BadAggregate { index, .. }) if index == i
         ));
     }
@@ -706,6 +748,11 @@ fn certificate_and_packages_must_match_the_log() {
     let mut swapped = f.data.clone();
     swapped.data.batches[0].swap(0, 1);
     assert_eq!(check(&swapped), Err(VerifyError::BatchDataMismatch(0)));
+    // A package changed after signing fails `D_b` and its voter's signature: `D_b` comes first.
+    let mut altered = f.data.clone();
+    let pkg = &mut altered.data.batches[0][0].package;
+    *pkg.last_mut().unwrap() ^= 1;
+    assert_eq!(check(&altered), Err(VerifyError::BatchDataMismatch(0)));
     let mut none = f.data.clone();
     none.evidence.certificate = None;
     assert_eq!(check(&none), Err(VerifyError::MissingFreezeCertificate));
@@ -740,19 +787,28 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
     let mut one_bad = f.data.clone();
     one_bad.evidence.complaints.insert(keys[0], vec![0; 32]);
     assert_eq!(check(&one_bad).unwrap().tally, vec![2]);
-    // Both replaced, or both missing: the exclusion is unproven and the election fails.
+    // F2: both replaced by other bytes, both missing, or one missing and the other failing: no
+    // listing proves it and one serves no signed blob, so there is no verdict (`incomplete`).
+    let d = f.data.evidence.request.as_ref().unwrap().set.excluded[0];
     let mut swapped = f.data.clone();
     for k in &keys {
         swapped.evidence.complaints.insert(*k, vec![0; 32]);
     }
-    assert!(matches!(
-        check(&swapped),
-        Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
-    ));
+    let unserved = Err(VerifyError::ComplaintMissing { digest: d });
+    assert_eq!(check(&swapped).map(|o| o.tally), unserved);
     let mut missing = f.data.clone();
     missing.evidence.complaints.clear();
+    assert_eq!(check(&missing).map(|o| o.tally), unserved);
+    let id = f.params.election_id;
+    let mut one = f.data.clone();
+    one.evidence.complaints.remove(&keys[0]);
+    assert_eq!(
+        verify_verified_election_data(&one, &id, &f.trusted, &Refusing, None).map(|o| o.tally),
+        unserved
+    );
+    // Every listing's signed blob served and failing its check: refuted.
     assert!(matches!(
-        check(&missing),
+        verify_verified_election_data(&f.data, &id, &f.trusted, &Refusing, None),
         Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
     ));
     // One Ready fewer than the quorum.
@@ -862,6 +918,26 @@ fn offline_data_of_another_verified_election_is_refused() {
 }
 
 /// A `ComplaintVerifier` that counts its calls.
+/// Refuses every complaint it is asked to check.
+struct Refusing;
+
+impl wardens_protocol::complaint::ComplaintVerifier for Refusing {
+    fn verify(
+        &self,
+        _: &ElectionParams,
+        _: u8,
+        _: &[u8],
+        _: &wardens_crypto::Ciphertext,
+        _: &wardens_protocol::Digest,
+        _: &wardens_protocol::complaint::ComplaintClaim,
+        _: &[u8],
+    ) -> Result<(), wardens_protocol::complaint::ComplaintError> {
+        Err(wardens_protocol::complaint::ComplaintError::Invalid(
+            "refused".into(),
+        ))
+    }
+}
+
 struct Counting<'a>(&'a DecapsComplaintVerifier, std::sync::atomic::AtomicUsize);
 
 impl wardens_protocol::complaint::ComplaintVerifier for Counting<'_> {
@@ -930,7 +1006,7 @@ async fn ready_lists_and_signatures_come_before_batches_and_complaints() {
 }
 
 /// A complaint fetch that fails is a fetch error, not a verdict; a listing the hub has no proof
-/// for (404) moves on to the next listing.
+/// for (404) moves on to the next listing, and with none served the check is `incomplete`.
 #[tokio::test]
 async fn a_failed_complaint_fetch_is_not_a_verdict() {
     use wardens_protocol::wire::{ApiError, ErrorCode, encode, routes};
@@ -983,7 +1059,7 @@ async fn a_failed_complaint_fetch_is_not_a_verdict() {
     let fetched = wardens_sdk::fetch_verified_election_data(&c, &id, false).await;
     assert!(matches!(fetched, Err(SdkError::Http { status: 503, .. })));
 
-    let url = serve_with(not_found).await;
+    let url = serve_with(not_found.clone()).await;
     let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
     let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
     assert_eq!(out.unwrap().tally, vec![2]);
@@ -1008,6 +1084,61 @@ async fn a_failed_complaint_fetch_is_not_a_verdict() {
         .await
         .unwrap();
     assert_eq!(fetched.evidence.complaints.len(), 1);
+
+    // F2: no listing serves its signed blob (404, other bytes): `incomplete`; every signed
+    // blob served and failing: refuted.
+    for bytes in [false, true] {
+        let mut m = common::election_routes(&f.data.data, Some(&f.data.evidence));
+        for index in [2, 3] {
+            let other = wardens_protocol::wire::ComplaintResponse {
+                index,
+                digest: d,
+                proof: vec![0; 32],
+            };
+            let answer = match bytes {
+                true => (200, encode(&other).unwrap()),
+                false => not_found.clone(),
+            };
+            m.insert(format!("GET {}", routes::complaint(&id, index, &d)), answer);
+        }
+        let url = common::serve(common::static_routes(m)).await;
+        let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+        let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
+        assert!(
+            matches!(out, Err(SdkError::Verify(VerifyError::ComplaintMissing { digest })) if digest == d),
+            "{out:?}"
+        );
+        let out = verify_verified_election(&c, &id, &f.trusted, &Refusing, None).await;
+        assert!(
+            matches!(
+                out,
+                Err(SdkError::Verify(VerifyError::ComplaintMissing { .. }))
+            ),
+            "{out:?}"
+        );
+    }
+    let url = serve_with(not_found).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &Refusing, None).await;
+    assert!(
+        matches!(
+            out,
+            Err(SdkError::Verify(VerifyError::ComplaintMissing { .. }))
+        ),
+        "{out:?}"
+    );
+    let (url, _) = common::serve_election(&f.data.data, Some(&f.data.evidence)).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &Refusing, None).await;
+    assert!(
+        matches!(
+            out,
+            Err(SdkError::Verify(VerifyError::Tally(
+                TallyError::BadComplaint { .. }
+            )))
+        ),
+        "{out:?}"
+    );
 }
 
 /// The light evidence of `receipt` as an honest hub serves it.
@@ -1195,8 +1326,8 @@ fn the_light_check_refuses_a_ballot_not_in_the_counted_set() {
     );
 }
 
-/// The light check pins the params, checks the organizer's signature and the key set, and needs
-/// a finished election.
+/// The light check checks the organizer's signature and the key set, then pins the params to
+/// the receipt's, and needs a finished election.
 #[test]
 fn the_light_check_pins_the_election() {
     let f = fixture();
@@ -1204,14 +1335,20 @@ fn the_light_check_pins_the_election() {
     let ev = light(f, &receipt);
     let mut other = f.params.clone();
     other.max_value += 1;
+    // An unsigned receipt with other params says nothing against authenticated data.
     assert_eq!(
         verify_ballot_counted_light_data(&f.trusted, &other, &receipt, &ev),
-        Err(ReceiptError::Verify(VerifyError::ParamsMismatch))
+        Err(ReceiptError::ReceiptParams)
     );
     let mut unsigned = ev.clone();
     unsigned.organizer_sig[0] ^= 1;
     assert!(matches!(
         light_check(f, &unsigned, &receipt),
+        Err(ReceiptError::Verify(VerifyError::OrganizerSignature(_)))
+    ));
+    // Data failing authentication is refused whatever the receipt says.
+    assert!(matches!(
+        verify_ballot_counted_light_data(&f.trusted, &other, &receipt, &unsigned),
         Err(ReceiptError::Verify(VerifyError::OrganizerSignature(_)))
     ));
     let mut open = ev.clone();
@@ -1227,4 +1364,471 @@ fn the_light_check_pins_the_election() {
         light_check(f, &wrong, &receipt),
         Err(ReceiptError::Verify(VerifyError::ResultMismatch))
     );
+}
+
+/// SDK-3: the light check's four reads after the key set go out together; an unfrozen election
+/// still reports `MissingFreezeCertificate`, however soon another read fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_light_check_reads_its_evidence_at_once() {
+    use common::Handler;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wardens_protocol::wire::{
+        CountedProofResponse, FreezeResponse, SumsResponse, decode, encode, routes,
+    };
+    use wardens_sdk::verify_ballot_counted_light;
+    let f = fixture();
+    let id = f.params.election_id;
+    let receipt = f.counted[0];
+    let serve = |unfrozen: bool| {
+        let mut m = common::election_routes(&f.data.data, Some(&f.data.evidence));
+        let sums = SumsResponse {
+            sums: f.sums.encode(),
+        };
+        m.insert(
+            format!("GET {}", routes::sums(&id)),
+            (200, encode(&sums).unwrap()),
+        );
+        let counted = CountedProofResponse {
+            proof: CountedTree::new(f.counted.iter().copied()).prove(&receipt),
+            body: None,
+        };
+        let path = format!("GET {}", routes::counted(&id, &receipt));
+        m.insert(path, (200, encode(&counted).unwrap()));
+        if unfrozen {
+            let key = format!("GET {}", routes::freeze(&id));
+            let mut fr: FreezeResponse = decode(&m[&key].1).unwrap();
+            fr.certificate = None;
+            m.insert(key, (200, encode(&fr).unwrap()));
+            m.remove(&format!("GET {}", routes::sums(&id)));
+        }
+        let slow: Vec<String> = [
+            routes::freeze(&id),
+            routes::sums(&id),
+            routes::counted(&id, &receipt),
+            routes::result(&id),
+        ]
+        .into_iter()
+        .collect();
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let inner = common::static_routes(m);
+        let (n, top) = (now.clone(), most.clone());
+        let h: Handler = Arc::new(move |m, p, b| {
+            if !slow.iter().any(|s| s == p) {
+                return inner(m, p, b);
+            }
+            top.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            // The freeze answers last, so a sooner failure would win if errors were not ordered.
+            let ms = if p.ends_with("/freeze") { 400 } else { 200 };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            n.fetch_sub(1, Ordering::SeqCst);
+            inner(m, p, b)
+        });
+        (h, most)
+    };
+    let (h, most) = serve(false);
+    let c = HubClient::new(&common::serve(h).await, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_ballot_counted_light(&c, &id, &f.trusted, &f.params, &receipt).await;
+    assert!(matches!(out, Ok(Ok(_))), "{out:?}");
+    assert_eq!(most.load(Ordering::SeqCst), 4, "reads in flight at once");
+    let (h, _) = serve(true);
+    let c = HubClient::new(&common::serve(h).await, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_ballot_counted_light(&c, &id, &f.trusted, &f.params, &receipt).await;
+    assert!(
+        matches!(
+            out,
+            Err(SdkError::Verify(VerifyError::MissingFreezeCertificate))
+        ),
+        "{out:?}"
+    );
+}
+
+// ------------------------------------------------------------------ proofs from the body route
+
+mod bodies {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use wardens_ballot::testing::DigestBoundProof;
+    use wardens_ballot::validator::PolicyValidator;
+    use wardens_protocol::package::{BallotEnvelope, public_form};
+    use wardens_protocol::tally::LoggedPackage;
+    use wardens_protocol::wire::{BatchResponse, decode, encode, routes};
+    use wardens_sdk::client::BODY_TRIES;
+    use wardens_sdk::{CheckOptions, CheckedElection, HubClient, SdkError, VerifyError};
+
+    use super::common::{
+        Election, Handler, body_of, election, election_routes, hub_routes, legacy_evidence, rng,
+        serve, serve_with, static_routes, voter_sk,
+    };
+
+    type Routes = HashMap<String, (u16, Vec<u8>)>;
+
+    fn client(url: &str) -> HubClient {
+        HubClient::new(url, std::time::Duration::from_secs(30)).unwrap()
+    }
+
+    fn validator(e: &Election) -> DigestBoundProof {
+        let v = DigestBoundProof::new();
+        v.register(&e.policy).unwrap();
+        v
+    }
+
+    /// The full check with ballot proofs against a hub at `url`.
+    async fn audit(
+        e: &Election,
+        url: &str,
+    ) -> Result<Result<CheckedElection, VerifyError>, SdkError> {
+        let v = validator(e);
+        let opts = CheckOptions {
+            validator: Some(&v),
+            ..CheckOptions::new(&e.complaints)
+        };
+        wardens_sdk::verify_election_with(&client(url), &e.params.election_id, &e.trusted, opts)
+            .await
+    }
+
+    async fn audit_routes(
+        e: &Election,
+        routes: Routes,
+    ) -> Result<Result<CheckedElection, VerifyError>, SdkError> {
+        audit(e, &serve(static_routes(routes)).await).await
+    }
+
+    fn env_of<'a>(e: &'a Election, lp: &LoggedPackage) -> &'a BallotEnvelope {
+        &e.data.batches[lp.batch_no as usize][lp.position as usize]
+    }
+
+    /// The route key of the body of the package `lp` names.
+    fn body_key(e: &Election, lp: &LoggedPackage) -> String {
+        let h = body_of(env_of(e, lp)).0;
+        format!("GET {}", routes::body(&e.params.election_id, &h))
+    }
+
+    /// The fixture's logged packages outside the counted set: voter 1's superseded one and
+    /// voter 2's excluded one.
+    fn not_counted(e: &Election) -> Vec<(usize, usize)> {
+        let counted: Vec<_> = e.counted.iter().map(|c| (c.batch_no, c.position)).collect();
+        (0..e.data.batches.len())
+            .flat_map(|b| (0..e.data.batches[b].len()).map(move |p| (b, p)))
+            .filter(|(b, p)| !counted.contains(&(*b as u32, *p as u32)))
+            .collect()
+    }
+
+    /// AC5: an archive without one counted body gives no verdict and names the package; the
+    /// first missing in log order is named, and a refutation found elsewhere comes first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_counted_body_is_incomplete_naming_the_digest() {
+        let e = election();
+        let (a, b) = (&e.counted[0], &e.counted[2]);
+        let mut routes = hub_routes(e);
+        routes.remove(&body_key(e, b));
+        let r = audit_routes(e, routes.clone()).await;
+        assert_eq!(
+            r.unwrap().unwrap_err(),
+            VerifyError::BodyMissing { digest: b.digest }
+        );
+        // A purged body answers 410: missing too.
+        routes.insert(body_key(e, a), (410, Vec::new()));
+        let r = audit_routes(e, routes.clone()).await;
+        assert_eq!(
+            r.unwrap().unwrap_err(),
+            VerifyError::BodyMissing { digest: a.digest }
+        );
+        let mut lying = e.data.clone();
+        let id = e.params.election_id;
+        lying.result.result.as_mut().unwrap().tally[0] += 1;
+        routes.insert(
+            format!("GET {}", routes::result(&id)),
+            (200, encode(&lying.result).unwrap()),
+        );
+        let r = audit_routes(e, routes).await;
+        assert_eq!(r.unwrap().unwrap_err(), VerifyError::ResultMismatch);
+    }
+
+    /// `e`'s data with the envelope of counted package `lp` signed again by its voter: the same
+    /// package and proof in another body.
+    fn resigned(e: &Election, lp: &LoggedPackage) -> wardens_sdk::ElectionData {
+        let (b, p) = (lp.batch_no as usize, lp.position as usize);
+        let full = &e.batch_packages[b][p];
+        let voter = (0..4)
+            .map(voter_sk)
+            .find(|v| wardens_protocol::params::voter_id(v.public_key().as_bytes()) == lp.voter_id)
+            .unwrap();
+        let mut env =
+            BallotEnvelope::sign(&e.params, full.clone(), &voter, &mut rng(0x5B)).unwrap();
+        env.validity_proof = env_of(e, lp).validity_proof.clone();
+        env.package = public_form(&e.params, full).unwrap();
+        assert_ne!(body_of(&env).0, body_of(env_of(e, lp)).0);
+        let mut data = e.data.clone();
+        data.batches[b][p] = env;
+        data
+    }
+
+    /// AC5: the hub lists for a counted package a body other than the frozen one, whose proof
+    /// verifies: the root does not recompute, and the counted route's path names the package.
+    /// Without a usable path the mismatch stands; offline it is the root's mismatch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listed_body_hash_that_is_not_the_leaf_is_substituted() {
+        let e = election();
+        let lp = &e.counted[2];
+        let swapped = resigned(e, lp);
+        let honest = hub_routes(e);
+        let mut routes = election_routes(&swapped, Some(&e.evidence));
+        let counted_prefix = format!("GET {}/counted/", routes::election(&e.params.election_id));
+        for (k, v) in honest
+            .iter()
+            .filter(|(k, _)| k.starts_with(&counted_prefix))
+        {
+            routes.insert(k.clone(), v.clone());
+        }
+        let policy = format!("GET {}", routes::policy(&e.params.election_id));
+        routes.insert(policy.clone(), honest[&policy].clone());
+        let r = audit_routes(e, routes.clone()).await;
+        assert_eq!(
+            r.unwrap().unwrap_err(),
+            VerifyError::Substituted { digest: lp.digest }
+        );
+        // Fetched for an archive, a body must hold the envelope the batch serves.
+        let mut mixed = routes.clone();
+        let key = format!("GET {}", routes::batch(&e.params.election_id, lp.batch_no));
+        mixed.insert(key.clone(), honest[&key].clone());
+        let listed: BatchResponse = decode(&routes[&key].1).unwrap();
+        let mut served: BatchResponse = decode(&honest[&key].1).unwrap();
+        served.body_hashes = listed.body_hashes;
+        mixed.insert(key, (200, encode(&served).unwrap()));
+        let url = serve(static_routes(mixed)).await;
+        let fetched =
+            wardens_sdk::fetch_verified_election_data(&client(&url), &e.params.election_id, true)
+                .await;
+        match fetched {
+            Err(SdkError::Verify(VerifyError::BadBody { digest, reason })) => {
+                assert_eq!(digest, lp.digest);
+                assert!(reason.contains("another envelope"), "{reason}");
+            }
+            r => panic!("{r:?}"),
+        }
+        routes.retain(|k, _| !k.starts_with(&counted_prefix));
+        let r = audit_routes(e, routes).await;
+        assert_eq!(
+            r.unwrap().unwrap_err(),
+            VerifyError::Tally(wardens_protocol::error::TallyError::ProofsRootMismatch)
+        );
+        let v = validator(e);
+        let offline = wardens_sdk::VerifiedElectionData {
+            data: swapped,
+            evidence: e.evidence.clone(),
+        };
+        assert_eq!(
+            wardens_sdk::verify_verified_election_data(
+                &offline,
+                &e.params.election_id,
+                &e.trusted,
+                &e.complaints,
+                Some(&v),
+            ),
+            Err(VerifyError::Tally(
+                wardens_protocol::error::TallyError::ProofsRootMismatch
+            ))
+        );
+    }
+
+    /// AC5: a 503 from the body route is waited out after its `Retry-After`, never a missing
+    /// body; one that never ends is a failed fetch after `BODY_TRIES` reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_503_body_read_is_retried_not_reported() {
+        let e = election();
+        let prefix = format!("{}/bodies/", routes::election(&e.params.election_id));
+        let busy_until = |n: usize| {
+            let inner = static_routes(hub_routes(e));
+            let seen: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (p, r) = (prefix.clone(), reads.clone());
+            let h: Handler = Arc::new(move |m, path, b| {
+                if path.starts_with(&p) {
+                    r.fetch_add(1, Ordering::Relaxed);
+                    let mut s = seen.lock().unwrap();
+                    let k = s.entry(path.to_string()).or_default();
+                    *k += 1;
+                    if *k <= n {
+                        return (503, b"busy".to_vec());
+                    }
+                }
+                inner(m, path, b)
+            });
+            (h, reads)
+        };
+        let (h, reads) = busy_until(2);
+        let url = serve_with(h, Some(0)).await;
+        let checked = audit(e, &url).await.unwrap().unwrap();
+        assert_eq!(checked.outcome.tally, e.expected_tally);
+        assert_eq!(reads.load(Ordering::Relaxed), 3 * e.counted.len());
+        let (h, reads) = busy_until(usize::MAX);
+        let url = serve_with(h, Some(0)).await;
+        let r = audit(e, &url).await;
+        assert!(
+            matches!(r, Err(SdkError::Http { status: 503, .. })),
+            "{r:?}"
+        );
+        assert!(reads.load(Ordering::Relaxed) >= BODY_TRIES as usize);
+    }
+
+    /// Once the hub purged the bodies outside the counted set, the audit reads the counted
+    /// ones only and passes, online and from fetched data.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_counted_proofs_are_checked_after_the_purge() {
+        let e = election();
+        let id = e.params.election_id;
+        let mut routes = hub_routes(e);
+        let outside = not_counted(e);
+        assert_eq!(outside.len(), 2);
+        for &(b, p) in &outside {
+            let lp = LoggedPackage {
+                batch_no: b as u32,
+                position: p as u32,
+                ..e.counted[0]
+            };
+            routes.insert(body_key(e, &lp), (410, Vec::new()));
+        }
+        let read: Arc<Mutex<Vec<String>>> = Arc::default();
+        let inner = static_routes(routes);
+        let prefix = format!("{}/bodies/", routes::election(&id));
+        let r = read.clone();
+        let h: Handler = Arc::new(move |m, path, b| {
+            if path.starts_with(&prefix) {
+                r.lock().unwrap().push(format!("{m} {path}"));
+            }
+            inner(m, path, b)
+        });
+        let url = serve(h).await;
+        let checked = audit(e, &url).await.unwrap().unwrap();
+        assert_eq!(checked.outcome.tally, e.expected_tally);
+        let mut got = read.lock().unwrap().clone();
+        got.sort();
+        let mut want: Vec<_> = e.counted.iter().map(|lp| body_key(e, lp)).collect();
+        want.sort();
+        assert_eq!(got, want);
+
+        let fetched = wardens_sdk::fetch_verified_election_data(&client(&url), &id, true)
+            .await
+            .unwrap();
+        for &(b, p) in &outside {
+            assert_eq!(fetched.data.batches[b][p].validity_proof, None);
+        }
+        let v = validator(e);
+        let out = wardens_sdk::verify_verified_election_data(
+            &fetched,
+            &id,
+            &e.trusted,
+            &e.complaints,
+            Some(&v),
+        )
+        .unwrap();
+        assert_eq!(out.tally, e.expected_tally);
+        assert!(out.bodies_bound_by_freeze);
+    }
+
+    /// AC17 (SDK half): an election frozen under protocol 12 (no `proofs_root`, acks under
+    /// `freeze-ack-sums`) verifies with its proofs read by the listed addresses, and says its
+    /// bodies are not bound by the freeze; even a body other than the one first served passes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_legacy_freeze_verifies_and_reports_bodies_not_bound() {
+        let e = election();
+        let id = e.params.election_id;
+        let bound = audit_routes(e, hub_routes(e)).await.unwrap().unwrap();
+        assert!(bound.outcome.bodies_bound_by_freeze);
+        let ev = legacy_evidence(&e.evidence, &e.wardens);
+        let policy = format!("GET {}", routes::policy(&id));
+        let served = |data: &wardens_sdk::ElectionData| {
+            let mut m = election_routes(data, Some(&ev));
+            m.insert(policy.clone(), hub_routes(e)[&policy].clone());
+            m
+        };
+        let checked = audit_routes(e, served(&e.data)).await.unwrap().unwrap();
+        assert_eq!(checked.outcome.tally, e.expected_tally);
+        assert!(!checked.outcome.bodies_bound_by_freeze);
+        let other = resigned(e, &e.counted[1]);
+        let checked = audit_routes(e, served(&other)).await.unwrap().unwrap();
+        assert!(!checked.outcome.bodies_bound_by_freeze);
+        let v = validator(e);
+        let offline = wardens_sdk::VerifiedElectionData {
+            data: e.data.clone(),
+            evidence: ev.clone(),
+        };
+        let out = wardens_sdk::verify_verified_election_data(
+            &offline,
+            &id,
+            &e.trusted,
+            &e.complaints,
+            Some(&v),
+        )
+        .unwrap();
+        assert!(!out.bodies_bound_by_freeze);
+        // Protocol 13 acks do not pass for a freeze without the root they signed.
+        let mut downgraded = e.evidence.clone();
+        let cert = downgraded.certificate.as_mut().unwrap();
+        cert.freeze.proofs_root = None;
+        for a in &mut cert.acks {
+            a.freeze.proofs_root = None;
+        }
+        let offline = wardens_sdk::VerifiedElectionData {
+            data: e.data.clone(),
+            evidence: downgraded,
+        };
+        assert!(matches!(
+            wardens_sdk::verify_verified_election_data(
+                &offline,
+                &id,
+                &e.trusted,
+                &e.complaints,
+                None,
+            ),
+            Err(VerifyError::Tally(_))
+        ));
+    }
+
+    /// Bytes served for a body are checked against its address before anything is decoded: a
+    /// valid body of another package at this address, or garbage, is refused for its hash. A
+    /// listed address of another package's body opens, and is refused for its package.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_that_does_not_hash_to_its_address_is_refused_before_decoding() {
+        let e = election();
+        let id = e.params.election_id;
+        let (a, b) = (&e.counted[0], &e.counted[2]);
+        let honest = hub_routes(e);
+        let other = body_of(env_of(e, a)).1;
+        for bytes in [other, vec![0xA5; 300]] {
+            let mut routes = honest.clone();
+            routes.insert(body_key(e, b), (200, bytes));
+            match audit_routes(e, routes).await.unwrap() {
+                Err(VerifyError::BadBody { digest, reason }) => {
+                    assert_eq!(digest, b.digest);
+                    assert!(reason.contains("hash"), "{reason}");
+                }
+                r => panic!("{r:?}"),
+            }
+        }
+        let mut routes = honest.clone();
+        let key = format!("GET {}", routes::batch(&id, b.batch_no));
+        let mut batch: BatchResponse = decode(&routes[&key].1).unwrap();
+        batch.body_hashes[b.position as usize] = body_of(env_of(e, a)).0;
+        routes.insert(key.clone(), (200, encode(&batch).unwrap()));
+        match audit_routes(e, routes.clone()).await.unwrap() {
+            Err(VerifyError::BadBody { digest, reason }) => {
+                assert_eq!(digest, b.digest);
+                assert!(reason.contains("another package"), "{reason}");
+            }
+            r => panic!("{r:?}"),
+        }
+        // A listing one address short of its batch's envelopes, before the last batch.
+        let key = format!("GET {}", routes::batch(&id, 0));
+        let mut first: BatchResponse = decode(&routes[&key].1).unwrap();
+        first.body_hashes.pop();
+        routes.insert(key, (200, encode(&first).unwrap()));
+        assert_eq!(
+            audit_routes(e, routes).await.unwrap().unwrap_err(),
+            VerifyError::BatchDataMismatch(0)
+        );
+    }
 }

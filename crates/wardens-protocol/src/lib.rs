@@ -12,6 +12,7 @@
 
 pub mod admission;
 pub mod batch;
+pub mod body;
 pub mod ceremony;
 pub mod complaint;
 #[cfg(feature = "test-complaints")]
@@ -21,14 +22,18 @@ pub mod credential;
 pub mod encoding;
 pub mod error;
 pub mod freeze;
+pub mod group;
+pub mod metadata;
 pub mod package;
 pub mod parallel;
 pub mod params;
+pub mod proofs;
 pub mod session;
 pub mod state;
 pub mod tags;
 pub mod tally;
 pub mod transfer;
+pub mod vacuum;
 pub mod validator;
 pub mod wire;
 

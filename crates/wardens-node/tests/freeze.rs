@@ -13,7 +13,7 @@ use wardens_protocol::complaint_testing::TagComplaintProver;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::tally::{CommitmentSums, ExclusionSet, LoggedPackage, counted_set};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
@@ -21,9 +21,9 @@ use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 /// 0..n vote 1, and the voters in `bad` send a ciphertext that fails at the given index.
 async fn closed(name: &str, nu: usize, n: usize, bad: &[(usize, u8)]) -> (Harness, Ready) {
     let members: Vec<usize> = (0..nu).collect();
-    let e = verified_election(&members, 2, 2, 1, n + 2, 31);
+    let e = election(&members, 2, 2, 1, n + 2, 31);
     let mut h = Harness::new(name, e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let packages = (0..n)
         .map(|v| match bad.iter().find(|(b, _)| *b == v) {
@@ -63,12 +63,13 @@ fn sim_ready(h: &Harness, index: u8, positions: &[usize]) -> Ready {
     let mut proofs = Vec::new();
     for &pos in positions {
         let (lp, bytes) = &logged[pos];
-        let pkg = parse_package(&h.e.params, bytes).unwrap();
-        let (ct, ctx, _) = complaint_inputs(index, &pkg).unwrap();
+        let pkg = parse_full_package(&h.e.params, bytes).unwrap();
+        let (_, ctx, _) = complaint_inputs(index, &pkg).unwrap();
+        let ct = pkg.ct(index).unwrap();
         let (claim, tag) = TagComplaintProver
             .prove(&h.e.params, index, h.e.seed(index), &ek, ct, &ctx)
             .unwrap();
-        let proof = encode_complaint(&claim, &tag);
+        let proof = encode_complaint(&claim, ct, &tag);
         entries.push(ReadyEntry {
             digest: lp.digest,
             proof_digest: complaint_digest(&proof),
@@ -109,15 +110,20 @@ fn request(h: &Harness, readys: Vec<Ready>) -> FreezeRequest {
     let mut sums = CommitmentSums::new(&h.e.params);
     for c in &counted {
         let (_, bytes) = logged.iter().find(|(p, _)| p == c).unwrap();
-        sums.add(&parse_package(&h.e.params, bytes).unwrap())
+        sums.add(&parse_full_package(&h.e.params, bytes).unwrap())
             .unwrap();
     }
+    let proofs = counted.iter().map(|c| {
+        let (_, bytes) = logged.iter().find(|(p, _)| p == c).unwrap();
+        (c.digest, h.body_hash_of(bytes))
+    });
     FreezeRequest {
         manifest: h.manifest(),
         set,
         readys,
         counted_set_digest: counted_set_digest(&h.e.eid(), &counted),
         sums_digest: sums.digest(&h.e.eid()),
+        proofs_root: wardens_protocol::proofs::ProofsTree::new(proofs).root(),
     }
 }
 
@@ -169,7 +175,7 @@ async fn the_ready_lists_unopenable_final_packages_with_valid_complaints() {
             .find(|(p, _)| p.digest == *d)
             .unwrap()
             .1;
-        let pkg = parse_package(&h.e.params, bytes).unwrap();
+        let pkg = parse_full_package(&h.e.params, bytes).unwrap();
         let proof = h.hub.with(|s| s.complaints[&(1, *d)].clone());
         wardens_protocol::complaint::verify_complaint(
             Some(verifier.as_ref()),
@@ -194,9 +200,9 @@ async fn the_ready_lists_unopenable_final_packages_with_valid_complaints() {
 
 #[tokio::test]
 async fn a_superseded_package_is_never_listed() {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 32);
+    let e = election(&[0, 1, 2], 2, 2, 1, 4, 32);
     let mut h = Harness::new("ready_superseded", e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let first = vec![h.bad_ballot(0, &[1], 1), h.ballot(1, &[1])];
     h.commit_by_catch_up(first).await;
@@ -219,7 +225,7 @@ async fn freeze_ack_is_signed_once_and_resent_after_a_restart() {
     assert_eq!((first.freeze.clone(), first.index), (req.freeze(), 1));
     first.verify(&h.e.params, &trusted_all()).unwrap();
 
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     let again = push(&h, freeze_msg(&req)).await;
     assert_eq!(again, Some(WardenToHub::FreezeAck(first)), "same bytes");
     assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 1);
@@ -239,6 +245,9 @@ async fn a_repeated_freeze_request_gets_the_stored_ack_without_a_recount() {
         "{first:?}"
     );
     h.db().execute("DELETE FROM package_blobs", []).unwrap();
+    h.db()
+        .execute_batch("UPDATE packages SET body_id = NULL; DELETE FROM package_bodies;")
+        .unwrap();
     let t = std::time::Instant::now();
     let again = push(&h, freeze_msg(&req)).await;
     let stored = t.elapsed();
@@ -299,6 +308,27 @@ async fn a_freeze_request_that_fails_its_check_binds_nothing() {
         matches!(reply, Some(WardenToHub::FreezeAck(_))),
         "{reply:?}"
     );
+}
+
+/// H1: a complaint read the hub answers `Busy` is retried once; one still not read refuses
+/// the freeze as `Busy`, never as "no valid complaint", and binds nothing.
+#[tokio::test]
+async fn a_busy_complaint_read_is_retried_and_never_counts_as_invalid() {
+    // Voter 0's package fails at warden 2, which lists it: the node reads that complaint.
+    let (h, own) = closed("freeze_busy", 3, 3, &[(0, 2)]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[0]), sim_ready(&h, 3, &[])]);
+    h.hub.with(|s| s.complaint_busy = 2);
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::Busy, "{detail}");
+    assert!(detail.contains("not read"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    h.hub.with(|s| s.complaint_busy = 1);
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+    assert_eq!(h.hub.with(|s| s.complaint_busy), 0, "retried");
 }
 
 #[tokio::test]
@@ -393,7 +423,7 @@ async fn a_certificate_over_another_freeze_halts_durably() {
     let valid = certificate(&h, &f, &[1, 3, 4]);
     let (code, _) = refused(push(&h, cert_msg(valid.clone())).await);
     assert_eq!(code, ErrorCode::ConflictingTallyInput, "retry");
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     let (code, _) = refused(push(&h, cert_msg(valid)).await);
     assert_eq!(code, ErrorCode::ConflictingTallyInput, "after a restart");
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
@@ -476,6 +506,127 @@ async fn a_missing_seed_gets_no_new_freeze_ack() {
     );
 }
 
+/// SPEC.md "Custody": a warden that lacks its own ciphertext of a counted package acks no
+/// freeze, even with every status `ok`; with the row back, the same request is acked.
+#[tokio::test]
+async fn a_missing_own_ciphertext_gets_no_freeze_ack() {
+    let (h, own) = closed("freeze_missing_own_ct", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let ct: Vec<u8> = h
+        .db()
+        .query_row("SELECT ct FROM own_cts WHERE position = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    h.db()
+        .execute("DELETE FROM own_cts WHERE position = 1", [])
+        .unwrap();
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::InvalidState, "{detail}");
+    assert!(detail.contains("own ciphertexts"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    h.db()
+        .execute(
+            "INSERT INTO own_cts (election_id, batch_no, position, ct) VALUES (?1, 0, 1, ?2)",
+            rusqlite::params![h.e.eid().as_slice(), ct],
+        )
+        .unwrap();
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+}
+
+/// The own ciphertext at position 1 replaced by `edit` of it, its package's status still `ok`;
+/// returns the original.
+fn corrupt_own_ct(h: &Harness, edit: CtEdit) -> Vec<u8> {
+    let ct: Vec<u8> = h
+        .db()
+        .query_row("SELECT ct FROM own_cts WHERE position = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut bad = ct.clone();
+    edit(&mut bad);
+    // A storage fault: the schema's length check does not hold it back.
+    let db = h.db();
+    db.pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    db.execute("UPDATE own_cts SET ct = ?1 WHERE position = 1", [bad])
+        .unwrap();
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
+        3
+    );
+    ct
+}
+
+/// An edit of a stored own ciphertext.
+type CtEdit = fn(&mut Vec<u8>);
+
+fn ct_edits() -> [(&'static str, CtEdit); 2] {
+    [
+        ("flipped", |ct| ct[7] ^= 1),
+        ("truncated", |ct| ct.truncate(1087)),
+    ]
+}
+
+/// SPEC.md "Custody": a stored own ciphertext of a counted package that no longer binds,
+/// flipped or truncated under an `ok` status, gets no new freeze ack: the row is dropped for a
+/// repair; with it back, the same request is acked.
+#[tokio::test]
+async fn an_own_ciphertext_that_no_longer_binds_gets_no_freeze_ack() {
+    for (what, edit) in ct_edits() {
+        let (h, own) = closed(&format!("freeze_unbound_own_ct_{what}"), 4, 3, &[]).await;
+        let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+        let ct = corrupt_own_ct(&h, edit);
+        let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+        assert_eq!(code, ErrorCode::InvalidState, "{what}: {detail}");
+        assert!(detail.contains("no longer binds"), "{what}: {detail}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0, "{what}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0, "{what}");
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM own_cts WHERE position = 1"),
+            0,
+            "{what}: dropped for a repair"
+        );
+        h.db()
+            .execute(
+                "INSERT INTO own_cts (election_id, batch_no, position, ct) VALUES (?1, 0, 1, ?2)",
+                rusqlite::params![h.e.eid().as_slice(), ct],
+            )
+            .unwrap();
+        let reply = push(&h, freeze_msg(&req)).await;
+        assert!(
+            matches!(reply, Some(WardenToHub::FreezeAck(_))),
+            "{what}: {reply:?}"
+        );
+    }
+}
+
+/// Kill test of the one above: with the binding check off, the same corrupted rows get the
+/// freeze ack, so the refusal there is the binding check's.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn without_the_check_an_unbound_own_ciphertext_gets_a_freeze_ack() {
+    for (what, edit) in ct_edits() {
+        let (mut h, own) = closed(&format!("freeze_unbound_kill_{what}"), 4, 3, &[]).await;
+        let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+        corrupt_own_ct(&h, edit);
+        let hooks = wardens_node::hooks::NodeHooks {
+            skip_ct_check: true,
+            ..Default::default()
+        };
+        h.node = open_node(&h.dir, &h.hub, &h.e).with_hooks(hooks);
+        let reply = push(&h, freeze_msg(&req)).await;
+        assert!(
+            matches!(reply, Some(WardenToHub::FreezeAck(_))),
+            "{what}: {reply:?}"
+        );
+    }
+}
+
 /// The hub's freeze summary names the Ready messages to fetch: indices that cannot be a quorum
 /// of distinct committee positions are refused before a single fetch.
 #[tokio::test]
@@ -536,4 +687,82 @@ async fn missing_uploads_are_the_ready_listings_the_hub_lacks_once_each() {
     });
     let todo = h.node.missing_uploads(&h.e.eid()).await.unwrap();
     assert_eq!(todo, vec![listed[1], listed[0]]);
+}
+
+/// A complaint upload is signed once: a retry re-sends the same signature, which verifies over
+/// the stored proof.
+#[tokio::test]
+async fn a_retried_complaint_upload_reuses_its_signature() {
+    use wardens_protocol::complaint::verify_upload;
+    let (h, own) = closed("freeze_upload_sig", 3, 3, &[(1, 1)]).await;
+    let d = *own.digests().next().unwrap();
+    let upload = |m: Option<WardenToHub>| match m {
+        Some(WardenToHub::Complaint {
+            index, proof, sig, ..
+        }) => (index, proof, sig),
+        other => panic!("expected a Complaint, got {other:?}"),
+    };
+    let (index, proof, first) = upload(h.node.complaint_message(&h.e.eid(), d).await.unwrap());
+    let (_, _, again) = upload(h.node.complaint_message(&h.e.eid(), d).await.unwrap());
+    assert_eq!(first, again, "signed again on a retry");
+    verify_upload(&h.e.params, &trusted_all(), index, &d, &proof, &again).unwrap();
+}
+
+/// AC5, warden half: the freeze binds the bodies this warden checked. A `proofs_root` that does
+/// not recompute from the stored body addresses of the counted set gets no ack and binds
+/// nothing; the honest one is acked.
+#[tokio::test]
+async fn a_freeze_with_a_wrong_proofs_root_is_refused() {
+    let (h, own) = closed("freeze_proofs_root", 3, 3, &[]).await;
+    let honest = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let mut wrong = honest.clone();
+    wrong.proofs_root[0] ^= 1;
+    let (code, detail) = refused(push(&h, freeze_msg(&wrong)).await);
+    assert_eq!(code, ErrorCode::BadRequest, "{detail}");
+    assert!(detail.contains("proofs root"), "{detail}");
+    // A root over another body of one counted package: the same refusal.
+    let mut other = honest.clone();
+    let logged = h.logged();
+    let pairs = logged.iter().enumerate().map(|(i, (p, bytes))| {
+        let mut b = h.body_hash_of(bytes);
+        b[0] ^= u8::from(i == 0);
+        (p.digest, b)
+    });
+    other.proofs_root = wardens_protocol::proofs::ProofsTree::new(pairs).root();
+    let (code, _) = refused(push(&h, freeze_msg(&other)).await);
+    assert_eq!(code, ErrorCode::BadRequest);
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_exclusion"), 0);
+    let reply = push(&h, freeze_msg(&honest)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+}
+
+/// The ack signs `proofs_root` under `freeze-ack-proofs`: its signature verifies under that tag
+/// over the 197-byte body, and not under `freeze-ack-sums` over the protocol 12 body.
+#[tokio::test]
+async fn the_freeze_ack_is_signed_under_freeze_ack_proofs() {
+    use wardens_protocol::freeze::{freeze_ack_body, freeze_ack_tag};
+    use wardens_protocol::tags::sig as st;
+    let (h, own) = closed("freeze_ack_proofs", 3, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let Some(WardenToHub::FreezeAck(ack)) = push(&h, freeze_msg(&req)).await else {
+        panic!("expected a FreezeAck");
+    };
+    assert_eq!(ack.freeze.proofs_root, Some(req.proofs_root));
+    assert_eq!(freeze_ack_tag(&ack.freeze), st::FREEZE_ACK_PROOFS);
+    let pk = warden_sk(0).public_key();
+    let body = freeze_ack_body(&ack.freeze, ack.index);
+    assert_eq!(body.len(), 197);
+    pk.verify(st::FREEZE_ACK_PROOFS, &body, &ack.sig).unwrap();
+    let legacy = Freeze {
+        proofs_root: None,
+        ..ack.freeze.clone()
+    };
+    let old = freeze_ack_body(&legacy, ack.index);
+    assert!(pk.verify(st::FREEZE_ACK_SUMS, &old, &ack.sig).is_err());
+    assert!(pk.verify(st::FREEZE_ACK_SUMS, &body, &ack.sig).is_err());
+    ack.verify(&h.e.params, &trusted_all()).unwrap();
 }

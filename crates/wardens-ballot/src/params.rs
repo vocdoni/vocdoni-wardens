@@ -21,7 +21,11 @@ pub const RULES_CONTEXT: &str = "vocdoni-wardens-stark v1 ballot rules";
 pub const RULES_ENCODING_VERSION: u8 = 0x02;
 /// Version bytes of the ballot and complaint proofs, each asserted equal in its crate: they fix
 /// the statements and the FRI profile, so the rules name the verifiers an election needs.
-pub const PROOF_SUITE: [u8; 2] = [0xB5, 0xC5];
+pub const PROOF_SUITE: [u8; 2] = [0xB7, 0xC6];
+/// Suites of earlier elections: their proofs are verified, never made, and no new election
+/// takes them (`StarkValidator::new` refuses them, `StarkValidator::auditing` registers them).
+pub const LEGACY_PROOF_SUITES: [[u8; 2]; 4] =
+    [[0xB5, 0xC5], [0xB6, 0xC5], [0xB6, 0xC6], [0xB7, 0xC7]];
 
 /// Why a policy is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -78,6 +82,8 @@ pub enum PolicyError {
     CostUnsatisfiable,
     #[error("a census weight is below the cost of every ballot (cost_from_weight)")]
     CensusBelowCost,
+    #[error("the policy's wardens params are not the election's signed params")]
+    SignedParams,
 }
 
 /// The election policy: wardens params, ballot mode and weight bound. `packing` is derived by
@@ -88,6 +94,8 @@ pub struct StarkElectionParams {
     pub mode: BallotMode,
     pub max_weight: u64,
     packing: Packing,
+    /// The suite whose rules digest is the params' `ballot_rules`.
+    suite: [u8; 2],
 }
 
 /// Wire mirror of the policy; postcard-encoded.
@@ -106,11 +114,15 @@ impl StarkElectionParams {
         max_weight: u64,
     ) -> Result<Self, PolicyError> {
         let packing = Packing::derive(&mode, max_weight, wardens.voter_cap())?;
+        let suite = (LEGACY_PROOF_SUITES.into_iter())
+            .find(|&s| rules_digest_for(s, &mode, max_weight, packing) == wardens.ballot_rules)
+            .unwrap_or(PROOF_SUITE);
         let p = StarkElectionParams {
             wardens,
             mode,
             max_weight,
             packing,
+            suite,
         };
         p.validate()?;
         Ok(p)
@@ -118,6 +130,11 @@ impl StarkElectionParams {
 
     pub fn packing(&self) -> Packing {
         self.packing
+    }
+
+    /// [`PROOF_SUITE`], or the legacy suite an earlier election's `ballot_rules` name.
+    pub fn suite(&self) -> [u8; 2] {
+        self.suite
     }
 
     /// Mode bounds, packing (recomputed and compared), the params version, ν/θ, the lane count,
@@ -147,15 +164,17 @@ impl StarkElectionParams {
         if self.wardens.max_value != lane_max {
             return Err(PolicyError::WardensMaxValue);
         }
-        if self.wardens.ballot_rules != self.rules_digest() {
+        let known = self.suite == PROOF_SUITE || LEGACY_PROOF_SUITES.contains(&self.suite);
+        if !known || self.wardens.ballot_rules != self.rules_digest() {
             return Err(PolicyError::BallotRules);
         }
         Ok(())
     }
 
-    /// [`ballot_rules`] of this policy: what the organizer-signed params must carry.
+    /// [`rules_digest_for`] of this policy and its suite: what the organizer-signed params
+    /// must carry.
     pub fn rules_digest(&self) -> [u8; 32] {
-        rules_digest(&self.mode, self.max_weight, self.packing)
+        rules_digest_for(self.suite, &self.mode, self.max_weight, self.packing)
     }
 
     /// The organizer's check of the census it signs: it matches the params (wardens
@@ -253,27 +272,32 @@ fn push_rules(enc: &mut Vec<u8>, m: &BallotMode, max_weight: u64, packing: Packi
     enc.extend_from_slice(&[packing.bits, packing.slots, packing.lanes]);
 }
 
-/// `blake3::derive_key(RULES_CONTEXT, 0x02 || PROOF_SUITE || rules || profile)`, rules as in
+/// `blake3::derive_key(RULES_CONTEXT, 0x02 || suite || rules || profile)`, rules as in
 /// [`push_rules`], profile the 40 bytes of the lattice parameters (`lattice::profile_bytes`).
-fn rules_digest(mode: &BallotMode, max_weight: u64, packing: Packing) -> [u8; 32] {
+pub fn rules_digest_for(
+    suite: [u8; 2],
+    mode: &BallotMode,
+    max_weight: u64,
+    packing: Packing,
+) -> [u8; 32] {
     let profile = profile_bytes();
-    let mut enc = Vec::with_capacity(1 + PROOF_SUITE.len() + 1 + 40 + 5 + profile.len());
+    let mut enc = Vec::with_capacity(1 + suite.len() + 1 + 40 + 5 + profile.len());
     enc.push(RULES_ENCODING_VERSION);
-    enc.extend_from_slice(&PROOF_SUITE);
+    enc.extend_from_slice(&suite);
     push_rules(&mut enc, mode, max_weight, packing);
     enc.extend_from_slice(&profile);
     blake3::derive_key(RULES_CONTEXT, &enc)
 }
 
 /// The `ballot_rules` the organizer signs in `ElectionParams` for this mode, weight bound and
-/// voter cap. It leaves the params out, which carry it.
+/// voter cap, under [`PROOF_SUITE`]. It leaves the params out, which carry it.
 pub fn ballot_rules(
     mode: &BallotMode,
     max_weight: u64,
     voter_cap: u32,
 ) -> Result<[u8; 32], PolicyError> {
     let packing = Packing::derive(mode, max_weight, voter_cap)?;
-    Ok(rules_digest(mode, max_weight, packing))
+    Ok(rules_digest_for(PROOF_SUITE, mode, max_weight, packing))
 }
 
 #[cfg(test)]
@@ -603,7 +627,7 @@ mod tests {
     }
 
     /// A census weight above `max_weight` is refused before the election exists, as
-    /// is a census the params do not commit to and a weight above 1 in an unverified election.
+    /// is a census the params do not commit to.
     #[test]
     fn check_census_refuses_weights_above_max_weight() {
         let at_max = census(100);
@@ -614,17 +638,26 @@ mod tests {
         assert_eq!(q.check_census(&above), Err(PolicyError::CensusWeight));
         assert_eq!(p.check_census(&census(99)), Err(PolicyError::Census));
         assert_eq!(p.check_census(&at_max[..2]), Err(PolicyError::Census));
-        let unverified = census_policy(&census(3), 0);
-        assert_eq!(
-            unverified.check_census(&census(3)),
-            Err(PolicyError::Census)
-        );
-        let unit = census(1);
-        assert_eq!(census_policy(&unit, 0).check_census(&unit), Ok(()));
     }
 
-    /// Pinned once; a change means every deployed prover and verifier disagree.
-    const GOLDEN_DIGEST: &str = "ec7a9e9b98f3df97700965fdfb46f1ee401878ba0ca966540aed840f2b3c5544";
+    /// Pinned once; a change means every deployed prover and verifier disagree. The legacy ones
+    /// are the same policy's under each legacy suite (`0xB5 0xC5`, `0xB6 0xC5`, `0xB6 0xC6`,
+    /// `0xB7 0xC7`).
+    const GOLDEN_DIGEST: &str = "8394abd40d48de1f7a6190fa9cc84ca69d80b85be7f5a3b0db8ffa5106e278bc";
+    const LEGACY_GOLDEN_DIGESTS: [&str; 4] = [
+        "ec7a9e9b98f3df97700965fdfb46f1ee401878ba0ca966540aed840f2b3c5544",
+        "36c0cf5784a64ecc3bf5d3634fd817e78e312a6e17ed5a4deb1796a0ec0740ea",
+        "ec7e814914fb52fc122481e94f5a98ac006a652d0d7cb0010ca97033bd358325",
+        "dfdd338471b6922c55b042d57b5eaa490f87e1cc79d297fce84b3e96be2d8682",
+    ];
+
+    /// [`policy`] whose params carry the `ballot_rules` of legacy suite `k`.
+    fn legacy_policy_at(k: usize) -> StarkElectionParams {
+        let m = mode();
+        let mut w = wardens(&m, 100);
+        w.ballot_rules = rules_digest_for(LEGACY_PROOF_SUITES[k], &m, 100, policy().packing());
+        StarkElectionParams::new(w, m, 100).unwrap()
+    }
 
     #[test]
     fn params_digest_golden_vector() {
@@ -636,6 +669,13 @@ mod tests {
         assert_eq!(enc[1..5], u32::try_from(canon.len()).unwrap().to_le_bytes());
         assert_eq!(enc[enc.len() - 5..], [2, 0b100, 21, 3, 2]);
         assert_eq!(hex::encode(p.digest()), GOLDEN_DIGEST);
+        for (k, golden) in LEGACY_GOLDEN_DIGESTS.into_iter().enumerate() {
+            assert_eq!(
+                hex::encode(legacy_policy_at(k).digest()),
+                golden,
+                "suite {k}"
+            );
+        }
     }
 
     #[test]
@@ -667,8 +707,15 @@ mod tests {
         }
     }
 
-    /// Pinned once, like [`GOLDEN_DIGEST`]: a change refuses every election signed before it.
-    const GOLDEN_RULES: &str = "46e356d02159782e386bd0ffdd1be9cabd9cf85c65d81afb1bcd34a72a0cca28";
+    /// Pinned once per suite, like [`GOLDEN_DIGEST`]: a change refuses every election signed
+    /// before it. `LEGACY_GOLDEN_RULES` are the legacy suites', which earlier elections carry.
+    const GOLDEN_RULES: &str = "eaeb66708b4f2781ab113aec8068e22655f1c2ba30b8fe0a7b70afd6fb1e4552";
+    const LEGACY_GOLDEN_RULES: [&str; 4] = [
+        "46e356d02159782e386bd0ffdd1be9cabd9cf85c65d81afb1bcd34a72a0cca28",
+        "07af93df2873d28a34591898b4c7ed33b1a6d158ee6572133807e8545a059788",
+        "77fe1ce1e1259723116502fec6e49eebc05518966eab3da2d461eab2ff47a85e",
+        "19016476988d2712b8b7192aa4d5229105cb91023a1054afa687d0d305a05b98",
+    ];
 
     #[test]
     fn ballot_rules_golden_vector() {
@@ -678,6 +725,39 @@ mod tests {
         let m = mode();
         assert_eq!(ballot_rules(&m, 100, 1000), Ok(p.rules_digest()));
         assert_eq!(ballot_rules(&m, 0, 1000), Err(PolicyError::MaxWeight));
+        for (k, golden) in LEGACY_GOLDEN_RULES.into_iter().enumerate() {
+            assert_eq!(hex::encode(legacy_policy_at(k).rules_digest()), golden);
+        }
+    }
+
+    /// Params whose `ballot_rules` name a legacy suite give a policy of that suite, which
+    /// round-trips; rules under an unknown suite are refused.
+    #[test]
+    fn a_legacy_suite_policy_keeps_its_suite() {
+        let m = mode();
+        assert_eq!(policy().suite(), PROOF_SUITE);
+        let at = |suite: [u8; 2]| {
+            let mut w = wardens(&m, 100);
+            w.ballot_rules = rules_digest_for(suite, &m, 100, policy().packing());
+            StarkElectionParams::new(w, m, 100)
+        };
+        for (k, suite) in LEGACY_PROOF_SUITES.into_iter().enumerate() {
+            let legacy = legacy_policy_at(k);
+            assert_eq!(legacy.suite(), suite);
+            assert_eq!(legacy.rules_digest(), legacy.wardens.ballot_rules);
+            assert_ne!(legacy.rules_digest(), policy().rules_digest());
+            assert_eq!(StarkElectionParams::decode(&legacy.encode()), Ok(legacy));
+        }
+        for unknown in [
+            [0xB4, 0xC5],
+            [0xB6, 0xC4],
+            [0xB7, 0xC5],
+            [0xB5, 0xC6],
+            [0xB6, 0xC7],
+            [0xB7, 0xC8],
+        ] {
+            assert_eq!(at(unknown), Err(PolicyError::BallotRules), "{unknown:x?}");
+        }
     }
 
     /// Every rule, the weight bound and the packing (through the census size) change the digest;
@@ -732,7 +812,29 @@ mod tests {
                 policy().rules_digest()
             );
         }
-        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB5, 0xC5], 0x02));
+        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB7, 0xC6], 0x02));
+        assert_eq!(
+            LEGACY_PROOF_SUITES,
+            [[0xB5, 0xC5], [0xB6, 0xC5], [0xB6, 0xC6], [0xB7, 0xC7]]
+        );
+    }
+
+    /// `matches_policy` takes a policy only under a suite its caller lists, whatever registered
+    /// it.
+    #[test]
+    fn matches_policy_takes_only_the_listed_suites() {
+        use crate::validator::matches_policy;
+        let p = policy();
+        assert_eq!(matches_policy(&p, &p.wardens, &[PROOF_SUITE]), Ok(()));
+        assert!(matches_policy(&p, &p.wardens, &LEGACY_PROOF_SUITES).is_err());
+        for (k, suite) in LEGACY_PROOF_SUITES.into_iter().enumerate() {
+            let l = legacy_policy_at(k);
+            assert!(matches_policy(&l, &l.wardens, &[PROOF_SUITE]).is_err());
+            assert_eq!(
+                matches_policy(&l, &l.wardens, &[PROOF_SUITE, suite]),
+                Ok(())
+            );
+        }
     }
 
     /// Policy bytes of an earlier policy version, or carrying wardens params of an earlier

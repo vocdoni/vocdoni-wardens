@@ -1,5 +1,6 @@
 //! Shared e2e harness: a real hub and ν warden nodes in this process, all with the ballot and
-//! complaint proofs, and the verified election setup in order (eid, weighted census, policy).
+//! complaint proofs, and the verified election setup in order (eid, weighted census, policy
+//! sent with `CreateElection`).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -21,12 +22,14 @@ use wardens_crypto::{UserSigningKey, WardenSigningKey, os_rng};
 use wardens_hub::hooks::{HubCrashPoint, HubHooks};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::hooks::NodeHooks;
-use wardens_node::{WardenConfig, WardenHandle, identity};
+use wardens_node::{Proofs, WardenConfig, WardenHandle, identity};
+use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintProver;
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{
-    BallotEnvelope, PackageWitness, build_package_with_witness, parse_package, pkg_digest,
+    BallotEnvelope, Package, PackageWitness, build_package_with_witness, full_pkg_digest,
+    parse_full_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
@@ -36,11 +39,20 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags;
 use wardens_protocol::tally::LoggedPackage;
 use wardens_protocol::wire::{
-    AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
-    ResultResponse, SubmitBatch,
+    AdmissionError, CloseElection, CreateElection, ResultResponse, SubmitBatch, SubmitOutcome,
 };
-use wardens_protocol::{ElectionId, VoterId, WardenId};
-use wardens_sdk::{HubClient, RetryPolicy, SdkError, Sequencer};
+use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
+use wardens_sdk::{Fate, HubClient, RetryPolicy, Sequencer};
+
+/// A submission once its envelopes left the hub's queue (SPEC.md "Ingest queue"): the
+/// certificate of the batch that logged them (the last, if several), and the packages held, or
+/// refused for lack of quarantine room, instead.
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub certificate: CustodyCertificate,
+    pub quarantined: Vec<Digest>,
+    pub refused: Vec<Digest>,
+}
 
 const POLL: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,6 +74,8 @@ pub fn timeouts() -> HubTimeouts {
         nack_grace: Duration::from_secs(10),
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
+        offer_backoff: Duration::from_millis(500),
+        offer_backoff_max: Duration::from_secs(5),
     }
 }
 
@@ -107,14 +121,16 @@ pub struct Setup {
     /// Committee indexes that NACK the first package of their first verified offer, which
     /// opens (test hook).
     pub nack_openable: Vec<u8>,
-    /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
-    pub alter_offered_ct: bool,
+    /// The hub flips one bit of the first package's `cd_1` in every custody offer (test hook).
+    pub alter_offered_cd: bool,
     /// The hub appends batch 0's first package and proof to every later offer (test hook).
     pub replay_logged: bool,
     /// Hub timeouts instead of [`timeouts`].
     pub timeouts: Option<HubTimeouts>,
     /// Where the hub stops as if it crashed (test hook).
     pub hub_crash_at: Option<HubCrashPoint>,
+    /// No purge at the hub, so a test reads what a finished election recorded (test hook).
+    pub hold_purge: bool,
 }
 
 pub struct Cluster {
@@ -122,11 +138,15 @@ pub struct Cluster {
     wardens: Vec<WardenHandle>,
     /// Each warden's config, kept so a stopped warden restarts on the same data dir.
     configs: Vec<(WardenId, WardenConfig)>,
+    /// The hub's; it registers each policy at `CreateElection`.
     pub validator: Arc<StarkValidator>,
-    /// One per warden; each registers the election policy itself.
+    /// One per warden; each registers the hub-served policy at its key ceremony.
     warden_validators: Vec<Arc<StarkValidator>>,
     pub hub_db: PathBuf,
     pub trusted: TrustedWardens,
+    /// The trusted list as a file of the README format holds it: `<slh_pk hex> <name>` lines.
+    pub trusted_list: String,
+    pub hub_url: String,
     pub client: HubClient,
     /// Warden ids in ascending order: committee index `k + 1` is `committee[k]`.
     pub committee: Vec<WardenId>,
@@ -192,6 +212,12 @@ impl Cluster {
             dirs.push(dir);
         }
         let trusted = TrustedWardens::from_public_keys(keys.iter().copied()).expect("trusted");
+        let trusted_list: String = (keys.iter().enumerate())
+            .map(|(i, pk)| {
+                let hex: String = pk.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                format!("{hex} warden-{}\n", i + 1)
+            })
+            .collect();
         let registry = (keys.iter().enumerate())
             .map(|(i, pk)| RegisteredWarden {
                 slh_pk: *pk,
@@ -200,13 +226,20 @@ impl Cluster {
             .collect();
         let validator = Arc::new(StarkValidator::new());
         let listen = "127.0.0.1:0".parse().expect("listen address");
-        let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
+        let mut cfg = HubConfig::with_defaults(
+            listen,
+            work.join("hub"),
+            registry,
+            validator.clone(),
+            Arc::new(WardensComplaintVerifier),
+        );
         cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
         cfg.allow_any_organizer = true;
-        cfg.validator = Some(validator.clone());
-        cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-        cfg.alter_offered_ct = setup.alter_offered_ct;
+        // Ballots are admitted in small batches one after the other: no interval between them.
+        cfg.batch_interval = std::time::Duration::ZERO;
+        cfg.alter_offered_cd = setup.alter_offered_cd;
         cfg.replay_logged = setup.replay_logged;
+        cfg.hold_purge = setup.hold_purge;
         cfg.hooks = HubHooks {
             crash_at: setup.hub_crash_at,
         };
@@ -221,16 +254,18 @@ impl Cluster {
         for (dir, pk) in dirs.into_iter().zip(&keys) {
             let pos = committee.iter().position(|w| *w == warden_id(pk));
             let index = u8::try_from(pos.expect("in committee") + 1).expect("index");
-            let mut cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone());
             let v = Arc::new(StarkValidator::new());
-            cfg.validator = Some(v.clone());
-            warden_validators.push(v);
+            warden_validators.push(v.clone());
             let prover = setup.complaint_provers.iter().find(|(i, _)| *i == index);
-            cfg.complaint_prover = Some(match prover {
-                Some((_, p)) => p.clone(),
-                None => Arc::new(WardensComplaintProver),
-            });
-            cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+            let proofs = Proofs {
+                validator: v,
+                complaint_prover: match prover {
+                    Some((_, p)) => p.clone(),
+                    None => Arc::new(WardensComplaintProver),
+                },
+                complaint_verifier: Arc::new(WardensComplaintVerifier),
+            };
+            let mut cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone(), proofs);
             // One proof at a time per warden bounds memory on CI runners; a short progress
             // period keeps a warden still proving at the close inside `report_timeout`.
             cfg.proving_slots = 1;
@@ -254,6 +289,8 @@ impl Cluster {
             warden_validators,
             hub_db,
             trusted,
+            trusted_list,
+            hub_url: url,
             client,
             committee,
         };
@@ -425,21 +462,18 @@ impl Cluster {
                 .check_census(&census)
                 .expect("census within the policy");
         }
-        self.validator.register(policy.clone()).expect("register");
-        for v in &self.warden_validators {
-            v.register(policy.clone()).expect("register at a warden");
-        }
-        let circuit = self.validator.get(&eid).expect("registered");
-
         let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");
         (self.client)
             .create_election(&CreateElection {
                 params: params.clone(),
                 census,
                 organizer_sig,
+                policy: policy.encode(),
             })
             .await
             .expect("create election");
+        // The hub registered the policy it was sent; the prover shares its circuit.
+        let circuit = self.validator.get(&eid).expect("registered");
         let client = &self.client;
         let key_set = wait_until("key set", CONNECT_TIMEOUT, || async move {
             client.election(&eid).await.ok()?.key_set
@@ -451,6 +485,9 @@ impl Cluster {
             (client.election(&eid).await.ok()?.state == ElectionState::Ready).then_some(())
         })
         .await;
+        for v in &self.warden_validators {
+            assert!(v.get(&eid).is_some(), "a warden keyed without the policy");
+        }
         Election {
             policy,
             keys,
@@ -461,23 +498,50 @@ impl Cluster {
         }
     }
 
-    /// Submits one batch through the SDK sequencer, which checks the custody certificate.
-    pub async fn submit(
-        &self,
-        e: &Election,
-        envelopes: Vec<BallotEnvelope>,
-    ) -> BatchCommittedResponse {
+    /// Queues one request through the SDK sequencer and waits until each envelope left the
+    /// queue; a logged one's certificate is checked against the trusted list.
+    pub async fn submit(&self, e: &Election, envelopes: Vec<BallotEnvelope>) -> Committed {
         let retry = RetryPolicy {
             attempts: 1,
             backoff: Duration::ZERO,
         };
-        Sequencer::new(self.client.clone(), self.trusted.clone())
-            .submit_batch(&e.keys, envelopes, retry)
+        let digests: Vec<Digest> = (envelopes.iter())
+            .map(|x| full_pkg_digest(&e.keys.params, &x.package).expect("digest"))
+            .collect();
+        let fates = Sequencer::new(self.client.clone(), self.trusted.clone())
+            .submit_and_wait(&e.keys, envelopes, retry, Duration::from_secs(600))
             .await
-            .expect("submit batch")
+            .expect("submit batch");
+        let (mut last, mut quarantined, mut refused) = (None, Vec::new(), Vec::new());
+        for (d, f) in digests.iter().zip(fates) {
+            match f {
+                Fate::Logged {
+                    batch_no,
+                    certificate,
+                    ..
+                } => {
+                    if last
+                        .as_ref()
+                        .is_none_or(|(n, _): &(u32, CustodyCertificate)| batch_no > *n)
+                    {
+                        last = Some((batch_no, certificate));
+                    }
+                }
+                Fate::Refused(AdmissionError::QuarantineFull) => refused.push(*d),
+                Fate::Quarantined { .. } | Fate::Rejected { .. } | Fate::Unknown => {
+                    quarantined.push(*d)
+                }
+                Fate::Refused(e) => panic!("refused: {e:?}"),
+            }
+        }
+        Committed {
+            certificate: last.expect("a logged batch").1,
+            quarantined,
+            refused,
+        }
     }
 
-    /// Submits a batch the hub must reject and returns its per-position admission errors.
+    /// Sends envelopes the hub must refuse and returns their per-position admission errors.
     pub async fn reject(
         &self,
         e: &Election,
@@ -487,13 +551,39 @@ impl Cluster {
             election_id: e.id(),
             envelopes,
         };
-        match self.client.submit_batch(&req).await {
-            Err(SdkError::Api(a)) => {
-                assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
-                a.batch_errors
+        let r = self.client.submit(&req).await.expect("answered");
+        (0u32..)
+            .zip(r.outcomes)
+            .map(|(pos, o)| match o {
+                SubmitOutcome::Refused { error } => (pos, error),
+                o => panic!("{pos}: expected a refusal, got {o:?}"),
+            })
+            .collect()
+    }
+
+    /// Queues envelopes the committee refuses and waits until an offer of them failed (SPEC.md
+    /// "Ingest queue": the hub keeps them queued and offers them again, split).
+    pub async fn refused_by_custody(&self, e: &Election, envelopes: Vec<BallotEnvelope>) {
+        let req = SubmitBatch {
+            election_id: e.id(),
+            envelopes,
+        };
+        let r = self.client.submit(&req).await.expect("answered");
+        assert!(
+            r.outcomes
+                .iter()
+                .all(|o| matches!(o, SubmitOutcome::Queued { .. })),
+            "{r:?}"
+        );
+        let (client, id) = (self.client.clone(), e.id());
+        wait_until("a refused offer", Duration::from_secs(120), || {
+            let client = client.clone();
+            async move {
+                let q = client.queue(&id).await.ok()?;
+                (q.failed_offers >= 1).then_some(())
             }
-            other => panic!("expected BatchRejected, got {other:?}"),
-        }
+        })
+        .await;
     }
 
     pub async fn close(&self, e: &Election) -> ElectionState {
@@ -519,12 +609,12 @@ impl Cluster {
         for entry in log.entries {
             let b = (self.client.batch_packages(&e.id(), entry.batch_no).await).expect("batch");
             for (pos, env) in b.envelopes.into_iter().enumerate() {
-                let pkg = parse_package(&e.policy.wardens, &env.package).expect("package");
+                let pkg = served(e, &env.package);
                 let lp = LoggedPackage {
                     batch_no: entry.batch_no,
                     position: u32::try_from(pos).expect("position"),
                     voter_id: pkg.voter_id,
-                    digest: pkg_digest(&env.package),
+                    digest: pkg.digest(),
                     cast_at: pkg.cast_at,
                 };
                 out.push((lp, env.package));
@@ -621,16 +711,31 @@ pub fn build_edited_ballots(
         )
         .expect("package");
         edit(&mut bytes, &mut witness, &mut rng);
-        let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
+        let pkg = (parse_full_package(&p.wardens, &bytes).expect("edited package parses")).package;
         let cfg = ProverConfig::from_os().expect("prover config");
         let proof = (e.circuit.prove(&cfg, &pkg, &witness, v.weight)).expect("ballot proof");
         e.circuit
             .verify(&pkg, v.weight, &proof)
             .expect("valid for the edited package");
-        let mut env = BallotEnvelope::sign(bytes, &v.sk, &mut rng).expect("sign");
+        let mut env = BallotEnvelope::sign(&p.wardens, bytes, &v.sk, &mut rng).expect("sign");
         env.validity_proof = Some(proof);
         env
     })
+}
+
+/// The receipt of a ballot built for `e`: `pkgDigest` of its package's public form.
+pub fn receipt(e: &Election, package: &[u8]) -> Digest {
+    full_pkg_digest(&e.policy.wardens, package).expect("digest")
+}
+
+/// A package as the voter built it (full form), parsed into its public form.
+pub fn built(e: &Election, package: &[u8]) -> Package {
+    (parse_full_package(&e.policy.wardens, package).expect("package")).package
+}
+
+/// A package as the hub serves it (the public form), parsed.
+pub fn served(e: &Election, package: &[u8]) -> Package {
+    wardens_protocol::package::parse_package(&e.policy.wardens, package).expect("package")
 }
 
 /// Per-field tally of the last ballot of each voter, each value times the census weight when

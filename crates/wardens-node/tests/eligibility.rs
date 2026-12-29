@@ -20,8 +20,9 @@ fn signed(h: &mut Harness, v: usize, vote: u64) -> BallotEnvelope {
     h.e.envelope(&p)
 }
 
-/// One envelope that fails each eligibility check alone, named by the refusal it must get.
-fn ineligible(h: &mut Harness) -> Vec<(&'static str, BallotEnvelope)> {
+/// One envelope that fails each eligibility check alone, named by the check and the code its body
+/// is reported with; the refusal names the check too (SPEC.md "Custody").
+fn ineligible(h: &mut Harness) -> Vec<((&'static str, ErrorCode), BallotEnvelope)> {
     let honest = signed(h, 1, 1);
     let mut out = Vec::new();
 
@@ -38,39 +39,42 @@ fn ineligible(h: &mut Harness) -> Vec<(&'static str, BallotEnvelope)> {
         &mut h.rng,
     )
     .unwrap();
-    let mut env = BallotEnvelope::sign(pkg, &outsider, &mut rng(78)).unwrap();
+    let mut env =
+        h.e.to_public(BallotEnvelope::sign(&h.e.params, pkg, &outsider, &mut rng(78)).unwrap());
     env.validity_proof = honest.validity_proof.clone();
-    out.push(("NotInCensus", env));
+    out.push((("NotInCensus", ErrorCode::BatchRejected), env));
 
     let mut env = honest.clone();
     env.voter_pk = signed(h, 0, 1).voter_pk;
-    out.push(("VoterIdMismatch", env));
+    out.push((("VoterIdMismatch", ErrorCode::BadSignature), env));
 
     let mut env = honest.clone();
     env.voter_sig = signed(h, 1, 0).voter_sig;
-    out.push(("BadVoterSignature", env));
+    out.push((("BadVoterSignature", ErrorCode::BadSignature), env));
 
     let mut env = honest.clone();
     env.voter_pk.truncate(100);
-    out.push(("BadVoterSignature", env));
+    out.push((("BadVoterSignature", ErrorCode::BadSignature), env));
 
     let mut env = honest;
     env.voter_sig.clear();
-    out.push(("BadVoterSignature", env));
+    out.push((("BadVoterSignature", ErrorCode::BadSignature), env));
     out
 }
 
 async fn each_ineligible_offer_is_refused(mut h: Harness) {
     h.ready().await;
     let good = signed(&mut h, 0, 1);
-    for (why, bad) in ineligible(&mut h) {
+    for ((why, reported), bad) in ineligible(&mut h) {
         let offer = h.offer_envelopes(0, h.head, vec![good.clone(), bad]);
         let (code, detail) = refusal(h.node.handle_push(offer).await);
         assert_eq!(code, ErrorCode::BatchRejected, "{why}: {detail}");
         assert!(
-            detail.contains(&format!("package 1: {why}")),
+            detail.contains("package 1: ") && detail.contains(&format!("({reported:?})")),
             "{why}: {detail}"
         );
+        // R18: the admission reason reaches the hub, not only the code.
+        assert!(detail.ends_with(&format!(": {why}")), "{why}: {detail}");
         assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0, "{why}");
         assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0, "{why}");
     }
@@ -81,18 +85,8 @@ async fn each_ineligible_offer_is_refused(mut h: Harness) {
 }
 
 #[tokio::test]
-async fn an_unverified_warden_refuses_each_ineligible_ballot() {
-    let h = Harness::new("elig_unverified", election(&[0, 1, 2], 2, 2, 1, 3, 81));
-    each_ineligible_offer_is_refused(h).await;
-}
-
-#[tokio::test]
-async fn a_verified_warden_refuses_each_ineligible_ballot() {
-    let mut h = Harness::new(
-        "elig_verified",
-        verified_election(&[0, 1, 2], 2, 2, 1, 3, 82),
-    );
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+async fn a_warden_refuses_each_ineligible_ballot() {
+    let h = Harness::new("elig_verified", election(&[0, 1, 2], 2, 2, 1, 3, 82));
     each_ineligible_offer_is_refused(h).await;
 }
 
@@ -110,7 +104,10 @@ async fn catch_up_refuses_a_served_batch_with_a_bad_signature() {
     let batch1 = vec![h.ballot(2, &[0])];
     let offer = h.offer(1, h.head, &batch1);
     let (code, detail) = refusal(h.node.handle_push(offer.clone()).await);
-    assert!(detail.contains("BadVoterSignature"), "{code:?}: {detail}");
+    assert!(
+        detail.contains("(BadSignature): BadVoterSignature"),
+        "{code:?}: {detail}"
+    );
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
     // Served with its signature, the same batch is caught up and the offer acked.
     h.hub.with(|s| s.batches[0] = honest);
@@ -167,42 +164,21 @@ async fn an_election_without_a_stored_census_is_refused() {
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
 }
 
-/// Accepts a proof iff it is the weight it is checked for, as LE bytes.
-struct WeightProof;
-
-impl wardens_protocol::validator::BallotValidator for WeightProof {
-    fn check(
-        &self,
-        _: &wardens_protocol::params::ElectionParams,
-        _: &wardens_protocol::package::Package,
-        weight: u64,
-        proof: Option<&[u8]>,
-    ) -> Result<(), wardens_protocol::validator::ValidityError> {
-        (proof == Some(&weight.to_le_bytes()[..]))
-            .then_some(())
-            .ok_or(wardens_protocol::validator::ValidityError::Invalid(
-                "weight".into(),
-            ))
-    }
-}
-
 /// The weight a warden checks a proof with is the one it stored at the ceremony.
 #[tokio::test]
 async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
     let e = weighted_election(&[0, 1, 2], 3, 86, &[(1, 3)]);
     let mut h = Harness::new("elig_weight", e);
-    h.node = open_node(&h.dir, &h.hub, trusted_all())
-        .with_validator(Some(std::sync::Arc::new(WeightProof)))
-        .with_complaints(
-            Some(std::sync::Arc::new(
-                wardens_protocol::complaint_testing::TagComplaintProver,
-            )),
-            Some(complaint_verifier(&h.dir, &h.e)),
-        );
     h.ready().await;
+    // The fake proof of the package for weight `w`.
+    let eid = h.e.eid();
     let proven = |env: &BallotEnvelope, w: u64| BallotEnvelope {
         version: wardens_protocol::package::ENVELOPE_VERSION,
-        validity_proof: Some(w.to_le_bytes().to_vec()),
+        validity_proof: Some(wardens_ballot::testing::fake_proof(
+            &eid,
+            &wardens_protocol::package::pkg_digest(&env.package),
+            w,
+        )),
         ..env.clone()
     };
     let light = signed(&mut h, 0, 1);
@@ -217,7 +193,11 @@ async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
     let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&unweighted, 1)]);
     let (code, detail) = refusal(h.node.handle_push(offer).await);
     assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
-    assert!(detail.contains("WeightMismatch"), "{detail}");
+    assert!(detail.contains("package 1: "), "{detail}");
+    assert!(
+        detail.contains("(BatchRejected): WeightMismatch"),
+        "WeightMismatch: {detail}"
+    );
     let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&heavy, 3)]);
     let r = h.node.handle_push(offer).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
@@ -249,13 +229,19 @@ async fn a_warden_refuses_a_cast_at_ahead_of_its_clock() {
     let start = h.e.params.start;
     let ahead = now() + CLOCK_SKEW + 120;
     assert!(ahead < h.e.params.end);
-    for cast_at in [ahead, start - 1] {
+    // Ahead of the clock is reported `InvalidState`, before `start` refused by eligibility.
+    for (cast_at, reported, why) in [
+        (ahead, ErrorCode::InvalidState, ""),
+        (start - 1, ErrorCode::BatchRejected, ": CastAtOutOfWindow"),
+    ] {
         let bad = at(&mut h, cast_at);
         let offer = h.offer_envelopes(0, h.head, vec![good.clone(), bad]);
         let (code, detail) = refusal(h.node.handle_push(offer).await);
         assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
         assert!(
-            detail.contains("package 1: CastAtOutOfWindow"),
+            detail.ends_with(&format!(
+                "package 1: its body fails its check here ({reported:?}){why}"
+            )),
             "{cast_at}: {detail}"
         );
         assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0);

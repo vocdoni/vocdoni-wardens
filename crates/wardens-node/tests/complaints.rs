@@ -19,10 +19,8 @@ use wardens_protocol::complaint::{
     ComplaintClaim, ComplaintError, ComplaintProver, complaint_inputs, decode_complaint,
 };
 use wardens_protocol::complaint_testing::{TagComplaintProver, complaint_tag};
-use wardens_protocol::package::Package;
-use wardens_protocol::package::{parse_package, pkg_digest};
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::params::ElectionParams;
-use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
 /// The test tag prover, with a call counter, refusing the ballots whose `ctx` `fail` names, and
@@ -64,19 +62,26 @@ impl ComplaintProver for Counting {
     }
 }
 
-fn node_with(h: &Harness, prover: Option<Arc<dyn ComplaintProver>>) -> Node<FakeHub> {
+fn node_with(h: &Harness, prover: Arc<dyn ComplaintProver>) -> Node<FakeHub> {
     let mut t = test_timeouts();
     t.complaint_retry = Duration::from_millis(300);
-    Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t)
-        .unwrap()
-        .with_validator(Some(Arc::new(AnyProof)))
-        .with_complaints(prover, Some(complaint_verifier(&h.dir, &h.e)))
-        .with_proving_slots(2)
+    let validator = Arc::new(wardens_ballot::testing::DigestBoundProof::new());
+    let proofs = proofs_with(&h.dir, &h.e, validator, prover);
+    Node::open(
+        &h.dir,
+        warden_sk(0),
+        h.hub.clone(),
+        trusted_all(),
+        t,
+        proofs,
+    )
+    .unwrap()
+    .with_proving_slots(2)
 }
 
 /// `ctx` of a package: what the prover sees for it.
 fn ctx_of(h: &Harness, bytes: &[u8]) -> Digest {
-    complaint_inputs(1, &parse_package(&h.e.params, bytes).unwrap())
+    complaint_inputs(1, &parse_full_package(&h.e.params, bytes).unwrap())
         .unwrap()
         .1
 }
@@ -101,9 +106,9 @@ async fn wait(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 async fn ready_harness(name: &str) -> Harness {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 5, 41);
+    let e = election(&[0, 1, 2], 2, 2, 1, 5, 41);
     let mut h = Harness::new(name, e);
-    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     h
 }
@@ -112,10 +117,7 @@ async fn ready_harness(name: &str) -> Harness {
 async fn a_prover_error_is_retried_with_backoff_and_blocks_no_other_package() {
     let mut h = ready_harness("complaint_retry").await;
     let (a, b) = (h.bad_ballot(0, &[1], 1), h.bad_ballot(1, &[1], 1));
-    let (da, db) = (
-        wardens_protocol::package::pkg_digest(&a),
-        wardens_protocol::package::pkg_digest(&b),
-    );
+    let (da, db) = (h.digest(&a), h.digest(&b));
     let target = ctx_of(&h, &a);
     let left = Arc::new(AtomicUsize::new(2));
     let l = left.clone();
@@ -124,7 +126,7 @@ async fn a_prover_error_is_retried_with_backoff_and_blocks_no_other_package() {
             && l.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
     });
-    h.node = node_with(&h, Some(Arc::new(prover)));
+    h.node = node_with(&h, Arc::new(prover));
     h.commit_by_catch_up(vec![a, b]).await;
     // B is proved at once, while A waits for its retry.
     wait("B proved and A failed once", || {
@@ -151,25 +153,25 @@ async fn proofs_survive_a_restart_and_superseded_packages_are_skipped() {
         h.bad_ballot(1, &[1], 1),
         h.bad_ballot(2, &[1], 1),
     );
-    let digest = wardens_protocol::package::pkg_digest;
+    let digest = |p: &[u8]| h.digest(p);
     let (da, db, dc) = (digest(&a), digest(&b), digest(&c));
     let ha = ctx_of(&h, &a);
     // Before the restart only A can be proved.
     let first = Counting::new(move |hi| *hi != ha);
-    h.node = node_with(&h, Some(Arc::new(first)));
+    h.node = node_with(&h, Arc::new(first));
     h.commit_by_catch_up(vec![a, b, c]).await;
     wait("A proved", || row(&h, &da).0 == "proved").await;
     let proof_a = h.node_proof(&da).unwrap();
 
-    // Restart without a prover; voter 2 votes again, so C is no longer final.
-    h.node = node_with(&h, None);
+    // Restart with a prover that proves nothing; voter 2 votes again, so C is no longer final.
+    h.node = node_with(&h, Arc::new(Counting::new(|_| true)));
     let again = h.ballot(2, &[0]);
     h.commit_by_catch_up(vec![again]).await;
 
     // Restart with a prover: only B is still to prove, A's proof is reused, C is skipped.
     let second = Counting::new(|_| false);
     let calls = second.calls.clone();
-    h.node = node_with(&h, Some(Arc::new(second)));
+    h.node = node_with(&h, Arc::new(second));
     let (ready, _) = h.tally_start_ready().await;
     let mut listed: Vec<Digest> = ready.digests().copied().collect();
     listed.sort();
@@ -191,7 +193,7 @@ async fn the_close_reports_progress_until_the_ready_can_be_signed() {
     let prover = Counting::new(|_| false);
     let gate = prover.gate.clone();
     gate.store(false, Ordering::SeqCst);
-    h.node = node_with(&h, Some(Arc::new(prover)));
+    h.node = node_with(&h, Arc::new(prover));
     let bad = h.bad_ballot(0, &[1], 1);
     let ok = h.ballot(1, &[1]);
     h.commit_by_catch_up(vec![bad, ok]).await;
@@ -220,9 +222,9 @@ async fn a_package_that_does_not_open_is_nacked_at_custody_and_proved_from_quara
     let mut h = ready_harness("complaint_nack").await;
     let prover = Counting::new(|_| false);
     let calls = prover.calls.clone();
-    h.node = node_with(&h, Some(Arc::new(prover)));
+    h.node = node_with(&h, Arc::new(prover));
     let (ok, bad) = (h.ballot(0, &[1]), h.bad_ballot(1, &[1], 1));
-    let db = wardens_protocol::package::pkg_digest(&bad);
+    let db = h.digest(&bad);
     let offer = h.offer(0, h.head, &[ok.clone(), bad.clone()]);
     let nack = match h.node.handle_push(offer).await {
         Some(WardenToHub::CustodyNack(n)) => n,
@@ -267,44 +269,23 @@ async fn a_package_that_does_not_open_is_nacked_at_custody_and_proved_from_quara
     );
 }
 
-/// Accepts any proof, as `AnyProof`, counting its calls.
-struct CountingProofs(Arc<AtomicUsize>);
-
-impl BallotValidator for CountingProofs {
-    fn check(
-        &self,
-        _: &ElectionParams,
-        _: &Package,
-        _: u64,
-        proof: Option<&[u8]>,
-    ) -> Result<(), ValidityError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        proof
-            .map(|_| ())
-            .ok_or(ValidityError::Invalid("missing proof".into()))
-    }
-}
-
 /// The hub's re-offer of a NACKed batch without the NACKed package reuses the checks of the
 /// envelopes offered before: only an envelope that differs in any byte is checked again, so a
 /// copied package under another signature is refused and one under another proof is re-proved.
 #[tokio::test]
 async fn a_reoffer_checks_again_only_the_envelopes_that_changed() {
     let mut h = ready_harness("reoffer_cache").await;
-    let checks = Arc::new(AtomicUsize::new(0));
+    let (validator, checks) = CountingProof::new();
+    let proofs = proofs_with(&h.dir, &h.e, validator, Arc::new(TagComplaintProver));
     h.node = Node::open(
         &h.dir,
         warden_sk(0),
         h.hub.clone(),
         trusted_all(),
         test_timeouts(),
+        proofs,
     )
-    .unwrap()
-    .with_validator(Some(Arc::new(CountingProofs(checks.clone()))))
-    .with_complaints(
-        Some(Arc::new(TagComplaintProver)),
-        Some(complaint_verifier(&h.dir, &h.e)),
-    );
+    .unwrap();
     let ok: Vec<_> = (0..3).map(|v| h.ballot(v, &[1])).collect();
     let bad = h.bad_ballot(3, &[1], 1);
     let envs = h.e.envelopes(&[ok.clone(), vec![bad]].concat());
@@ -330,14 +311,19 @@ async fn a_reoffer_checks_again_only_the_envelopes_that_changed() {
         .node
         .handle_push(h.offer_envelopes(0, h.head, reproved))
         .await;
-    assert!(
-        matches!(reply, Some(WardenToHub::CustodyAck(_))),
-        "{reply:?}"
-    );
+    assert_eq!(err_code(reply), ErrorCode::BatchRejected);
     assert_eq!(
         checks.load(Ordering::SeqCst),
         5,
-        "only the changed envelope"
+        "only the changed envelope, whose other proof is refused"
+    );
+    let reply = h
+        .node
+        .handle_push(h.offer_envelopes(0, h.head, envs[..3].to_vec()))
+        .await;
+    assert!(
+        matches!(reply, Some(WardenToHub::CustodyAck(_))),
+        "{reply:?}"
     );
     assert_eq!(
         h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
@@ -375,9 +361,9 @@ impl ComplaintProver for PanicsOnce {
 #[tokio::test]
 async fn a_panicking_prover_is_one_failed_attempt_retried_with_backoff() {
     let mut h = ready_harness("complaint_panic").await;
-    h.node = node_with(&h, Some(Arc::new(PanicsOnce(AtomicBool::new(false)))));
+    h.node = node_with(&h, Arc::new(PanicsOnce(AtomicBool::new(false))));
     let bad = h.bad_ballot(0, &[1], 1);
-    let d = wardens_protocol::package::pkg_digest(&bad);
+    let d = h.digest(&bad);
     h.commit_by_catch_up(vec![bad]).await;
     wait("the panic recorded", || row(&h, &d).1 == 1).await;
     let (state, _, err) = row(&h, &d);
@@ -395,12 +381,9 @@ async fn a_quarantined_package_the_hub_resolves_is_not_proved() {
     let prover = Counting::new(|_| false);
     let (calls, gate) = (prover.calls.clone(), prover.gate.clone());
     gate.store(false, Ordering::SeqCst);
-    h.node = node_with(&h, Some(Arc::new(prover)));
+    h.node = node_with(&h, Arc::new(prover));
     let (bad1, bad2) = (h.bad_ballot(1, &[1], 1), h.bad_ballot(2, &[1], 1));
-    let (d1, d2) = (
-        wardens_protocol::package::pkg_digest(&bad1),
-        wardens_protocol::package::pkg_digest(&bad2),
-    );
+    let (d1, d2) = (h.digest(&bad1), h.digest(&bad2));
     let offer = h.offer(0, h.head, &[bad1, bad2]);
     assert!(matches!(
         h.node.handle_push(offer).await,
@@ -439,16 +422,19 @@ async fn a_quarantined_package_the_hub_resolves_is_not_proved() {
 #[tokio::test]
 async fn complaint_blob_carries_the_seed_claim() {
     let mut h = ready_harness("complaint_blob").await;
-    h.node = node_with(&h, Some(Arc::new(TagComplaintProver)));
+    h.node = node_with(&h, Arc::new(TagComplaintProver));
     let bad = h.bad_t0_ballot(0, &[1], 1);
-    let d = pkg_digest(&bad);
+    let d = h.digest(&bad);
     h.commit_by_catch_up(vec![bad.clone()]).await;
     let (ready, blobs) = h.tally_start_ready().await;
     assert_eq!(ready.digests().copied().collect::<Vec<_>>(), vec![d]);
     let blob = &blobs[0];
-    let (claim, proof) = decode_complaint(blob).unwrap();
-    let pkg = parse_package(&h.e.params, &bad).unwrap();
-    let (ct, ctx, c) = complaint_inputs(1, &pkg).unwrap();
+    let (claim, blob_ct, proof) = decode_complaint(blob).unwrap();
+    let pkg = parse_full_package(&h.e.params, &bad).unwrap();
+    let (_, ctx, c) = complaint_inputs(1, &pkg).unwrap();
+    let ct = pkg.ct(1).unwrap();
+    // The blob carries this warden's own ciphertext, the one cd_1 binds.
+    assert_eq!(&blob_ct, ct);
     let seed = KemSeed::from_bytes(&read_node_seed(&h.dir, &h.e.eid()).unwrap());
     let own = lattice_seed(&KemDecapsKey::from_seed(&seed).decaps(ct), &ctx, 1);
     assert_eq!(claim, ComplaintClaim::Seed(*own));
@@ -466,9 +452,9 @@ async fn complaint_prover_refuses_a_package_that_opens() {
     let mut h = ready_harness("complaint_opens").await;
     let prover = Counting::new(|_| false);
     let calls = prover.calls.clone();
-    h.node = node_with(&h, Some(Arc::new(prover)));
+    h.node = node_with(&h, Arc::new(prover));
     let (fine, bad) = (h.ballot(0, &[1]), h.bad_ballot(1, &[1], 1));
-    let (df, db) = (pkg_digest(&fine), pkg_digest(&bad));
+    let (df, db) = (h.digest(&fine), h.digest(&bad));
     h.commit_by_catch_up(vec![fine, bad]).await;
     h.node.idle().await;
     wait("the real complaint proved", || row(&h, &db).0 == "proved").await;
