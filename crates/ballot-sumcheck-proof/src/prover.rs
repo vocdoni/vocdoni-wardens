@@ -450,7 +450,7 @@ impl<P: Pcs> Prover<P> {
 
         let (opened_round1, opened_round2, binding, pcs_opening) = if P::MULTILINEAR {
             // Collapse sumcheck (STATEMENT.md "Checks" §U-LIN-ML): Σ_x Σ_v W_v(x)·v(x) = C
-            // over the five base columns, ending at the point r every column is opened at.
+            // over the four base columns, ending at the point r every column is opened at.
             // The uniform R in the batch masks the rounds; the pads mask the opened values.
             tp.label(b"collapse");
             let u = k_unit();
