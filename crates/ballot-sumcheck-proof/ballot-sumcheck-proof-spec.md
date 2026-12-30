@@ -5,14 +5,14 @@ We specify the ballot-sumcheck-proof protocol for ballot validity. The proof est
 **Notation.** $\mathbb{F}$ is a prime field whose multiplicative group contains a subgroup $H_N$ of every power-of-two order $N$ used below, and $\mathbb{K} = \mathbb{F}[u]/(u^2 - \delta)$ a quadratic extension, the field of every challenge. An element $a + u\,b \in \mathbb{K}$ is identified with its coordinates $(a, b) \in \mathbb{F}^2$. For $N = 2^n$, a vector $v \in \mathbb{F}^N$ is indexed by $x \in \{0,1\}^n$ through $x \mapsto \sum_k 2^k x_k$, low bit first, and
 
 $$
-\operatorname{eq}(z, x) = \prod_{k < n} \big(z_k x_k + (1 - z_k)(1 - x_k)\big),
+\mathrm{eq}(z, x) = \prod_{k < n} \big(z_k x_k + (1 - z_k)(1 - x_k)\big),
 \qquad
-\tilde v(X) = \sum_{x \in \{0,1\}^n} \operatorname{eq}(X, x)\, v[x]
+\tilde v(X) = \sum_{x \in \{0,1\}^n} \mathrm{eq}(X, x)\, v[x]
 $$
 
 are the equality indicator and the multilinear extension (MLE) of $v$. $\mathbf{1}_{<\ell}$ is the indicator of the first $\ell$ points of a cube. $\mathcal{H}$ denotes the hash function; every commitment and the Fiat–Shamir transcript use $\mathcal{H}$ and nothing else.
 
-**Lattice parameters.** $\mathcal{R} = \mathbb{F}[X]/(X^d + 1)$ with $d$ a power of two; $\mathbb{F}$ contains a primitive $2d$-th root of unity $\psi$, so $X^d + 1 = \prod_{e < d} (X - \omega_e)$ over the odd powers $\omega_e$ of $\psi$ in a fixed order, and the *negacyclic NTT* of $f \in \mathcal{R}$ is $\hat f[e] = f(\omega_e) = \sum_{t < d} f[t]\, \omega_e^{\,t}$. The commitment matrix is $\hat A \in \mathcal{R}^{\eta \times m}$ and the row $\hat b \in \mathcal{R}^{m}$, both given in NTT form; $b$ denotes the coefficient form of $\hat b$, which clause 7 and the map of §3.4 read. $\beta$ is the shortness bound and $\operatorname{lift}$ maps an integer in $[-\beta, \beta]$ to its residue in $\mathbb{F}$.
+**Lattice parameters.** $\mathcal{R} = \mathbb{F}[X]/(X^d + 1)$ with $d$ a power of two; $\mathbb{F}$ contains a primitive $2d$-th root of unity $\psi$, so $X^d + 1 = \prod_{e < d} (X - \omega_e)$ over the odd powers $\omega_e$ of $\psi$ in a fixed order, and the *negacyclic NTT* of $f \in \mathcal{R}$ is $\hat f[e] = f(\omega_e) = \sum_{t < d} f[t]\, \omega_e^{\,t}$. The commitment matrix is $\hat A \in \mathcal{R}^{\eta \times m}$ and the row $\hat b \in \mathcal{R}^{m}$, both given in NTT form; $b$ denotes the coefficient form of $\hat b$, which clause 7 and the map of §3.4 read. $\beta$ is the shortness bound and $\mathrm{lift}$ maps an integer in $[-\beta, \beta]$ to its residue in $\mathbb{F}$.
 
 ## 1 The ballot relation
 
@@ -68,7 +68,7 @@ A univariate commitment scheme commits and opens $P_v$; a multilinear one opens 
 
 *Aligned blocks.* If a block of $2^{m'}$ entries starts at index $\mathrm{id} \cdot 2^{m'}$ of $v$, then for $\sigma \in \mathbb{K}^{m'}$ the block's MLE at $\sigma$ is $\tilde v$ at the point $(\sigma, \mathrm{bits}(\mathrm{id}))$: the block-local variables followed by the block's address bits as constants. Every block of the witness vector below is aligned, so every block-level evaluation is one point evaluation of $\tilde w$.
 
-*Closed forms.* The indicator of the first $\ell$ points of a $2^{m'}$-cube has the $O(m')$ closed form $\widetilde{\mathbf{1}_{<\ell}}(z) = \sum_{k :\, \ell_k = 1} (1 - z_k) \prod_{k' > k} \operatorname{eq}(\ell_{k'}, z_{k'})$, and $\sum_x f(x) = 2^{m'} \tilde f(\tfrac12, \dots, \tfrac12)$ for any multilinear $f$. The verifier uses both so that it never builds a table of size $2^{m'}$.
+*Closed forms.* The indicator of the first $\ell$ points of a $2^{m'}$-cube has the $O(m')$ closed form $\widetilde{\mathbf{1}_{<\ell}}(z) = \sum_{k :\, \ell_k = 1} (1 - z_k) \prod_{k' > k} \mathrm{eq}(\ell_{k'}, z_{k'})$, and $\sum_x f(x) = 2^{m'} \tilde f(\tfrac12, \dots, \tfrac12)$ for any multilinear $f$. The verifier uses both so that it never builds a table of size $2^{m'}$.
 
 ### 2.2 Sumcheck
 
@@ -90,11 +90,11 @@ At the end the verifier must check $C_s = f(r_0, \dots, r_{s-1})$: it obtains th
 To prove that a family of constraints $C_1, \dots, C_M$ in the columns vanishes on every active row of the cube, with $\mathsf{act} : \{0,1\}^s \to \{0,1\}$ a public indicator, the verifier draws $\tau \in \mathbb{K}^s$ and $\gamma \in \mathbb{K}$ and the prover runs the sumcheck of
 
 $$
-F(x) = \operatorname{eq}(\tau, x)\,\mathsf{act}(x) \sum_{m} \gamma^{m}\, C_m(\text{cols}(x))
+F(x) = \mathrm{eq}(\tau, x)\,\mathsf{act}(x) \sum_{m} \gamma^{m}\, C_m(\text{cols}(x))
 \qquad\text{with claim } \textstyle\sum_x F(x) = 0 .
 $$
 
-Since $\sum_x \operatorname{eq}(\tau, x) G(x) = \tilde G(\tau)$, the claim says $\tilde G(\tau) = 0$ for $G = \mathsf{act} \cdot \sum_m \gamma^m C_m$; if some constraint fails on some active row, $G \not\equiv 0$ on the cube except with probability $(M-1)/\lvert \mathbb{K} \rvert$ over $\gamma$, and then $\tilde G(\tau) \ne 0$ except with probability $s / \lvert \mathbb{K} \rvert$ over $\tau$. The round polynomials have degree $\deg C + 2$ in $X$: one from $\operatorname{eq}$, one from $\mathsf{act}$.
+Since $\sum_x \mathrm{eq}(\tau, x) G(x) = \tilde G(\tau)$, the claim says $\tilde G(\tau) = 0$ for $G = \mathsf{act} \cdot \sum_m \gamma^m C_m$; if some constraint fails on some active row, $G \not\equiv 0$ on the cube except with probability $(M-1)/\lvert \mathbb{K} \rvert$ over $\gamma$, and then $\tilde G(\tau) \ne 0$ except with probability $s / \lvert \mathbb{K} \rvert$ over $\tau$. The round polynomials have degree $\deg C + 2$ in $X$: one from $\mathrm{eq}$, one from $\mathsf{act}$.
 
 The round polynomials of a plain sumcheck leak information about the columns. A *Libra mask* is a random polynomial
 
@@ -117,10 +117,10 @@ whose $X^1, \dots, X^{\mathrm{d}}$ coefficients are the fresh uniform $c_{i,k}$;
 
 A *linear claim* on a committed vector $f \in \mathbb{F}^N$ is a pair $(A, c)$ with $A : \{0,1\}^n \to \mathbb{K}$ public and $c \in \mathbb{K}$, stating $\sum_x A(x) f(x) = c$. Four shapes occur:
 
-- *point*: $A = \operatorname{eq}(z, \cdot)$, the statement $\tilde f(z) = c$;
-- *sparse*: $A = \sum_j \kappa_j \operatorname{eq}(x_j, \cdot)$ for a few indices $x_j$ and coefficients $\kappa_j \in \mathbb{K}$, a public linear relation among a few cells;
+- *point*: $A = \mathrm{eq}(z, \cdot)$, the statement $\tilde f(z) = c$;
+- *sparse*: $A = \sum_j \kappa_j \mathrm{eq}(x_j, \cdot)$ for a few indices $x_j$ and coefficients $\kappa_j \in \mathbb{K}$, a public linear relation among a few cells;
 - *prefix*: $A = \kappa \cdot \mathbf{1}_{<\ell}$ on an aligned block, a scaled block sum;
-- *map*: for a public matrix $M \in \mathbb{F}^{2^a \times N}$ and a verifier challenge $\rho \in \mathbb{K}^a$, $A = \tilde M(\rho, \cdot) = \sum_{\text{out}} \operatorname{eq}(\rho, \text{out})\, M[\text{out}, \cdot]$ and $c = \tilde y(\rho)$ for a public $y \in \mathbb{F}^{2^a}$. Since $\sum_x \tilde M(\rho, x) f(x) = \widetilde{(Mf)}(\rho)$, the claim holds for random $\rho$ only if $Mf = y$, except with probability $a / \lvert \mathbb{K} \rvert$.
+- *map*: for a public matrix $M \in \mathbb{F}^{2^a \times N}$ and a verifier challenge $\rho \in \mathbb{K}^a$, $A = \tilde M(\rho, \cdot) = \sum_{\text{out}} \mathrm{eq}(\rho, \text{out})\, M[\text{out}, \cdot]$ and $c = \tilde y(\rho)$ for a public $y \in \mathbb{F}^{2^a}$. Since $\sum_x \tilde M(\rho, x) f(x) = \widetilde{(Mf)}(\rho)$, the claim holds for random $\rho$ only if $Mf = y$, except with probability $a / \lvert \mathbb{K} \rvert$.
 
 Every claim is known to the verifier through two quantities, $\tilde A(z)$ at any point $z$ and $\sum_x A(x)$, both computable in closed form without a table of size $N$. Claims on several columns are batched with fresh random weights into one claim per column; a false claim survives the batch with probability $1 / \lvert \mathbb{K} \rvert$.
 
@@ -154,7 +154,7 @@ The prover commits to the witness and auxiliary vectors in §3.1. Sections 3.5 a
 
 | block | content |
 |---|---|
-| $\mathsf{R}$ | $\operatorname{lift}(r_{i,j}[t])$ at index $(m i + j)\,d + t$: the unpadded prefix of $w$, $\nu m d$ entries |
+| $\mathsf{R}$ | $\mathrm{lift}(r_{i,j}[t])$ at index $(m i + j)\,d + t$: the unpadded prefix of $w$, $\nu m d$ entries |
 | $\mathsf{A}$ | $a_{l,k}$ for $l < L$, $1 \le k < \theta$ |
 | $\mathsf{V}$, $\mathsf{VLO}_c$, $\mathsf{VHI}_c$, $\mathsf{P2}$, $\mathsf{P3}$ | $v_j$; the bits of $v_j - \mathsf{min}$ and of $\mathsf{max} - v_j$; $v_j^2$ and $v_j^3$, as required by $e$ |
 | $\mathsf{DIF}$, $\mathsf{INV}$ | $v_a - v_b$ and $(v_a - v_b)^{-1}$ for $(a,b)\in\mathcal D$ |
@@ -176,7 +176,7 @@ h(g) = \frac{1}{(\alpha - w_{2g})(\alpha - w_{2g+1})}\ \text{ on the live groups
 h(\mathrm{HT} + v) = \frac{\mu_v}{\alpha - T_v}\ \text{ for } v < \lvert T \rvert,
 $$
 
-where $\mathrm{HT}$ is the group address of the $\mathsf{MU}$ block and every other group is a fresh uniform sample. The lookup table is $T = \{\operatorname{lift}(z) : z \in [-\beta, \beta]\}$, padded with one more zero to a power of two $\lvert T \rvert$ (the duplicate only lets the multiplicity of $0$ split over two slots; the honest prover uses the first). The $\mathrm{HT}$ block has $2 \lvert T \rvert$ groups: the public $T$ column of `ZC-T` repeats the table over the inactive half, so that $\tilde T$ is defined on the whole block.
+where $\mathrm{HT}$ is the group address of the $\mathsf{MU}$ block and every other group is a fresh uniform sample. The lookup table is $T = \{\mathrm{lift}(z) : z \in [-\beta, \beta]\}$, padded with one more zero to a power of two $\lvert T \rvert$ (the duplicate only lets the multiplicity of $0$ split over two slots; the honest prover uses the first). The $\mathrm{HT}$ block has $2 \lvert T \rvert$ groups: the public $T$ column of `ZC-T` repeats the table over the inactive half, so that $\tilde T$ is defined on the whole block.
 
 ### 3.2 Ballot validity as zero-checks (clauses 1, 3)
 
@@ -222,7 +222,7 @@ $$
 \end{aligned}
 $$
 
-`SC-SUM` is a plain sumcheck (weight $1$, no $\operatorname{eq}$) whose value $S$ the prover sends before the rounds; by partial fractions
+`SC-SUM` is a plain sumcheck (weight $1$, no $\mathrm{eq}$) whose value $S$ the prover sends before the rounds; by partial fractions
 
 $$
 \frac{2\alpha - a - b}{(\alpha - a)(\alpha - b)} = \frac{1}{\alpha - a} + \frac{1}{\alpha - b},
@@ -239,10 +239,10 @@ $$
 \qquad
 t_{1,i,l} = \sum_{k=1}^{\theta-1} \underbrace{(i+1)^k}_{M[(i,l),\ \mathsf{A}(l,k)]} a_{l,k}
 + \sum_{j : \lfloor j/k_s \rfloor = l} \underbrace{\mathsf{wt}\, 2^{B (j \bmod k_s)}}_{M[(i,l),\ \mathsf{V}(j)]} v_j
-+ \sum_{j,t} \underbrace{\operatorname{sgn}(l,t)\, b_j[(l-t) \bmod d]}_{M[(i,l),\ \mathsf{R}(i,j,t)]}\, r_{i,j}[t],
++ \sum_{j,t} \underbrace{\mathrm{sgn}(l,t)\, b_j[(l-t) \bmod d]}_{M[(i,l),\ \mathsf{R}(i,j,t)]}\, r_{i,j}[t],
 $$
 
-with $\operatorname{sgn}(l, t) = -1$ when $t > l$ (the wrap through $X^{d} = -1$) and $+1$ otherwise. So clauses 2, 4, 6 and 7 for all parties together are one public linear system
+with $\mathrm{sgn}(l, t) = -1$ when $t > l$ (the wrap through $X^{d} = -1$) and $+1$ otherwise. So clauses 2, 4, 6 and 7 for all parties together are one public linear system
 
 $$
 M\, w = y,
@@ -253,25 +253,25 @@ $$
 
 $M$ block-diagonal on $\mathsf{R}$, shared on $\mathsf{A}$ and $\mathsf{V}$, zero on every other block, and $y$ zero-padded to length $2^{a}$. It is checked as the *map claim* of §2.4, $\sum_x \tilde M(\rho, x)\, w(x) = \tilde y(\rho)$, for a verifier challenge $\rho \in \mathbb{K}^a$ drawn after $w$ is committed.
 
-Nothing of the NTT is committed. The prover tabulates $\tilde M(\rho, \cdot)$ over the cube: on $\mathsf{R}(i, j, \cdot)$ the $\hat t_0$ part is $t \mapsto \sum_e \big(\sum_k \operatorname{eq}(\rho, (i,k,e))\, \hat A_{k,j}[e]\big)\, \omega_e^{\,t}$, one transposed negacyclic NTT of length $d$ per $(i, j)$. The verifier evaluates $\tilde M(\rho, \sigma)$ at any $\sigma \in \mathbb{K}^n$ in closed form. Writing $\sigma = (\sigma_{\mathrm{lo}}, \sigma_{\mathrm{mid}}, \sigma_{\mathrm{tail}})$ with $\log_2 d$ variables for $t$, $\lceil \log_2 \nu m \rceil$ for $(i, j)$ and the block-selecting tail,
+Nothing of the NTT is committed. The prover tabulates $\tilde M(\rho, \cdot)$ over the cube: on $\mathsf{R}(i, j, \cdot)$ the $\hat t_0$ part is $t \mapsto \sum_e \big(\sum_k \mathrm{eq}(\rho, (i,k,e))\, \hat A_{k,j}[e]\big)\, \omega_e^{\,t}$, one transposed negacyclic NTT of length $d$ per $(i, j)$. The verifier evaluates $\tilde M(\rho, \sigma)$ at any $\sigma \in \mathbb{K}^n$ in closed form. Writing $\sigma = (\sigma_{\mathrm{lo}}, \sigma_{\mathrm{mid}}, \sigma_{\mathrm{tail}})$ with $\log_2 d$ variables for $t$, $\lceil \log_2 \nu m \rceil$ for $(i, j)$ and the block-selecting tail,
 
 $$
-\sum_{t < d} \operatorname{eq}(\sigma_{\mathrm{lo}}, t)\, \omega_e^{\,t}
+\sum_{t < d} \mathrm{eq}(\sigma_{\mathrm{lo}}, t)\, \omega_e^{\,t}
 = \prod_{\beta' < \log_2 d} \big((1 - \sigma_{\mathrm{lo},\beta'}) + \sigma_{\mathrm{lo},\beta'}\, \omega_e^{\,2^{\beta'}}\big)
 =: V(e, \sigma_{\mathrm{lo}}),
 $$
 
-so the $\hat t_0$ contribution is $\sum_{i,j} \operatorname{eq}(\sigma_{\mathrm{mid}}, m i + j) \sum_e V(e, \sigma_{\mathrm{lo}}) \sum_k \operatorname{eq}(\rho, (i,k,e))\, \hat A_{k,j}[e]$, $O(\nu\, \eta\, m\, d)$ field operations, and the $t_1$, $\mathsf{A}$ and $\mathsf{V}$ contributions are short sums over their live entries weighted by $\operatorname{eq}$. The verifier also evaluates $\tilde y(\rho) = \sum_{\text{out}} \operatorname{eq}(\rho, \text{out})\, y[\text{out}]$ from the public values. With the univariate binding it further needs $\sum_x \tilde M(\rho, x) = N\, \tilde M(\rho, (\tfrac12, \dots, \tfrac12))$, one more closed-form call.
+so the $\hat t_0$ contribution is $\sum_{i,j} \mathrm{eq}(\sigma_{\mathrm{mid}}, m i + j) \sum_e V(e, \sigma_{\mathrm{lo}}) \sum_k \mathrm{eq}(\rho, (i,k,e))\, \hat A_{k,j}[e]$, $O(\nu\, \eta\, m\, d)$ field operations, and the $t_1$, $\mathsf{A}$ and $\mathsf{V}$ contributions are short sums over their live entries weighted by $\mathrm{eq}$. The verifier also evaluates $\tilde y(\rho) = \sum_{\text{out}} \mathrm{eq}(\rho, \text{out})\, y[\text{out}]$ from the public values. With the univariate binding it further needs $\sum_x \tilde M(\rho, x) = N\, \tilde M(\rho, (\tfrac12, \dots, \tfrac12))$, one more closed-form call.
 
 ### 3.5 The claim list
 
 After the six sumchecks the verifier holds, for each, the point $\sigma$ it ended at, the prover's claimed column values at $\sigma$, the mask value $g(\sigma)$ and the mask sum $G_S$. It has already checked each final round value against
 
 $$
-\operatorname{eq}(\tau, \sigma)\, \widetilde{\mathsf{act}}(\sigma) \sum_m \gamma^m C_m(\text{values}) + \lambda\, g(\sigma)
+\mathrm{eq}(\tau, \sigma)\, \widetilde{\mathsf{act}}(\sigma) \sum_m \gamma^m C_m(\text{values}) + \lambda\, g(\sigma)
 $$
 
-(with weight $1$ instead of $\operatorname{eq}(\tau, \sigma)$ for `SC-SUM`, and the public $\tilde T(\sigma_T)$ computed by the verifier itself for `ZC-T`), so the remaining task is to show that those values are the committed columns' values. Every one is a linear claim:
+(with weight $1$ instead of $\mathrm{eq}(\tau, \sigma)$ for `SC-SUM`, and the public $\tilde T(\sigma_T)$ computed by the verifier itself for `ZC-T`), so the remaining task is to show that those values are the committed columns' values. Every one is a linear claim:
 
 *On $w$.*
 
@@ -300,7 +300,7 @@ $$
 $$
 W_w = \gamma_M\, \tilde M(\rho, \cdot) + \sum_{m \in \text{w-claims}} \gamma_m A_m,\quad
 W_h = \sum_{m \in \text{h-claims}} \gamma_m A_m,\quad
-W_Z = \gamma_Z \operatorname{eq}(\zeta_1, \cdot),\quad
+W_Z = \gamma_Z \mathrm{eq}(\zeta_1, \cdot),\quad
 C = \gamma_M\, \tilde y(\rho) + \sum_m \gamma_m c_m + \gamma_Z\, \delta_Z .
 $$
 
@@ -312,7 +312,7 @@ $$
 C_n = \tilde W_w(r)\, \tilde w(r) + \tilde W_h(r)\, \tilde h(r) + \tilde W_Z(r)\, \tilde Z(r),
 $$
 
-evaluating every $\tilde W(r)$ in closed form: $\tilde M(\rho, r)$ by §3.4, each point claim as $\operatorname{eq}(z, r)$, each sparse claim as $\sum_j \kappa_j \operatorname{eq}(x_j, r)$, the prefix claim by the prefix closed form, and $\tilde W_Z(r) = \gamma_Z \operatorname{eq}(\zeta_1, r)$. Then the PCS opens the four columns at $r$ and the verifier checks the opened values equal the four reported ones. The opened values are absorbed before the backend draws its batching challenge, so each column's value is fixed before the columns are combined.
+evaluating every $\tilde W(r)$ in closed form: $\tilde M(\rho, r)$ by §3.4, each point claim as $\mathrm{eq}(z, r)$, each sparse claim as $\sum_j \kappa_j \mathrm{eq}(x_j, r)$, the prefix claim by the prefix closed form, and $\tilde W_Z(r) = \gamma_Z \mathrm{eq}(\zeta_1, r)$. Then the PCS opens the four columns at $r$ and the verifier checks the opened values equal the four reported ones. The opened values are absorbed before the backend draws its batching challenge, so each column's value is fixed before the columns are combined.
 
 **Univariate binding (`U-LIN`, with FRI).** FRI opens Möbius values, so the same identity is written as a sum over $H_N$. For a weight vector $W$ define $E_W$ as the unique polynomial of degree $< N$ with
 
@@ -327,7 +327,7 @@ E_W(Y) = \frac{1}{N}\Big(\hat W_0 + \sum_{i \ge 1} \hat W_i\, Y^{N - i}\Big)
 = \frac{1}{N}\Big((1 - Y^N)\, \hat W_0 + Y^N \sum_{i} \hat W_i\, Y^{-i}\Big).
 $$
 
-The last sum is $\sum_x W(x) \prod_{k : x_k = 1} (1 + Y^{-2^k}) = \sum_x W(x) \prod_k (1 + x_k Y^{-2^k})$, and since for $x_k \in \{0, 1\}$ the factor $(1 + x_k Y^{-2^k})$ equals $(2 + Y^{-2^k}) \operatorname{eq}(z^\star_k, x_k)$ with $z^\star_k = (1 + Y^{-2^k})/(2 + Y^{-2^k})$,
+The last sum is $\sum_x W(x) \prod_{k : x_k = 1} (1 + Y^{-2^k}) = \sum_x W(x) \prod_k (1 + x_k Y^{-2^k})$, and since for $x_k \in \{0, 1\}$ the factor $(1 + x_k Y^{-2^k})$ equals $(2 + Y^{-2^k}) \mathrm{eq}(z^\star_k, x_k)$ with $z^\star_k = (1 + Y^{-2^k})/(2 + Y^{-2^k})$,
 
 $$
 E_W(\zeta) = \frac{1}{N}\Big[(1 - \zeta^N) \sum_x W(x) + \zeta^N \prod_{k < n} \big(2 + \zeta^{-2^k}\big)\, \tilde W(z^\star)\Big],
@@ -374,7 +374,7 @@ The transcript is Fiat–Shamir over a hash chain built on $\mathcal{H}$. It fir
 **Verifier** $\mathsf{V}(\mathsf{x}, \pi)$:
 
 1. Check $\mathsf{weight}\in[1,\mathsf{maxWeight}]$ and that it equals the weight field of the package, and interpret $\pi$ according to the message spaces fixed by the public parameters.
-2. Replay steps 2 to 7 of the prover on the transcript, squeezing the same challenges. For each sumcheck, check $h_i(0) + h_i(1) = C_i$ in every round, fold $C_{i+1} = h_i(r_i)$, and check the final value against $\operatorname{eq}(\tau, \sigma)\, \widetilde{\mathsf{act}}(\sigma) \sum_m \gamma^m C_m(\text{values}) + \lambda g(\sigma)$ with $\widetilde{\mathsf{act}}$ by the prefix closed form; for `ZC-T` also check the claimed $T$-column value against $\tilde T(\sigma_T)$. Assemble the claim list of §3.5 and $C$, using $\tilde y(\rho)$ from the public values.
+2. Replay steps 2 to 7 of the prover on the transcript, squeezing the same challenges. For each sumcheck, check $h_i(0) + h_i(1) = C_i$ in every round, fold $C_{i+1} = h_i(r_i)$, and check the final value against $\mathrm{eq}(\tau, \sigma)\, \widetilde{\mathsf{act}}(\sigma) \sum_m \gamma^m C_m(\text{values}) + \lambda g(\sigma)$ with $\widetilde{\mathsf{act}}$ by the prefix closed form; for `ZC-T` also check the claimed $T$-column value against $\tilde T(\sigma_T)$. Assemble the claim list of §3.5 and $C$, using $\tilde y(\rho)$ from the public values.
 3. *Multilinear:* fold the collapse rounds from $C$ to $C_n$ at $r$, evaluate every $\tilde W(r)$ in closed form and check $C_n = \tilde W_w(r) \tilde w(r) + \tilde W_h(r) \tilde h(r) + \tilde W_Z(r) \tilde Z(r)$ on the opened values; then $\mathsf{PCS.Verify}$ of the openings at $r$. *Univariate:* absorb $\mathsf{cm}_3$ and $c$, squeeze $\zeta$, compute $z^\star$ and the $E_W(\zeta)$ of every weight vector from the claims' sums and $\tilde A(z^\star)$, check the identity and the degree gate of §3.6, then $\mathsf{PCS.Verify}$ of the openings at $\zeta$.
 4. Accept if every check passes.
 
@@ -386,13 +386,13 @@ The transcript is Fiat–Shamir over a hash chain built on $\mathcal{H}$. It fir
 
 **Non-malleability.** The challenges depend on the digests and the weight, so a proof verifies only against the package and weight it was made for; moving it to another package requires a fresh proof, hence the witness.
 
-**Honest-verifier zero knowledge.** Three independent masks cover three disjoint reveal sets. (i) The Libra masks make every round polynomial of every sumcheck uniform given the consistency relation (§2.3). (ii) Every value the binding exposes on the batched columns, the collapse round values, $\delta_Z$, the opened values and the backend's own round values, is an evaluation of $\tilde Z$ (with a fresh $\operatorname{eq}$ weight) plus the corresponding evaluation of $\tilde w$ or $\tilde h$; the $\operatorname{eq}$ vectors of these observations have full rank over $\mathbb{K}$ minus exactly the $2n + 1$ sumcheck relations the verifier recomputes, so with $Z$ uniform the observations are uniform subject to those relations. The leaves a query opens hold the columns separately, so a queried position of the codeword of $w$ or $h$ is revealed in the clear: it is a public linear functional of the column with full support, and the uniform $\mathsf{PADW}$ (or $h$-random) block makes the revealed positions jointly uniform as long as their number stays under the block's size, which the layout rule of §3.1 enforces ($q_{\mathrm{clear}}$ is $t\,2^{k}$ for FRI and Basefold, $t\,2^{k_0} + 2$ for WHIR and $0$ for Ligero, whose row pads already randomize every opened symbol). (iii) Every column value revealed at a sumcheck point $\sigma$ is $\sum_{\text{live}} \operatorname{eq}(\sigma, x) w_x + \sum_{\text{pads}} \operatorname{eq}(\sigma, x)\, p_x$; a $\mathbb{K}$ value is $[\mathbb{K} : \mathbb{F}]$ base equations, and as many uniform base pads whose $\operatorname{eq}$ weights are $\mathbb{F}$-independent solve them for any live values, so the reveal is uniform in $\mathbb{K}$. The Merkle leaves carry uniform salts. A simulator draws each reveal class as uniform, derives the rest from the public relations and commits to random columns; the composition is perfect up to the hiding of the commitments.
+**Honest-verifier zero knowledge.** Three independent masks cover three disjoint reveal sets. (i) The Libra masks make every round polynomial of every sumcheck uniform given the consistency relation (§2.3). (ii) Every value the binding exposes on the batched columns, the collapse round values, $\delta_Z$, the opened values and the backend's own round values, is an evaluation of $\tilde Z$ (with a fresh $\mathrm{eq}$ weight) plus the corresponding evaluation of $\tilde w$ or $\tilde h$; the $\mathrm{eq}$ vectors of these observations have full rank over $\mathbb{K}$ minus exactly the $2n + 1$ sumcheck relations the verifier recomputes, so with $Z$ uniform the observations are uniform subject to those relations. The leaves a query opens hold the columns separately, so a queried position of the codeword of $w$ or $h$ is revealed in the clear: it is a public linear functional of the column with full support, and the uniform $\mathsf{PADW}$ (or $h$-random) block makes the revealed positions jointly uniform as long as their number stays under the block's size, which the layout rule of §3.1 enforces ($q_{\mathrm{clear}}$ is $t\,2^{k}$ for FRI and Basefold, $t\,2^{k_0} + 2$ for WHIR and $0$ for Ligero, whose row pads already randomize every opened symbol). (iii) Every column value revealed at a sumcheck point $\sigma$ is $\sum_{\text{live}} \mathrm{eq}(\sigma, x) w_x + \sum_{\text{pads}} \mathrm{eq}(\sigma, x)\, p_x$; a $\mathbb{K}$ value is $[\mathbb{K} : \mathbb{F}]$ base equations, and as many uniform base pads whose $\mathrm{eq}$ weights are $\mathbb{F}$-independent solve them for any live values, so the reveal is uniform in $\mathbb{K}$. The Merkle leaves carry uniform salts. A simulator draws each reveal class as uniform, derives the rest from the public relations and commits to random columns; the composition is perfect up to the hiding of the commitments.
 
 ### 3.9 Polynomial commitment instantiations
 
 All four instantiations use salted Merkle commitments under $\mathcal H$ and reduce evaluation claims to Reed–Solomon proximity checks. A profile may put a proof of work before a challenge: the prover sends a witness that the transcript absorbs, and the verifier checks its leading zero bits before squeezing; every profile grinds before its query positions, and the WHIR profiles tuned for the proven bar also before each folding and batching challenge.
 
 - **FRI** (univariate). A column is committed as the evaluations of $P_v$ on a coset of the evaluation domain. To open every column at $\zeta$, prover and verifier batch the quotients $(P_{v_j}(Y) - P_{v_j}(\zeta))/(Y - \zeta)$ with powers of a challenge and run the FRI folding rounds down to a final polynomial sent in the clear; each query opens one position per committed layer and checks the folds.
-- **Basefold** (multilinear). A column is committed as the Reed–Solomon codeword of its coefficient form $\mu(v)$. The claim $\tilde v(z) = y$ is the sumcheck of $\sum_b v(b) \operatorname{eq}(z, b)$; fixing $X_0 = r_i$ in the coefficient form is exactly the FRI fold of the codeword by $r_i$, so each sumcheck round is paired with a fold, the folded codewords are committed every few rounds, and queries check the folds against the committed layers. The last claim is checked against $\operatorname{eq}(z_{\mathrm{head}}, r)\, \tilde v_{\mathrm{final}} (z_{\mathrm{tail}})$ on the sent final coefficients.
+- **Basefold** (multilinear). A column is committed as the Reed–Solomon codeword of its coefficient form $\mu(v)$. The claim $\tilde v(z) = y$ is the sumcheck of $\sum_b v(b) \mathrm{eq}(z, b)$; fixing $X_0 = r_i$ in the coefficient form is exactly the FRI fold of the codeword by $r_i$, so each sumcheck round is paired with a fold, the folded codewords are committed every few rounds, and queries check the folds against the committed layers. The last claim is checked against $\mathrm{eq}(z_{\mathrm{head}}, r)\, \tilde v_{\mathrm{final}} (z_{\mathrm{tail}})$ on the sent final coefficients.
 - **Ligero** (multilinear and Möbius). The coefficient vector is cut into rows, each padded with as many uniform coefficients as there are queries and Reed–Solomon encoded; a leaf is one position of every row. Both $P_v(\zeta) = \sum_r \zeta^{r \ell} \sum_j c_{r,j} \zeta^j$ and $\tilde v(r) = \sum_i c_i \prod_{k \in i} r_k$ are tensor functionals $a^{\top} C\, b$ of the coefficient matrix $C$, so the prover sends $a^{\top} C$ (batched over columns) together with a random combination of the rows, the verifier checks $\langle a^{\top} C, b \rangle$ against the claimed values and, at the queried positions, that both combinations agree with the opened symbols. The pads make the opened positions independent of the row data.
-- **WHIR** (multilinear and Möbius). Basefold's commitment and sumcheck-with-folds with three changes: the evaluation domain only halves per round, so a fold of several variables improves the rate; after every commitment the verifier samples out-of-domain points whose answers join the constraints; and a query's folded value is not re-opened in the next layer but becomes an $\operatorname{eq}$-constraint of the next round's sumcheck, weighted by a fresh challenge. Its parameters can be chosen so that every proximity, fold, out-of-domain and query term is bounded by the proven (Johnson-bound) mutual-correlated-agreement theorems at the target security level.
+- **WHIR** (multilinear and Möbius). Basefold's commitment and sumcheck-with-folds with three changes: the evaluation domain only halves per round, so a fold of several variables improves the rate; after every commitment the verifier samples out-of-domain points whose answers join the constraints; and a query's folded value is not re-opened in the next layer but becomes an $\mathrm{eq}$-constraint of the next round's sumcheck, weighted by a fresh challenge. Its parameters can be chosen so that every proximity, fold, out-of-domain and query term is bounded by the proven (Johnson-bound) mutual-correlated-agreement theorems at the target security level.
