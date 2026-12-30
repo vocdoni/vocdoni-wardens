@@ -99,8 +99,8 @@ impl Profile {
     }
 }
 
-/// Default profile: the STARK's own FRI parameters, so both proofs compare at identical FRI
-/// (STATEMENT.md "Profiles").
+/// Default profile: the FRI parameters of the STARK's earlier `P16x4` profile, so both proofs
+/// compare at identical FRI (STATEMENT.md "Profiles").
 pub const B16: Profile = FRI_B16;
 /// Low-memory FRI profile: smaller blowup, query count set by the `security` test for
 /// `MIN_PROVEN_LDR_BITS` (STATEMENT.md "Profiles").

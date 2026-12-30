@@ -478,7 +478,7 @@ fn sibling_profiles_share_the_fri_dial() {
     }
 }
 
-/// At the STARK's own shape (log trace ≈ 10) B16's 46 queries clear 100 proven Johnson
+/// At the STARK's trace shape (log trace ≈ 10) B16's 46 queries clear 100 proven Johnson
 /// bits; this pins the bound the profile inherits (STATEMENT.md "Profiles").
 #[test]
 fn b16_reaches_100_johnson_bits_at_the_stark_shape() {

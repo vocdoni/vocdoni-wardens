@@ -1,6 +1,6 @@
-Benchmarkrk: sumcheck (four PCS backends) vs. STARK, native
+# Benchmark: sumcheck (four PCS backends) vs. STARK, native
 
-Measured on 2026-12-22 at commit `436136e` (`436136e0ce020a1cc28b81c9f0baf5b60b364aa9`). The sumcheck prover of
+Measured on 2026-12-30 at commit `0806f4a` (`0806f4a1c7d2c8cab9a5084424a744ed96e4021a`). The sumcheck prover of
 this crate, once per PCS backend and profile (STATEMENT.md §PCS backends, §Profiles), and
 the deployed STARK of `wardens-circuit` prove the same ballot STATEMENT (crate STATEMENT.md
 §Statement); this table compares them on the same fixtures with the same toolchain, binary,
@@ -33,54 +33,59 @@ done
 
 ## Results
 
-Summary (warm prove median, proof size, verify median; the full tables with cold prove and
-peak RSS follow):
+Summary (weakest proven security bits, warm prove median, proof size, verify median; the
+full tables with cold prove and peak RSS follow):
 
-| Prover | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof | ν = 16 verify |
-|---|---|---|---|---|---|
-| STARK (P16x4) | 214 ms | 585 KB | 770 ms | 615 KB | 3.7 ms |
-| fri-b16 | 327 ms | 135 KB | 1605 ms | 166 KB | 7.8 ms |
-| basefold-b16 | 307 ms | 96 KB | 1256 ms | 123 KB | 4.4 ms |
-| ligero-b16 | 99 ms | 109 KB | 449 ms | 191 KB | 6.9 ms |
-| whir-b16 | 198 ms | 82 KB | 774 ms | 94 KB | 4.2 ms |
-| fri-b4 | 152 ms | 192 KB | 596 ms | 246 KB | 8.6 ms |
-| basefold-b4 | 97 ms | 134 KB | 378 ms | 175 KB | 4.9 ms |
-| ligero-b4 | 46 ms | 155 KB | 169 ms | 272 KB | 5.7 ms |
-| whir-b4 | 80 ms | 114 KB | 293 ms | 133 KB | 4.6 ms |
-| whir-w6 | 891 ms | 62 KB | 3228 ms | 70 KB | 3.9 ms |
-| whir-w5 | 491 ms | 64 KB | 1664 ms | 80 KB | 4.0 ms |
+| Prover | Proven bits | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof | ν = 16 verify |
+|---|---|---|---|---|---|---|
+| STARK (P64x4q29) | 101.4 | 1310 ms | 315 KB | 2603 ms | 330 KB | 2.5 ms |
+| fri-b16 | 94.6 | 333 ms | 132 KB | 1559 ms | 162 KB | 7.7 ms |
+| basefold-b16 | 97.8* | 315 ms | 97 KB | 1236 ms | 121 KB | 4.3 ms |
+| ligero-b16 | 96.3* | 99 ms | 109 KB | 441 ms | 190 KB | 7.1 ms |
+| whir-b16 | 86.4 | 189 ms | 82 KB | 764 ms | 95 KB | 4.1 ms |
+| fri-b4 | 96.2 | 144 ms | 192 KB | 620 ms | 244 KB | 8.4 ms |
+| basefold-b4 | 96.2* | 97 ms | 136 KB | 375 ms | 175 KB | 5.0 ms |
+| ligero-b4 | 94.7* | 45 ms | 156 KB | 178 ms | 272 KB | 5.5 ms |
+| whir-b4 | 90.4 | 85 ms | 114 KB | 281 ms | 133 KB | 4.7 ms |
+| whir-w6 | 100.4 | 905 ms | 63 KB | 3211 ms | 70 KB | 3.9 ms |
+| whir-w5 | 100.4 | 437 ms | 63 KB | 1640 ms | 79 KB | 4.0 ms |
+
+\* Basefold and Ligero are accounted by their query phase only; the figure is recorded, not
+proven (STATEMENT.md §Security status). The sumcheck figures are the proven Johnson bits at
+`N = 2^17`, the weaker of the two sizes (`security::bits_table_every_backend`); the STARK's is
+the weakest of its three accountings, BCHKS25 (SPEC.md "STARK security").
 
 ν = 5, θ = 3, n = 8 (`bench` fixture, `N = 2^15`):
 
 | Prover | Prove (warm median) | Prove (cold) | Proof bytes | Peak RSS | Verify (median) |
 |---|---|---|---|---|---|
-| STARK (P16x4) | 213.7 ms | 243.7 ms | 598579 (584.5 KB) | 55 MB | 3.08 ms |
-| sumcheck fri-b16 | 326.7 ms | 423.6 ms | 138696 (135.4 KB) | 220 MB | 3.32 ms |
-| sumcheck fri-b4 | 152.3 ms | 175.9 ms | 196724 (192.1 KB) | 68 MB | 3.97 ms |
-| sumcheck basefold-b16 | 307.1 ms | 322.3 ms | 98538 (96.2 KB) | 59 MB | 1.98 ms |
-| sumcheck basefold-b4 | 97.0 ms | 101.1 ms | 137442 (134.2 KB) | 21 MB | 2.48 ms |
-| sumcheck ligero-b16 | 98.7 ms | 116.1 ms | 111882 (109.3 KB) | 37 MB | 3.01 ms |
-| sumcheck ligero-b4 | 45.7 ms | 52.9 ms | 158493 (154.8 KB) | 19 MB | 2.42 ms |
-| sumcheck whir-b16 | 197.6 ms | 208.5 ms | 84443 (82.5 KB) | 54 MB | 2.01 ms |
-| sumcheck whir-b4 | 80.2 ms | 113.8 ms | 116482 (113.8 KB) | 21 MB | 2.36 ms |
-| sumcheck whir-w6 | 890.8 ms | 1206.1 ms | 63142 (61.7 KB) | 138 MB | 1.71 ms |
-| sumcheck whir-w5 | 491.4 ms | 440.8 ms | 66046 (64.5 KB) | 82 MB | 1.81 ms |
+| STARK (P64x4q29) | 1310.1 ms | 950.5 ms | 322649 (315.1 KB) | 194 MB | 1.96 ms |
+| sumcheck fri-b16 | 333.4 ms | 430.9 ms | 135439 (132.3 KB) | 220 MB | 3.36 ms |
+| sumcheck fri-b4 | 144.3 ms | 192.6 ms | 196720 (192.1 KB) | 68 MB | 3.99 ms |
+| sumcheck basefold-b16 | 315.3 ms | 336.0 ms | 99400 (97.1 KB) | 58 MB | 2.06 ms |
+| sumcheck basefold-b4 | 97.4 ms | 104.5 ms | 139709 (136.4 KB) | 20 MB | 2.58 ms |
+| sumcheck ligero-b16 | 98.8 ms | 117.0 ms | 111697 (109.1 KB) | 37 MB | 3.07 ms |
+| sumcheck ligero-b4 | 45.3 ms | 53.0 ms | 159510 (155.8 KB) | 19 MB | 2.42 ms |
+| sumcheck whir-b16 | 188.8 ms | 205.8 ms | 84150 (82.2 KB) | 54 MB | 2.07 ms |
+| sumcheck whir-b4 | 84.9 ms | 85.2 ms | 116358 (113.6 KB) | 20 MB | 2.43 ms |
+| sumcheck whir-w6 | 904.7 ms | 1279.7 ms | 64015 (62.5 KB) | 138 MB | 1.81 ms |
+| sumcheck whir-w5 | 437.2 ms | 542.3 ms | 64605 (63.1 KB) | 82 MB | 1.81 ms |
 
 ν = 16, θ = 9, n = 8 (`bench` fixture, `N = 2^17`):
 
 | Prover | Prove (warm median) | Prove (cold) | Proof bytes | Peak RSS | Verify (median) |
 |---|---|---|---|---|---|
-| STARK (P16x4) | 770.5 ms | 814.4 ms | 630186 (615.4 KB) | 148 MB | 3.69 ms |
-| sumcheck fri-b16 | 1605.0 ms | 1802.9 ms | 169756 (165.8 KB) | 863 MB | 7.76 ms |
-| sumcheck fri-b4 | 595.7 ms | 722.1 ms | 252154 (246.2 KB) | 258 MB | 8.65 ms |
-| sumcheck basefold-b16 | 1256.3 ms | 1322.1 ms | 126053 (123.1 KB) | 224 MB | 4.44 ms |
-| sumcheck basefold-b4 | 377.8 ms | 398.2 ms | 179321 (175.1 KB) | 71 MB | 4.88 ms |
-| sumcheck ligero-b16 | 448.9 ms | 487.9 ms | 195641 (191.1 KB) | 133 MB | 6.94 ms |
-| sumcheck ligero-b4 | 169.3 ms | 193.1 ms | 278584 (272.1 KB) | 63 MB | 5.69 ms |
-| sumcheck whir-b16 | 773.8 ms | 836.5 ms | 96129 (93.9 KB) | 205 MB | 4.23 ms |
-| sumcheck whir-b4 | 292.7 ms | 308.6 ms | 135776 (132.6 KB) | 69 MB | 4.62 ms |
-| sumcheck whir-w6 | 3227.7 ms | 3353.4 ms | 71645 (70.0 KB) | 513 MB | 3.91 ms |
-| sumcheck whir-w5 | 1664.5 ms | 1780.9 ms | 82391 (80.5 KB) | 318 MB | 3.98 ms |
+| STARK (P64x4q29) | 2603.0 ms | 2707.4 ms | 337917 (330.0 KB) | 543 MB | 2.46 ms |
+| sumcheck fri-b16 | 1558.9 ms | 1768.5 ms | 166224 (162.3 KB) | 863 MB | 7.67 ms |
+| sumcheck fri-b4 | 620.4 ms | 698.1 ms | 250191 (244.3 KB) | 258 MB | 8.45 ms |
+| sumcheck basefold-b16 | 1235.6 ms | 1310.4 ms | 124159 (121.2 KB) | 226 MB | 4.34 ms |
+| sumcheck basefold-b4 | 375.4 ms | 395.2 ms | 178811 (174.6 KB) | 71 MB | 5.00 ms |
+| sumcheck ligero-b16 | 441.3 ms | 487.7 ms | 194556 (190.0 KB) | 146 MB | 7.08 ms |
+| sumcheck ligero-b4 | 177.6 ms | 193.9 ms | 278569 (272.0 KB) | 63 MB | 5.53 ms |
+| sumcheck whir-b16 | 763.5 ms | 828.7 ms | 97719 (95.4 KB) | 207 MB | 4.14 ms |
+| sumcheck whir-b4 | 280.6 ms | 301.5 ms | 136670 (133.5 KB) | 71 MB | 4.72 ms |
+| sumcheck whir-w6 | 3210.6 ms | 3305.1 ms | 71739 (70.1 KB) | 513 MB | 3.92 ms |
+| sumcheck whir-w5 | 1639.5 ms | 1696.7 ms | 81226 (79.3 KB) | 318 MB | 3.99 ms |
 
 ## Ratios against the STARK
 
@@ -88,31 +93,35 @@ Prove time and proof size of every profile over the STARK's, at each size (warm 
 
 | Prover | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof |
 |---|---|---|---|---|
-| fri-b16 | 1.53x | 0.23x | 2.08x | 0.27x |
-| basefold-b16 | 1.44x | 0.16x | 1.63x | 0.20x |
-| ligero-b16 | 0.46x | 0.19x | 0.58x | 0.31x |
-| whir-b16 | 0.92x | 0.14x | 1.00x | 0.15x |
-| fri-b4 | 0.71x | 0.33x | 0.77x | 0.40x |
-| basefold-b4 | 0.45x | 0.23x | 0.49x | 0.28x |
-| ligero-b4 | 0.21x | 0.26x | 0.22x | 0.44x |
-| whir-b4 | 0.38x | 0.19x | 0.38x | 0.22x |
-| whir-w6 | 4.17x | 0.11x | 4.19x | 0.11x |
-| whir-w5 | 2.30x | 0.11x | 2.16x | 0.13x |
+| fri-b16 | 0.25x | 0.42x | 0.60x | 0.49x |
+| basefold-b16 | 0.24x | 0.31x | 0.47x | 0.37x |
+| ligero-b16 | 0.08x | 0.35x | 0.17x | 0.58x |
+| whir-b16 | 0.14x | 0.26x | 0.29x | 0.29x |
+| fri-b4 | 0.11x | 0.61x | 0.24x | 0.74x |
+| basefold-b4 | 0.07x | 0.43x | 0.14x | 0.53x |
+| ligero-b4 | 0.03x | 0.49x | 0.07x | 0.82x |
+| whir-b4 | 0.06x | 0.36x | 0.11x | 0.40x |
+| whir-w6 | 0.69x | 0.20x | 1.23x | 0.21x |
+| whir-w5 | 0.33x | 0.20x | 0.63x | 0.24x |
 
 ## Security
 
-The `B16` and `B4` rows run at the same proximity dial: the STARK at Plonky3's `P16x4` (46
-queries, log blowup 4, 16-bit query PoW), the sumcheck's `B16` profiles at that rate, query
-count and PoW for every backend, and `B4` at log blowup 2 with 93 queries. The dial is
-equal; the proven security is not. The STARK has 100.18 proven Johnson bits at its own trace
-shape; FRI on the flat witness of `N ∈ {2^15, 2^17}` has 94.6 to 97.9 proven Johnson bits,
-the equal-dial WHIR profiles 86 to 95 with every round accounted, and Basefold and Ligero are
-accounted by their query phase only (STATEMENT.md §Profiles, §Security status). Read those
-ratios as a comparison at equal dial, not at equal proven security. The `whir-w6` and
-`whir-w5` rows are the two profiles proven at 100 bits in both readings of STATEMENT.md
-§Profiles, grinding included; their ratios are the cost of the proven bar: about 4.5 million
-single-threaded Blake3 evaluations of grinding per proof (query, fold and batch grinds of 12
-to 20 bits) and a codeword domain 4× (`W6`) or 2× (`W5`) larger than `B16`'s.
+The STARK row is the deployed ballot proof, suite `0xB7`: Plonky3 FRI at profile `P64x4q29`
+(log blowup 6, 29 queries, 22-bit query PoW, 23-bit batch PoW, 12-bit commit PoW, compact
+openings), at least 104.88 proven bits under DKT26 and 101.37 under BCHKS25 (SPEC.md "STARK
+security"). The sumcheck's `B16` profiles keep the dial of the STARK's earlier profile
+`P16x4` (log blowup 4, 46 queries, 16-bit query PoW; the `0xB5` ballots) for every backend,
+and `B4` is the low-blowup dial (log blowup 2, 93 queries). Neither reaches the proven bar on
+the flat witness of `N ∈ {2^15, 2^17}`: FRI has 94.6 to 97.9 proven Johnson bits, the
+equal-dial WHIR profiles 86 to 95 with every round accounted, and Basefold and Ligero are
+accounted by their query phase only (STATEMENT.md §Profiles, §Security status). Read the
+`B16` and `B4` ratios as the cost of each backend at a lighter dial than the STARK's, not as a
+comparison at equal proven security. The `whir-w6` and `whir-w5` rows are the two profiles
+proven at 100 bits in both readings of STATEMENT.md §Profiles, grinding included, and the
+rows to set against the STARK at the project's proven bar. Their cost over the equal-dial
+WHIR profiles is that bar: about 4.5 million single-threaded Blake3 evaluations of grinding
+per proof (query, fold and batch grinds of 12 to 20 bits) and a codeword domain 4× (`W6`) or
+2× (`W5`) larger than `B16`'s.
 
 Caveat. Neither prover is constant time; both are proofs of concept. The sumcheck prover is
 not wired into the protocol, the hub, the wardens, the SDK or `PROOF_SUITE`. The BENCHMARK.md

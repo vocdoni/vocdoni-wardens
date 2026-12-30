@@ -24,7 +24,7 @@ use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::witness::decode_witness;
 use wardens_circuit::circuit::ElectionCircuit;
 use wardens_circuit::config::ProverConfig;
-use wardens_protocol::package::{Package, PackageWitness, parse_package};
+use wardens_protocol::package::{Package, PackageWitness, parse_full_package};
 
 /// One prover under test; the sumcheck ones are boxed per backend type.
 enum Harness {
@@ -111,7 +111,10 @@ fn main() -> ExitCode {
         .expect("weight");
 
     let policy = StarkElectionParams::decode(&policy_bytes).expect("policy");
-    let pkg = parse_package(&policy.wardens, &package_bytes).expect("package");
+    // The fixture holds the full form the voter submits; the provers read the public form.
+    let pkg = parse_full_package(&policy.wardens, &package_bytes)
+        .expect("package")
+        .package;
     let witness = decode_witness(&witness_bytes).expect("witness");
 
     let label = match kind.as_str() {

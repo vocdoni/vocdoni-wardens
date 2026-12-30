@@ -311,9 +311,11 @@ library stays independent of `wardens-circuit`.
 
 ## §Profiles
 
-Two FRI profiles (`src/config.rs`). `B16` (version byte `0x49`) is the STARK's own
-`P16x4`: log blowup 4, 46 queries, 16-bit query PoW, final poly len 16, arity 4; running
-the two proofs at identical FRI isolates the sumcheck change. `B4` (version byte `0x4A`)
+Two FRI profiles (`src/config.rs`). `B16` (version byte `0x49`) is the STARK's earlier
+profile `P16x4` (the `0xB5` ballots): log blowup 4, 46 queries, 16-bit query PoW, final poly
+len 16, arity 4; running both proofs at that FRI isolates the sumcheck change. The deployed
+STARK profile `P64x4q29` (log blowup 6, 29 queries, query, batch and commit grinding) is the
+row BENCHMARK.md measures. `B4` (version byte `0x4A`)
 is the low-blowup profile: log blowup 2, 93 queries, 16-bit query PoW, final poly len 16,
 arity 4. The profile's version byte is the first byte of the proof; its high nibble names
 the backend (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7` WHIR) and its low nibble the
@@ -356,8 +358,8 @@ point `ζ`) and
 
 The conjectured regime clears 100 bits at both profiles and both sizes. UDR and Johnson
 proven bits sit below 100 because the LDR commit-phase line count grows with `N`; the
-STARK's own `P16x4` reaches 100.18 proven Johnson bits at its smaller trace shape
-(log height ≈ 10), which `security::b16_reaches_100_johnson_bits_at_the_stark_shape`
+STARK's earlier `P16x4` reaches 100.18 proven Johnson bits at the STARK's smaller trace
+shape (log height ≈ 10), which `security::b16_reaches_100_johnson_bits_at_the_stark_shape`
 pins. Field-arithmetic terms (sumcheck round polynomials and U-LIN batching) are bounded
 by `terms / |K|` with `|K| ≈ 2^128` and well under 1,500 total functionals, i.e. under
 `2^−110` per term.
@@ -555,7 +557,8 @@ Two WHIR profiles, `W6` and `W5`, are proven at 100 bits under both readings of 
 at `N ∈ {2^15, 2^17}`, every term of the opening accounted and every challenge ground. The
 rest of the crate compares the backends and the STARK at one proximity dial, not at one
 proven security: FRI at these `N` has 94.6 to 97.9 proven Johnson bits, under the project's
-100-bit bar that the STARK's `P16x4` meets at its shorter trace; the equal-dial WHIR
+100-bit bar that the deployed STARK (`P64x4q29`) meets, and `P16x4` met at its shorter
+trace; the equal-dial WHIR
 profiles 86 to 95; Basefold and Ligero are accounted by their query phase only and the
 Johnson-bound mutual-correlated-agreement theorems do not cover them, so they have no proven
 figure. Conjectured figures above 128 are capped at 128 by the field and the hash. The three
