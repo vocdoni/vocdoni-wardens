@@ -97,6 +97,8 @@ async fn ac_e17_bad_sessions_get_no_election_data() {
                     nack_grace: Duration::from_millis(300),
                     reconnect_grace: Duration::from_secs(2),
                     progress_stall: Duration::from_secs(60),
+                    offer_backoff: Duration::from_millis(500),
+                    offer_backoff_max: Duration::from_secs(5),
                 },
             )
         },
@@ -105,12 +107,13 @@ async fn ac_e17_bad_sessions_get_no_election_data() {
     let params = c
         .organizer()
         .create_election(
-            c.spec(&[1, 2, 3], 2, 2, 1, 1, 600),
+            c.spec(&[1, 2, 3], 2, 2, 1, 600),
             vec![CensusEntry::unit(voter_vid(0))],
             &c.trusted(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .wardens;
     c.kill_warden(3).await;
     c.wait_until_disconnected(&[3]).await;
     let sk3 = c.warden_key(3);
@@ -161,11 +164,10 @@ async fn ac_e17_bad_sessions_get_no_election_data() {
             got.push(decode::<Frame<HubToWarden>>(&b).unwrap().msg);
         }
     }
-    assert_eq!(
-        got[0],
-        HubToWarden::SessionAccepted {
-            warden_id: c.warden_id(3)
-        }
+    assert!(
+        matches!(&got[0], HubToWarden::SessionAccepted { warden_id, .. } if *warden_id == c.warden_id(3)),
+        "{:?}",
+        got[0]
     );
     assert!(
         matches!(&got[1], HubToWarden::KeyCeremonyRequest { params: p, .. } if p.election_id == params.election_id),

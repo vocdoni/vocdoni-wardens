@@ -11,7 +11,7 @@ use wardens_crypto::lattice::expand_r;
 use wardens_crypto::{KemDecapsKey, KemSeed, lattice_seed};
 use wardens_node::secrets::{SecretError, SecretStore};
 use wardens_protocol::complaint::complaint_inputs;
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
 fn tmpdir(name: &str) -> PathBuf {
@@ -116,8 +116,9 @@ fn package_secrets(h: &Harness, seed: &[u8; 64], packages: &[Vec<u8>]) -> Vec<[V
     packages
         .iter()
         .map(|b| {
-            let pkg = parse_package(&h.e.params, b).unwrap();
-            let (ct, ctx, _) = complaint_inputs(1, &pkg).unwrap();
+            let pkg = parse_full_package(&h.e.params, b).unwrap();
+            let (_, ctx, _) = complaint_inputs(1, &pkg).unwrap();
+            let ct = pkg.ct(1).unwrap();
             let k = dk.decaps(ct);
             let s = lattice_seed(&k, &ctx, 1);
             let r: Vec<u8> = expand_r(&s)[..32].iter().map(|x| *x as u8).collect();
@@ -148,9 +149,7 @@ async fn no_package_secret_after_seed_destruction() {
     ];
     let secrets = package_secrets(&h, &seed, &batch);
     h.commit(batch).await;
-    let mine = h.tally_start().await;
-    let set = h.freeze(&[mine]);
-    let out = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    let (_, out) = h.verified_tally().await;
     assert!(
         matches!(out, Some(WardenToHub::PartialResult(_))),
         "{out:?}"
@@ -170,13 +169,19 @@ async fn no_package_secret_after_seed_destruction() {
     let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
     let secrets = package_secrets(&h, &seed, &batch);
     h.commit(batch).await;
-    let mine = h.tally_start().await;
+    let (mine, proofs) = h.tally_start_ready().await;
+    h.store_complaints(&mine, &proofs);
     let finished = HubToWarden::Finished {
         election_id: h.e.eid(),
     };
     assert_eq!(h.node.handle_push(finished).await, Some(WardenToHub::Ok));
-    let set = h.freeze(&[mine]);
-    match h.node.handle_push(HubToWarden::ExclusionSet { set }).await {
+    let req = h.freeze_request(vec![mine, h.sim_ready(2, &[]), h.sim_ready(3, &[])]);
+    h.hub.with(|s| s.freeze_request = Some(req.clone()));
+    match h
+        .node
+        .handle_push(HubToWarden::FreezeRequest { request: req })
+        .await
+    {
         Some(WardenToHub::Error { code, detail }) => {
             assert_eq!(code, ErrorCode::InvalidState);
             assert!(detail.contains("seed is destroyed"), "{detail}");

@@ -3,41 +3,21 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use wardens_crypto::{UserSigningKey, os_rng, random_bytes};
+use wardens_ballot::params::StarkElectionParams;
+use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_protocol::ElectionId;
-use wardens_protocol::WardenId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::CspPublicKey;
-use wardens_protocol::params::{
-    CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
-    TrustedWardens, census_root, compute_election_id, sign_close, sign_create, sign_extend,
-};
+use wardens_protocol::params::{CensusEntry, ElectionParams, Eligibility, TrustedWardens};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{CloseElection, CreateElection, ExtendTallyDeadline, ResultResponse};
+use wardens_protocol::wire::ResultResponse;
 
 use crate::client::HubClient;
-use crate::error::{SdkError, VerifyError};
+use crate::error::SdkError;
+use crate::flow;
+pub use crate::flow::{ElectionSpec, census_eligibility};
 
 const POLL: Duration = Duration::from_millis(200);
-
-#[derive(Clone, Debug)]
-pub struct ElectionSpec {
-    pub nu: u8,
-    pub theta: u8,
-    pub quorum_q: u8,
-    pub num_fields: u8,
-    pub max_value: u64,
-    pub start: u64,
-    pub end: u64,
-    pub allow_theta_one: bool,
-    /// Verified mode (`FLAG_VERIFIED`): every ballot needs a validity proof that the hub and
-    /// every warden check.
-    pub verified: bool,
-    /// `ElectionParams::ballot_rules`: the digest of the rules the ballot validator enforces.
-    pub ballot_rules: wardens_protocol::Digest,
-    /// `None`: the connected trusted wardens in ascending `WardenId` order, first `nu`.
-    pub committee: Option<Vec<WardenId>>,
-}
 
 pub struct Organizer {
     sk: UserSigningKey,
@@ -54,135 +34,89 @@ impl Organizer {
         }
     }
 
-    /// Fills, validates, signs and POSTs the params, the census sorted by id without repeats.
-    /// Weights must be 1 in an unverified election and within the ballot policy's `max_weight`
-    /// in a verified one, or those voters cannot vote.
+    /// The hub this organizer talks to.
+    pub fn client(&self) -> &HubClient {
+        &self.client
+    }
+
+    pub(crate) fn signing_key(&self) -> &UserSigningKey {
+        &self.sk
+    }
+
+    /// Fills, validates, signs and POSTs the params with their ballot policy and the census,
+    /// sorted by id without repeats; a weight above `spec.max_weight` is refused before sending.
     pub async fn create_election(
         &self,
         spec: ElectionSpec,
         census: Vec<CensusEntry>,
         trusted: &TrustedWardens,
-    ) -> Result<ElectionParams, SdkError> {
-        let mut census = census;
-        census.sort_unstable();
-        census.dedup();
-        if census
-            .windows(2)
-            .any(|w| matches!(w, [a, b] if a.voter_id == b.voter_id))
-        {
-            return Err(SdkError::InvalidInput(
-                "census lists a voter with two weights",
-            ));
-        }
-        let eligibility = Eligibility::Census {
-            root: census_root(&census)?,
-            size: u32::try_from(census.len())
-                .map_err(|_| SdkError::InvalidInput("census too large"))?,
-        };
-        self.create(spec, eligibility, census, trusted).await
+    ) -> Result<StarkElectionParams, SdkError> {
+        let census = flow::sorted_census(census)?;
+        let policy = self
+            .prepare(spec, census_eligibility(&census)?, trusted)
+            .await?;
+        self.submit(&policy, census).await?;
+        Ok(policy)
     }
 
     /// A CSP election (SPEC.md "Census and CSP modes"): no census; a voter is eligible with a
-    /// credential of `csp_pk`, and at most `max_voters` distinct voters can vote. A verified
-    /// election's `ballot_rules` must be derived with `max_voters` as its voter cap.
+    /// credential of `csp_pk`, and at most `max_voters` distinct voters can vote, the voter cap
+    /// the ballot rules are derived with.
     pub async fn create_csp_election(
         &self,
         spec: ElectionSpec,
         csp_pk: CspPublicKey,
         max_voters: u32,
         trusted: &TrustedWardens,
-    ) -> Result<ElectionParams, SdkError> {
+    ) -> Result<StarkElectionParams, SdkError> {
         let eligibility = Eligibility::Csp { csp_pk, max_voters };
-        self.create(spec, eligibility, Vec::new(), trusted).await
+        let policy = self.prepare(spec, eligibility, trusted).await?;
+        self.submit(&policy, Vec::new()).await?;
+        Ok(policy)
     }
 
-    async fn create(
+    /// The policy of a new election, its params validated against `trusted` and the clock, not
+    /// yet sent: a fresh nonce (so a fresh election id) and, without `spec.committee`, the
+    /// default committee.
+    pub async fn prepare(
         &self,
         spec: ElectionSpec,
         eligibility: Eligibility,
-        census: Vec<CensusEntry>,
         trusted: &TrustedWardens,
-    ) -> Result<ElectionParams, SdkError> {
-        let committee = match spec.committee {
-            Some(c) => c,
-            None => self.default_committee(spec.nu, trusted).await?,
+    ) -> Result<StarkElectionParams, SdkError> {
+        let wardens = match spec.committee {
+            Some(_) => None,
+            None => Some(self.client.wardens().await?),
         };
-        let organizer_pk = self.sk.public_key().as_bytes().to_vec();
-        let mut rng = os_rng();
-        // Fresh 32 random bytes from the OS CSPRNG.
-        let organizer_nonce = random_bytes::<32>();
-        let params = ElectionParams {
-            version: PARAMS_VERSION,
-            election_id: compute_election_id(&organizer_pk, &organizer_nonce),
-            organizer_nonce,
-            nu: spec.nu,
-            theta: spec.theta,
-            quorum_q: spec.quorum_q,
-            num_fields: spec.num_fields,
-            max_value: spec.max_value,
-            start: spec.start,
-            end: spec.end,
-            flags: if spec.allow_theta_one {
-                FLAG_ALLOW_THETA_ONE
-            } else {
-                0
-            } | if spec.verified { FLAG_VERIFIED } else { 0 },
-            organizer_pk,
+        flow::prepare(
+            spec,
+            wardens.as_ref(),
             eligibility,
-            ballot_rules: spec.ballot_rules,
-            committee,
-        };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
-            .as_secs();
-        params.validate(trusted, Some(now))?;
-        if params.csp_key().is_none() {
-            params.check_census(&census)?;
-        }
-        let organizer_sig = sign_create(&params, &self.sk, &mut rng)?;
-        let resp = self
-            .client
-            .create_election(&CreateElection {
-                params: params.clone(),
-                census,
-                organizer_sig,
-            })
-            .await?;
-        if resp.election_id != params.election_id {
-            return Err(VerifyError::WrongElection.into());
-        }
+            self.sk.public_key().as_bytes(),
+            trusted,
+            unix_now()?,
+            &mut os_rng(),
+        )
+    }
+
+    /// Signs and POSTs the params of `policy` (from [`Self::prepare`]) with the policy and
+    /// `census`, sorted by id without repeats, which must match their census root and pass the
+    /// policy's weight bound; empty in CSP mode.
+    pub async fn submit(
+        &self,
+        policy: &StarkElectionParams,
+        census: Vec<CensusEntry>,
+    ) -> Result<(), SdkError> {
+        let params = &policy.wardens;
+        let census = flow::check_prepared(policy, census, self.sk.public_key().as_bytes())?;
+        let organizer_sig = flow::create_signing(params).sign(&self.sk, &mut os_rng())?;
+        let req = flow::create_request(policy, census, organizer_sig)?;
+        let resp = self.client.create_election(&req).await?;
+        flow::check_created(&resp, params)?;
         if let Ok(mut m) = self.created.lock() {
             m.insert(params.election_id, params.clone());
         }
-        Ok(params)
-    }
-
-    async fn default_committee(
-        &self,
-        nu: u8,
-        trusted: &TrustedWardens,
-    ) -> Result<Vec<WardenId>, SdkError> {
-        let mut ids: Vec<WardenId> = self
-            .client
-            .wardens()
-            .await?
-            .wardens
-            .iter()
-            .filter(|w| w.connected && trusted.contains(&w.warden_id))
-            .map(|w| w.warden_id)
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let needed = usize::from(nu);
-        if ids.len() < needed {
-            return Err(SdkError::CommitteeUnavailable {
-                needed,
-                available: ids.len(),
-            });
-        }
-        ids.truncate(needed);
-        Ok(ids)
+        Ok(())
     }
 
     /// Polls until the key set exists, then verifies it locally, with this organizer's signature
@@ -199,14 +133,9 @@ impl Organizer {
             if let ElectionState::Failed(_) = info.state {
                 return Err(SdkError::ElectionFailed(info.state));
             }
-            if let Some(key_set) = info.key_set {
-                let vks =
-                    crate::verifier::check_key_set(&key_set, &info.organizer_sig, trusted, id)?;
+            if info.key_set.is_some() {
                 let expected = self.created.lock().ok().and_then(|m| m.get(id).cloned());
-                if expected.is_some_and(|p| p != vks.params) {
-                    return Err(VerifyError::ParamsMismatch.into());
-                }
-                return Ok(vks);
+                return flow::open_key_set(&info, id, trusted, None, expected.as_ref());
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(SdkError::Timeout("key ceremony"));
@@ -218,19 +147,10 @@ impl Organizer {
     /// Closes the election with a close issued now: one signed before `start` is refused, by
     /// the hub and by every warden, for good (SPEC.md "Close").
     pub async fn close(&self, id: &ElectionId) -> Result<ElectionState, SdkError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
-            .as_secs();
-        let close = sign_close(id, now, &self.sk, &mut os_rng())?;
-        let resp = self
-            .client
-            .close(&CloseElection {
-                election_id: *id,
-                close,
-            })
-            .await?;
-        Ok(resp.state)
+        let issued_at = unix_now()?;
+        let sig = flow::close_signing(id, issued_at).sign(&self.sk, &mut os_rng())?;
+        let req = flow::close_request(id, issued_at, sig, self.sk.public_key().as_bytes())?;
+        Ok(self.client.close(&req).await?.state)
     }
 
     /// Moves the tally deadline to `tally_deadline` (unix seconds): later than the current one,
@@ -241,16 +161,9 @@ impl Organizer {
         id: &ElectionId,
         tally_deadline: u64,
     ) -> Result<u64, SdkError> {
-        let organizer_sig = sign_extend(id, tally_deadline, &self.sk, &mut os_rng())?;
-        let resp = self
-            .client
-            .extend(&ExtendTallyDeadline {
-                election_id: *id,
-                tally_deadline,
-                organizer_sig,
-            })
-            .await?;
-        Ok(resp.tally_deadline)
+        let sig = flow::extend_signing(id, tally_deadline).sign(&self.sk, &mut os_rng())?;
+        let req = flow::extend_request(id, tally_deadline, sig, self.sk.public_key().as_bytes())?;
+        Ok(self.client.extend(&req).await?.tally_deadline)
     }
 
     /// Polls `GET /result` until the election is terminal.
@@ -271,4 +184,11 @@ impl Organizer {
             tokio::time::sleep(POLL).await;
         }
     }
+}
+
+fn unix_now() -> Result<u64, SdkError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
+        .as_secs())
 }

@@ -1,0 +1,239 @@
+# A whole test network with throwaway keys: the hub (8700) and its 3 wardens, the explorer (8080),
+# the voting app (8090) and the hub's gate (8095, mail to an outbox); host ports from HUB_PORT,
+# EXPLORER_PORT, VOTINGAPP_PORT and GATE_PORT. Every election is verified: its ballot policy comes
+# with the create request. `--allow-any-organizer` is for this network only.
+#   docker compose -f docker/compose.testnet.yml up -d --wait
+# PUBLIC_HOST (default localhost) is the address a browser on another machine uses for the hub,
+# the apps and the trusted list.
+# Profile `e2e` holds the end-to-end runs that docker/e2e.sh drives.
+x-image: &image
+  image: ${WARDENS_IMAGE:-wardens}
+  build: { context: .., dockerfile: docker/wardens.Dockerfile }
+
+x-warden: &warden
+  <<: *image
+  entrypoint: [warden]
+  volumes: [net:/net, trusted:/trusted:ro]
+  depends_on:
+    init: { condition: service_completed_successfully }
+    hub: { condition: service_healthy }
+  restart: unless-stopped
+
+x-e2e: &e2e
+  image: ${E2E_IMAGE:-wardens-e2e}
+  build: { context: .., dockerfile: docker/e2e.Dockerfile }
+  profiles: [e2e]
+
+services:
+  init:
+    <<: *image
+    entrypoint: [testnet-init]
+    volumes: [net:/net, trusted:/trusted]
+
+  hub:
+    <<: *image
+    entrypoint: [wardens-hub]
+    command:
+      - --listen=0.0.0.0:8700
+      - --data-dir=/net/hub
+      - --registry=/net/registry.txt
+      - --allow-any-organizer
+      - --cors-origin=*
+      - --cors-write-origin=*
+    volumes: [net:/net]
+    ports: ["${HUB_PORT:-8700}:8700"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8700/v1/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      init: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  warden-1:
+    <<: *warden
+    command: [run, --data-dir=/net/w1, --hub=http://hub:8700, --trusted=/trusted/hub.txt]
+
+  warden-2:
+    <<: *warden
+    command: [run, --data-dir=/net/w2, --hub=http://hub:8700, --trusted=/trusted/hub.txt]
+
+  warden-3:
+    <<: *warden
+    command: [run, --data-dir=/net/w3, --hub=http://hub:8700, --trusted=/trusted/hub.txt]
+
+  explorer:
+    image: ${EXPLORER_IMAGE:-wardens-explorer}
+    build: { context: .., dockerfile: docker/webapp.Dockerfile, args: { APP: explorer } }
+    environment:
+      # URLs the browser follows, not the containers: PUBLIC_HOST is the address the browser reaches
+      # this machine by (an IP or a name) when it is not the one running the network.
+      EXPLORER_HUB_URL: http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}
+      EXPLORER_HUBS: "Test hub=http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}/trusted/hub.txt"
+    volumes: [trusted:/trusted:ro]
+    ports: ["${EXPLORER_PORT:-8080}:8080"]
+    depends_on:
+      hub: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Invitation mail and open-mode credentials for the hub. Mail goes to the gate-outbox
+  # volume, links included: tests only.
+  gate:
+    <<: *image
+    entrypoint: [wardens-gate]
+    command:
+      - --listen=0.0.0.0:8095
+      - --hub=http://hub:8700
+      - --public-hub=http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}
+      - --vote-url=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
+      - --cors-origin=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
+      - --data-dir=/data/gate
+      - --dev
+      - --mail-outbox=/outbox
+      # One docker proxy address stands for every browser here.
+      - --credentials-per-ip-hour=5000
+      - --burst=600
+      - --per-minute=6000
+    volumes: [gate-data:/data, gate-outbox:/outbox]
+    ports: ["${GATE_PORT:-8095}:8095"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      hub: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Creates elections and casts proven ballots on the hub, for something to see in the explorer.
+  # It serves the same trusted list as the explorer, from the same volume.
+  votingapp:
+    image: ${VOTINGAPP_IMAGE:-wardens-votingapp}
+    build: { context: .., dockerfile: docker/webapp.Dockerfile, args: { APP: votingapp } }
+    environment:
+      VOTINGAPP_HUB_URL: http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}
+      VOTINGAPP_HUBS: "Test hub=http://${PUBLIC_HOST:-localhost}:${HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/hub.txt"
+      VOTINGAPP_EXPLORER_URL: http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}
+      VOTINGAPP_GATE_URL: http://${PUBLIC_HOST:-localhost}:${GATE_PORT:-8095}
+    volumes: [trusted:/trusted:ro]
+    ports: ["${VOTINGAPP_PORT:-8090}:8080"]
+    depends_on:
+      hub: { condition: service_healthy }
+    restart: unless-stopped
+
+  # The native verifier for the SDK e2e's parity step: both images are bookworm, so the binary runs
+  # there. /data is mounted because it is the image's directory owned by uid 10001.
+  e2e-cli:
+    <<: *image
+    profiles: [e2e]
+    entrypoint: [cp, /usr/local/bin/wardens-cli, /data/]
+    volumes: [e2e-bin:/data]
+
+  # The SDK e2e (packages/wardens-sdk-js/test/e2e): proves every ballot in WASM, serves its browser
+  # voter's page from this container and writes its results to e2e-out (uid 10001).
+  e2e-check:
+    <<: *e2e
+    hostname: e2e-check
+    working_dir: /work/packages/wardens-sdk-js
+    entrypoint: [sh, -c]
+    command:
+      - >-
+        node_modules/.bin/vitest run --config vitest.e2e.config.ts test/e2e/network.test.ts
+        && (set -a && . /e2e-out/hub.env && node_modules/.bin/vitest run --config vitest.e2e.config.ts test/e2e/hub.test.ts)
+    environment:
+      WARDENS_E2E: "1"
+      HUB_URL: http://hub:8700
+      TRUSTED_DIR: /trusted
+      E2E_OUT: /e2e-out
+      WARDENS_CLI: /e2e-bin/wardens-cli
+      EXPLORER_URL: http://explorer:8080
+    volumes: [trusted:/trusted:ro, e2e-out:/e2e-out, e2e-bin:/e2e-bin:ro]
+    depends_on:
+      e2e-cli: { condition: service_completed_successfully }
+      hub: { condition: service_healthy }
+      explorer: { condition: service_healthy }
+
+  # The explorer's Playwright suite. Host networking, so the browser reaches the hubs and the
+  # explorer at the localhost URLs the explorer's runtime config names. E2E_STRICT fails a skip.
+  e2e-explorer:
+    <<: *e2e
+    network_mode: host
+    working_dir: /work/apps/explorer
+    entrypoint: [node_modules/.bin/playwright, test, --project=chromium]
+    environment:
+      CI: ${CI:-}
+      E2E_STRICT: "1"
+      EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
+      HUB_URL: http://localhost:${HUB_PORT:-8700}
+      TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/hub.txt
+      E2E_DEMO_FILE: /e2e-out/demo.json
+      RECEIPT_FILE: /e2e-out/receipt.json
+      E2E_OUTPUT_DIR: /e2e-out/playwright
+    volumes: [e2e-out:/e2e-out]
+
+  # The gate's three access modes through the SDK (test/e2e/gate.test.ts). It runs after the
+  # explorer suite, which reads the newest finished election, and reads the outbox read-only.
+  e2e-gate:
+    <<: *e2e
+    working_dir: /work/packages/wardens-sdk-js
+    entrypoint:
+      [node_modules/.bin/vitest, run, --config, vitest.e2e.config.ts, test/e2e/gate.test.ts]
+    environment:
+      WARDENS_E2E: "1"
+      HUB_URL: http://hub:8700
+      TRUSTED_DIR: /trusted
+      GATE_URL: http://gate:8095
+      GATE_OUTBOX: /outbox
+    volumes: [trusted:/trusted:ro, gate-outbox:/outbox:ro]
+    depends_on:
+      gate: { condition: service_healthy }
+
+  # The voting app's Playwright suite: one vote per access mode from the page, e-mail links read
+  # from the gate's outbox (read-only). It writes the elections it made for the explorer suite below.
+  e2e-votingapp:
+    <<: *e2e
+    network_mode: host
+    working_dir: /work/apps/votingapp
+    entrypoint: [node_modules/.bin/playwright, test]
+    environment:
+      CI: ${CI:-}
+      E2E_STRICT: "1"
+      VOTINGAPP_URL: http://localhost:${VOTINGAPP_PORT:-8090}
+      EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
+      HUB_URL: http://localhost:${HUB_PORT:-8700}
+      GATE_URL: http://localhost:${GATE_PORT:-8095}
+      GATE_OUTBOX: /outbox
+      VOTINGAPP_ELECTIONS_FILE: /e2e-out/votingapp-elections.json
+      E2E_OUTPUT_DIR: /e2e-out/playwright-votingapp
+    volumes: [e2e-out:/e2e-out, gate-outbox:/outbox:ro]
+    depends_on:
+      gate: { condition: service_healthy }
+      votingapp: { condition: service_started }
+
+  # The explorer's second Playwright project: the elections of the voting app's suite, read from
+  # its file in the e2e-out volume.
+  e2e-explorer-described:
+    <<: *e2e
+    network_mode: host
+    working_dir: /work/apps/explorer
+    entrypoint: [node_modules/.bin/playwright, test, --project=described]
+    environment:
+      CI: ${CI:-}
+      E2E_STRICT: "1"
+      EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
+      HUB_URL: http://localhost:${HUB_PORT:-8700}
+      TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/hub.txt
+      E2E_DEMO_FILE: /e2e-out/demo.json
+      RECEIPT_FILE: /e2e-out/receipt.json
+      E2E_DESCRIBED_FILE: /e2e-out/votingapp-elections.json
+      E2E_OUTPUT_DIR: /e2e-out/playwright-described
+    volumes: [e2e-out:/e2e-out]
+
+volumes:
+  net:
+  trusted:
+  e2e-out:
+  e2e-bin:
+  gate-data:
+  gate-outbox:

@@ -1,12 +1,12 @@
 //! AC-E11: each admission rejection comes back as its specific `AdmissionError`.
 use std::time::Duration;
 
+use wardens_ballot::testing::with_fake_proof;
 use wardens_crypto::os_rng;
 use wardens_hub::HubTimeouts;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
-use wardens_sdk::SdkError;
+use wardens_protocol::wire::{AdmissionError, SubmitBatch, SubmitOutcome};
 
 use crate::harness::*;
 
@@ -35,39 +35,63 @@ async fn ac_e11_admission_specific_errors() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
     .await;
     let voters: Vec<u32> = (0..10).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
     let ballots = build_ballots(&e.keys, &votes).await;
     c.submit(&e, ballots[..5].to_vec()).await;
     let log_before = c.client().log(&e.id).await.unwrap();
+    // A package with no digest (malformed, or of another election) is signed over its raw
+    // bytes: the hub refuses its header before it checks the signature. One that parses gets
+    // the fake proof of its new bytes, so only the refusal under test applies.
     let resign = |pkg: Vec<u8>, voter: u32| {
-        BallotEnvelope::sign(pkg, &voter_sk(voter), &mut os_rng()).unwrap()
+        let sk = voter_sk(voter);
+        let signed = BallotEnvelope::sign(&e.params, pkg.clone(), &sk, &mut os_rng());
+        signed
+            .map(|env| with_fake_proof(&e.params, env))
+            .unwrap_or_else(|_| {
+                let digest = wardens_protocol::package::pkg_digest(&pkg);
+                BallotEnvelope {
+                    version: wardens_protocol::package::ENVELOPE_VERSION,
+                    voter_sig: sk.sign("ballot", &digest, &mut os_rng()).unwrap(),
+                    voter_pk: sk.public_key().as_bytes().to_vec(),
+                    package: pkg,
+                    validity_proof: None,
+                    csp_sig: None,
+                }
+            })
     };
     let fresh = |k: usize| ballots[k].clone();
 
     let client = c.client();
+    // Each envelope's own outcome (SPEC.md "Ingest queue"): the refused ones by position, the
+    // others queued.
     let reject = |envelopes: Vec<BallotEnvelope>| {
         let client = client.clone();
         let eid = e.id;
         async move {
-            match client
-                .submit_batch(&SubmitBatch {
+            let r = client
+                .submit(&SubmitBatch {
                     election_id: eid,
                     envelopes,
                 })
                 .await
-            {
-                Err(SdkError::Api(a)) => {
-                    assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
-                    a.batch_errors
+                .expect("answered per envelope");
+            let mut refused = Vec::new();
+            for (pos, o) in (0u32..).zip(r.outcomes) {
+                match o {
+                    SubmitOutcome::Refused { error } => refused.push((pos, error)),
+                    SubmitOutcome::Queued { .. } => {}
+                    o => panic!("{pos}: {o:?}"),
                 }
-                other => panic!("expected BatchRejected, got {other:?}"),
             }
+            refused
         }
     };
 
@@ -93,10 +117,18 @@ async fn ac_e11_admission_specific_errors() {
         vec![(0, AdmissionError::VoterIdMismatch)]
     );
 
-    // Duplicate package: against the committed log, and within one batch.
-    assert_eq!(
-        reject(vec![fresh(0)]).await,
-        vec![(0, AdmissionError::DuplicatePackage)]
+    // Duplicate package: against the committed log, the same package logged, and within one
+    // request, the second copy refused.
+    let again = client
+        .submit(&SubmitBatch {
+            election_id: e.id,
+            envelopes: vec![fresh(0)],
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(again.outcomes[..], [SubmitOutcome::AlreadyLogged { .. }]),
+        "{again:?}"
     );
     assert_eq!(
         reject(vec![fresh(6), fresh(6)]).await,
@@ -145,16 +177,28 @@ async fn ac_e11_admission_specific_errors() {
         vec![(0, AdmissionError::WrongElection)]
     );
 
-    // A batch with one bad envelope is rejected whole, each error at its position.
+    // A bad envelope is refused alone, at its position; the valid one beside it is queued.
     let mut env = fresh(9);
     env.package[VOTER_ID_AT] ^= 1;
     let errs = reject(vec![fresh(5), resign(env.package, 9)]).await;
     assert_eq!(errs.len(), 1);
     assert_eq!(errs[0].0, 1);
 
-    // Nothing reached the log; the untouched envelopes still commit afterwards.
-    assert_eq!(c.client().log(&e.id).await.unwrap(), log_before);
-    c.submit(&e, ballots[5..].to_vec()).await;
+    // Only the valid envelopes beside refused ones reached the log, after it; the untouched
+    // ones commit afterwards, the queued ones found logged.
+    let log = c.client().log(&e.id).await.unwrap();
+    assert_eq!(
+        log.entries[..log_before.entries.len()],
+        log_before.entries[..]
+    );
+    let r = c.submit(&e, ballots[5..].to_vec()).await;
+    assert!(
+        r.fates
+            .iter()
+            .all(|f| matches!(f, wardens_sdk::Fate::Logged { .. })),
+        "{:?}",
+        r.fates
+    );
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
     assert_eq!(r.state, ElectionState::Finished);

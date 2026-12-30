@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
+use wardens_node::hooks::{NodeCrashPoint, NodeHooks};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::Consistency;
-use wardens_protocol::wire::ErrorCode;
-use wardens_sdk::SdkError;
+use wardens_protocol::wire::{QueueBlock, SubmitOutcome};
+use wardens_sdk::RetryPolicy;
 
 use crate::harness::*;
 
@@ -33,32 +34,40 @@ fn committed_in_db(c: &Cluster, i: usize, e: &Election) -> (u32, Option<Vec<u8>>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_e04_offline_warden_catches_up_and_contributes() {
+    // Warden 2 commits its partial and dies before sending it: the tally needs the caught-up
+    // warden 3 (the freeze needs every Ready at nu = 3).
+    let mut hooks = vec![NodeHooks::default(); 3];
+    hooks[1].crash_at = Some(NodeCrashPoint::AfterOutputCommit);
     let mut c = Cluster::start(
         "e04",
-        ClusterConfig::new(
-            3,
-            HubTimeouts {
-                ack_timeout: Duration::from_secs(20),
-                ceremony_timeout: Duration::from_secs(30),
-                report_timeout: Duration::from_secs(10),
-                tally_deadline: Duration::from_secs(120),
-                // F8: the test asserts Consistent, so every partial must be in before the result.
-                partial_grace: Duration::from_secs(10),
-                tick: Duration::from_millis(200),
-                auth_timeout: Duration::from_secs(60),
-                ready_deadline: Duration::from_secs(60),
-                transfer_idle: Duration::from_secs(60),
-                transfer_deadline: Duration::from_secs(900),
-                quarantine_timeout: Duration::from_secs(120),
-                nack_grace: Duration::from_millis(300),
-                reconnect_grace: Duration::from_secs(2),
-                progress_stall: Duration::from_secs(60),
-            },
-        ),
+        ClusterConfig {
+            node_hooks: hooks,
+            ..ClusterConfig::new(
+                3,
+                HubTimeouts {
+                    ack_timeout: Duration::from_secs(20),
+                    ceremony_timeout: Duration::from_secs(30),
+                    report_timeout: Duration::from_secs(10),
+                    tally_deadline: Duration::from_secs(120),
+                    partial_grace: Duration::from_millis(300),
+                    tick: Duration::from_millis(200),
+                    auth_timeout: Duration::from_secs(60),
+                    ready_deadline: Duration::from_secs(60),
+                    transfer_idle: Duration::from_secs(60),
+                    transfer_deadline: Duration::from_secs(900),
+                    quarantine_timeout: Duration::from_secs(120),
+                    nack_grace: Duration::from_millis(300),
+                    reconnect_grace: Duration::from_secs(2),
+                    progress_stall: Duration::from_secs(60),
+                    offer_backoff: Duration::from_millis(500),
+                    offer_backoff_max: Duration::from_secs(5),
+                },
+            )
+        },
     )
     .await;
     let voters: Vec<u32> = (0..30).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters
         .iter()
         .map(|n| (*n, vec![u64::from(n % 2)]))
@@ -87,60 +96,70 @@ async fn ac_e04_offline_warden_catches_up_and_contributes() {
         async move { done.then_some(()) }
     })
     .await;
+    // Its own ciphertexts came over its session (SPEC.md "Custody").
+    let own: i64 = (c
+        .warden_db(3)
+        .query_row("SELECT COUNT(*) FROM own_cts", [], |r| r.get(0)))
+    .unwrap();
+    assert_eq!(own, 30);
 
     c.close(&e).await;
-    let r = c
-        .wait_result(
-            "three partials",
-            &e.id,
-            |r| r.partials.len() == 3,
-            Duration::from_secs(60),
-        )
-        .await;
-    assert!(r.partials.iter().any(|p| p.index == 3));
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
-    assert_eq!(r.state, ElectionState::Finished);
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    let mut idx: Vec<u8> = r.partials.iter().map(|p| p.index).collect();
+    idx.sort_unstable();
+    assert_eq!(idx, vec![1, 3]);
     let result = r.result.unwrap();
-    assert_eq!(result.consistency, Consistency::Consistent);
+    assert_eq!(result.consistency, Consistency::NoCrossCheck);
     let expected = expected_tally(1, &votes, &[]);
     assert_eq!(result.tally, expected);
     let out = c.assert_verified(&e, &expected).await;
     assert_eq!(
         (out.partials, out.consistency),
-        (3, Consistency::Consistent)
+        (2, Consistency::NoCrossCheck)
     );
     c.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_e05_nu_minus_theta_offline_during_tally() {
-    let mut c = Cluster::start(
+    // nu = 5, theta = 3: wardens 2 and 5 take part in the freeze (it needs four Readys), commit
+    // their partials and die before sending them.
+    let mut hooks = vec![NodeHooks::default(); 5];
+    for i in [1, 4] {
+        hooks[i].crash_at = Some(NodeCrashPoint::AfterOutputCommit);
+    }
+    let c = Cluster::start(
         "e05",
-        ClusterConfig::new(
-            5,
-            HubTimeouts {
-                ack_timeout: Duration::from_secs(20),
-                ceremony_timeout: Duration::from_secs(30),
-                report_timeout: Duration::from_secs(2),
-                tally_deadline: Duration::from_secs(120),
-                partial_grace: Duration::from_millis(300),
-                tick: Duration::from_millis(200),
-                auth_timeout: Duration::from_secs(60),
-                ready_deadline: Duration::from_secs(60),
-                transfer_idle: Duration::from_secs(60),
-                transfer_deadline: Duration::from_secs(900),
-                quarantine_timeout: Duration::from_secs(120),
-                nack_grace: Duration::from_millis(300),
-                reconnect_grace: Duration::from_secs(2),
-                progress_stall: Duration::from_secs(60),
-            },
-        ),
+        ClusterConfig {
+            node_hooks: hooks,
+            ..ClusterConfig::new(
+                5,
+                HubTimeouts {
+                    ack_timeout: Duration::from_secs(20),
+                    ceremony_timeout: Duration::from_secs(30),
+                    report_timeout: Duration::from_secs(2),
+                    tally_deadline: Duration::from_secs(120),
+                    partial_grace: Duration::from_millis(300),
+                    tick: Duration::from_millis(200),
+                    auth_timeout: Duration::from_secs(60),
+                    ready_deadline: Duration::from_secs(60),
+                    transfer_idle: Duration::from_secs(60),
+                    transfer_deadline: Duration::from_secs(900),
+                    quarantine_timeout: Duration::from_secs(120),
+                    nack_grace: Duration::from_millis(300),
+                    reconnect_grace: Duration::from_secs(2),
+                    progress_stall: Duration::from_secs(60),
+                    offer_backoff: Duration::from_millis(500),
+                    offer_backoff_max: Duration::from_secs(5),
+                },
+            )
+        },
     )
     .await;
     let voters: Vec<u32> = (0..20).collect();
-    // nu = 5, theta = 3: nu - theta = 2 wardens go offline before the tally.
     let e = c
-        .create(c.spec(&[1, 2, 3, 4, 5], 3, 3, 2, 5, 600), &voters)
+        .create(c.spec(&[1, 2, 3, 4, 5], 3, 3, 2, 600), &voters)
         .await;
     let votes: Vec<Vote> = voters
         .iter()
@@ -149,9 +168,6 @@ async fn ac_e05_nu_minus_theta_offline_during_tally() {
     let ballots = build_ballots(&e.keys, &votes).await;
     c.submit(&e, ballots[..10].to_vec()).await;
     c.submit(&e, ballots[10..].to_vec()).await;
-    c.kill_warden(2).await;
-    c.kill_warden(5).await;
-
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
@@ -162,12 +178,6 @@ async fn ac_e05_nu_minus_theta_offline_during_tally() {
     assert_eq!(result.consistency, Consistency::NoCrossCheck);
     let expected = expected_tally(2, &votes, &[]);
     assert_eq!(result.tally, expected);
-    let ex = c.client().exclusions(&e.id).await.unwrap();
-    assert_eq!(
-        ex.frozen_reports.len(),
-        3,
-        "X frozen at report_timeout with theta reports"
-    );
     c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }
@@ -194,12 +204,14 @@ async fn ac_e06_insufficient_custody_log_unchanged() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
     .await;
     let voters: Vec<u32> = (0..10).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
     let ballots = build_ballots(&e.keys, &votes).await;
     c.submit(&e, ballots[..5].to_vec()).await;
@@ -210,10 +222,27 @@ async fn ac_e06_insufficient_custody_log_unchanged() {
     c.kill_warden(2).await;
     c.kill_warden(3).await;
     c.wait_until_disconnected(&[2, 3]).await;
-    match c.try_submit(&e, ballots[5..].to_vec()).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
+    // Below q connected the hub keeps the ballots queued and offers nothing (SPEC.md "Ingest
+    // queue").
+    let seq = c.sequencer();
+    let out = seq.enqueue(&e.keys, ballots[5..].to_vec(), RetryPolicy::default());
+    assert!(
+        out.await
+            .unwrap()
+            .iter()
+            .all(|o| matches!(o, SubmitOutcome::Queued { .. }))
+    );
+    let client = c.client();
+    let q = wait_until("a blocked queue", Duration::from_secs(30), || {
+        let client = client.clone();
+        let id = e.id;
+        async move {
+            let q = client.queue(&id).await.ok()?;
+            (q.blocked == Some(QueueBlock::Committee)).then_some(q)
+        }
+    })
+    .await;
+    assert_eq!((q.queued, q.in_custody), (5, None), "{q:?}");
     assert_eq!(c.client().log(&e.id).await.unwrap(), log_before);
     let info_after = c.client().election(&e.id).await.unwrap();
     assert_eq!(

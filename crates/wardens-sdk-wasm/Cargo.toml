@@ -1,0 +1,49 @@
+[package]
+name = "wardens-sdk-wasm"
+description = "wasm-bindgen exports of the SDK for browsers and Node: keys, decoders, the whole-election verifier and the light receipt check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "wardens_sdk_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Adds `envelope_ciphertexts` for the e2e's privacy scan; never in the shipped `.wasm`.
+test-hooks = []
+
+[dependencies]
+wardens-sdk.workspace = true
+wardens-protocol.workspace = true
+wardens-ballot.workspace = true
+wardens-circuit.workspace = true
+wardens-complaint.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+hex.workspace = true
+# Already in the graph through slh-dsa: the trusted list's SHA-256 in the report.
+sha2 = "0.11"
+# Already in the graph through wardens-crypto: a kept seed is zeroized on drop (SDK spec §9).
+zeroize.workspace = true
+# Already in the graph through wardens-crypto: the ballot builder takes the caller's RNG, so
+# native tests run the export's path under a seeded stream.
+rand_core.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+# BLAKE3's wasm SIMD path for the prover's hashing; the artefact is already built with +simd128.
+p3-blake3 = { workspace = true, features = ["wasm32-simd"] }
+
+[dev-dependencies]
+# The SDK's in-memory election with fake ballot proofs (`crates/wardens-sdk/tests/common`).
+wardens-ballot = { workspace = true, features = ["testing"] }
+wardens-protocol = { workspace = true, features = ["test-complaints"] }
+wardens-crypto.workspace = true
+rand = { version = "0.10", default-features = false, features = ["chacha"] }
+tokio = { workspace = true, features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }

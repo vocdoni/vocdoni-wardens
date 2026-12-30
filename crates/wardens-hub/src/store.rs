@@ -8,20 +8,38 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::{Ready, complaint_digest};
-use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_with};
+use wardens_protocol::counted::{CountedProof, CountedTree, LeafPath, level_widths, prove_with};
+use wardens_protocol::error::PackageError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
-use wardens_protocol::package::{BallotEnvelope, header_cast_at, parse_package};
-use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
+use wardens_protocol::package::{BallotEnvelope, Package, header_cast_at, parse_package};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, FLAG_VERIFIED, SignedClose};
+use wardens_protocol::proofs::{self, ProofsTree};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Abstain, CommitmentSums, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest,
-    LoggedPackage, PartialResult, counted_set, sums_digest,
+    Abstain, CommitmentSums, ElectionResult, ExclusionSet, FinalManifest, LoggedPackage,
+    PartialResult, counted_set, sums_digest,
 };
-use wardens_protocol::wire::{AdmissionError, BATCH_FRAMING_BYTES, decode, encode, envelope_bytes};
+use wardens_protocol::wire::{
+    AdmissionError, BATCH_FRAMING_BYTES, decode, encode, public_envelope_bytes,
+};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
 use crate::custody::InFlight;
 use crate::error::HubError;
+
+mod bodies;
+pub use bodies::*;
+mod groups;
+pub use groups::*;
+mod keys;
+pub use keys::*;
+mod queue;
+pub use queue::*;
+mod retention;
+pub use retention::*;
+mod wal;
+mod writer_jobs;
+pub use wal::*;
 
 pub const HUB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS wardens (
@@ -95,6 +113,16 @@ CREATE TABLE IF NOT EXISTS log_packages (
     UNIQUE (election_id, voter_id, nonce),
     FOREIGN KEY (election_id, batch_no) REFERENCES log_entries(election_id, batch_no)
 ) STRICT;
+
+-- The private ciphertexts ct_1..ct_nu of each logged or held package: offered and fetched only
+-- by their own warden over its session, never served on a public route (SPEC.md "Custody").
+CREATE TABLE IF NOT EXISTS cts (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    ct          BLOB NOT NULL CHECK (length(ct) = 1088),
+    PRIMARY KEY (election_id, pkg_digest, idx)
+) STRICT, WITHOUT ROWID;
 
 -- D7.8 rule 1: single row per election, immutable.
 CREATE TABLE IF NOT EXISTS manifests (
@@ -322,6 +350,18 @@ BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_closed_by_freeze BEFORE INSERT ON complaints
 WHEN EXISTS (SELECT 1 FROM readys WHERE election_id = NEW.election_id AND idx = NEW.idx AND frozen = 1)
 BEGIN SELECT RAISE(ABORT, 'the Ready of this warden is frozen'); END;
+-- SPEC.md "Custody": an election's ciphertexts go in the transaction that records its terminal
+-- state, a held package's when it is dropped or rejected, and none is written afterwards.
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_terminal AFTER UPDATE OF state ON elections
+WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id; END;
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_not_held AFTER UPDATE OF state ON quarantine
+WHEN NEW.state IN ('dropped', 'rejected')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id AND pkg_digest = NEW.pkg_digest; END;
+CREATE TRIGGER IF NOT EXISTS cts_live_only BEFORE INSERT ON cts
+WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
+    AND state IN ('key_ceremony', 'ready', 'closing', 'tallying'))
+BEGIN SELECT RAISE(ABORT, 'no ciphertext of a terminal election is written'); END;
 CREATE TRIGGER IF NOT EXISTS quarantine_no_delete BEFORE DELETE ON quarantine
 BEGIN SELECT RAISE(ABORT, 'quarantine rows are kept'); END;
 -- Rows stay as tombstones (a resent digest is a duplicate); a dropped or re-admitted row's
@@ -340,6 +380,59 @@ CREATE TRIGGER IF NOT EXISTS tally_deadline_monotonic BEFORE UPDATE OF tally_dea
 WHEN NEW.tally_deadline_at IS NOT OLD.tally_deadline_at AND (NEW.closing_at IS NULL
     OR NEW.tally_deadline_at IS NULL OR NEW.tally_deadline_at <= OLD.tally_deadline_at)
 BEGIN SELECT RAISE(ABORT, 'the tally deadline is set after the close and only moves later'); END;
+"#;
+
+/// What schema 17 adds to 16 (SPEC.md "Explorer API"): new tables, triggers and one index, no
+/// change to an existing table. A new file and a migrated one both run it.
+pub const HUB_SCHEMA_17: &str = r#"
+-- An election's description, the bytes whose hash is its organizer nonce; written once.
+-- `title` is the hub's reading of the document's title, for lists, never checked by readers.
+CREATE TABLE IF NOT EXISTS election_metadata (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    bytes       BLOB NOT NULL CHECK (length(bytes) <= 32768),
+    title       TEXT,
+    stored_at   INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS election_metadata_immutable BEFORE UPDATE ON election_metadata
+BEGIN SELECT RAISE(ABORT, 'election metadata is written once'); END;
+CREATE TRIGGER IF NOT EXISTS election_metadata_no_delete BEFORE DELETE ON election_metadata
+BEGIN SELECT RAISE(ABORT, 'election metadata is written once'); END;
+
+-- When an election became ready, and finished or failed (unix ms, hub clock), written by the
+-- statement that changes the state; changes made before schema 17 have no row.
+CREATE TABLE IF NOT EXISTS election_events (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    step        TEXT NOT NULL CHECK (step IN ('ready', 'finished', 'failed')),
+    at          INTEGER NOT NULL,
+    PRIMARY KEY (election_id, step)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS election_events_on_state AFTER UPDATE OF state ON elections
+WHEN NEW.state IS NOT OLD.state AND NEW.state IN ('ready', 'finished', 'failed_ceremony_timeout',
+    'failed_tally_timeout', 'failed_inconsistent')
+BEGIN
+    INSERT OR IGNORE INTO election_events (election_id, step, at) VALUES (NEW.election_id,
+        CASE NEW.state WHEN 'ready' THEN 'ready' WHEN 'finished' THEN 'finished' ELSE 'failed' END,
+        CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+
+-- Each election's committee, from its params, for the warden views.
+CREATE TABLE IF NOT EXISTS election_wardens (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    warden_id   BLOB NOT NULL CHECK (length(warden_id) = 32),
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+CREATE INDEX IF NOT EXISTS election_wardens_by_warden ON election_wardens(warden_id, election_id);
+
+-- Sessions the hub saw (unix ms): `connected_since` is the open session's start, NULL when
+-- none is open.
+CREATE TABLE IF NOT EXISTS warden_seen (
+    warden_id       BLOB PRIMARY KEY CHECK (length(warden_id) = 32),
+    connected_since INTEGER,
+    last_seen       INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS log_packages_by_cast_at ON log_packages(election_id, cast_at);
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -373,29 +466,356 @@ pub enum HubStoreError {
     /// A commit would log a package cast before its voter's latest logged one.
     #[error("package cast before its voter's latest logged one ({min})")]
     CastAtBehind { digest: Digest, min: u64 },
+    /// Another process holds the data directory's lock.
+    #[error("{0}")]
+    InUse(String),
+    /// The body store failed to read (`crate::bodies::BodyStore`).
+    #[error("body store: {0}")]
+    Bodies(String),
 }
 
-/// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 15;
+/// Takes the data directory's lock (`<dir>/lock`, an exclusive `flock` held while the file is
+/// open): a running hub and the offline commands exclude each other.
+pub fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, HubStoreError> {
+    let in_use = |e: &dyn std::fmt::Display| {
+        HubStoreError::InUse(format!("data directory {} is in use: {e}", dir.display()))
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .map_err(|e| in_use(&e))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| in_use(&"a hub is running there"))?;
+    Ok(file)
+}
 
-/// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
-/// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
+/// A logged or held package, parsed: the hub keeps the public form only (SPEC.md "Ballot
+/// package").
+pub fn parse_logged(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
+    parse_package(params, bytes)
+}
+
+/// Stores the ciphertexts `cts[i - 1]` of package `digest` under its `body`, masked under the
+/// election's key, in the caller's transaction: appended, so a ballot's rows go to the end of
+/// the table (SPEC.md "Custody"). `masked`, made before the writer ([`stage_masked_job`]), is
+/// taken only if it was made under that key.
+fn insert_cts(
+    tx: &rusqlite::Transaction<'_>,
+    body: i64,
+    eid: &[u8],
+    digest: &Digest,
+    cts: &[Vec<u8>],
+    masked: Option<&MaskedCts>,
+) -> Result<(), HubStoreError> {
+    use std::borrow::Cow;
+    let rows = match cts_key(tx, eid)? {
+        None => Cow::Borrowed(cts),
+        Some(key) => match masked.and_then(|m| m.under(&key, cts.len())) {
+            Some(rows) => Cow::Borrowed(rows),
+            None => Cow::Owned(keys::masked(&key, digest, cts)?),
+        },
+    };
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO cts (election_id, pkg_digest, idx, ct, body_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (i, ct) in (1u8..).zip(rows.iter()) {
+        stmt.execute(params![eid, digest.as_slice(), i, ct, body])?;
+    }
+    Ok(())
+}
+
+/// The statements of [`body_cts`] and [`package_cts`]. They must need no sorter: the key would
+/// enter it.
+pub const BODY_CTS_SQL: &str = "SELECT c.idx, c.ct, c.pkg_digest, k.key, k.election_id IS NOT NULL
+     FROM cts c LEFT JOIN cts_keys k ON k.election_id = c.election_id
+     WHERE c.body_id = ?1 ORDER BY c.idx";
+pub const PACKAGE_CTS_SQL: &str =
+    "SELECT c.idx, c.ct, c.pkg_digest, k.key, k.election_id IS NOT NULL
+     FROM cts c LEFT JOIN cts_keys k ON k.election_id = c.election_id
+     WHERE c.body_id IS NULL AND c.election_id = ?1 AND c.pkg_digest = ?2 ORDER BY c.idx";
+
+/// The ciphertexts `ct_1..ct_ν` of the package in `body`, in index order; see [`package_cts`].
+pub fn body_cts(conn: &Connection, body: i64, nu: u8) -> Result<Vec<Vec<u8>>, HubStoreError> {
+    let mut stmt = conn.prepare_cached(BODY_CTS_SQL)?;
+    indexed_cts(stmt.query([body])?, nu)
+}
+
+/// The ciphertexts `ct_1..ct_ν` the hub holds for package `digest`, in index order: by the body
+/// of its queue, held or logged row, else (logged before schema 20) by digest. Anything but
+/// exactly indices `1..=nu` is corruption: a gap would hand a ciphertext to the wrong warden.
+pub fn package_cts(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    nu: u8,
+) -> Result<Vec<Vec<u8>>, HubStoreError> {
+    let body: Option<i64> = conn
+        .prepare_cached(
+            "SELECT coalesce(
+                 (SELECT body_id FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2),
+                 (SELECT body_id FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2),
+                 (SELECT body_id FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2))",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))?;
+    if let Some(body) = body {
+        return body_cts(conn, body, nu);
+    }
+    let mut stmt = conn.prepare_cached(PACKAGE_CTS_SQL)?;
+    let rows = stmt.query(params![eid.as_slice(), digest.as_slice()])?;
+    indexed_cts(rows, nu)
+}
+
+fn indexed_cts(mut rows: rusqlite::Rows<'_>, nu: u8) -> Result<Vec<Vec<u8>>, HubStoreError> {
+    let mut out = Vec::with_capacity(usize::from(nu));
+    while let Some(row) = rows.next()? {
+        let (idx, ct) = keys::unmasked(row)?;
+        if usize::try_from(idx).ok() != Some(out.len() + 1) {
+            return Err(HubStoreError::Corrupt("package ciphertext index gap"));
+        }
+        out.push(ct);
+    }
+    if out.len() != usize::from(nu) {
+        return Err(HubStoreError::Corrupt("package ciphertext count"));
+    }
+    Ok(out)
+}
+
+/// What schema 22 changes from 21 (SPEC.md "Ballot policy"): each election's ballot policy,
+/// written once with its election and never deleted (audit core); the unverified tally's
+/// reports are gone.
+pub const HUB_SCHEMA_22: &str = r#"
+DROP TABLE IF EXISTS exclusion_reports;
+CREATE TABLE IF NOT EXISTS election_policies (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    policy      BLOB NOT NULL                     -- StarkElectionParams::encode
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS election_policies_written_once BEFORE UPDATE ON election_policies
+BEGIN SELECT RAISE(ABORT, 'a ballot policy is written once'); END;
+CREATE TRIGGER IF NOT EXISTS election_policies_kept BEFORE DELETE ON election_policies
+BEGIN SELECT RAISE(ABORT, 'a ballot policy is audit core and never deleted'); END;
+"#;
+
+/// Schema version kept in `PRAGMA user_version`. Versions 16 to 23 are migrated on open, 16 to 22
+/// unless [`upgrade_refusal`] names an election; any other is refused.
+pub const HUB_SCHEMA_VERSION: i64 = 24;
+
+/// The first schema whose upgrade keeps live elections; an older file holding one is refused.
+const LIVE_UPGRADES_FROM: i64 = 23;
+
+/// Why a schema 16 to 22 file cannot be upgraded: an election not yet terminal, or one without
+/// `FLAG_VERIFIED` (terminal included), which this build can neither serve nor read. The first
+/// such election and the count; `None` when there is none.
+pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, HubStoreError> {
+    let mut live = Vec::new();
+    let mut stock = Vec::new();
+    let mut stmt =
+        conn.prepare("SELECT election_id, params, state FROM elections ORDER BY election_id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, params, state) = row?;
+        let id: ElectionId = id
+            .try_into()
+            .map_err(|_| HubStoreError::Corrupt("election_id"))?;
+        if !LIVE_STATES.contains(&format!("'{state}'")) {
+            if ElectionParams::decode_canonical(&params)?.flags & FLAG_VERIFIED == 0 {
+                stock.push(id);
+            }
+        } else {
+            live.push(id);
+        }
+    }
+    let named = |ids: &[ElectionId], what: &str, then: &str| {
+        ids.first().map(|first| {
+            format!(
+                "election {} is {what} ({} such): {then}",
+                wardens_protocol::wire::hex32(first),
+                ids.len()
+            )
+        })
+    };
+    Ok(named(
+        &live,
+        "not finished",
+        "finish it with the previous build or wipe the data directory",
+    )
+    .or_else(|| {
+        named(
+            &stock,
+            "not verified",
+            "no build after schema 21 reads it; wipe the data directory",
+        )
+    }))
+}
+
+/// Why this build must not start on a file of schema 23 or later: a live election whose stored
+/// policy names a legacy proof suite (`wardens_ballot::validator::legacy_suite`). The first such
+/// election, its suite and the count; `None` when there is none.
+pub fn suite_refusal(conn: &Connection) -> Result<Option<String>, HubStoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.election_id, e.params, p.policy FROM elections e
+         JOIN election_policies p ON p.election_id = e.election_id
+         WHERE e.state IN {LIVE_STATES} ORDER BY e.election_id"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+    let mut legacy = Vec::new();
+    for row in rows {
+        let (id, params, policy) = row?;
+        let id: ElectionId = id
+            .try_into()
+            .map_err(|_| HubStoreError::Corrupt("election_id"))?;
+        if let Some(suite) = wardens_ballot::validator::legacy_suite(&params, &policy) {
+            legacy.push((id, suite));
+        }
+    }
+    Ok(legacy.first().map(|(id, [b, c])| {
+        format!(
+            "election {} is live under the legacy proof suite {b:02x}{c:02x} ({} such): close \
+             and tally it with the previous build before upgrading",
+            wardens_protocol::wire::hex32(id),
+            legacy.len()
+        )
+    }))
+}
+
+/// Opens (or creates) the hub DB with WAL and `synchronous=FULL`: a new file gets every schema
+/// text; a 16 to 23 file is migrated in the transaction that reads its version, then its bodies
+/// move ([`move_into_bodies`], [`move_into_files`]); any other version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
+    open_upgrading(path, MOVE_CHUNK_BYTES, None)
+}
+
+/// [`open`], reporting each migration and sweep step to `progress` (`/v1/health`).
+pub fn open_reporting(
+    path: &std::path::Path,
+    progress: &crate::startup::Progress,
+) -> Result<Connection, HubStoreError> {
+    open_with(path, MOVE_CHUNK_BYTES, None, progress)
+}
+
+/// [`open`], moving at most `max_chunks` chunks of `chunk` bytes into bodies (tests stop an
+/// upgrade half way with it; the next `open` finishes it).
+pub fn open_upgrading(
+    path: &std::path::Path,
+    chunk: u64,
+    max_chunks: Option<usize>,
+) -> Result<Connection, HubStoreError> {
+    open_with(path, chunk, max_chunks, &Default::default())
+}
+
+fn open_with(
+    path: &std::path::Path,
+    chunk: u64,
+    max_chunks: Option<usize>,
+    progress: &crate::startup::Progress,
+) -> Result<Connection, HubStoreError> {
+    use crate::startup::Phase;
+    // A refused file stays byte for byte as it was: checked read-only, before any pragma.
+    if path.exists() {
+        let ro = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: i64 = ro.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if (16..LIVE_UPGRADES_FROM).contains(&version)
+            && let Some(why) = upgrade_refusal(&ro)?
+        {
+            return Err(HubStoreError::Schema(format!(
+                "schema {version} to {HUB_SCHEMA_VERSION} refused: {why}"
+            )));
+        }
+        if (LIVE_UPGRADES_FROM..=HUB_SCHEMA_VERSION).contains(&version)
+            && let Some(why) = suite_refusal(&ro)?
+        {
+            return Err(HubStoreError::Schema(format!("start refused: {why}")));
+        }
+    }
     let mut conn = Connection::open(path)?;
-    // Takes effect only on a new file, before WAL: 16 KiB pages suit the large package rows.
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+    // Both take effect only on a new file, before WAL: 16 KiB pages suit the large package
+    // rows, and `--vacuum` switches an older file to incremental auto-vacuum.
     conn.pragma_update(None, "page_size", 16384)?;
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    // The hub stores only public data, so freed pages need not be zeroed.
+    // Zeroing freed pages costs writes; the deletion of an election's ciphertexts turns it on
+    // for its own transaction (SPEC.md "Secrets and backups").
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // A checkpointed WAL is truncated back to this size (the hub's writer checkpoints at most
+    // every 64 MiB, `WAL_POLICY`).
+    conn.pragma_update(None, "journal_size_limit", 256 * 1024 * 1024)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
+    if (16..LIVE_UPGRADES_FROM).contains(&version) {
+        // Before any change: the refused file stays byte for byte as it was.
+        if let Some(why) = upgrade_refusal(&tx)? {
+            return Err(HubStoreError::Schema(format!(
+                "schema {version} to {HUB_SCHEMA_VERSION} refused: {why}"
+            )));
+        }
+        // Only 16 to 19 move envelopes into bodies: 20 to 23 change no row of a live election.
+        if version < 20 {
+            upgrade_room(&tx, path)?;
+        }
+        files_room(path)?;
+    }
+    if (16..HUB_SCHEMA_VERSION).contains(&version) {
+        // Its DDL reads every row of the tables it indexes: no row count to report.
+        progress.step(
+            Phase::Migrating,
+            format!("schema {version} to {HUB_SCHEMA_VERSION}"),
+            None,
+        );
+    }
     match version {
         HUB_SCHEMA_VERSION => {}
         0 if empty => {
             tx.execute_batch(HUB_SCHEMA)?;
+            tx.execute_batch(HUB_SCHEMA_17)?;
+            tx.execute_batch(HUB_SCHEMA_18)?;
+            tx.execute_batch(HUB_SCHEMA_19)?;
+            migrate_19_to_20(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_21)?;
+            tx.execute_batch(HUB_SCHEMA_22)?;
+            migrate_22_to_23(&tx)?;
+            tx.execute_batch(HUB_SCHEMA_24)?;
+            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+        }
+        16..=23 => {
+            if version == 16 {
+                migrate_16_to_17(&tx)?;
+            }
+            if version <= 17 {
+                migrate_17_to_18(&tx)?;
+            }
+            if version <= 18 {
+                migrate_18_to_19(&tx)?;
+            }
+            if version <= 19 {
+                migrate_19_to_20(&tx)?;
+            }
+            if version <= 20 {
+                migrate_20_to_21(&tx)?;
+            }
+            if version <= 21 {
+                tx.execute_batch(HUB_SCHEMA_22)?;
+            }
+            if version <= 22 {
+                migrate_22_to_23(&tx)?;
+            }
+            migrate_23_to_24(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -405,8 +825,157 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
             )));
         }
     }
+    // No session survives a restart.
+    tx.execute("UPDATE warden_seen SET connected_since = NULL", [])?;
     tx.commit()?;
+    // A cut upgrade resumes here, with the same free-space check as before step 1.
+    let (queued, held, _) = pending_moves(&conn)?;
+    if queued + held > 0 {
+        room_for_moves(path, queued, held)?;
+    }
+    if !bodies::move_reporting(&mut conn, chunk, max_chunks, progress)? {
+        return Ok(conn);
+    }
+    if !bodies::move_into_files(&mut conn, chunk, max_chunks, progress)? {
+        return Ok(conn);
+    }
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    if mode != AUTO_VACUUM_INCREMENTAL {
+        tracing::warn!(
+            auto_vacuum = mode,
+            "hub.db does not give purged space back; run `wardens-hub --vacuum` once, offline"
+        );
+    }
+    // Before anything is served. The rows those keys opened are the purge's.
+    keys::sweep_keys(&mut conn)?;
+    // Whatever an earlier run left owed: nothing else reads the file yet.
+    truncate_wal(&mut conn)?;
     Ok(conn)
+}
+
+/// Refuses an upgrade to 20, before anything changes, when moving the queued and held
+/// envelopes into bodies would leave less than 2 GiB free (one chunk of it at a time).
+fn upgrade_room(
+    tx: &rusqlite::Transaction<'_>,
+    path: &std::path::Path,
+) -> Result<(), HubStoreError> {
+    let queued: i64 = if version_has_queue(tx)? {
+        tx.query_row("SELECT count(*) FROM ingest_queue", [], |r| r.get(0))?
+    } else {
+        0
+    };
+    let held: i64 = tx.query_row(
+        "SELECT count(*) FROM quarantine WHERE state = 'held'",
+        [],
+        |r| r.get(0),
+    )?;
+    room_for_moves(
+        path,
+        u64::try_from(queued).unwrap_or(0),
+        u64::try_from(held).unwrap_or(0),
+    )
+}
+
+/// `Schema` with nothing changed when `queued` and `held` envelopes are to move into bodies and
+/// the file's filesystem has less than 2 GiB plus one chunk free.
+fn room_for_moves(path: &std::path::Path, queued: u64, held: u64) -> Result<(), HubStoreError> {
+    if queued == 0 && held == 0 {
+        return Ok(());
+    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let need = crate::ingest::MIN_FREE_BYTES.saturating_add(MOVE_CHUNK_BYTES);
+    let free = crate::ingest::free_bytes(dir)
+        .map_err(|e| HubStoreError::Schema(format!("free space before the upgrade: {e}")))?;
+    if free < need {
+        return Err(HubStoreError::Schema(format!(
+            "the upgrade to schema 20 moves {queued} queued and {held} held envelopes: \
+             {free} bytes free, {need} needed; nothing was changed"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses the upgrade to 23, before anything changes, when moving the bodies into files would
+/// leave less than 2 GiB plus one chunk free.
+fn files_room(path: &std::path::Path) -> Result<(), HubStoreError> {
+    let check = check_upgrade(path)?;
+    if check.to_files > 0 && check.free < check.needed {
+        return Err(HubStoreError::Schema(format!(
+            "the upgrade to schema 23 moves {} bytes of ballot bodies into files: {} bytes \
+             free, {} needed; nothing was changed",
+            check.to_files, check.free, check.needed
+        )));
+    }
+    Ok(())
+}
+
+fn version_has_queue(tx: &rusqlite::Transaction<'_>) -> Result<bool, HubStoreError> {
+    Ok(tx
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ingest_queue'")?
+        .exists([])?)
+}
+
+/// Schema 16 to 17 inside `open`'s transaction: the new objects, then each stored election's
+/// committee decoded from its params. A row that does not decode aborts the whole migration.
+fn migrate_16_to_17(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
+    tx.execute_batch(HUB_SCHEMA_17)?;
+    let mut rows = tx.prepare("SELECT params FROM elections")?;
+    let mut ins = tx.prepare(
+        "INSERT INTO election_wardens (election_id, idx, warden_id) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut it = rows.query([])?;
+    while let Some(r) = it.next()? {
+        let params = ElectionParams::decode_canonical(&r.get::<_, Vec<u8>>(0)?)?;
+        insert_committee(&mut ins, &params)?;
+    }
+    Ok(())
+}
+
+fn insert_committee(
+    ins: &mut rusqlite::Statement<'_>,
+    params: &ElectionParams,
+) -> Result<(), HubStoreError> {
+    for (idx, w) in (1u8..).zip(&params.committee) {
+        ins.execute(params![params.election_id.as_slice(), idx, w.as_slice()])?;
+    }
+    Ok(())
+}
+
+/// [`secure_deleting`], after which the WAL is owed a truncation ([`WalWatch::owe_truncate`]):
+/// until then it, or the database file, may hold what `f` deleted.
+fn erasing<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, HubStoreError>,
+) -> Result<T, HubStoreError> {
+    let out = secure_deleting(conn, f)?;
+    wal::note_erased();
+    Ok(out)
+}
+
+/// Runs `f` in an immediate transaction with `secure_delete` on: what `f` frees is zeroed. Best
+/// effort: unallocated page space, remapped flash blocks, snapshots and backups keep what they
+/// hold (SPEC.md "Secrets and backups").
+fn secure_deleting<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, HubStoreError>,
+) -> Result<T, HubStoreError> {
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let out = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(HubStoreError::from)
+        .and_then(|tx| {
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        });
+    // The committed outcome stands whatever the housekeeping gives.
+    if let Err(e) = conn.pragma_update(None, "secure_delete", "OFF") {
+        tracing::warn!(error = %e, "secure_delete left on after a deletion");
+    }
+    out
 }
 
 fn state_of(conn: &Connection, eid: &ElectionId) -> Result<ElectionState, HubStoreError> {
@@ -449,9 +1018,9 @@ pub fn stored_exclusion_set(
     Ok(b.map(|b| decode(&b)).transpose()?)
 }
 
-/// `Ready -> Closing` (D7.0, D7.1): in one transaction, store the manifest built from the current
-/// log head and move to `Closing`. If a manifest already exists it is returned unchanged. The
-/// caller pushes `TallyStart` with the returned manifest only after this commits.
+/// `Ready -> Closing` (D7.0, D7.1): in one transaction, store the manifest built from the log head
+/// and move to `Closing`, refused while the ingest queue holds a row; an existing manifest is
+/// returned unchanged. The caller pushes `TallyStart` with it only after this commits.
 pub fn close_and_store_manifest(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -464,6 +1033,10 @@ pub fn close_and_store_manifest(
     let state = state_of(&tx, eid)?;
     if state != ElectionState::Ready {
         return Err(HubStoreError::InvalidState(state));
+    }
+    // SPEC.md "Ingest queue": the close drain empties the queue first.
+    if queue_nonempty(&tx, eid)? {
+        return Err(HubStoreError::Conflict("the ingest queue is not empty"));
     }
     let (count, head) = last_entry(&tx, eid)?;
     let head = match head {
@@ -492,69 +1065,6 @@ pub fn close_and_store_manifest(
     )?;
     tx.commit()?;
     Ok(m)
-}
-
-/// Stores a verified report. Before the freeze it counts (`frozen` is set at the freeze);
-/// after the freeze it is kept for diagnosis only. The first report per warden is kept.
-pub fn insert_report(
-    conn: &Connection,
-    r: &ExclusionReport,
-    now: i64,
-) -> Result<(), HubStoreError> {
-    conn.execute(
-        "INSERT OR IGNORE INTO exclusion_reports (election_id, idx, report, frozen, received_at) VALUES (?1, ?2, ?3, 0, ?4)",
-        params![r.election_id.as_slice(), r.index, encode(r)?, now],
-    )?;
-    Ok(())
-}
-
-/// `Closing -> Tallying` (D7.0, D7.3): in one transaction, freeze `X` = the union of the reports
-/// received so far, mark them frozen, store the immutable `ExclusionSet` and move to
-/// `Tallying`. If a set already exists it is returned unchanged; late reports never change it.
-pub fn freeze_exclusion_set(
-    conn: &mut Connection,
-    eid: &ElectionId,
-    now: i64,
-) -> Result<ExclusionSet, HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(s) = stored_exclusion_set(&tx, eid)? {
-        return Ok(s);
-    }
-    let state = state_of(&tx, eid)?;
-    if state != ElectionState::Closing {
-        return Err(HubStoreError::InvalidState(state));
-    }
-    let manifest = stored_manifest(&tx, eid)?.ok_or(HubStoreError::NotFound)?;
-    let reports: Vec<ExclusionReport> = {
-        let mut stmt =
-            tx.prepare("SELECT report FROM exclusion_reports WHERE election_id = ?1 ORDER BY idx")?;
-        let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for b in rows {
-            let r: ExclusionReport = decode(&b?)?;
-            if r.manifest_head == manifest.manifest_head {
-                out.push(r);
-            }
-        }
-        out
-    };
-    let set = ExclusionSet::from_reports(*eid, manifest.manifest_head, &reports);
-    for r in &reports {
-        tx.execute(
-            "UPDATE exclusion_reports SET frozen = 1 WHERE election_id = ?1 AND idx = ?2",
-            params![eid.as_slice(), r.index],
-        )?;
-    }
-    tx.execute(
-        "INSERT INTO exclusion_sets (election_id, bytes) VALUES (?1, ?2)",
-        params![eid.as_slice(), encode(&set)?],
-    )?;
-    tx.execute(
-        "UPDATE elections SET state = ?2, tallying_at = ?3 WHERE election_id = ?1",
-        params![eid.as_slice(), ElectionState::Tallying.as_db_str(), now],
-    )?;
-    tx.commit()?;
-    Ok(set)
 }
 
 /// What [`put_complaint`] did with a checked proof.
@@ -713,6 +1223,22 @@ pub fn stored_ready(
     row.map(|(b, c, f)| Ok((decode(&b)?, c, f))).transpose()
 }
 
+/// Bytes of warden `index`'s stored Ready, if any, read without the Ready.
+pub fn stored_ready_len(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<usize>, HubStoreError> {
+    let len: Option<i64> = conn
+        .query_row(
+            "SELECT length(ready) FROM readys WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(len.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
 /// The `(complete, frozen)` flags of warden `index`'s stored Ready, if any.
 pub fn ready_flags(
     conn: &Connection,
@@ -823,6 +1349,24 @@ pub fn frozen_ready_indices(conn: &Connection, eid: &ElectionId) -> Result<Vec<u
 }
 
 /// The complaint proof warden `index` listed for `digest`.
+/// Bytes of the complaint proof of `(index, digest)`, if stored, read without the proof.
+pub fn complaint_len(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<Option<usize>, HubStoreError> {
+    let len: Option<i64> = conn
+        .query_row(
+            "SELECT length(proof) FROM complaints
+             WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+            params![eid.as_slice(), index, digest.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(len.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
 pub fn complaint(
     conn: &Connection,
     eid: &ElectionId,
@@ -851,12 +1395,14 @@ pub enum Hold {
     WardenCap,
 }
 
-/// One package to hold, with what a warden needs to check it again at re-admission.
+/// One package to hold, with what a warden needs to check it again at re-admission and the
+/// ciphertexts each warden is offered then.
 pub struct QuarantineIn<'a> {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub envelope: &'a BallotEnvelope,
+    pub cts: &'a [Vec<u8>],
 }
 
 impl QuarantineIn<'_> {
@@ -870,7 +1416,7 @@ pub fn bit(index: u8) -> i64 {
     1i64 << (index.saturating_sub(1) & 15)
 }
 
-/// Holds a package a warden could not open, in one transaction.
+/// [`hold_all`] of one package.
 pub fn hold(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -880,7 +1426,40 @@ pub fn hold(
     max: usize,
     per_warden: usize,
 ) -> Result<Hold, HubStoreError> {
+    let one = std::slice::from_ref(q);
+    (hold_all(conn, eid, one, index, now, max, per_warden)?.pop())
+        .ok_or(HubStoreError::Corrupt("hold"))
+}
+
+/// Holds the packages a warden's NACK says it could not open, all in one transaction. A queued
+/// package leaves the queue for the quarantine, or with `QuarantineFull` when there is no room.
+/// One result per package, in order.
+pub fn hold_all(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    packages: &[QuarantineIn<'_>],
+    index: u8,
+    now: i64,
+    max: usize,
+    per_warden: usize,
+) -> Result<Vec<Hold>, HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let out = (packages.iter())
+        .map(|q| hold_one(&tx, eid, q, index, now, max, per_warden))
+        .collect::<Result<Vec<_>, _>>()?;
+    tx.commit()?;
+    Ok(out)
+}
+
+fn hold_one(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    q: &QuarantineIn<'_>,
+    index: u8,
+    now: i64,
+    max: usize,
+    per_warden: usize,
+) -> Result<Hold, HubStoreError> {
     let bit = bit(index);
     let state: Option<String> = tx
         .query_row(
@@ -893,7 +1472,7 @@ pub fn hold(
         let n: i64 = tx.query_row(sql, p, |r| r.get(0))?;
         Ok(usize::try_from(n).unwrap_or(usize::MAX))
     };
-    let out = match state.as_deref() {
+    Ok(match state.as_deref() {
         Some("held") => {
             tx.execute(
                 "UPDATE quarantine SET nacked_by = nacked_by | ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
@@ -918,14 +1497,13 @@ pub fn hold(
             &[&eid.as_slice()],
         )? >= max =>
         {
+            refuse_digest_in(tx, eid, &q.digest, AdmissionError::QuarantineFull, now)?;
             Hold::Full
         }
         None => Hold::Held {
-            cancelled: insert_held(&tx, eid, q, bit, now, false)?,
+            cancelled: insert_held(tx, eid, q, bit, now, false)?,
         },
-    };
-    tx.commit()?;
-    Ok(out)
+    })
 }
 
 /// Holds a package taken out of an offer that could not reach q because NACKs that hold
@@ -953,7 +1531,8 @@ pub fn park(
 
 /// Inserts `q` as held in the caller's transaction, at most one held package per voter (SPEC.md
 /// "Ballot order"): it drops the voter's held packages cast no later, and is dropped at once if
-/// cast before the held one. Returns the digests dropped, `q`'s own included.
+/// cast before the held one. A held row takes its queue row's body (one is written from `q` if
+/// it has none). Returns the digests dropped, `q`'s own included.
 fn insert_held(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
@@ -974,28 +1553,57 @@ fn insert_held(
     } else {
         (drop_superseded(tx, eid, &q.voter_id, cast_at)?, "held")
     };
-    let kept = |b: &[u8]| if later { Vec::new() } else { b.to_vec() };
+    // The queue row's body moves to the quarantine row; a package dropped on arrival has none.
+    let queued = queued_ref(tx, eid, &q.digest)?;
+    let fresh_body = !later && queued.is_none();
+    let body = match (later, queued) {
+        (true, _) => None,
+        (false, Some(r)) => Some(r),
+        (false, None) => {
+            let proof = Some(q.proof().to_vec());
+            let env = BallotEnvelope {
+                validity_proof: proof,
+                ..q.envelope.clone()
+            };
+            let head = head_of(&env.package, q.cts.len());
+            let len = i64::try_from(env.package.len()).unwrap_or(i64::MAX);
+            Some((insert_body(tx, eid.as_slice(), &env)?, head, len))
+        }
+    };
+    let (body_id, head, pkg_len) = match body {
+        Some((id, head, len)) => (Some(id), Some(head), Some(len)),
+        None => (None, None, None),
+    };
     tx.execute(
         "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, cast_at, package, proof,
-             voter_pk, voter_sig, csp_sig, nacked_by, state, held_at, offered)
-         VALUES (?1, ?2, ?3, ?4, ?12, ?5, ?6, ?7, ?8, ?9, ?10, ?13, ?11, ?14)",
+             voter_pk, voter_sig, csp_sig, nacked_by, state, held_at, offered, body_id, head,
+             pkg_len)
+         VALUES (?1, ?2, ?3, ?4, ?6, X'', X'', X'', X'', NULL, ?5, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             eid.as_slice(),
             q.digest.as_slice(),
             q.voter_id.as_slice(),
             q.nonce.as_slice(),
-            kept(&q.envelope.package),
-            kept(q.proof()),
-            kept(&q.envelope.voter_pk),
-            kept(&q.envelope.voter_sig),
-            q.envelope.csp_sig.as_ref().filter(|_| !later),
             bits,
-            held_at,
             cast_at,
             state,
-            offered
+            held_at,
+            offered,
+            body_id,
+            head,
+            pkg_len
         ],
     )?;
+    // Dropped on arrival, the ciphertexts it had while queued go with its queue row's body
+    // below (SPEC.md "Secrets and backups"); a body written here gets them now.
+    if let (Some(id), true) = (body_id, fresh_body) {
+        insert_cts(tx, id, eid.as_slice(), &q.digest, q.cts, None)?;
+    }
+    #[cfg(feature = "test-hooks")]
+    crate::hooks::store_fault(crate::hooks::StoreFault::HoldAfterRow)?;
+    // SPEC.md "Ingest queue": it leaves the queue for the quarantine, which owns its ciphertexts.
+    tx.prepare_cached("DELETE FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .execute(params![eid.as_slice(), q.digest.as_slice()])?;
     let held: i64 = tx
         .prepare_cached(
             "SELECT COUNT(*) FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'",
@@ -1023,13 +1631,16 @@ pub fn rejected_count(
         .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
 }
 
-/// A held package's voter, nonce and envelope (ballot proof included), for re-admission.
+/// A held package's voter, nonce, envelope (without its ballot proof), body address and
+/// ciphertexts, for re-admission.
 #[derive(Clone)]
 pub struct Held {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub envelope: BallotEnvelope,
+    pub body_hash: Digest,
+    pub cts: Vec<Vec<u8>>,
 }
 
 /// Digests of the packages held since `before` (unix ms) or earlier, oldest first.
@@ -1053,17 +1664,19 @@ pub fn any_held(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreErr
         .exists(params![eid.as_slice()])?)
 }
 
-/// The held packages among `digests`, in that order, up to an offer of `max_bytes` as
-/// `batch_bytes` counts it (at least one package).
+/// The held packages among `digests`, in that order, up to `max_bytes` as `batch_public_bytes`
+/// counts it (at least one package).
 pub fn load_held(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     digests: &[Digest],
     max_bytes: usize,
+    nu: u8,
 ) -> Result<Vec<Held>, HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT voter_id, nonce, package, proof, voter_pk, voter_sig, csp_sig FROM quarantine
-         WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
+        "SELECT voter_id, nonce, package, proof, voter_pk, voter_sig, csp_sig, body_id
+         FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
     )?;
     let (mut out, mut bytes) = (Vec::new(), BATCH_FRAMING_BYTES);
     for d in digests {
@@ -1080,13 +1693,41 @@ pub fn load_held(
                         voter_sig: r.get(5)?,
                         csp_sig: r.get(6)?,
                     },
+                    r.get::<_, Option<i64>>(7)?,
                 ))
             })
             .optional()?;
-        let Some((v, n, envelope)) = row else {
+        let Some((v, n, inline, body_id)) = row else {
             continue;
         };
-        let size = envelope_bytes(&envelope);
+        // A damaged body is not offered, as damaged ciphertexts below are not.
+        let (envelope, body_hash) = match body_id {
+            Some(id) => match load_envelope_of(conn, bodies, id, d) {
+                Ok(e) => (e, body_hash_of(conn, id)?),
+                Err(_) => continue,
+            },
+            None => {
+                let hash = wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(
+                    &inline,
+                )?);
+                let envelope = BallotEnvelope {
+                    validity_proof: None,
+                    ..inline
+                };
+                (envelope, hash)
+            }
+        };
+        // A package with damaged ciphertexts is not offered; the rest of the window is.
+        let cts = match body_id
+            .map_or_else(|| package_cts(conn, eid, d, nu), |b| body_cts(conn, b, nu))
+        {
+            Err(HubStoreError::Corrupt(why)) => {
+                tracing::error!(package = ?d, why, "held package ciphertexts damaged, not offered");
+                continue;
+            }
+            r => r?,
+        };
+        let size = public_envelope_bytes(&envelope);
         if !out.is_empty() && bytes.saturating_add(size) > max_bytes {
             break;
         }
@@ -1096,6 +1737,8 @@ pub fn load_held(
             voter_id: d32(v)?,
             nonce: d32(n)?,
             envelope,
+            body_hash,
+            cts,
         });
     }
     Ok(out)
@@ -1211,7 +1854,8 @@ pub fn ban(conn: &Connection, eid: &ElectionId, index: u8) -> Result<(), HubStor
 
 /// In the commit transaction of a batch: its held packages become re-admitted, each giving
 /// a strike to every warden that NACKed it (q others opened it, and no valid complaint came),
-/// and its voters' held packages cast no later than their latest logged one are dropped.
+/// and its voters' held packages cast no later than their latest logged one are dropped. A
+/// re-admitted row lets go of its body after the log row took it; a dropped one frees it.
 /// Returns the dropped digests.
 fn settle_quarantine(
     tx: &rusqlite::Transaction<'_>,
@@ -1220,7 +1864,8 @@ fn settle_quarantine(
     voters: &BTreeMap<VoterId, i64>,
 ) -> Result<Vec<Digest>, HubStoreError> {
     let mut readmit = tx.prepare_cached(
-        "UPDATE quarantine SET state = 'readmitted', package = X'', proof = X'', voter_pk = X'', voter_sig = X'', csp_sig = NULL
+        "UPDATE quarantine SET state = 'readmitted', package = X'', proof = X'', voter_pk = X'',
+             voter_sig = X'', csp_sig = NULL, body_id = NULL, head = NULL, pkg_len = NULL
          WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held' RETURNING nacked_by",
     )?;
     let mut strike = tx.prepare_cached(
@@ -1251,7 +1896,8 @@ fn drop_superseded(
     cast_at: i64,
 ) -> Result<Vec<Digest>, HubStoreError> {
     let mut drop = tx.prepare_cached(
-        "UPDATE quarantine SET state = 'dropped', package = X'', proof = X'', voter_pk = X'', voter_sig = X'', csp_sig = NULL
+        "UPDATE quarantine SET state = 'dropped', package = X'', proof = X'', voter_pk = X'',
+             voter_sig = X'', csp_sig = NULL, body_id = NULL, head = NULL, pkg_len = NULL
          WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held' AND cast_at <= ?3
          RETURNING pkg_digest",
     )?;
@@ -1284,24 +1930,64 @@ pub fn reject_held(
 /// A held package's bytes: complaints against packages that left quarantine are not needed.
 pub fn held_package(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     digest: &Digest,
 ) -> Result<Option<Vec<u8>>, HubStoreError> {
-    Ok(conn
+    let row = conn
         .prepare_cached(
-            "SELECT package FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
+            "SELECT package, body_id FROM quarantine
+             WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
         )?
-        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
-        .optional()?)
+        .query_row(params![eid.as_slice(), digest.as_slice()], inline_or_body)
+        .optional()?;
+    row.map(|r| package_of(conn, bodies, r)).transpose()
 }
 
-/// `GET /packages/{digest}`.
+/// True if `digest` is logged or held: a complaint against it still counts.
+pub fn logged_or_held(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2
+             UNION ALL SELECT 1 FROM quarantine
+             WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
+        )?
+        .exists(params![eid.as_slice(), digest.as_slice()])?)
+}
+
+fn inline_or_body(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Vec<u8>, Option<i64>)> {
+    Ok((r.get(0)?, r.get(1)?))
+}
+
+/// A row's package bytes: inline, or the `package` field of its body.
+fn package_of(
+    conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
+    (inline, body): (Vec<u8>, Option<i64>),
+) -> Result<Vec<u8>, HubStoreError> {
+    match body {
+        Some(id) => body_package(conn, bodies, id),
+        None => Ok(inline),
+    }
+}
+
+/// `GET /packages/{digest}`: logged, then quarantined or rejected, then queued, then refused out
+/// of the queue, else unknown. `Queued` leaves `retry_after_ms` and `blocked` to the caller.
 pub fn package_status(
     conn: &Connection,
     eid: &ElectionId,
     digest: &Digest,
 ) -> Result<wardens_protocol::wire::PackageStatus, HubStoreError> {
     use wardens_protocol::wire::PackageStatus;
+    // One snapshot: a commit between the lookups would read a ballot moving from the queue to the
+    // log (or the quarantine) as found in neither, `Unknown`.
+    let _snapshot = (conn.is_autocommit())
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
     let logged: Option<(u32, u32)> = conn
         .query_row(
             "SELECT batch_no, position FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
@@ -1329,7 +2015,7 @@ pub fn package_status(
                 .filter(|i| nacked & (1 << (i - 1)) != 0)
                 .collect(),
         },
-        _ => PackageStatus::Unknown,
+        _ => queue_status_of(conn, eid, digest)?.unwrap_or(PackageStatus::Unknown),
     })
 }
 
@@ -1361,15 +2047,17 @@ pub fn set_tally_deadline(
 /// A logged package's bytes by digest.
 pub fn package_by_digest(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     digest: &Digest,
 ) -> Result<Option<Vec<u8>>, HubStoreError> {
-    Ok(conn
+    let row = conn
         .prepare_cached(
-            "SELECT bytes FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
+            "SELECT bytes, body_id FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
         )?
-        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
-        .optional()?)
+        .query_row(params![eid.as_slice(), digest.as_slice()], inline_or_body)
+        .optional()?;
+    row.map(|r| package_of(conn, bodies, r)).transpose()
 }
 
 /// Verified `Closing -> Tallying`: in one transaction, freeze `X` = the union of the lists of
@@ -1473,27 +2161,21 @@ pub struct LiveCaps {
     pub total: usize,
 }
 
-/// Stores a new election in `KeyCeremony` with its census, in one transaction that also counts
-/// the live elections against `caps` (`LiveCap`). An existing `election_id` is
-/// [`HubStoreError::Exists`].
-pub fn insert_election(
-    conn: &mut Connection,
-    params: &ElectionParams,
-    organizer_sig: &[u8],
-    census: &[CensusEntry],
-    now: i64,
+/// [`HubStoreError::LiveCap`] when one more live election of `organizer_pk` would pass `caps`.
+pub fn check_live_caps(
+    conn: &Connection,
+    organizer_pk: &[u8],
     caps: LiveCaps,
 ) -> Result<(), HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<usize, HubStoreError> {
-        let n: i64 = tx.query_row(sql, p, |r| r.get(0))?;
+        let n: i64 = conn.query_row(sql, p, |r| r.get(0))?;
         Ok(usize::try_from(n).unwrap_or(usize::MAX))
     };
     let mine = count(
         &format!(
             "SELECT COUNT(*) FROM elections WHERE organizer_pk = ?1 AND state IN {LIVE_STATES}"
         ),
-        &[&params.organizer_pk],
+        &[&organizer_pk],
     )?;
     if mine >= caps.per_organizer {
         return Err(HubStoreError::LiveCap(format!(
@@ -1509,7 +2191,26 @@ pub fn insert_election(
             "the hub holds {all} live elections, its most"
         )));
     }
-    let r = tx.execute(
+    Ok(())
+}
+
+/// Stores a new election in `KeyCeremony` with its census, its checked ballot policy and a fresh
+/// ciphertext key, in one transaction that also counts the live elections against `caps`
+/// (`LiveCap`). An existing `election_id` is [`HubStoreError::Exists`].
+pub fn insert_election(
+    conn: &mut Connection,
+    params: &ElectionParams,
+    organizer_sig: &[u8],
+    census: &[CensusEntry],
+    policy: &[u8],
+    now: i64,
+    caps: LiveCaps,
+) -> Result<(), HubStoreError> {
+    let key = zeroize::Zeroizing::new(wardens_crypto::random_bytes::<32>());
+    // `secure_delete`, for the rewrite of the keys table.
+    secure_deleting(conn, |tx| {
+        check_live_caps(tx, &params.organizer_pk, caps)?;
+        let r = tx.execute(
         "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, organizer_pk)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
@@ -1521,26 +2222,52 @@ pub fn insert_election(
             params.organizer_pk
         ],
     );
-    match r {
-        Err(e) if is_unique_violation(&e) => return Err(HubStoreError::Exists),
-        r => {
-            r?;
+        match r {
+            Err(e) if is_unique_violation(&e) => return Err(HubStoreError::Exists),
+            r => {
+                r?;
+            }
         }
-    }
-    {
-        let mut stmt =
-            tx.prepare("INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, ?3)")?;
-        for e in census {
-            let weight = i64::try_from(e.weight).map_err(|_| HubStoreError::Corrupt("weight"))?;
-            stmt.execute(params![
-                params.election_id.as_slice(),
-                e.voter_id.as_slice(),
-                weight
-            ])?;
+        insert_committee(
+            &mut tx.prepare(
+                "INSERT INTO election_wardens (election_id, idx, warden_id) VALUES (?1, ?2, ?3)",
+            )?,
+            params,
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, ?3)",
+            )?;
+            for e in census {
+                let weight =
+                    i64::try_from(e.weight).map_err(|_| HubStoreError::Corrupt("weight"))?;
+                stmt.execute(params![
+                    params.election_id.as_slice(),
+                    e.voter_id.as_slice(),
+                    weight
+                ])?;
+            }
         }
-    }
-    tx.commit()?;
-    Ok(())
+        tx.execute(
+            "INSERT INTO election_policies (election_id, policy) VALUES (?1, ?2)",
+            params![params.election_id.as_slice(), policy],
+        )?;
+        keys::rewrite_keys(tx, |_| false, Some((&params.election_id, &key)))
+    })
+}
+
+/// The ballot policy the election was created with; `None` for one migrated from schema 21.
+pub fn stored_policy(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT policy FROM election_policies WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub fn load_election(
@@ -1619,6 +2346,22 @@ pub fn election_state(
         Err(HubStoreError::NotFound) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// `f` and whether the election is terminal, in one read transaction (`None` for an unknown
+/// election), so an answer is marked final only if the data read is the final data.
+pub fn with_state<T>(
+    conn: &Connection,
+    eid: &ElectionId,
+    f: impl FnOnce(&Connection) -> Result<T, HubStoreError>,
+) -> Result<Option<(T, bool)>, HubStoreError> {
+    let _snapshot = (conn.is_autocommit())
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let Some(state) = election_state(conn, eid)? else {
+        return Ok(None);
+    };
+    Ok(Some((f(conn)?, state.is_terminal())))
 }
 
 pub fn non_terminal_elections(conn: &Connection) -> Result<Vec<ElectionId>, HubStoreError> {
@@ -1703,25 +2446,23 @@ pub fn set_ready(
     Ok(())
 }
 
-/// Any non-terminal state -> `Failed{reason}`. Idempotent: a terminal election keeps its
-/// state, which is returned.
+/// Any non-terminal state -> `Failed{reason}`, deleting the election's ciphertext key. Idempotent:
+/// a terminal election keeps its state, which is returned.
 pub fn fail(
     conn: &mut Connection,
     eid: &ElectionId,
     reason: FailReason,
 ) -> Result<ElectionState, HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let state = state_of(&tx, eid)?;
+    // Outside `erasing`: nothing is erased, so no truncation is owed.
+    let state = state_of(conn, eid)?;
     if state.is_terminal() {
         return Ok(state);
     }
-    let failed = ElectionState::Failed(reason);
-    tx.execute(
-        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
-        params![eid.as_slice(), failed.as_db_str()],
-    )?;
-    tx.commit()?;
-    Ok(failed)
+    erasing(conn, |tx| {
+        let failed = ElectionState::Failed(reason);
+        keys::end_election(tx, eid, failed)?;
+        Ok(failed)
+    })
 }
 
 /// `(committed batch count, current log head)`; the head is genesis for an empty log.
@@ -1863,6 +2604,12 @@ fn stored_cast_at(cast_at: u64) -> i64 {
     i64::try_from(cast_at).unwrap_or(i64::MAX)
 }
 
+/// The latest `cast_at` of a voter's logged packages. The `+` keeps SQLite on the
+/// `(election_id, voter_id, nonce)` index: with `log_packages_by_cast_at` its min/max shortcut
+/// walks every logged package of the election for a first-time voter.
+pub const LOGGED_LATEST_SQL: &str =
+    "SELECT max(+cast_at) FROM log_packages WHERE election_id = ?1 AND voter_id = ?2";
+
 /// The latest `cast_at` of the voter's logged packages.
 fn logged_cast_at(
     conn: &Connection,
@@ -1870,9 +2617,7 @@ fn logged_cast_at(
     voter: &VoterId,
 ) -> Result<Option<i64>, HubStoreError> {
     Ok(conn
-        .prepare_cached(
-            "SELECT max(cast_at) FROM log_packages WHERE election_id = ?1 AND voter_id = ?2",
-        )?
+        .prepare_cached(LOGGED_LATEST_SQL)?
         .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
 }
 
@@ -1922,9 +2667,11 @@ pub fn cast_at_refusals(
 pub fn held_retained(conn: &Connection, eid: &ElectionId) -> Result<(u64, u64), HubStoreError> {
     let (n, bytes): (i64, i64) = conn
         .prepare_cached(
-            "SELECT COUNT(*), coalesce(sum(length(package) + length(proof) + length(voter_pk)
-                 + length(voter_sig) + coalesce(length(csp_sig), 0)), 0)
-             FROM quarantine WHERE election_id = ?1 AND state = 'held'",
+            "SELECT COUNT(*), coalesce(sum(length(h.package) + length(h.proof)
+                 + length(h.voter_pk) + length(h.voter_sig) + coalesce(length(h.csp_sig), 0)
+                 + coalesce(b.len, 0)), 0)
+             FROM quarantine h LEFT JOIN ballot_bodies b ON b.id = h.body_id
+             WHERE h.election_id = ?1 AND h.state = 'held'",
         )?
         .query_row(params![eid.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok((
@@ -2001,11 +2748,9 @@ pub fn cap_refusals(
     Ok(out)
 }
 
-/// Appends the batch in flight to the log in one IMMEDIATE transaction; `InvalidState` and no
-/// insert unless the state is `ready`, no manifest exists and `batch_no` is next (D7.0), and
-/// `VoterCap` unless the logged voters stay within `cap`. `running_sums` (the encoded sums of the
-/// log with this batch) is stored in the same transaction. Returns the held packages its voters
-/// superseded.
+/// Logs the batch in flight with `running_sums` in one IMMEDIATE transaction (D7.0: `ready`, no
+/// manifest, next `batch_no`; `VoterCap` over `cap`). A log row takes its queue or held row's
+/// body; `Corrupt` without one or without ν `cts`. Returns the held packages it superseded.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_batch(
     conn: &mut Connection,
@@ -2044,36 +2789,34 @@ pub fn commit_batch(
     {
         let b = &inflight.batch;
         let mut package = tx.prepare(
-            "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, cast_at, bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id,
+                 nonce, cast_at, bytes, body_id, head, pkg_len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, X'', ?8, ?9, ?10)",
         )?;
-        let mut voter = tx.prepare(
-            "INSERT INTO log_voters (election_id, batch_no, position, voter_pk, voter_sig, csp_sig)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
+        let mut held_cts = tx.prepare("SELECT count(*) FROM cts WHERE body_id = ?1")?;
         let mut logged_voter = tx.prepare(
             "SELECT 1 FROM log_packages WHERE election_id = ?1 AND voter_id = ?2 LIMIT 1",
         )?;
-        let mut logged_latest = tx.prepare(
-            "SELECT max(cast_at) FROM log_packages WHERE election_id = ?1 AND voter_id = ?2",
-        )?;
+        let mut logged_latest = tx.prepare(LOGGED_LATEST_SQL)?;
         let mut new_voters: i64 = 0;
         let logged_voters: i64 = tx.query_row(
             "SELECT voter_count FROM elections WHERE election_id = ?1",
             params![eid.as_slice()],
             |r| r.get(0),
         )?;
-        let mut proof = tx.prepare(
-            "INSERT INTO log_proofs (election_id, batch_no, position, proof) VALUES (?1, ?2, ?3, ?4)",
-        )?;
+        // A logged package leaves the ingest queue in the same transaction.
+        let mut dequeue =
+            tx.prepare("DELETE FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2")?;
         let rows = b
-            .envelopes
+            .cast_ats
             .iter()
             .zip(&b.digests)
-            .zip(b.voter_ids.iter().zip(&b.nonces));
-        for (pos, ((env, d), (vid, nonce))) in rows.enumerate() {
+            .zip(b.voter_ids.iter().zip(&b.nonces))
+            .zip(&b.cts);
+        let inflight_eid = *eid;
+        for (pos, (((at, d), (vid, nonce)), cts)) in rows.enumerate() {
             let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
-            let cast_at = cast_at_of(&env.package);
+            let cast_at = stored_cast_at(*at);
             let latest = logged_casts.entry(*vid).or_insert(cast_at);
             *latest = (*latest).max(cast_at);
             let (eid, n) = (eid.as_slice(), inflight.batch_no);
@@ -2093,6 +2836,14 @@ pub fn commit_batch(
                     return Err(HubStoreError::VoterCap(*d));
                 }
             }
+            let (body, head, pkg_len) = match queued_ref(&tx, &inflight_eid, d)? {
+                Some(r) => r,
+                None => held_ref(&tx, &inflight_eid, d)?.ok_or(HubStoreError::Corrupt("ref"))?,
+            };
+            let held: i64 = held_cts.query_row([body], |r| r.get(0))?;
+            if usize::try_from(held).ok() != Some(cts.len()) {
+                return Err(HubStoreError::Corrupt("cts"));
+            }
             package.execute(params![
                 eid,
                 n,
@@ -2101,19 +2852,13 @@ pub fn commit_batch(
                 vid.as_slice(),
                 nonce.as_slice(),
                 cast_at,
-                env.package
+                body,
+                head,
+                pkg_len
             ])?;
-            voter.execute(params![
-                eid,
-                n,
-                pos,
-                env.voter_pk,
-                env.voter_sig,
-                env.csp_sig
-            ])?;
-            if let Some(p) = &env.validity_proof {
-                proof.execute(params![eid, n, pos, p])?;
-            }
+            #[cfg(feature = "test-hooks")]
+            crate::hooks::store_fault(crate::hooks::StoreFault::CommitAfterLog)?;
+            dequeue.execute(params![eid, d.as_slice()])?;
         }
         let counted = tx.execute(
             "UPDATE elections SET voter_count = voter_count + ?2
@@ -2129,6 +2874,8 @@ pub fn commit_batch(
          ON CONFLICT (election_id) DO UPDATE SET sums = excluded.sums",
         params![eid.as_slice(), running_sums],
     )?;
+    #[cfg(feature = "test-hooks")]
+    crate::hooks::store_fault(crate::hooks::StoreFault::ReadmitAfterLog)?;
     let dropped = settle_quarantine(&tx, eid, &inflight.batch.digests, &logged_casts)?;
     tx.commit()?;
     Ok(dropped)
@@ -2155,6 +2902,33 @@ pub fn running_sums(
     }
 }
 
+/// The envelopes of `digests`, each from the body of its queue row, else of its held row, and
+/// checked against its digest: what the worker reads back for a hold, a park or its sums.
+pub fn envelopes_of(
+    conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
+    eid: &ElectionId,
+    digests: &[Digest],
+) -> Result<Vec<BallotEnvelope>, HubStoreError> {
+    let mut queued = conn.prepare_cached(
+        "SELECT body_id FROM ingest_queue WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    let mut held = conn.prepare_cached(
+        "SELECT body_id FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2 AND body_id IS NOT NULL",
+    )?;
+    let mut out = Vec::with_capacity(digests.len());
+    for d in digests {
+        let at = params![eid.as_slice(), d.as_slice()];
+        let id: Option<i64> = match queued.query_row(at, |r| r.get(0)).optional()? {
+            Some(id) => Some(id),
+            None => held.query_row(at, |r| r.get(0)).optional()?,
+        };
+        let id = id.ok_or(HubStoreError::Corrupt("no body for a package in custody"))?;
+        out.push(load_envelope_of(conn, bodies, id, d)?);
+    }
+    Ok(out)
+}
+
 /// Logged packages read per store call while the close subtracts them; each chunk is parsed on
 /// several threads.
 const SUMS_CHUNK: usize = 256;
@@ -2164,6 +2938,7 @@ const SUMS_CHUNK: usize = 256;
 /// sums count the whole log and `counted` is part of it.
 pub fn counted_sums(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     params: &ElectionParams,
     counted: &[LoggedPackage],
 ) -> Result<CommitmentSums, HubStoreError> {
@@ -2183,11 +2958,11 @@ pub fn counted_sums(
         wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS);
     for chunk in dropped.chunks(SUMS_CHUNK) {
         let mut bytes = Vec::with_capacity(chunk.len());
-        counted_package_bytes(conn, eid, chunk, |b| {
+        counted_package_bytes(conn, bodies, eid, chunk, |b| {
             bytes.push(b.to_vec());
             Ok(())
         })?;
-        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| parse_package(params, b));
+        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| parse_logged(params, b));
         for pkg in parsed {
             let pkg = pkg.map_err(|_| HubStoreError::Corrupt("logged package"))?;
             sums.sub(&pkg)
@@ -2223,10 +2998,20 @@ pub fn log_entries(
     conn: &Connection,
     eid: &ElectionId,
 ) -> Result<Vec<LogEntryInfo>, HubStoreError> {
+    log_entries_from(conn, eid, 0)
+}
+
+/// The log entries with `batch_no >= from` (`GET /log?from=`), in order.
+pub fn log_entries_from(
+    conn: &Connection,
+    eid: &ElectionId,
+    from: u32,
+) -> Result<Vec<LogEntryInfo>, HubStoreError> {
     let mut stmt = conn.prepare(
-        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no",
+        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries
+         WHERE election_id = ?1 AND batch_no >= ?2 ORDER BY batch_no",
     )?;
-    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+    let rows = stmt.query_map(params![eid.as_slice(), from], |r| {
         Ok((
             r.get::<_, u32>(0)?,
             r.get::<_, Vec<u8>>(1)?,
@@ -2244,18 +3029,224 @@ pub fn log_entries(
     Ok(out)
 }
 
+/// Bytes of a postcard varint holding `v`.
+fn varint_len(v: u64) -> usize {
+    (64 - v.max(1).leading_zeros() as usize).div_ceil(7)
+}
+
+/// Bytes of a [`LogEntryInfo`]'s encoding whose certificate encodes in `cert_len` bytes: two
+/// varints, three digests and the certificate, as stored.
+pub fn log_entry_wire_len(batch_no: u32, k: u32, cert_len: usize) -> usize {
+    varint_len(batch_no.into()) + varint_len(k.into()) + 3 * 32 + cert_len
+}
+
+/// The entries `GET /log?from=` without `limit` serves, or `None` when their `LogResponse`
+/// would pass `cap` bytes. Sized from the stored certificate lengths before any row is decoded;
+/// the caller holds one snapshot over both reads.
+pub fn log_entries_capped(
+    conn: &Connection,
+    eid: &ElectionId,
+    from: u32,
+    cap: usize,
+) -> Result<Option<Vec<LogEntryInfo>>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT batch_no, k, length(cert) FROM log_entries
+         WHERE election_id = ?1 AND batch_no >= ?2 ORDER BY batch_no",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), from], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, u32>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let (mut count, mut bytes) = (0u64, 0usize);
+    for r in rows {
+        let (n, k, len) = r?;
+        count += 1;
+        let len = usize::try_from(len).map_err(|_| HubStoreError::Corrupt("log cert length"))?;
+        bytes = bytes.saturating_add(log_entry_wire_len(n, k, len));
+        if bytes > cap {
+            return Ok(None);
+        }
+    }
+    if bytes.saturating_add(varint_len(count)) > cap {
+        return Ok(None);
+    }
+    log_entries_from(conn, eid, from).map(Some)
+}
+
+/// One `GET /log?from=&limit=` page: at most `limit` entries from `from`, cut before the page's
+/// `LogResponse` would pass `max_bytes`, but never empty while entry `from` exists, so a reader
+/// always advances.
+pub fn log_page(
+    conn: &Connection,
+    eid: &ElectionId,
+    from: u32,
+    limit: u32,
+    max_bytes: usize,
+) -> Result<Vec<LogEntryInfo>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries
+         WHERE election_id = ?1 AND batch_no >= ?2 ORDER BY batch_no LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), from, limit], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get::<_, u32>(3)?,
+            r.get::<_, Vec<u8>>(4)?,
+            r.get::<_, Vec<u8>>(5)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    let mut bytes = varint_len(limit.into());
+    for r in rows {
+        let (n, p, d, k, c, h) = r?;
+        bytes = bytes.saturating_add(log_entry_wire_len(n, k, c.len()));
+        if bytes > max_bytes && !out.is_empty() {
+            break;
+        }
+        out.push(entry_from_row(n, p, d, k, c, h)?);
+    }
+    Ok(out)
+}
+
 /// A log entry and its envelopes in position order.
 pub type StoredBatch = (LogEntryInfo, Vec<BallotEnvelope>);
 
 /// One log entry with its envelopes in position order, ballot proofs included.
 pub fn batch(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     n: u32,
 ) -> Result<Option<StoredBatch>, HubStoreError> {
-    let Some((entry, mut envelopes)) = batch_packages(conn, eid, n)? else {
+    let Some((entry, rows)) = batch_rows(conn, eid, n)? else {
         return Ok(None);
     };
+    let mut envelopes = Vec::with_capacity(rows.len());
+    let mut inline = false;
+    for row in rows {
+        envelopes.push(match row {
+            LoggedRow::Inline(e) => {
+                inline = true;
+                e
+            }
+            LoggedRow::Body { id } => load_body(conn, bodies, id)?,
+        });
+    }
+    if inline {
+        let mut stmt = conn.prepare(
+            "SELECT position, proof FROM log_proofs WHERE election_id = ?1 AND batch_no = ?2",
+        )?;
+        let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+            Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for r in rows {
+            let (pos, proof) = r?;
+            envelopes
+                .get_mut(pos as usize)
+                .ok_or(HubStoreError::Corrupt("log_proofs"))?
+                .validity_proof = Some(proof);
+        }
+    }
+    Ok(Some((entry, envelopes)))
+}
+
+/// One log entry with its package digests in position order (`GET /batches/{n}/digests`).
+pub fn batch_digests(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<(LogEntryInfo, Vec<Digest>)>, HubStoreError> {
+    let row = conn
+        .prepare_cached(
+            "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries
+             WHERE election_id = ?1 AND batch_no = ?2",
+        )?
+        .query_row(params![eid.as_slice(), n], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, Vec<u8>>(5)?,
+            ))
+        })
+        .optional()?;
+    let Some((n, p, d, k, c, h)) = row else {
+        return Ok(None);
+    };
+    let entry = entry_from_row(n, p, d, k, c, h)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT pkg_digest FROM log_packages WHERE election_id = ?1 AND batch_no = ?2
+         ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
+    let digests = rows.map(|r| d32(r?)).collect::<Result<_, _>>()?;
+    Ok(Some((entry, digests)))
+}
+
+/// The body address of each package of logged batch `n`, in position order; empty if it is not
+/// logged. A package logged inline (before schema 20) is hashed from its row.
+pub fn batch_body_hashes(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Vec<Digest>, HubStoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.body_id, b.body_hash FROM log_packages p
+         LEFT JOIN ballot_bodies b ON b.id = p.body_id
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
+    )?;
+    let rows: Vec<(Option<i64>, Option<Vec<u8>>)> = stmt
+        .query_map(params![eid.as_slice(), n], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if rows.iter().all(|(id, _)| id.is_some()) {
+        let hashes = rows.into_iter().map(|(_, h)| match h {
+            Some(h) => d32(h),
+            None => Err(HubStoreError::Corrupt("body_hash")),
+        });
+        return hashes.collect();
+    }
+    let Some((_, envelopes)) = inline_batch(conn, eid, n)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for ((id, h), env) in rows.into_iter().zip(envelopes) {
+        out.push(match (id, h, env) {
+            (Some(_), Some(h), _) => d32(h)?,
+            (None, _, Some(env)) => {
+                wardens_protocol::body::body_hash(&wardens_protocol::body::body_bytes(&env)?)
+            }
+            _ => return Err(HubStoreError::Corrupt("body_hash")),
+        });
+    }
+    Ok(out)
+}
+
+/// A log entry and, per position, its inline package with its proof (`None`: in a body).
+type InlineBatch = (LogEntryInfo, Vec<Option<BallotEnvelope>>);
+
+/// Logged batch `n` with each inline package as stored with its proof.
+fn inline_batch(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<InlineBatch>, HubStoreError> {
+    let Some((entry, rows)) = batch_rows(conn, eid, n)? else {
+        return Ok(None);
+    };
+    let mut envelopes: Vec<Option<BallotEnvelope>> = rows
+        .into_iter()
+        .map(|r| match r {
+            LoggedRow::Inline(e) => Some(e),
+            LoggedRow::Body { .. } => None,
+        })
+        .collect();
     let mut stmt = conn.prepare(
         "SELECT position, proof FROM log_proofs WHERE election_id = ?1 AND batch_no = ?2",
     )?;
@@ -2264,22 +3255,98 @@ pub fn batch(
     })?;
     for r in rows {
         let (pos, proof) = r?;
-        envelopes
-            .get_mut(pos as usize)
-            .ok_or(HubStoreError::Corrupt("log_proofs"))?
-            .validity_proof = Some(proof);
+        if let Some(Some(e)) = envelopes.get_mut(pos as usize) {
+            e.validity_proof = Some(proof);
+        }
     }
     Ok(Some((entry, envelopes)))
 }
 
-/// One log entry with its envelopes in position order, without ballot proofs. A package without
-/// its `log_voters` row (a damaged store) gets an empty key and signature, which every checker
+/// What a catch-up fetch of one member's own ciphertexts finds (SPEC.md "Custody").
+#[derive(Debug, PartialEq, Eq)]
+pub enum OwnCts {
+    /// No such election or logged batch.
+    NotFound,
+    /// The election is terminal: its ciphertexts are gone or about to be.
+    Terminal(ElectionState),
+    /// The batch is logged under another `D_b`.
+    OtherBatch,
+    /// The hub does not hold a ciphertext of the batch (lost, or a restored backup).
+    Missing,
+    /// `(pkgDigest, ct_i)` of each package, in position order.
+    Found(Vec<(Digest, Vec<u8>)>),
+}
+
+/// Committee index `index`'s own ciphertexts of logged batch `n`, read in one transaction with
+/// the election's state, so nothing is served once it is terminal.
+pub fn own_cts_of_batch(
+    conn: &Connection,
+    params: &ElectionParams,
+    n: u32,
+    d_b: &Digest,
+    index: u8,
+) -> Result<OwnCts, HubStoreError> {
+    let eid = &params.election_id;
+    let tx = conn.unchecked_transaction()?;
+    match election_state(&tx, eid)? {
+        None => return Ok(OwnCts::NotFound),
+        Some(s) if s.is_terminal() => return Ok(OwnCts::Terminal(s)),
+        Some(_) => {}
+    }
+    let logged: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT d_b FROM log_entries WHERE election_id = ?1 AND batch_no = ?2",
+            params![eid.as_slice(), n],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match logged {
+        None => return Ok(OwnCts::NotFound),
+        Some(d) if d.as_slice() != d_b.as_slice() => return Ok(OwnCts::OtherBatch),
+        Some(_) => {}
+    }
+    let mut stmt = tx.prepare(
+        "SELECT p.pkg_digest, coalesce(
+             (SELECT ct FROM cts WHERE body_id = p.body_id AND idx = ?3),
+             (SELECT ct FROM cts WHERE body_id IS NULL AND election_id = p.election_id
+                 AND pkg_digest = p.pkg_digest AND idx = ?3))
+         FROM log_packages p
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n, index], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+    })?;
+    let key = cts_key(&tx, eid.as_slice())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (d, ct) = row?;
+        // No partial answer: a package whose ciphertext is not held fails the whole fetch.
+        let Some(mut ct) = ct else {
+            return Ok(OwnCts::Missing);
+        };
+        if let Some(key) = &key {
+            keys::mask(key, &d, i64::from(index), &mut ct)?;
+        }
+        out.push((d32(d)?, ct));
+    }
+    Ok(OwnCts::Found(out))
+}
+
+/// One logged package as stored: inline (before schema 20; ballot proof apart, in `log_proofs`)
+/// or a body (its envelope as admitted, and its ballot proof).
+enum LoggedRow {
+    Inline(BallotEnvelope),
+    Body { id: i64 },
+}
+
+/// A log entry and its packages as stored, in position order. An inline package without its
+/// `log_voters` row (a damaged store) gets an empty key and signature, which every checker
 /// refuses.
-pub fn batch_packages(
+fn batch_rows(
     conn: &Connection,
     eid: &ElectionId,
     n: u32,
-) -> Result<Option<StoredBatch>, HubStoreError> {
+) -> Result<Option<(LogEntryInfo, Vec<LoggedRow>)>, HubStoreError> {
     let row = conn
         .query_row(
             "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries WHERE election_id = ?1 AND batch_no = ?2",
@@ -2301,52 +3368,79 @@ pub fn batch_packages(
     };
     let entry = entry_from_row(n, p, d, k, c, h)?;
     let mut stmt = conn.prepare(
-        "SELECT p.bytes, v.voter_pk, v.voter_sig, v.csp_sig FROM log_packages p
+        "SELECT p.bytes, v.voter_pk, v.voter_sig, v.csp_sig, p.body_id
+         FROM log_packages p
          LEFT JOIN log_voters v USING (election_id, batch_no, position)
          WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
-        Ok(BallotEnvelope {
-            version: wardens_protocol::package::ENVELOPE_VERSION,
-            package: r.get(0)?,
-            voter_pk: r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
-            voter_sig: r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
-            validity_proof: None,
-            csp_sig: r.get(3)?,
+        Ok(match r.get::<_, Option<i64>>(4)? {
+            Some(id) => LoggedRow::Body { id },
+            None => LoggedRow::Inline(BallotEnvelope {
+                version: wardens_protocol::package::ENVELOPE_VERSION,
+                package: r.get(0)?,
+                voter_pk: r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
+                voter_sig: r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
+                validity_proof: None,
+                csp_sig: r.get(3)?,
+            }),
         })
     })?;
-    let mut envelopes = Vec::new();
-    for r in rows {
-        envelopes.push(r?);
+    let out = rows.collect::<Result<Vec<_>, _>>()?;
+    Ok(Some((entry, out)))
+}
+
+/// One log entry with its envelopes in position order, without ballot proofs.
+pub fn batch_packages(
+    conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<StoredBatch>, HubStoreError> {
+    let Some((entry, rows)) = batch_rows(conn, eid, n)? else {
+        return Ok(None);
+    };
+    let mut envelopes = Vec::with_capacity(rows.len());
+    for row in rows {
+        envelopes.push(match row {
+            LoggedRow::Inline(e) => e,
+            LoggedRow::Body { id } => decode_body(id, &read_envelope(conn, bodies, id)?, None)?,
+        });
     }
     Ok(Some((entry, envelopes)))
 }
 
-/// Every stored report with its `frozen` flag, `ORDER BY idx`.
-pub fn reports(
+/// `GET /batches/{n}` and `/packages` as encoded: `postcard(entry) || varint(k) || envelope_1
+/// .. envelope_k || varint(k) || body_hash_1 .. body_hash_k`, a `BatchPackagesResponse` (and a
+/// `BatchResponse`, of the same fields) of [`batch_packages`] and [`batch_body_hashes`]. A body's
+/// envelope is copied as stored, never decoded.
+pub fn batch_packages_wire(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
-) -> Result<Vec<(ExclusionReport, bool)>, HubStoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT report, frozen FROM exclusion_reports WHERE election_id = ?1 ORDER BY idx",
-    )?;
-    let rows = stmt.query_map(params![eid.as_slice()], |r| {
-        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        let (b, frozen) = r?;
-        out.push((decode(&b)?, frozen == 1));
+    n: u32,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
+    let Some((entry, rows)) = batch_rows(conn, eid, n)? else {
+        return Ok(None);
+    };
+    let hashes = batch_body_hashes(conn, eid, n)?;
+    if hashes.len() != rows.len() {
+        return Err(HubStoreError::Corrupt("batch body hashes"));
     }
-    Ok(out)
-}
-
-pub fn report_count(conn: &Connection, eid: &ElectionId) -> Result<u32, HubStoreError> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM exclusion_reports WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?)
+    let mut out = encode(&entry)?;
+    let mut k = [0u8; 10];
+    out.extend_from_slice(
+        postcard::to_slice(&rows.len(), &mut k)
+            .map_err(|_| HubStoreError::Corrupt("package count"))?,
+    );
+    for row in rows {
+        match row {
+            LoggedRow::Inline(e) => out.extend_from_slice(&encode(&e)?),
+            LoggedRow::Body { id } => out.extend_from_slice(&read_envelope(conn, bodies, id)?),
+        }
+    }
+    out.extend_from_slice(&encode(&hashes)?);
+    Ok(Some(out))
 }
 
 /// Inserts a tally message (first one per index kept) only while the election is `Tallying`.
@@ -2457,6 +3551,19 @@ pub fn partials(conn: &Connection, eid: &ElectionId) -> Result<Vec<PartialResult
     Ok(out)
 }
 
+/// Committee indexes with a stored partial, abstain or rejected partial: they answered the tally.
+pub fn tally_answers(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<std::collections::BTreeSet<u8>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT idx FROM partials WHERE election_id = ?1 UNION SELECT idx FROM abstains
+         WHERE election_id = ?1 UNION SELECT idx FROM rejected_partials WHERE election_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, u8>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Stored abstains, `ORDER BY idx`.
 pub fn abstains(conn: &Connection, eid: &ElectionId) -> Result<Vec<Abstain>, HubStoreError> {
     let mut stmt =
@@ -2487,27 +3594,24 @@ pub fn set_theta_reached(
     )?)
 }
 
-/// `Tallying -> Finished`: stores the result and the state in one transaction.
+/// `Tallying -> Finished`: stores the result and the state and deletes the election's ciphertext
+/// key, in one transaction.
 pub fn finish(
     conn: &mut Connection,
     eid: &ElectionId,
     result: &ElectionResult,
 ) -> Result<(), HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let state = state_of(&tx, eid)?;
-    if state != ElectionState::Tallying {
-        return Err(HubStoreError::InvalidState(state));
-    }
-    tx.execute(
-        "INSERT INTO results (election_id, bytes) VALUES (?1, ?2)",
-        params![eid.as_slice(), encode(result)?],
-    )?;
-    tx.execute(
-        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
-        params![eid.as_slice(), ElectionState::Finished.as_db_str()],
-    )?;
-    tx.commit()?;
-    Ok(())
+    erasing(conn, |tx| {
+        let state = state_of(tx, eid)?;
+        if state != ElectionState::Tallying {
+            return Err(HubStoreError::InvalidState(state));
+        }
+        tx.execute(
+            "INSERT INTO results (election_id, bytes) VALUES (?1, ?2)",
+            params![eid.as_slice(), encode(result)?],
+        )?;
+        keys::end_election(tx, eid, ElectionState::Finished)
+    })
 }
 
 pub fn stored_result(
@@ -2575,19 +3679,21 @@ pub fn counted(
 /// Hands the bytes of each logged package of `counted` to `f`, in order, one row at a time.
 pub fn counted_package_bytes(
     conn: &Connection,
+    bodies: &dyn crate::bodies::BodyStore,
     eid: &ElectionId,
     counted: &[LoggedPackage],
     mut f: impl FnMut(&[u8]) -> Result<(), HubStoreError>,
 ) -> Result<(), HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT bytes FROM log_packages WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+        "SELECT bytes, body_id FROM log_packages
+         WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
     )?;
     for p in counted {
-        let bytes: Vec<u8> = stmt
-            .query_row(params![eid.as_slice(), p.batch_no, p.position], |r| {
-                r.get(0)
-            })?;
-        f(&bytes)?;
+        let row = stmt.query_row(
+            params![eid.as_slice(), p.batch_no, p.position],
+            inline_or_body,
+        )?;
+        f(&package_of(conn, bodies, row)?)?;
     }
     Ok(())
 }
@@ -2603,52 +3709,207 @@ pub fn has_freeze(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreE
 }
 
 /// Stores the freeze of the frozen exclusion set once: the counted-set digest, the counted
-/// set's commitment sums and its Merkle tree. Idempotent: the log and `X` are immutable by
-/// then, so a recomputation after a crash gives the same values, and a second call keeps the
-/// first.
+/// set's commitment sums, its Merkle tree and, at protocol 14, its proofs tree and root.
+/// Idempotent: the log and `X` are immutable by then, so a recomputation after a crash gives the
+/// same values, and a second call keeps the first.
 pub fn insert_freeze(
     conn: &mut Connection,
     eid: &ElectionId,
     tree: &CountedTree,
     sums: &CommitmentSums,
+    proofs: Option<&ProofsTree>,
 ) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if has_freeze(&tx, eid)? {
         return Ok(());
     }
+    let root = proofs.map(|p| p.root());
     tx.execute(
-        "INSERT INTO freezes (election_id, counted_set_digest, sums) VALUES (?1, ?2, ?3)",
-        params![eid.as_slice(), tree.digest(eid).as_slice(), sums.encode()],
+        "INSERT INTO freezes (election_id, counted_set_digest, sums, proofs_root)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            eid.as_slice(),
+            tree.digest(eid).as_slice(),
+            sums.encode(),
+            root.as_ref().map(|r| r.as_slice())
+        ],
     )?;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO counted_tree (election_id, level, chunk, nodes) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for (level, nodes) in tree.levels().iter().enumerate() {
-            for (chunk, part) in nodes.chunks(COUNTED_CHUNK).enumerate() {
-                stmt.execute(params![
-                    eid.as_slice(),
-                    i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
-                    i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?,
-                    part.concat()
-                ])?;
-            }
-        }
+    store_tree(&tx, "counted_tree", eid, tree.levels())?;
+    if let Some(p) = proofs {
+        store_proofs_tree(&tx, eid, p)?;
     }
     tx.commit()?;
     Ok(())
 }
 
+/// The levels of a freeze's tree in `table`, each in chunks of [`COUNTED_CHUNK`] nodes.
+fn store_tree(
+    tx: &Connection,
+    table: &'static str,
+    eid: &ElectionId,
+    levels: &[Vec<Digest>],
+) -> Result<(), HubStoreError> {
+    let mut stmt = tx.prepare(&format!(
+        "INSERT INTO {table} (election_id, level, chunk, nodes) VALUES (?1, ?2, ?3, ?4)"
+    ))?;
+    for (level, nodes) in levels.iter().enumerate() {
+        for (chunk, part) in nodes.chunks(COUNTED_CHUNK).enumerate() {
+            stmt.execute(params![
+                eid.as_slice(),
+                i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
+                i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?,
+                part.concat()
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+/// Stores the proofs tree of a freeze, in the caller's transaction (part of [`insert_freeze`]).
+pub fn store_proofs_tree(
+    tx: &Connection,
+    eid: &ElectionId,
+    tree: &ProofsTree,
+) -> Result<(), HubStoreError> {
+    store_tree(tx, "proofs_tree", eid, tree.levels())
+}
+
+/// `(package digest, body_hash)` of every package of the counted set (the proofs tree's input).
+pub fn counted_bodies(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(Digest, Digest)>, HubStoreError> {
+    let params = load_election(conn, eid)?
+        .ok_or(HubStoreError::NotFound)?
+        .params;
+    let counted = counted(conn, &params)?;
+    let mut by_batch: BTreeMap<u32, Vec<Digest>> = BTreeMap::new();
+    let mut out = Vec::with_capacity(counted.len());
+    for p in &counted {
+        if let std::collections::btree_map::Entry::Vacant(v) = by_batch.entry(p.batch_no) {
+            v.insert(batch_body_hashes(conn, eid, p.batch_no)?);
+        }
+        let hash = by_batch
+            .get(&p.batch_no)
+            .and_then(|h| h.get(p.position as usize))
+            .ok_or(HubStoreError::Corrupt("counted package"))?;
+        out.push((p.digest, *hash));
+    }
+    Ok(out)
+}
+
+/// The path of leaf `position` in the stored proofs tree of `eid`'s freeze.
+pub fn proofs_path(
+    conn: &Connection,
+    eid: &ElectionId,
+    position: u64,
+) -> Result<LeafPath, HubStoreError> {
+    let count = tree_count(conn, "proofs_tree", eid)?;
+    if position >= count {
+        return Err(HubStoreError::Corrupt("proofs tree position"));
+    }
+    let read = tree_reader(conn, "proofs_tree", eid, count)?;
+    proofs::path_with(count, position, read)
+}
+
+/// Leaves of a stored freeze tree.
+fn tree_count(conn: &Connection, table: &str, eid: &ElectionId) -> Result<u64, HubStoreError> {
+    let count: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(length(nodes)), 0) / 32 FROM {table}
+             WHERE election_id = ?1 AND level = 0"
+        ),
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?;
+    u64::try_from(count).map_err(|_| HubStoreError::Corrupt("freeze tree"))
+}
+
+/// Node `i` of `level` of a stored freeze tree of `count` leaves, reading a chunk per level and
+/// keeping the last one read.
+fn tree_reader<'c>(
+    conn: &'c Connection,
+    table: &str,
+    eid: &ElectionId,
+    count: u64,
+) -> Result<impl FnMut(usize, u64) -> Result<Digest, HubStoreError> + 'c, HubStoreError> {
+    let widths = level_widths(count);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT nodes FROM {table} WHERE election_id = ?1 AND level = ?2 AND chunk = ?3"
+    ))?;
+    let eid = *eid;
+    let mut last: BTreeMap<usize, (u64, Vec<u8>)> = BTreeMap::new();
+    let chunk_len = COUNTED_CHUNK as u64;
+    Ok(
+        move |level: usize, i: u64| -> Result<Digest, HubStoreError> {
+            if widths.get(level).is_none_or(|w| i >= *w) {
+                return Err(HubStoreError::Corrupt("freeze tree"));
+            }
+            let chunk = i / chunk_len;
+            if last.get(&level).is_none_or(|(c, _)| *c != chunk) {
+                let nodes: Vec<u8> = stmt.query_row(
+                    params![
+                        eid.as_slice(),
+                        i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
+                        i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?
+                    ],
+                    |r| r.get(0),
+                )?;
+                last.insert(level, (chunk, nodes));
+            }
+            let at =
+                usize::try_from(i % chunk_len).map_err(|_| HubStoreError::Corrupt("tree"))? * 32;
+            last.get(&level)
+                .and_then(|(_, nodes)| nodes.get(at..at + 32))
+                .and_then(|b| Digest::try_from(b).ok())
+                .ok_or(HubStoreError::Corrupt("freeze tree"))
+        },
+    )
+}
+
+/// The body of counted package `digest` at leaf `position` and its proofs path, for a freeze
+/// with a proofs root; `None` for a freeze from before protocol 14.
+pub fn counted_body(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    position: u64,
+) -> Result<Option<wardens_protocol::wire::CountedBody>, HubStoreError> {
+    if stored_freeze(conn, eid)?
+        .and_then(|f| f.proofs_root)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let at: Option<(u32, u32)> = conn
+        .prepare_cached(
+            "SELECT batch_no, position FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let (n, pos) = at.ok_or(HubStoreError::Corrupt("counted package not logged"))?;
+    let body_hash = *batch_body_hashes(conn, eid, n)?
+        .get(pos as usize)
+        .ok_or(HubStoreError::Corrupt("body_hash"))?;
+    Ok(Some(wardens_protocol::wire::CountedBody {
+        body_hash,
+        proofs_path: proofs_path(conn, eid, position)?,
+    }))
+}
+
 /// The stored freeze (manifest, `X`, counted-set digest, sums digest), once it is stored.
 pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freeze>, HubStoreError> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+    type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+    let row: Option<Row> = conn
         .query_row(
-            "SELECT counted_set_digest, sums FROM freezes WHERE election_id = ?1",
+            "SELECT counted_set_digest, sums, proofs_root FROM freezes WHERE election_id = ?1",
             params![eid.as_slice()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let (Some((digest, sums)), Some(m), Some(set)) = (
+    let (Some((digest, sums, proofs_root)), Some(m), Some(set)) = (
         row,
         stored_manifest(conn, eid)?,
         stored_exclusion_set(conn, eid)?,
@@ -2662,6 +3923,7 @@ pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freez
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: d32(digest)?,
         sums_digest: sums_digest(eid, &sums),
+        proofs_root: opt_d32(proofs_root)?,
     }))
 }
 
@@ -2686,42 +3948,8 @@ pub fn counted_proof(
     if !has_freeze(conn, eid)? {
         return Ok(None);
     }
-    let count: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(length(nodes)), 0) / 32 FROM counted_tree \
-         WHERE election_id = ?1 AND level = 0",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?;
-    let count = u64::try_from(count).map_err(|_| HubStoreError::Corrupt("counted tree"))?;
-    let widths = level_widths(count);
-    let mut stmt = conn.prepare_cached(
-        "SELECT nodes FROM counted_tree WHERE election_id = ?1 AND level = ?2 AND chunk = ?3",
-    )?;
-    // The last chunk read per level: the binary search and the path reread the same rows.
-    let mut last: BTreeMap<usize, (u64, Vec<u8>)> = BTreeMap::new();
-    let chunk_len = COUNTED_CHUNK as u64;
-    let read = |level: usize, i: u64| -> Result<Digest, HubStoreError> {
-        if widths.get(level).is_none_or(|w| i >= *w) {
-            return Err(HubStoreError::Corrupt("counted tree"));
-        }
-        let chunk = i / chunk_len;
-        if last.get(&level).is_none_or(|(c, _)| *c != chunk) {
-            let nodes: Vec<u8> = stmt.query_row(
-                params![
-                    eid.as_slice(),
-                    i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
-                    i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?
-                ],
-                |r| r.get(0),
-            )?;
-            last.insert(level, (chunk, nodes));
-        }
-        let at = usize::try_from(i % chunk_len).map_err(|_| HubStoreError::Corrupt("tree"))? * 32;
-        last.get(&level)
-            .and_then(|(_, nodes)| nodes.get(at..at + 32))
-            .and_then(|b| Digest::try_from(b).ok())
-            .ok_or(HubStoreError::Corrupt("counted tree"))
-    };
+    let count = tree_count(conn, "counted_tree", eid)?;
+    let read = tree_reader(conn, "counted_tree", eid, count)?;
     Ok(Some(prove_with(count, receipt, read)?))
 }
 
@@ -2745,15 +3973,20 @@ pub fn freeze_summary(
         ready_indices: frozen_ready_indices(conn, eid)?,
         counted_set_digest: freeze.counted_set_digest,
         sums_digest: freeze.sums_digest,
+        proofs_root: freeze.proofs_root,
     }))
 }
 
-/// The freeze request every warden gets: the stored freeze with the frozen Ready messages.
+/// The freeze request every warden gets: the stored freeze with the frozen Ready messages;
+/// `None` before the freeze, or for one stored before protocol 14, which is never requested.
 pub fn freeze_request(
     conn: &Connection,
     eid: &ElectionId,
 ) -> Result<Option<FreezeRequest>, HubStoreError> {
     let Some(freeze) = stored_freeze(conn, eid)? else {
+        return Ok(None);
+    };
+    let Some(proofs_root) = freeze.proofs_root else {
         return Ok(None);
     };
     let (Some(manifest), Some(set)) = (
@@ -2768,6 +4001,7 @@ pub fn freeze_request(
         readys: readys(conn, eid, true)?,
         counted_set_digest: freeze.counted_set_digest,
         sums_digest: freeze.sums_digest,
+        proofs_root,
     }))
 }
 
@@ -2858,10 +4092,97 @@ pub fn is_rejected(conn: &Connection, eid: &ElectionId, index: u8) -> Result<boo
         .exists(params![eid.as_slice(), index])?)
 }
 
+// ------------------------------------------------------------------ descriptions and sessions
+
+/// What [`put_metadata`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataPut {
+    Stored,
+    /// These bytes were already stored.
+    Same,
+}
+
+/// Stores `bytes` as the description of `eid` in one write transaction: the first bytes stay,
+/// the same bytes again are [`MetadataPut::Same`], any others `Conflict("metadata_exists")`.
+/// The caller has checked that their hash is the election's nonce.
+pub fn put_metadata(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    bytes: &[u8],
+    title: Option<&str>,
+    now: i64,
+) -> Result<MetadataPut, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stored: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT bytes FROM election_metadata WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let out = match stored {
+        Some(b) if b == bytes => MetadataPut::Same,
+        Some(_) => return Err(HubStoreError::Conflict("metadata_exists")),
+        None => {
+            tx.execute(
+                "INSERT INTO election_metadata (election_id, bytes, title, stored_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![eid.as_slice(), bytes, title, now],
+            )?;
+            insert_claim(&tx, eid, bytes)?;
+            MetadataPut::Stored
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// The stored description bytes of `eid`.
+pub fn metadata(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT bytes FROM election_metadata WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))
+        .optional()?)
+}
+
+/// A warden session opened at `since` (unix ms).
+pub fn session_opened(conn: &Connection, id: &WardenId, since: i64) -> Result<(), HubStoreError> {
+    conn.execute(
+        "INSERT INTO warden_seen (warden_id, connected_since, last_seen) VALUES (?1, ?2, ?2)
+         ON CONFLICT (warden_id) DO UPDATE
+         SET connected_since = excluded.connected_since, last_seen = excluded.last_seen",
+        params![id.as_slice(), since],
+    )?;
+    Ok(())
+}
+
+/// The session opened at `since` closed at `now`; a newer session's row is left alone.
+pub fn session_closed(
+    conn: &Connection,
+    id: &WardenId,
+    since: i64,
+    now: i64,
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "UPDATE warden_seen SET connected_since = NULL, last_seen = max(last_seen, ?3)
+         WHERE warden_id = ?1 AND connected_since = ?2",
+        params![id.as_slice(), since, now],
+    )?;
+    Ok(())
+}
+
 // ------------------------------------------------------------------ async wrapper
 
 /// Read-only connections that serve HTTP reads beside the writer.
 pub const READ_CONNECTIONS: usize = 4;
+
+/// Read-only connections for the election workers alone, so that no HTTP read can keep a worker
+/// waiting: a few, so one long read (a window of held bodies, the log at the close) blocks no other.
+pub const WORKER_CONNECTIONS: usize = 4;
+
+/// Cached prepared statements per connection. One enqueued row cycles through about 20, and an
+/// LRU cache smaller than that cycle misses on every statement (rusqlite's default is 16).
+pub const STATEMENT_CACHE: usize = 128;
 
 /// Opens a read-only connection to the hub DB (WAL lets it read beside the writer).
 pub fn open_reader(path: &std::path::Path) -> Result<Connection, HubStoreError> {
@@ -2871,6 +4192,7 @@ pub fn open_reader(path: &std::path::Path) -> Result<Connection, HubStoreError> 
     )?;
     conn.pragma_update(None, "query_only", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     Ok(conn)
 }
 
@@ -2896,67 +4218,37 @@ impl Drop for Lent<'_> {
 struct Readers {
     idle: Mutex<Vec<Connection>>,
     permits: Arc<tokio::sync::Semaphore>,
+    total: u32,
 }
 
-/// The hub's single writing connection behind a mutex, and a small pool of read-only ones for
-/// the HTTP routes (SPEC.md "Sizing under load"), used only inside `spawn_blocking`. After the
-/// dead flag is set (kill, crash point, shutdown) every write is refused.
-#[derive(Clone)]
-pub struct Db {
-    conn: Arc<Mutex<Connection>>,
-    readers: Option<Arc<Readers>>,
-    dead: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Db {
-    /// Every read on the writer's connection.
-    pub fn new(conn: Connection, dead: Arc<std::sync::atomic::AtomicBool>) -> Db {
-        Db {
-            conn: Arc::new(Mutex::new(conn)),
-            readers: None,
-            dead,
-        }
+impl Readers {
+    fn of(idle: Vec<Connection>) -> Option<Arc<Readers>> {
+        let n = idle.len();
+        (n > 0).then(|| {
+            Arc::new(Readers {
+                idle: Mutex::new(idle),
+                permits: Arc::new(tokio::sync::Semaphore::new(n)),
+                total: u32::try_from(n).unwrap_or(u32::MAX),
+            })
+        })
     }
 
-    /// [`Db::new`] with `readers` serving [`Db::query`].
-    pub fn with_readers(
-        conn: Connection,
-        readers: Vec<Connection>,
-        dead: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Db {
-        let n = readers.len();
-        Db {
-            readers: (n > 0).then(|| {
-                Arc::new(Readers {
-                    idle: Mutex::new(readers),
-                    permits: Arc::new(tokio::sync::Semaphore::new(n)),
-                })
-            }),
-            ..Db::new(conn, dead)
-        }
-    }
-
-    /// A read on a read-only connection, which sees the last committed state and never waits
-    /// for the writer; on the writer's connection when the pool is empty.
-    pub async fn query<T, F>(&self, f: F) -> Result<T, HubError>
+    /// Runs `f` on the blocking pool with one connection, waiting for one to come back.
+    async fn run<T, F>(self: Arc<Self>, f: F) -> Result<T, HubError>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
-        let Some(readers) = self.readers.clone() else {
-            return self.read(f).await;
-        };
-        let Ok(permit) = readers.permits.clone().acquire_owned().await else {
+        let Ok(permit) = self.permits.clone().acquire_owned().await else {
             return Err(HubError::Stopped);
         };
-        let pool = readers.clone();
         tokio::task::spawn_blocking(move || {
             // A permit guarantees an idle connection. It lives in the closure and drops after
             // the guard returns the connection, also when the caller's future is dropped first.
             let _permit = permit;
             let lent = Lent {
-                conn: pool.idle.lock().unwrap_or_else(|p| p.into_inner()).pop(),
-                pool: &pool,
+                conn: self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop(),
+                pool: &self,
             };
             let conn = lent
                 .conn
@@ -2967,17 +4259,257 @@ impl Db {
         .await
         .map_err(|e| HubError::Join(e.to_string()))?
     }
+}
 
-    /// Runs a read-only closure on the blocking pool.
+/// The writer's page cache (SPEC.md "Sizing under load"): with less, a transaction writes pages to
+/// the WAL before it commits and reads them back. SQLite's default is 2,000 KiB.
+const WRITER_CACHE_KIB: i64 = 32 * 1024;
+
+/// The hub's single writing connection behind a mutex, and two small pools of read-only ones, for
+/// the HTTP routes and for the election workers (SPEC.md "Sizing under load"), used only inside
+/// `spawn_blocking`. After the dead flag is set (kill, crash point, shutdown) every write is refused.
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<Readers>>,
+    worker_readers: Option<Arc<Readers>>,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+    /// The writer's WAL, checked after every writer job ([`forced_restart`]).
+    wal: Option<Arc<WalWatch>>,
+    /// Test hook: a forced checkpoint after a job takes this much longer.
+    #[cfg(feature = "test-hooks")]
+    checkpoint_delay: Option<std::time::Duration>,
+    /// The body files, settled after every writer job ([`crate::store::after_job`]).
+    files: Arc<std::sync::OnceLock<Arc<crate::bodies::FileBodies>>>,
+    /// Set while [`drain_later`] runs, so one drainer at most.
+    draining: Arc<std::sync::atomic::AtomicBool>,
+    /// What held the writing connection since the last logged minute.
+    jobs: Arc<writer_jobs::WriterJobs>,
+}
+
+/// Drains `body_unlinks` a chunk at a time on the blocking pool, taking the writer's connection
+/// for each chunk only, until it is empty or the hub is dead.
+fn drain_later(
+    conn: Arc<Mutex<Connection>>,
+    files: Arc<crate::bodies::FileBodies>,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+    draining: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if draining.swap(true, SeqCst) {
+        return;
+    }
+    rt.spawn_blocking(move || {
+        let _done = DrainDone(draining);
+        loop {
+            let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
+            if dead.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            match after_job(&mut guard, &files) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, "body files not settled");
+                    return;
+                }
+            }
+            drop(guard);
+            std::thread::yield_now();
+        }
+    });
+}
+
+/// Clears the drainer's flag when it ends, by any path.
+struct DrainDone(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DrainDone {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Db {
+    /// Every read on the writer's connection.
+    pub fn new(conn: Connection, dead: Arc<std::sync::atomic::AtomicBool>) -> Db {
+        Db {
+            conn: Arc::new(Mutex::new(conn)),
+            readers: None,
+            worker_readers: None,
+            dead,
+            wal: None,
+            #[cfg(feature = "test-hooks")]
+            checkpoint_delay: None,
+            files: Arc::default(),
+            draining: Arc::default(),
+            jobs: Arc::default(),
+        }
+    }
+
+    /// Attaches the body files: the writer's connection gets the temporary trigger that notes
+    /// logged bodies, and every later job is followed by [`after_job`]. Its statement journals and
+    /// temporary tables stay in memory: they hold pages of the database, which must not reach the
+    /// system's temporary directory. Set first, as it drops what temporary tables there are.
+    pub fn attach_files(&self, files: Arc<crate::bodies::FileBodies>) -> Result<(), HubStoreError> {
+        let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pragma_update(None, "temp_store", "MEMORY")?;
+        guard.pragma_update(None, "cache_size", -WRITER_CACHE_KIB)?;
+        guard.execute_batch(BODY_LOGGED_TEMP)?;
+        files.set_dead(self.dead.clone());
+        let _ = self.files.set(files);
+        Ok(())
+    }
+
+    /// Logs what held the writing connection since the last call, by kind of job.
+    pub fn log_writer_minute(&self) {
+        self.jobs.log_minute();
+    }
+
+    /// Test hook: the kinds of writer jobs since the last logged minute, with their phases.
+    #[cfg(feature = "test-hooks")]
+    pub fn writer_kinds(&self) -> BTreeMap<&'static str, Vec<&'static str>> {
+        self.jobs.kinds()
+    }
+
+    /// The attached body files.
+    pub fn files(&self) -> Option<Arc<crate::bodies::FileBodies>> {
+        self.files.get().cloned()
+    }
+
+    /// The writer's dead flag.
+    pub fn dead_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.dead.clone()
+    }
+
+    /// A writing closure run on this thread, for the start-up steps before the hub serves.
+    pub fn write_now<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, HubStoreError>,
+    ) -> Result<T, HubStoreError> {
+        let mut guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        wal::take_erased();
+        let out = f(&mut guard);
+        if let Some(w) = &self.wal {
+            w.owe_if_erased();
+        }
+        out
+    }
+
+    /// [`Db::new`] with `readers` serving [`Db::query`].
+    pub fn with_readers(
+        conn: Connection,
+        readers: Vec<Connection>,
+        dead: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Db {
+        Db {
+            readers: Readers::of(readers),
+            ..Db::new(conn, dead)
+        }
+    }
+
+    /// [`Db`] with `readers` serving [`Db::worker_query`].
+    pub fn with_worker_readers(self, readers: Vec<Connection>) -> Db {
+        Db {
+            worker_readers: Readers::of(readers),
+            ..self
+        }
+    }
+
+    /// [`Db`] whose writer forces a RESTART after a job once `wal` passes [`WAL_POLICY`]'s bound.
+    pub fn with_wal(self, wal: Arc<WalWatch>) -> Db {
+        Db {
+            wal: Some(wal),
+            ..self
+        }
+    }
+
+    /// Test hook: each forced checkpoint after a writer job takes `d` longer.
+    #[cfg(feature = "test-hooks")]
+    pub fn with_checkpoint_delay(self, d: std::time::Duration) -> Db {
+        Db {
+            checkpoint_delay: Some(d),
+            ..self
+        }
+    }
+
+    /// Takes every reader of the pool until the guard drops, once the reads in progress end;
+    /// `None` without a pool.
+    pub async fn hold_readers(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let r = self.readers.as_ref()?;
+        r.permits.clone().acquire_many_owned(r.total).await.ok()
+    }
+
+    /// Takes every reader of both pools until the guards drop, once the reads in progress end. No
+    /// read waits for a permit or the writer while it holds one, so this cannot deadlock.
+    pub async fn hold_all_readers(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let mut held = Vec::from_iter(self.hold_readers().await);
+        if let Some(r) = self.worker_readers.as_ref() {
+            held.extend(r.permits.clone().acquire_many_owned(r.total).await);
+        }
+        held
+    }
+
+    /// A read on a read-only connection, which sees the last committed state and never waits
+    /// for the writer; on the writer's connection when the pool is empty.
+    pub async fn query<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        match self.readers.clone() {
+            Some(readers) => readers.run(f).await,
+            None => self.read(f).await,
+        }
+    }
+
+    /// An election worker's read, on the workers' own connections and in one snapshot, as if it
+    /// ran between two writer jobs. It sees every write the worker awaited, but not a job of
+    /// another task still running: a read that must follow one uses [`Db::read`].
+    pub async fn worker_query<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        match self.worker_readers.clone() {
+            Some(readers) => readers.run(|c| f(&*c.unchecked_transaction()?)).await,
+            None => self.read(f).await,
+        }
+    }
+
+    /// [`Db::worker_query`] for a closure that reads body files: a snapshot per statement, none
+    /// while it reads a file, so the WAL can start over meanwhile. Only for rows no other task
+    /// changes, as the bodies in a live election's queue or quarantine are to its worker.
+    pub async fn worker_query_bodies<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        match self.worker_readers.clone() {
+            Some(readers) => readers.run(f).await,
+            None => self.read(f).await,
+        }
+    }
+
+    /// Runs a read-only closure on the writer's connection, on the blocking pool.
     pub async fn read<T, F>(&self, f: F) -> Result<T, HubError>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
-        let conn = self.conn.clone();
+        let (conn, jobs) = (self.conn.clone(), self.jobs.clone());
         tokio::task::spawn_blocking(move || {
+            let asked = std::time::Instant::now();
             let guard = conn.lock().unwrap_or_else(|p| p.into_inner());
-            f(&guard).map_err(HubError::from)
+            let started = std::time::Instant::now();
+            let used = writer_jobs::WriterJobs::start();
+            let out = f(&guard).map_err(HubError::from);
+            let held = started.elapsed();
+            drop(guard);
+            jobs.end(writer_jobs::kind_of::<F>(), started - asked, held, used);
+            out
         })
         .await
         .map_err(|e| HubError::Join(e.to_string()))?
@@ -2989,25 +4521,75 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
-        let conn = self.conn.clone();
-        let dead = self.dead.clone();
+        Ok(self.write_held(f).await?.0)
+    }
+
+    /// [`Db::write`], with how long the job held the writer: from taking the connection to
+    /// after the forced checkpoint that may follow it, without the wait for the connection.
+    pub async fn write_held<T, F>(&self, f: F) -> Result<(T, std::time::Duration), HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        let (conn, wal) = (self.conn.clone(), self.wal.clone());
+        let (dead, draining) = (self.dead.clone(), self.draining.clone());
+        let (files, jobs) = (self.files.get().cloned(), self.jobs.clone());
+        #[cfg(feature = "test-hooks")]
+        let delay = self.checkpoint_delay;
         tokio::task::spawn_blocking(move || {
+            let asked = std::time::Instant::now();
             let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
+            let started = std::time::Instant::now();
+            let used = writer_jobs::WriterJobs::start();
             if dead.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(HubError::Stopped);
             }
-            f(&mut guard).map_err(HubError::from)
+            wal::take_erased();
+            let out = f(&mut guard).map_err(HubError::from);
+            if let Some(w) = &wal {
+                w.owe_if_erased();
+            }
+            if let Some(files) = files
+                && !dead.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                match writer_jobs::phase("settle", || after_job(&mut guard, &files)) {
+                    Ok(true) => drain_later(conn.clone(), files, dead.clone(), draining),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "body files not settled after a writer job")
+                    }
+                }
+            }
+            if let Some(w) = wal {
+                match writer_jobs::phase("checkpoint", || forced_restart(&guard, &w, WAL_POLICY)) {
+                    Err(e) => tracing::warn!(error = %e, "forced WAL checkpoint failed"),
+                    #[cfg(feature = "test-hooks")]
+                    Ok(true) => {
+                        if let Some(d) = delay {
+                            std::thread::sleep(d);
+                        }
+                    }
+                    Ok(_) => {}
+                }
+            }
+            let held = started.elapsed();
+            drop(guard);
+            jobs.end(writer_jobs::kind_of::<F>(), started - asked, held, used);
+            out.map(|v| (v, held))
         })
         .await
         .map_err(|e| HubError::Join(e.to_string()))?
     }
 
-    /// Waits until no closure holds the connection (used by kill/shutdown so nothing of this
+    /// Waits until no closure holds the connection and no body is being linked (used by kill/shutdown so nothing of this
     /// hub instance writes after they return).
     pub async fn quiesce(&self) {
-        let conn = self.conn.clone();
+        let (conn, files) = (self.conn.clone(), self.files());
         let _ = tokio::task::spawn_blocking(move || {
             drop(conn.lock().unwrap_or_else(|p| p.into_inner()));
+            if let Some(files) = files {
+                files.quiesce();
+            }
         })
         .await;
     }

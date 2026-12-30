@@ -1,0 +1,124 @@
+{
+  "name": "@vocdoni/wardens-sdk",
+  "version": "0.2.0",
+  "description": "TypeScript SDK for vocdoni-wardens: organize elections, cast ballots, issue CSP credentials, read a hub's explorer API and verify elections and receipts, on the protocol's Rust code compiled to WebAssembly",
+  "type": "module",
+  "main": "dist/index.node.cjs",
+  "module": "dist/index.mjs",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "guides",
+    "llms.txt",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "browser": {
+        "import": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.mjs"
+        },
+        "require": {
+          "types": "./dist/index.d.cts",
+          "default": "./dist/index.cjs"
+        }
+      },
+      "node": {
+        "import": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.node.mjs"
+        },
+        "require": {
+          "types": "./dist/index.d.cts",
+          "default": "./dist/index.node.cjs"
+        }
+      },
+      "default": {
+        "import": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.mjs"
+        },
+        "require": {
+          "types": "./dist/index.d.cts",
+          "default": "./dist/index.cjs"
+        }
+      }
+    },
+    "./worker": {
+      "browser": "./dist/worker.browser.mjs",
+      "node": "./dist/worker.node.mjs",
+      "default": "./dist/worker.browser.mjs"
+    },
+    "./wasm": "./dist/wardens_sdk_wasm_bg.wasm"
+  },
+  "imports": {
+    "#platform": {
+      "types": "./src/runtime/platform.browser.ts",
+      "node": "./src/runtime/platform.node.ts",
+      "default": "./src/runtime/platform.browser.ts"
+    },
+    "#wasm-glue": {
+      "types": "./src/runtime/glue.d.ts",
+      "default": "./wasm/wardens_sdk_wasm.js"
+    }
+  },
+  "scripts": {
+    "clean": "rimraf dist",
+    "build": "rimraf dist && rollup -c",
+    "dev": "rollup -c -w",
+    "lint": "tsc --noEmit && eslint . --ext .ts --max-warnings 0 && prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
+    "lint:fix": "eslint . --ext .ts --fix",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
+    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
+    "gen:api": "openapi-typescript ../../apps/explorer/openapi.json -o src/api/openapi.ts && prettier --write src/api/openapi.ts",
+    "gen:api:check": "openapi-typescript ../../apps/explorer/openapi.json | prettier --stdin-filepath src/api/openapi.ts | diff -u src/api/openapi.ts - && echo \"src/api/openapi.ts matches openapi.json\"",
+    "test": "vitest run --config vitest.unit.config.ts",
+    "test:unit": "vitest run --config vitest.unit.config.ts",
+    "test:loading": "vitest run --config vitest.loading.config.ts test/loading",
+    "test:browser": "vitest run --config vitest.loading.config.ts test/browser",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "test:conformance": "../../scripts/sdk-conformance.sh",
+    "gen:protocol": "node scripts/gen-protocol.mjs",
+    "gen:protocol:check": "node scripts/gen-protocol.mjs --check",
+    "size": "node scripts/size.mjs",
+    "wasm:dev": "../../scripts/sdk-wasm-build.sh production",
+    "docs:build": "node scripts/build-llms.mjs",
+    "docs:check": "node scripts/build-llms.mjs --check && node scripts/docs-check.mjs"
+  },
+  "keywords": [
+    "vocdoni",
+    "wardens",
+    "voting",
+    "post-quantum",
+    "verifiability",
+    "typescript",
+    "sdk",
+    "elections"
+  ],
+  "author": {
+    "name": "Vocdoni",
+    "email": "info@vocdoni.io",
+    "url": "https://vocdoni.io"
+  },
+  "license": "BUSL-1.1",
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": false,
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@typescript-eslint/eslint-plugin": "^6.21.0",
+    "@typescript-eslint/parser": "^6.21.0",
+    "esbuild": "^0.25.2",
+    "eslint": "^8.57.1",
+    "openapi-typescript": "^7.13.0",
+    "prettier": "^3.0.3",
+    "rimraf": "^5.0.1",
+    "rollup": "^4.0.0",
+    "rollup-plugin-dts": "^6.2.1",
+    "rollup-plugin-esbuild": "^6.2.1",
+    "typescript": "^5.6.3",
+    "vitest": "^5.0.5"
+  }
+}

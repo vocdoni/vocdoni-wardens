@@ -21,22 +21,27 @@ runs without TLS and must not be used for a real election.
 | Path | What lives there |
 |---|---|
 | `crates/wardens-crypto` | Goldilocks field, Shamir, ML-KEM-768, SLH-DSA, ML-DSA, hashing (`hash.rs`), the lattice commitment (`lattice/`: sampler, CDT table, NTT, matrix, commit, known answers). No IO |
-| `crates/wardens-protocol` | The protocol core, no IO: params and eligibility (`params.rs`), packages and envelopes (`package.rs`), admission and eligibility checks (`admission.rs`), batches and custody (`batch.rs`), ceremony, tally and counted set (`tally.rs`), freeze (`freeze.rs`), complaints (`complaint.rs`), credentials (`credential.rs`), wire types and error codes (`wire.rs`), chunked transfer, hash and signing tags (`tags.rs`) |
-| `crates/wardens-hub` | The hub: HTTP API (`api.rs`), warden sessions, election worker (`worker.rs`), sqlite store, scheduler, config. Binary `wardens-hub` |
-| `crates/wardens-node` | The warden: session, custody (`custody.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. Binary `warden` |
+| `crates/wardens-protocol` | The protocol core, no IO: params and eligibility (`params.rs`), packages and envelopes (`package.rs`), admission and eligibility checks (`admission.rs`), batches and custody (`batch.rs`), ceremony, tally and counted set (`tally.rs`), freeze (`freeze.rs`) and its proofs root (`proofs.rs`), body addresses (`body.rs`), complaints (`complaint.rs`), credentials (`credential.rs`), wire types and error codes (`wire.rs`), chunked transfer, hash and signing tags (`tags.rs`) |
+| `crates/wardens-hub` | The hub: HTTP API (`api.rs`, the body route in `api/bodies.rs`), body files (`bodies.rs`), warden sessions, election worker (`worker.rs`), sqlite store, scheduler, config. A library: the binary `wardens-hub` is built by `wardens-daemons` |
+| `crates/wardens-node` | The warden: session, custody (`custody.rs`), body check (`bodies.rs`), fetcher (`fetch.rs`) and verified-set writer (`record.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. A library: the binary `warden` is built by `wardens-daemons` |
 | `crates/wardens-sdk` | Organizer, voter, sequencer and verifier clients |
 | `crates/csp` | The credential service provider library (conditions, issuer, store) |
+| `crates/wardens-gate` | The voting app's mail and CSP service: invitations, ALTCHA challenges, credentials, limits. Binary `wardens-gate` |
 | `crates/wardens-ballot` | Ballot modes, policy and `ballot_rules`, packing, witness encoding, and the native `keccak_ref.rs` and `rq_ref.rs` references that only `wardens-complaint` uses; no Plonky3 |
 | `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
 | `crates/ballot-sumcheck-proof` | Sumcheck-based proof of the ballot STATEMENT behind a `pcs::Pcs` trait with four hash-based backends (p3's FRI, Basefold, Ligero, WHIR), two profiles each: five Libra-masked zero-checks and the linear claims bound through U-LIN (FRI) or a collapse sumcheck (the others). Its own `STATEMENT.md` is the relation; `BENCHMARK.md` compares every backend with `wardens-circuit`. Not in `default-members` |
 | `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
-| `crates/wardens-verified` | Binaries `wardens-hub-verified` and `warden-verified`, policy files |
+| `crates/wardens-daemons` | The only hub and warden binaries, `wardens-hub` and `warden`, with the `StarkValidator` and the complaint proofs always injected; the ballot policy comes with `CreateElection`, there are no policy directories |
+| `crates/wardens-sdk-wasm` | The SDK's wasm-bindgen exports (keys, organizer, voter, verifier); the TypeScript SDK loads it |
+| `crates/wardens-cli` | Binary `wardens-cli`: `verify election` (proofs checked unless `--no-proofs`) and `verify receipt` |
 | `crates/wardens-sim` | Simulator and load tester. Binary `wardens-sim` |
 | `crates/wardens-e2e`, `crates/wardens-e2e-verified` | End-to-end tests on real hubs and wardens |
+| `packages/wardens-sdk-js`, `packages/wardens-ui`, `apps/explorer`, `apps/votingapp` | The TypeScript SDK (README, `guides/`, `llms.txt`, `pnpm docs:check`), the UI code both apps share (theme, components, hub and trust handling, the lint and TypeScript base config), the web explorer and the demo voting app (creates verified elections and casts proven ballots on a test network), a pnpm workspace. The explorer API is [SPEC.md §13.5](SPEC.md#135-explorer-api) |
+| `docker/` | Images and compose files of the test network |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 minus its Poseidon files (`UPSTREAM.md`) |
-| `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, `upstream-src.diff`) |
-| `scripts/` | `wasm-kat.sh`, `wasm-bench.sh`, `fields-bench.sh`, `check-vendor.sh` |
+| `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md`, and the quotient-LDE deadlock fix and the compact openings of `0xB7` ballot proofs of its `UPSTREAM.md` (`upstream-src.diff`) |
+| `scripts/` | `wasm-kat.sh`, `wasm-bench.sh`, `fields-bench.sh`, `check-vendor.sh`, `sdk-wasm-build.sh`, `no-test-hooks.sh` |
 
 `docs/` (git-ignored) and `.delivery/` (excluded in `.git/info/exclude`) hold local notes and
 plans. Never commit them.
@@ -63,10 +68,10 @@ scripts/check-vendor.sh                         # each vendored crate equals ups
 Gotchas:
 
 - `default-members` in `Cargo.toml` lists the eight fast crates (`csp`, `wardens-crypto`,
-  `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-e2e`, `wardens-sim`).
-  A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`, `-complaint`,
-  `-verified`, `-e2e-verified`, `-wasm` and `ballot-sumcheck-proof`. Use `--workspace` or
-  `-p` for them.
+  `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-gate`,
+  `wardens-e2e`). A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`,
+  `-complaint`, `-daemons`, `-sim`, `-e2e-verified`, `-wasm` and `ballot-sumcheck-proof`. Use
+  `--workspace` or `-p` for them.
 - Proving tests need `--release`: debug builds prove slowly, and Plonky3's debug constraint checks
   panic instead of returning an error.
 - The e2e and SLH-DSA-heavy tests measure real time. Debug builds, or a loaded machine, can make
@@ -77,16 +82,19 @@ Gotchas:
 
   ```sh
   cargo test --release --all-features --locked -p csp -p wardens-crypto -p wardens-protocol \
-    -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-sim -- --test-threads=1
+    -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-gate -- --test-threads=1
   cargo test --release -p wardens-e2e --locked -- --test-threads=1
   cargo test --release --locked -p wardens-ballot -p wardens-circuit -p wardens-complaint \
-    -p wardens-verified -p wardens-e2e-verified -p wardens-wasm -p ballot-sumcheck-proof \
-    -- --test-threads=2
+    -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm \
+    -p ballot-sumcheck-proof -- --test-threads=2
+  # Concurrent provers on multithreaded Plonky3 (ignored by default, about 20 s).
+  cargo test --release --locked -p wardens-circuit --features parallel --test concurrent_provers \
+    -- --ignored
   ```
 
 - `scripts/wasm-kat.sh` builds the wasm library, wraps it with `wasm-bindgen` and runs
   `crates/wardens-wasm/kat.mjs`; it fails early if the CLI version differs from `Cargo.lock`.
-- Release binaries for deployment: `cargo build --release --locked -p wardens-verified --features
+- Release binaries for deployment: `cargo build --release --locked -p wardens-daemons --features
   parallel`, built on its own so the e2e crates' `test-hooks` feature is not unified in.
 
 ## Lint, exactly as CI runs it
@@ -95,6 +103,7 @@ Gotchas:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+ael check --strict </dev/null   # the AEL spec, see "AEL spec" below
 ```
 
 ## Code style and invariants
@@ -131,7 +140,8 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 - **Domain strings do not change.** `DOMAIN_PREFIX = "vocdoni-wardens v1 "` and every tag in
   `wardens_protocol::tags`; the lattice domains `DST_MATRIX_SEED`, `DST_MATRIX`, `DST_R` and
   `DST_KAT` in `wardens_crypto::lattice`; the seed header `0x76 0x02 0x06 i`
-  (`wardens_crypto::hash::seed_header`); `"vocdoni-wardens-stark v1 params"`,
+  (`wardens_crypto::hash::seed_header`) and the mask header `0x76 0x02 0x10 i` of the hub's stored
+  ciphertexts (`wardens_crypto::hash::mask_ct`); `"vocdoni-wardens-stark v1 params"`,
   `"vocdoni-wardens-stark v1 ballot rules"` and `"vocdoni-wardens-stark v1 setup"` in the STARK
   crates, which also use the hedge tags `stark-hedge` and `ballot-hedge` of `wardens_protocol::tags`.
   A new hash or signature gets a new tag; an existing one is never reused or edited, and a retired
@@ -155,6 +165,38 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
   code, or explain why the test is wrong and change it deliberately.
 - Run the tests of every crate you touch, in release for the STARK crates, plus fmt and both
   clippy runs.
+
+## AEL spec
+
+`.ael/` holds an [AEL](https://ael.sh) spec (KCL) of this repository: which component owns each
+file, the imports each may not make, the requirements, invariants and decisions behind the risky
+paths, and the tests that guard them. `ael check --strict` compares it with the code: ownership,
+forbidden imports, that every bound symbol and test exists, and that none changed since
+`.ael/ael.pins` was written. It does not run tests or prove prose; the test suites do that. It is a
+trial: keep the spec small (boundaries and the security invariants), not a copy of SPEC.md.
+
+Install the CLI at the release CI pins (`AEL_VERSION` in the `ael` job of
+`.github/workflows/ci.yml`) with `curl -fsSL https://ael.sh | AEL_VERSION=v0.3.0 sh`, and the agent
+skills with `ael skill install`.
+
+- Before editing a file on a risky path (hub API and explorer, custody and ciphertexts, the SDK
+  verifier and flow, the wasm exports, trust handling in the TypeScript SDK and explorer), run
+  `ael contract <file>`: it names the owner, the forbidden dependencies, the guarantees and the
+  test that guards each one. Do not break a listed guarantee; if the change needs to, say so and
+  update the spec in the same PR.
+- Before finishing, run `ael check --strict </dev/null`. CI runs it too. Exit 3 (`spec/readonly`)
+  means you edited the committed spec: that is expected only when the task asked for it, and the
+  person you work for reviews the change before it is committed.
+- A new crate, package or top-level directory needs an owner: add a `Component` and its
+  `impl.Bind` glob to `.ael/system.k`, with `uses`/`forbids` that match the real imports
+  (`ael vet` shows the live edges).
+- If you change a function or test the spec binds, `pin/needs-update` fires. Check that the claim
+  still holds and the test still asserts it, then ask the person you work for before running
+  `ael pin` or editing an existing claim. Commit `.ael/ael.pins` with the change and say in the PR
+  which claims you re-pinned. Never re-pin, delete a binding or weaken a claim only to make the
+  check pass.
+- Do not commit the skill copies `ael setup` writes (`.agents/skills/`, `.claude/skills/`); `ael
+  skill install` recreates them.
 
 ## Commits and pull requests
 
@@ -189,14 +231,19 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 - Secrets: a warden's `identity.key` and its per-election seeds in `<data_dir>/secrets/` (mode
   0600), voter and organizer signing keys, KEM shared keys, shares and the randomness `r`. Never
   log them, write new ones to disk, commit them or put them in test fixtures outside test code.
+  The one exception is `apps/votingapp`, a test-network demo that keeps its throwaway organizer
+  and voter seeds in the browser's localStorage and says so on its pages; no other code may.
 - Test-only hooks sit behind features that default builds never enable: `test-hooks` in
   `wardens-hub`, `wardens-node` and `wardens-sdk` (crash points, seed capture, tampering, skipped
   admission) and `test-complaints` in `wardens-protocol`. Keep every new hook behind them.
-- Release binaries carry no test hooks. CI builds `wardens-hub`, `warden`, `wardens-sim`,
-  `wardens-hub-verified` and `warden-verified` and fails if `strings` finds any of
+- Release binaries carry no test hooks and no test proof checker. CI builds `wardens-hub`, `warden`,
+  `wardens-sim`, `wardens-cli` and `wardens-gate` and fails if `strings` finds any of
   `AfterCustodyOffer`, `AfterPackagesStored`, `tamper_partial`, `ignore_ceremony`, `capture_seed`,
-  `skip_admission`, `open_delay`, `reopen_chunk_read` or `AfterFreezeReadys`. Add a new hook's name to
-  that check.
+  `skip_admission`, `open_delay`, `reopen_chunk_read`, `AfterFreezeReadys`, `AfterQueueSweep`,
+  `alter_offered_ct`, `alter_offered_cd`, `tamper_catch_up_cts`, `skip_ct_check`, `hold_purge` or the test proof checker's domain string
+  `wardens-test-proof-not-for-release` (`wardens_ballot::testing::DigestBoundProof`, behind the
+  `testing` feature, enabled only from dev-dependencies). Add a new hook's name to that check;
+  `scripts/no-test-hooks.sh --self-test` proves the check still fails on a build with the hooks on.
 - The trusted warden list is local configuration, never taken from the hub. Keep it that way in
   any new client code.
 - A hub creates elections only for the organizer keys of its allowlist (`--organizers`, or

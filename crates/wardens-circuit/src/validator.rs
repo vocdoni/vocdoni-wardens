@@ -1,13 +1,14 @@
-//! `StarkValidator`: the hub's `BallotValidator`. One instance serves every election
-//! of the hub; the operator registers each election's policy before the election is created
-//! and again after a restart. An unregistered election fails closed.
+//! `StarkValidator`: the daemons' `PolicyValidator`. One instance serves every election of a hub
+//! or warden, which registers each election's policy before creating or keying it and again
+//! after a restart. An unregistered election fails closed. `new` takes the current proof suite
+//! only; `auditing`, for verifiers of finished elections, also the legacy ones.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
 
-use wardens_ballot::packing::Packing;
-use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::params::{LEGACY_PROOF_SUITES, PROOF_SUITE, StarkElectionParams};
+use wardens_ballot::validator::{PolicyValidator, matches_policy};
 use wardens_protocol::ElectionId;
 use wardens_protocol::package::Package;
 use wardens_protocol::params::{CensusEntry, ElectionParams};
@@ -16,19 +17,56 @@ use wardens_protocol::validator::{BallotValidator, ValidityError};
 use crate::circuit::ElectionCircuit;
 use crate::statement::CircuitError;
 
-#[derive(Default)]
+const CURRENT: &[[u8; 2]] = &[PROOF_SUITE];
+const AUDITING: &[[u8; 2]] = &[
+    PROOF_SUITE,
+    LEGACY_PROOF_SUITES[0],
+    LEGACY_PROOF_SUITES[1],
+    LEGACY_PROOF_SUITES[2],
+    LEGACY_PROOF_SUITES[3],
+];
+const _: () = assert!(
+    LEGACY_PROOF_SUITES.len() == 4,
+    "AUDITING lists every legacy suite"
+);
+
 pub struct StarkValidator {
     elections: RwLock<HashMap<ElectionId, Arc<ElectionCircuit>>>,
+    suites: &'static [[u8; 2]],
+}
+
+impl Default for StarkValidator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StarkValidator {
+    /// The hub's, a warden's and the daemons': elections of the current suite only.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_suites(CURRENT)
     }
 
-    /// Validates `policy` and builds its circuit and setup once. Registering the same policy
-    /// again is a no-op; another policy for a registered election is refused.
+    /// The auditor's (SDK verifier, WASM, CLI): also earlier elections of a legacy suite.
+    pub fn auditing() -> Self {
+        Self::with_suites(AUDITING)
+    }
+
+    fn with_suites(suites: &'static [[u8; 2]]) -> Self {
+        Self {
+            elections: RwLock::default(),
+            suites,
+        }
+    }
+
+    /// Validates `policy` and builds its circuit and setup once; a policy of a suite this
+    /// validator does not take is refused. Registering the same policy again is a no-op; another
+    /// policy for a registered election is refused. Inherent, so it names the `CircuitError`;
+    /// [`PolicyValidator::register`] wraps it.
     pub fn register(&self, policy: StarkElectionParams) -> Result<(), CircuitError> {
+        if !self.suites.contains(&policy.suite()) {
+            return Err(CircuitError::Suite);
+        }
         let eid = policy.wardens.election_id;
         if let Some(c) = self.get(&eid) {
             return same(&c, &policy);
@@ -42,6 +80,18 @@ impl StarkValidator {
                 Ok(())
             }
         }
+    }
+
+    /// Registered elections.
+    pub fn len(&self) -> usize {
+        self.elections
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The registered circuit of `eid`.
@@ -61,27 +111,6 @@ fn invalid(why: &str) -> ValidityError {
     ValidityError::Invalid(why.into())
 }
 
-/// `params` are the registered policy's: its `ballot_rules`, its wardens params and its packing.
-fn matches_policy(
-    policy: &StarkElectionParams,
-    params: &ElectionParams,
-) -> Result<(), ValidityError> {
-    if params.ballot_rules != policy.rules_digest() {
-        return Err(invalid(
-            "election ballot_rules are not the registered policy's rules",
-        ));
-    }
-    if *params != policy.wardens {
-        return Err(invalid("election params differ from the registered policy"));
-    }
-    let packing = policy.packing();
-    let lane_max = packing.lane_max(Packing::slot_max(&policy.mode, policy.max_weight));
-    if params.num_fields != packing.lanes || params.max_value != lane_max {
-        return Err(invalid("election params do not match the policy packing"));
-    }
-    Ok(())
-}
-
 impl BallotValidator for StarkValidator {
     /// Never panics and never logs proof or package bytes. Refuses params whose `ballot_rules`
     /// are not the registered policy's; an eligibility `weight` outside `[1, max_weight]` is
@@ -97,7 +126,7 @@ impl BallotValidator for StarkValidator {
             .get(&params.election_id)
             .ok_or_else(|| invalid("election not registered"))?;
         let policy = c.params();
-        matches_policy(policy, params)?;
+        matches_policy(policy, params, self.suites)?;
         if weight == 0 || weight > policy.max_weight {
             return Err(invalid("weight outside [1, max_weight]"));
         }
@@ -109,22 +138,19 @@ impl BallotValidator for StarkValidator {
         }
     }
 
-    /// Only a verified election whose policy is registered and whose params are that policy's,
-    /// so the hub creates and a warden keys no election it would refuse ballots of.
+    /// Only an election whose policy is registered and whose params are that policy's, so the
+    /// hub creates and a warden keys no election it would refuse ballots of.
     fn serves(&self, params: &ElectionParams) -> Result<(), ValidityError> {
         let c = self
             .get(&params.election_id)
             .ok_or_else(|| invalid("election not registered"))?;
-        if !params.verified() {
-            return Err(invalid("election not verified"));
-        }
-        matches_policy(c.params(), params)
+        matches_policy(c.params(), params, self.suites)
     }
 
     /// The registered policy's `max_weight`, if its params are the election's.
     fn max_weight(&self, params: &ElectionParams) -> Option<u64> {
         let c = self.get(&params.election_id)?;
-        matches_policy(c.params(), params).ok()?;
+        matches_policy(c.params(), params, self.suites).ok()?;
         Some(c.params().max_weight)
     }
 
@@ -141,9 +167,21 @@ impl BallotValidator for StarkValidator {
         let c = self
             .get(&params.election_id)
             .ok_or_else(|| invalid("election not registered"))?;
-        matches_policy(c.params(), params)?;
+        matches_policy(c.params(), params, self.suites)?;
         c.params()
             .check_census(census)
             .map_err(|e| ValidityError::Invalid(format!("census: {e}")))
+    }
+}
+
+impl PolicyValidator for StarkValidator {
+    fn register(&self, policy: &StarkElectionParams) -> Result<(), ValidityError> {
+        StarkValidator::register(self, policy.clone())
+            .map_err(|e| ValidityError::Invalid(format!("policy: {e}")))
+    }
+
+    fn unregister(&self, election_id: &ElectionId) {
+        let mut map = self.elections.write().unwrap_or_else(|p| p.into_inner());
+        map.remove(election_id);
     }
 }

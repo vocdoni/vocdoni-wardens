@@ -22,6 +22,9 @@ max_proof_bytes=$((4 << 20))
 max_mem_bytes=${WASM_BENCH_MAX_MEM_BYTES:-$((1 << 30))}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+target=${CARGO_TARGET_DIR:-$root/target}
+# run.mjs resolves the package path from its own directory.
+case $target in /*) ;; *) target=$root/$target ;; esac
 
 want=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
 have=$(wasm-bindgen --version 2>/dev/null | awk '{print $2}' || true)
@@ -31,17 +34,17 @@ if [ "$have" != "$want" ]; then
 fi
 
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" \
-  cargo build --release -p wardens-wasm --lib --target wasm32-unknown-unknown
-pkg=target/wasm-pkg
+  cargo build --release --locked -p wardens-wasm --lib --target wasm32-unknown-unknown
+pkg=$target/wasm-pkg
 wasm-bindgen --target nodejs --out-dir "$pkg" \
-  target/wasm32-unknown-unknown/release/ballot_stark_wasm.wasm
+  "$target/wasm32-unknown-unknown/release/ballot_stark_wasm.wasm"
 
-fixture=target/wasm-fixture
-cargo run --release -q -p wardens-wasm --example fixture -- "$fixture" "$nu" "$theta" "$n" "$config"
-summary=$(node crates/wardens-wasm/run.mjs "$root/$pkg/ballot_stark_wasm.js" "$root/$fixture" "$runs" |
+fixture=$target/wasm-fixture
+cargo run --release --locked -q -p wardens-wasm --example fixture -- "$fixture" "$nu" "$theta" "$n" "$config"
+summary=$(node crates/wardens-wasm/run.mjs "$pkg/ballot_stark_wasm.js" "$fixture" "$runs" |
   tee /dev/stderr | tail -n 1)
-cargo run --release -q -p wardens-wasm --example verify -- "$fixture"
-cargo run --release -q -p wardens-wasm --example native -- "$fixture" "$runs"
+cargo run --release --locked -q -p wardens-wasm --example verify -- "$fixture"
+cargo run --release --locked -q -p wardens-wasm --example native -- "$fixture" "$runs"
 
 cold=$(sed -n 's/.*"cold_ms":\([0-9.]*\).*/\1/p' <<<"$summary")
 size=$(sed -n 's/.*"proof_bytes":\([0-9]*\).*/\1/p' <<<"$summary")

@@ -29,6 +29,7 @@ wardens-protocol.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+wardens-ballot = { workspace = true, features = ["testing"] }
 wardens-circuit = { workspace = true, features = ["security", "test-utils"] }
 # The independent implementation the tests cross-check against; `hazmat` for its deterministic
 # encapsulation. Not a library dependency.

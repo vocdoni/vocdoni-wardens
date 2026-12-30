@@ -30,6 +30,11 @@ pub fn transfer_digest(message: &[u8]) -> Digest {
     h(ht::TRANSFER, &[message])
 }
 
+/// [`transfer_digest`] of `head || tail`.
+pub fn transfer_digest_parts(head: &[u8], tail: &[u8]) -> Digest {
+    h(ht::TRANSFER, &[head, tail])
+}
+
 /// True if `message` must be sent in chunks.
 pub fn needs_chunks(message: &[u8]) -> bool {
     message.len() > CHUNK_BYTES
@@ -48,6 +53,33 @@ pub fn chunks(message: &[u8], digest: Digest) -> impl Iterator<Item = Chunk> + '
         };
         *offset += data.len() as u64;
         Some(c)
+    })
+}
+
+/// [`chunks`] of the message `head || tail`, without joining the two: a custody offer's shared
+/// envelopes and one warden's own ciphertexts (SPEC.md "Custody").
+pub fn chunks_of_parts<'a>(
+    head: &'a [u8],
+    tail: &'a [u8],
+    digest: Digest,
+) -> impl Iterator<Item = Chunk> + 'a {
+    let total = head.len() + tail.len();
+    (0..total.div_ceil(CHUNK_BYTES)).map(move |k| {
+        let (start, end) = (k * CHUNK_BYTES, ((k + 1) * CHUNK_BYTES).min(total));
+        let mut data = Vec::with_capacity(end - start);
+        if start < head.len() {
+            data.extend_from_slice(head.get(start..end.min(head.len())).unwrap_or_default());
+        }
+        if end > head.len() {
+            let from = start.saturating_sub(head.len());
+            data.extend_from_slice(tail.get(from..end - head.len()).unwrap_or_default());
+        }
+        Chunk {
+            total: total as u64,
+            digest,
+            offset: start as u64,
+            data,
+        }
     })
 }
 

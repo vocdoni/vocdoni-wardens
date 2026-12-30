@@ -16,8 +16,13 @@ pub enum NodeError {
     Crypto(#[from] wardens_protocol::crypto::CryptoError),
     #[error("decode: {0}")]
     Decode(#[from] wardens_protocol::error::DecodeError),
+    /// The hub answered with a status, size or body the warden cannot use.
     #[error("hub http: {0}")]
     Http(String),
+    /// No answer: connect, send or read failed, or the session is gone (SPEC.md
+    /// "Reconciliation": logged once per outage).
+    #[error("hub unreachable: {0}")]
+    Unreachable(String),
     #[error("hub answered {code:?}: {detail}")]
     Hub { code: ErrorCode, detail: String },
     #[error("catch-up verification failed: {0}")]
@@ -46,14 +51,16 @@ impl NodeError {
             NodeError::Refused { code, .. } => *code,
             NodeError::Verify(_) => ErrorCode::Conflict,
             NodeError::Store(StoreError::Halted(_)) => ErrorCode::ConflictingTallyInput,
-            NodeError::Store(StoreError::ManifestNotBound(_)) => ErrorCode::InvalidState,
+            NodeError::Store(StoreError::ManifestNotBound(_) | StoreError::Destroyed(_)) => {
+                ErrorCode::InvalidState
+            }
             NodeError::Store(StoreError::CommittedBatch(_) | StoreError::NotNext(_)) => {
                 ErrorCode::Conflict
             }
             NodeError::Store(StoreError::Duplicate { .. } | StoreError::VoterCap { .. }) => {
                 ErrorCode::BatchRejected
             }
-            NodeError::Store(StoreError::ValidatedFull { .. }) => ErrorCode::Busy,
+            NodeError::Store(StoreError::LowDisk(_)) => ErrorCode::Busy,
             _ => ErrorCode::Internal,
         }
     }

@@ -30,28 +30,30 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
-        ),
+        )
+        .batches_of(7),
     )
     .await;
     let census: Vec<u32> = (0..30).collect();
-    // (committee, theta, q, nf, max_value)
+    // (committee, theta, q, nf, largest vote)
     let shapes: [(&[usize], u8, u8, u8, u64); 3] = [
         (&[1, 2, 3], 2, 2, 1, 1),
         (&[4, 5, 6, 7, 8], 3, 4, 4, 5),
         (&[8, 2, 6, 4], 3, 3, 2, 9),
     ];
     let mut elections = Vec::new();
-    for (committee, theta, q, nf, max) in shapes {
+    for (committee, theta, q, nf, _) in shapes {
         elections.push(
-            c.create(c.spec(committee, theta, q, nf, max, 600), &census)
+            c.create(c.spec(committee, theta, q, nf, 600), &census)
                 .await,
         );
     }
     let mut all_votes = Vec::new();
-    for (k, e) in elections.iter().enumerate() {
-        let nf = usize::from(e.params.num_fields);
-        let max = e.params.max_value;
+    for (k, (e, shape)) in elections.iter().zip(shapes).enumerate() {
+        let (nf, max) = (usize::from(e.params.num_fields), shape.4);
         let votes: Vec<Vote> = census
             .iter()
             .map(|n| {

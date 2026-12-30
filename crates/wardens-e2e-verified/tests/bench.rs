@@ -7,12 +7,11 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Cluster, Setup, build_ballots, expected_tally};
+use common::{Cluster, Setup, build_ballots, expected_tally, receipt};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use wardens_ballot::mode::BallotMode;
 use wardens_complaint::wardens::WardensComplaintVerifier;
-use wardens_protocol::package::pkg_digest;
 use wardens_protocol::state::ElectionState;
 use wardens_sdk::{verify_ballot_counted_light, verify_ballot_counted_online};
 
@@ -67,7 +66,7 @@ async fn close_to_result(name: &str, nu: u8, theta: u8) {
     assert_eq!(fields, expected_tally(&e, &ballots));
     eprintln!("BENCH close_to_result nu={nu} theta={theta} ballots={VOTERS}: {ms:.0} ms");
 
-    let receipt = pkg_digest(&envelopes[0].package);
+    let receipt = receipt(&e, &envelopes[0].package);
     let (id, p) = (e.id(), &e.policy.wardens);
     let (before, t) = (c.client.bytes_received(), Instant::now());
     let light = verify_ballot_counted_light(&c.client, &id, &c.trusted, p, &receipt)

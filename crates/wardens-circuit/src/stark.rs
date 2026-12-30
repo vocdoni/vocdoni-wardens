@@ -15,7 +15,8 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_uni_stark::StarkGenericConfig;
 
 use crate::config::{
-    Challenge, Config, ConfigError, MIN_TABLE_HEIGHT, ProverConfig, PublicConfig, Val,
+    Challenge, Config, ConfigError, MIN_TABLE_HEIGHT, NUM_RANDOM_CODEWORDS, ProverConfig,
+    PublicConfig, Val,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +60,8 @@ where
 }
 
 /// [`setup`] with a LogUp packing budget per table (0: the free budget, which keeps the
-/// quotient chunk count). Also checks the multiplicity height bound `Σ weight·height < p`.
+/// quotient chunk count). Also checks the multiplicity height bound `Σ weight·height < p`. Under
+/// a compact config the setup keeps the preprocessed traces, which its verifier evaluates.
 pub fn setup_with_budgets<A>(
     cfg: &PublicConfig,
     airs: &[A],
@@ -69,7 +71,7 @@ pub fn setup_with_budgets<A>(
 where
     A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
 {
-    let log_blowup = cfg.log_blowup();
+    let (log_blowup, compact) = (cfg.log_blowup(), cfg.compact());
     let cfg = cfg.inner();
     if airs.len() != heights.len() || airs.len() != budgets.len() {
         return Err(StarkError::Shape);
@@ -81,10 +83,14 @@ where
             return Err(StarkError::Shape);
         }
     }
-    let pd = ProverData::from_airs_and_degrees_with_lookup_budgets(
+    let mut pd = ProverData::from_airs_and_degrees_with_lookup_budgets(
         cfg, airs, &bits, budgets, log_blowup,
     )
     .map_err(|e| StarkError::Setup(format!("{e:?}")))?;
+    if compact {
+        pd.common
+            .enable_compact_openings(airs, NUM_RANDOM_CODEWORDS);
+    }
     // batch-stark leaves the uniform-width check of every bus to the caller.
     check_bus_widths(&pd.common.lookups).map_err(|e| StarkError::Setup(e.to_string()))?;
     check_multiplicity_height_bound(&pd.common.lookups, heights)

@@ -63,7 +63,7 @@ pub enum ParamsError {
     UntrustedWarden,
     #[error("census is not sorted strictly ascending")]
     CensusOrder,
-    #[error("census weight is 0, over MAX_CENSUS_WEIGHT, or not 1 in an unverified election")]
+    #[error("census weight is 0 or over MAX_CENSUS_WEIGHT")]
     CensusWeight,
     #[error("census does not match the params' census root and size, or a CSP election has one")]
     CensusMismatch,
@@ -73,6 +73,8 @@ pub enum ParamsError {
     Signature(CryptoError),
     #[error("close issued before start, or more than CLOCK_SKEW ahead of this clock")]
     CloseTime,
+    #[error("FLAG_VERIFIED unset: every election is verified")]
+    NotVerified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -125,6 +127,10 @@ pub enum OpenError {
     BadTransport,
     #[error("warden index out of range")]
     Index,
+    /// The ciphertext given does not hash to the package's `cd_i`: a delivery fault, never a
+    /// claim about the voter (SPEC.md "Custody").
+    #[error("ciphertext does not match the package's cd_i")]
+    CtMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -153,6 +159,8 @@ pub enum CustodyError {
     WrongElection,
     #[error("empty batch")]
     EmptyBatch,
+    #[error("{got} acks, more than the {nu} committee members")]
+    TooManyAcks { got: usize, nu: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -179,7 +187,7 @@ pub enum TallyError {
     Signature(CryptoError),
     #[error("crypto: {0}")]
     Crypto(CryptoError),
-    #[error("exclusion set does not follow from the reports")]
+    #[error("exclusion set does not follow from the Ready messages")]
     ExclusionMismatch,
     #[error("counted set digest does not recompute from the log and the exclusion set")]
     CountedSetMismatch,
@@ -197,6 +205,12 @@ pub enum TallyError {
         digest: [u8; 32],
         reason: String,
     },
+    /// An earlier version's complaint with no ballot policy to admit it: no verdict.
+    #[error(
+        "complaint of index {index} against {digest:02x?}: the election's ballot policy is \
+         needed to check it"
+    )]
+    ComplaintNeedsPolicy { index: u8, digest: [u8; 32] },
     #[error("aggregate of index {index}: {reason}")]
     BadAggregate { index: u8, reason: String },
     #[error("the log holds {voters} distinct voter ids, over the voter cap {cap}")]
@@ -205,4 +219,8 @@ pub enum TallyError {
     SumsMismatch,
     #[error("counted-set proof does not open the counted-set digest")]
     BadCountedProof,
+    #[error("a freeze without a proofs root is verified, never signed")]
+    LegacyFreeze,
+    #[error("proofs root does not recompute from the counted bodies")]
+    ProofsRootMismatch,
 }

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use wardens_protocol::admission::{BatchCheckError, check_batch, check_batch_on};
-use wardens_protocol::package::{BallotEnvelope, Package, build_package};
-use wardens_protocol::params::{Census, ElectionParams, FLAG_VERIFIED, voter_id};
+use wardens_protocol::package::{BallotEnvelope, Package, PackageForm, build_package};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, voter_id};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
 /// Sleeps per proof; refuses a proof that starts with 0xFF.
@@ -27,14 +27,24 @@ impl BallotValidator for Slow {
             _ => Ok(()),
         }
     }
+
+    fn serves(&self, _: &ElectionParams) -> Result<(), ValidityError> {
+        Ok(())
+    }
+
+    fn max_weight(&self, _: &ElectionParams) -> Option<u64> {
+        None
+    }
+
+    fn check_census(&self, _: &ElectionParams, _: &[CensusEntry]) -> Result<(), ValidityError> {
+        Ok(())
+    }
 }
 
-/// A verified election's batch of `n` signed envelopes, one per voter, proof `[1]` each.
+/// A batch of `n` signed envelopes, one per voter, proof `[1]` each.
 fn batch(n: usize) -> (ElectionParams, Census, Vec<BallotEnvelope>) {
     let mut f = fixture(3, 2, 2, 1, n, 77);
-    // Same election id and layout: the packages parse under the verified params too.
-    let mut params = f.params.clone();
-    params.flags |= FLAG_VERIFIED;
+    let params = f.params.clone();
     let envelopes = f
         .voters
         .iter()
@@ -50,7 +60,7 @@ fn batch(n: usize) -> (ElectionParams, Census, Vec<BallotEnvelope>) {
                 &mut f.rng,
             )
             .unwrap();
-            let mut env = BallotEnvelope::sign(pkg, v, &mut f.rng).unwrap();
+            let mut env = BallotEnvelope::sign(&f.params, pkg, v, &mut f.rng).unwrap();
             env.validity_proof = Some(vec![1u8]);
             env
         })
@@ -63,14 +73,37 @@ fn batch(n: usize) -> (ElectionParams, Census, Vec<BallotEnvelope>) {
 fn proofs_are_checked_in_parallel() {
     let (params, census, envs) = batch(16);
     let t = Instant::now();
-    check_batch_on(&params, Some(&census), Some(&Slow), &envs, 1).unwrap();
+    check_batch_on(
+        &params,
+        Some(&census),
+        Some(&Slow),
+        &envs,
+        PackageForm::Full,
+        1,
+    )
+    .unwrap();
     let one = t.elapsed();
     let t = Instant::now();
-    check_batch_on(&params, Some(&census), Some(&Slow), &envs, 8).unwrap();
+    check_batch_on(
+        &params,
+        Some(&census),
+        Some(&Slow),
+        &envs,
+        PackageForm::Full,
+        8,
+    )
+    .unwrap();
     let eight = t.elapsed();
     assert!(one >= Duration::from_millis(16 * 40), "{one:?}");
     assert!(eight * 3 < one, "8 threads {eight:?}, 1 thread {one:?}");
-    check_batch(&params, Some(&census), Some(&Slow), &envs).unwrap();
+    check_batch(
+        &params,
+        Some(&census),
+        Some(&Slow),
+        &envs,
+        PackageForm::Full,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -80,7 +113,14 @@ fn the_lowest_failing_position_is_reported() {
         envs[i].validity_proof = Some(vec![0xFF]);
     }
     for threads in [1, 2, 3, 8, 16] {
-        let e = check_batch_on(&params, Some(&census), Some(&Slow), &envs, threads);
+        let e = check_batch_on(
+            &params,
+            Some(&census),
+            Some(&Slow),
+            &envs,
+            PackageForm::Full,
+            threads,
+        );
         assert_eq!(
             e,
             Err(BatchCheckError::Proof {

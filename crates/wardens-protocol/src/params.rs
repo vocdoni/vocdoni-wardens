@@ -19,7 +19,7 @@ use crate::{ElectionId, VoterId, WardenId};
 pub const PARAMS_VERSION: u8 = 5;
 pub const MAX_NU: u8 = 16;
 pub const MAX_FIELDS: u8 = 64;
-// Each field (unverified) or lane (verified) is one `t1` coefficient.
+// Each lane is one `t1` coefficient.
 const _: () = assert!(MAX_FIELDS as usize == wardens_crypto::lattice::MAX_LANES);
 pub const MAX_CENSUS: u32 = 1_000_000;
 // Every aggregate's norm bound `count·127` stays below `(p − 1)/2` and fits its i32 encoding.
@@ -37,8 +37,9 @@ pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
 /// disagree (SPEC.md "Secret lifecycle").
 pub const MAX_TALLY_DEADLINE: u64 = 24 * 3600;
 pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
-/// Verified mode: the hub and every warden refuse a package without a valid ballot proof, and an
-/// exclusion needs a valid complaint proof (SPEC.md "Verified mode").
+/// Mandatory: the hub and every warden refuse a package without a valid ballot proof, and an
+/// exclusion needs a valid complaint proof (SPEC.md "Verified mode"). `validate` refuses params
+/// without it; the bit stays so no params digest or vector changes.
 pub const FLAG_VERIFIED: u8 = 0x02;
 const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE | FLAG_VERIFIED;
 
@@ -106,7 +107,7 @@ pub struct CensusEntry {
 }
 
 impl CensusEntry {
-    /// An entry of weight 1, as every entry of an unverified election.
+    /// An entry of weight 1.
     pub fn unit(voter_id: VoterId) -> CensusEntry {
         CensusEntry {
             voter_id,
@@ -315,10 +316,6 @@ impl ElectionParams {
         self.flags & FLAG_ALLOW_THETA_ONE != 0
     }
 
-    pub fn verified(&self) -> bool {
-        self.flags & FLAG_VERIFIED != 0
-    }
-
     /// The voter cap `N`: at most this many distinct voter ids enter the log (census size or
     /// `max_voters`).
     pub fn voter_cap(&self) -> u32 {
@@ -376,6 +373,9 @@ impl ElectionParams {
         }
         if self.flags & !KNOWN_FLAGS != 0 {
             return Err(ParamsError::Flags);
+        }
+        if self.flags & FLAG_VERIFIED == 0 {
+            return Err(ParamsError::NotVerified);
         }
         if self.max_value == 0 {
             return Err(ParamsError::MaxValue);
@@ -464,17 +464,13 @@ impl ElectionParams {
     }
 
     /// Checks a census list against the census root and size (D2, D5.2); a CSP election has
-    /// no census. An unverified election has no proof that could bind a weight, so every weight
-    /// there must be 1.
+    /// no census.
     pub fn check_census(&self, entries: &[CensusEntry]) -> Result<(), ParamsError> {
         let Eligibility::Census { root, size } = &self.eligibility else {
             return Err(ParamsError::CensusMismatch);
         };
         if u32::try_from(entries.len()).ok() != Some(*size) {
             return Err(ParamsError::CensusMismatch);
-        }
-        if !self.verified() && entries.iter().any(|e| e.weight != 1) {
-            return Err(ParamsError::CensusWeight);
         }
         if census_root(entries)? != *root {
             return Err(ParamsError::CensusMismatch);

@@ -1,6 +1,7 @@
 //! `wardens-sim`: runs a complete election against a hub and wardens and reports metrics.
 #![forbid(unsafe_code)]
 
+mod build;
 mod inprocess;
 mod metrics;
 mod processes;
@@ -17,13 +18,17 @@ use wardens_protocol::params::CensusEntry;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use wardens_ballot::params::StarkElectionParams;
+use wardens_circuit::circuit::ElectionCircuit;
+use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::{UserSigningKey, WardenPublicKey};
 use wardens_protocol::params::TrustedWardens;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::routes;
+use wardens_sdk::metadata::{Layout, mode_of, parse_layout_spec};
 use wardens_sdk::{
     ElectionSpec, HubClient, Organizer, RetryPolicy, Sequencer, Voter, load_trusted_wardens,
-    verify_election,
+    verify_verified_election,
 };
 
 use crate::metrics::{DbSize, Metrics, aggregate_bench, check_share_bench, db_size};
@@ -64,16 +69,16 @@ struct RunArgs {
     theta: u8,
     #[arg(long)]
     q: u8,
+    /// Ballot layout and size, `<single|multiple|ranked|yesno>:<n>`; its mode is the election's.
     #[arg(long)]
-    nf: u8,
-    #[arg(long)]
-    max_value: u64,
+    ballot: String,
     #[arg(long)]
     voters: usize,
     /// Fraction of voters that vote a second time after the first pass.
     #[arg(long, default_value_t = 0.10)]
     revote: f64,
-    #[arg(long, default_value_t = 256)]
+    /// Ballots per submission; a proven envelope is about 0.5 MB, so 64 fit `MAX_BODY_BYTES`.
+    #[arg(long, default_value_t = 64)]
     batch: u32,
     #[arg(long, value_enum)]
     mode: Mode,
@@ -92,9 +97,10 @@ struct RunArgs {
     /// Hub ack timeout; generous because SLH-DSA signing is slow on a loaded machine.
     #[arg(long, default_value_t = 120)]
     ack_timeout_secs: u64,
-    /// Hub wait after the theta-th partial (the hub default is 10).
-    #[arg(long, default_value_t = 2)]
-    partial_grace_secs: u64,
+    /// Ballots proved at once before submission (default: a quarter of the cores; each proof is
+    /// multithreaded).
+    #[arg(long)]
+    build_threads: Option<usize>,
 }
 
 /// What the modes need to start a cluster.
@@ -103,7 +109,6 @@ pub struct ClusterOpts {
     pub nu: u8,
     pub batch: u32,
     pub ack_timeout_secs: u64,
-    pub partial_grace_secs: u64,
     /// Extra `wardens-hub` flags (processes mode only).
     pub hub_args: Vec<String>,
 }
@@ -130,6 +135,46 @@ impl Cluster {
     }
 }
 
+/// The `wardens-hub` argv (program name first) of a cluster in `work`; both backends use it, so
+/// they start the same hub.
+pub fn hub_argv(work: &Path, opts: &ClusterOpts, listen: &str) -> Vec<String> {
+    let path = |p: &str| work.join(p).display().to_string();
+    vec![
+        "wardens-hub".into(),
+        "--listen".into(),
+        listen.into(),
+        "--data-dir".into(),
+        path("hub"),
+        "--registry".into(),
+        path("registry.txt"),
+        "--max-batch".into(),
+        opts.batch
+            .max(wardens_protocol::wire::DEFAULT_MAX_BATCH)
+            .to_string(),
+        "--ack-timeout-secs".into(),
+        opts.ack_timeout_secs.to_string(),
+        // The simulator's organizers are throwaway keys.
+        "--allow-any-organizer".into(),
+    ]
+}
+
+/// The per-field tally of the hub's lane tally (the ballots are packed into lanes); empty if it
+/// does not decode, so a wrong or missing tally never equals an expected one.
+pub fn field_tally(policy: &StarkElectionParams, lanes: &[u64]) -> Vec<u64> {
+    (policy.packing().decode_tally(policy.mode.num_fields, lanes)).unwrap_or_default()
+}
+
+/// Threads for the cheap per-voter work (key derivation), one per core.
+pub fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// The ballots proved at once: `--build-threads`, else a quarter of the cores, as each proof is
+/// already multithreaded.
+pub fn build_threads(arg: Option<usize>) -> usize {
+    arg.unwrap_or_else(|| cores() / 4).max(1)
+}
+
 /// Writes `registry.txt` and `trusted.txt` (`<slh_pk hex> <name>` per line) in `work`; both
 /// binaries and the SDK read this format. Returns the trusted file path.
 pub fn write_lists(work: &Path, keys: &[WardenPublicKey]) -> Result<PathBuf> {
@@ -147,12 +192,15 @@ pub fn write_lists(work: &Path, keys: &[WardenPublicKey]) -> Result<PathBuf> {
     Ok(trusted)
 }
 
+/// Waits until the hub is ready: a starting hub answers its health with another status.
 pub async fn wait_health(hub_url: &str) -> Result<()> {
     let http = reqwest::Client::new();
     let url = format!("{hub_url}{}", routes::HEALTH);
     for _ in 0..200 {
         if let Ok(r) = http.get(&url).send().await
             && r.status().is_success()
+            && let Ok(body) = r.bytes().await
+            && serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|v| v["status"] == "ok")
         {
             return Ok(());
         }
@@ -202,6 +250,7 @@ pub fn prepare_work_dir(dir: &Path) -> Result<()> {
 /// to shut down.
 async fn drive(
     args: &RunArgs,
+    layout: &Layout,
     cluster: &Cluster,
     plan: &Plan,
     metrics: &mut Metrics,
@@ -210,16 +259,15 @@ async fn drive(
     let client = HubClient::new(&cluster.hub_url, Duration::from_secs(600))?;
     wait_wardens(&client, usize::from(args.nu)).await?;
 
-    // Voters and census.
-    let voters: Vec<Voter> = plan
-        .voter_seeds
-        .iter()
-        .map(|s| Voter::new(UserSigningKey::from_seed(s)))
-        .collect();
-    let census: Vec<_> = voters
-        .iter()
-        .map(|v| CensusEntry::unit(v.voter_id()))
-        .collect();
+    // The census; the keys are derived again, one per ballot, when each is built.
+    let census: Vec<_> = build::par_map(
+        plan.voter_seeds.len(),
+        build_threads(args.build_threads),
+        |i| {
+            let sk = UserSigningKey::from_seed(plan.voter_seeds.get(i)?);
+            Some(CensusEntry::unit(Voter::new(sk).voter_id()))
+        },
+    );
 
     let organizer = Organizer::new(
         UserSigningKey::generate(&mut wardens_crypto::os_rng()),
@@ -230,46 +278,40 @@ async fn drive(
         nu: args.nu,
         theta: args.theta,
         quorum_q: args.q,
-        num_fields: args.nf,
-        max_value: args.max_value,
+        mode: mode_of(layout),
+        max_weight: 1,
         start: now.saturating_sub(10),
         end: now + 24 * 3600,
         allow_theta_one: false,
-        verified: false,
-        ballot_rules: [0x52; 32],
         committee: None,
+        organizer_nonce: None,
     };
-    let params = organizer.create_election(spec, census, &trusted).await?;
-    let id = params.election_id;
+    let policy = organizer.create_election(spec, census, &trusted).await?;
+    let id = policy.wardens.election_id;
     let keys = organizer
         .wait_ready(&id, &trusted, Duration::from_secs(300))
         .await
         .context("key ceremony")?;
 
-    // Build every ballot with the OS CSPRNG, timing each one.
-    let ballots = plan.ballots.clone();
-    let keys_b = keys.clone();
-    let (envelopes, build_ms) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut out = Vec::with_capacity(ballots.len());
-        let mut ms = Vec::with_capacity(ballots.len());
-        for b in &ballots {
-            let voter = voters.get(b.voter).ok_or_else(|| anyhow!("voter index"))?;
-            let t = Instant::now();
-            let env = voter.build_ballot(&keys_b, &b.votes)?;
-            ms.push(t.elapsed().as_secs_f64() * 1e3);
-            out.push(env);
-        }
-        Ok((out, ms))
+    // Prove every ballot before the timed submission phase, on all build threads.
+    let (plan_b, keys_b, policy_b) = (plan.clone(), keys.clone(), policy.clone());
+    let threads = build_threads(args.build_threads);
+    let built = tokio::task::spawn_blocking(move || -> Result<_> {
+        let circuit = ElectionCircuit::new(policy_b).map_err(|e| anyhow!("circuit setup: {e}"))?;
+        build::build_all(&circuit, &keys_b, &plan_b, threads)
     })
     .await??;
-    metrics.build_ms = build_ms;
+    metrics.build_ms = built.build_ms;
+    metrics.proof_bytes = built.proof_bytes;
+    metrics.build_wall_secs = built.wall_secs;
+    let envelopes = built.envelopes;
     metrics.ballots = envelopes.len();
     if let Some(e) = envelopes.first() {
         metrics.package_bytes = e.package.len();
         metrics.envelope_bytes = e.package.len() + e.voter_pk.len() + e.voter_sig.len();
     }
 
-    // Submit in batches, sequentially; latency is submit -> verified certificate.
+    // Submit in batches, sequentially; latency is submit -> every envelope logged and certified.
     let sequencer = Sequencer::new(client.clone(), trusted.clone());
     let retry = RetryPolicy {
         attempts: 5,
@@ -282,7 +324,15 @@ async fn drive(
         let tail = rest.split_off(batch.min(rest.len()));
         let chunk = std::mem::replace(&mut rest, tail);
         let t = Instant::now();
-        sequencer.submit_batch(&keys, chunk, retry).await?;
+        let fates = sequencer
+            .submit_and_wait(&keys, chunk, retry, Duration::from_secs(600))
+            .await?;
+        if let Some(f) = fates
+            .iter()
+            .find(|f| !matches!(f, wardens_sdk::Fate::Logged { .. }))
+        {
+            bail!("a ballot was not logged: {f:?}");
+        }
         metrics.ack_ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
     metrics.submit_secs = phase.elapsed().as_secs_f64();
@@ -302,18 +352,21 @@ async fn drive(
     let hub_tally = result
         .result
         .as_ref()
-        .map(|r| r.tally.clone())
+        .map(|r| field_tally(&policy, &r.tally))
         .unwrap_or_default();
-    let (verified, detail) = match verify_election(&client, &id, &trusted).await {
-        Ok(o) => (
-            o.state == ElectionState::Finished && o.tally == expected,
-            format!(
-                "state {:?}, consistency {:?}, {} partials, {} excluded",
-                o.state, o.consistency, o.partials, o.excluded
+    let (verified, detail) =
+        match verify_verified_election(&client, &id, &trusted, &WardensComplaintVerifier, None)
+            .await
+        {
+            Ok(o) => (
+                o.state == ElectionState::Finished && field_tally(&policy, &o.tally) == expected,
+                format!(
+                    "state {:?}, consistency {:?}, {} partials, {} excluded",
+                    o.state, o.consistency, o.partials, o.excluded
+                ),
             ),
-        ),
-        Err(e) => (false, format!("error: {e}")),
-    };
+            Err(e) => (false, format!("error: {e}")),
+        };
     let ok = result.state == ElectionState::Finished && hub_tally == expected && verified;
     Ok(Outcome {
         expected,
@@ -324,24 +377,18 @@ async fn drive(
     })
 }
 
-async fn run(args: RunArgs) -> Result<bool> {
+async fn run(args: RunArgs) -> Result<Report> {
     if !(0.0..=1.0).contains(&args.revote) {
         bail!("--revote must be within 0..=1");
     }
     prepare_work_dir(&args.work_dir)?;
     let mut machine = MachineInfo::collect();
-    let plan = Plan::generate(
-        args.seed,
-        args.voters,
-        usize::from(args.nf),
-        args.max_value,
-        args.revote,
-    );
+    let layout = parse_layout_spec(&args.ballot).map_err(|e| anyhow!("--ballot: {e}"))?;
+    let plan = Plan::generate(args.seed, args.voters, &layout, args.revote);
     let opts = ClusterOpts {
         nu: args.nu,
         batch: args.batch,
         ack_timeout_secs: args.ack_timeout_secs,
-        partial_grace_secs: args.partial_grace_secs,
         hub_args: Vec::new(),
     };
     let cluster = match args.mode {
@@ -352,22 +399,19 @@ async fn run(args: RunArgs) -> Result<bool> {
     };
 
     let mut m = Metrics::default();
-    let outcome = drive(&args, &cluster, &plan, &mut m).await;
+    let outcome = drive(&args, &layout, &cluster, &plan, &mut m).await;
     if let Backend::InProcess(r) = &cluster.backend {
         m.open_nodes = r.open_time();
+        m.warden_bodies = Some(r.bodies());
     }
     cluster.shutdown().await;
     let outcome = outcome?;
 
     // Always benchmark check_share locally; in processes mode this is the only open time.
-    m.open_bench = Some(check_share_bench(
-        args.nu,
-        args.theta,
-        args.nf,
-        args.max_value,
-        1000,
-    )?);
-    m.aggregate_bench = Some(aggregate_bench(args.nf, 1000)?);
+    let nf = u8::try_from(layout.num_fields).context("fields")?;
+    let max_value = mode_of(&layout).max_value;
+    m.open_bench = Some(check_share_bench(args.nu, args.theta, nf, max_value, 1000)?);
+    m.aggregate_bench = Some(aggregate_bench(nf, 1000)?);
     machine.finish();
     let report = Report {
         date: report::today(),
@@ -376,8 +420,10 @@ async fn run(args: RunArgs) -> Result<bool> {
             nu: args.nu,
             theta: args.theta,
             q: args.q,
-            nf: args.nf,
-            max_value: args.max_value,
+            ballot: args.ballot.clone(),
+            nf: layout.num_fields,
+            max_value,
+            build_threads: build_threads(args.build_threads),
             voters: args.voters,
             revote: args.revote,
             revote_ballots: plan.revotes(),
@@ -387,7 +433,6 @@ async fn run(args: RunArgs) -> Result<bool> {
                 Mode::Processes => "processes".into(),
             },
             seed: args.seed,
-            partial_grace_secs: args.partial_grace_secs,
             ack_timeout_secs: args.ack_timeout_secs,
         },
         machine,
@@ -400,7 +445,7 @@ async fn run(args: RunArgs) -> Result<bool> {
     }
     std::fs::write(&args.out, &md).with_context(|| format!("writing {}", args.out.display()))?;
     println!("{md}");
-    Ok(report.outcome.ok)
+    Ok(report)
 }
 
 #[tokio::main]
@@ -412,7 +457,7 @@ async fn main() -> ExitCode {
         )
         .init();
     let r = match Cli::parse().cmd {
-        Cmd::Run(args) => run(args).await,
+        Cmd::Run(args) => run(args).await.map(|r| r.outcome.ok),
         Cmd::Stress(args) => stress::run(args).await,
     };
     match r {
@@ -428,5 +473,43 @@ async fn main() -> ExitCode {
             eprintln!("RESULT FAILED: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small `yesno:4` election in process: every ballot is proved for real and the hub's
+    /// tally equals the expected one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_run_with_real_proofs_tallies_the_expected_votes() {
+        let dir = std::env::temp_dir().join(format!("wardens-sim-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let out = dir.join("report.md");
+        let args = RunArgs::parse_from([
+            "run",
+            "--nu=3",
+            "--theta=2",
+            "--q=2",
+            "--ballot=yesno:4",
+            "--voters=12",
+            "--revote=0.25",
+            "--mode=in-process",
+            "--build-threads=2",
+            &format!("--work-dir={}", work.display()),
+            &format!("--out={}", out.display()),
+        ]);
+        let report = run(args).await.expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        let o = &report.outcome;
+        assert!(o.expected.iter().any(|&t| t > 0), "{:?}", o.expected);
+        assert_eq!(o.hub_tally, o.expected);
+        assert!(o.ok && o.verified, "{}", o.verify_detail);
+        let m = &report.metrics;
+        assert_eq!(m.ballots, 15);
+        assert_eq!(m.proof_bytes.len(), 15);
+        assert!(m.proof_bytes.iter().all(|&b| b > 0));
     }
 }

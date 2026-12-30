@@ -1,0 +1,9 @@
+# For `redocly lint apps/explorer/openapi.json` (CI job `explorer`). The explorer API is public and
+# unauthenticated by design, and every hub serves the document from its own URL.
+extends:
+  - recommended
+rules:
+  security-defined: off
+  no-empty-servers: off
+  # The generated operations have no summary yet: reported until the hub's handlers carry one.
+  operation-summary: warn

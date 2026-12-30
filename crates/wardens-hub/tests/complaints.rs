@@ -15,18 +15,18 @@ use wardens_protocol::complaint::{
     ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest,
     encode_complaint,
 };
-use wardens_protocol::package::{BallotEnvelope, Package, pkg_digest};
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::package::{BallotEnvelope, Package};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::validator::{BallotValidator, ValidityError};
+use wardens_protocol::validator::ValidityError;
 use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, CloseResponse, ErrorCode, HubToWarden, ManifestResponse,
-    PackageStatus, ReadyStatus, WardenToHub, decode, encode, routes,
+    CloseResponse, ErrorCode, HubToWarden, ManifestResponse, PackageStatus, ReadyStatus,
+    WardenToHub, routes,
 };
 
 struct AnyProof;
 
-impl BallotValidator for AnyProof {
+impl ProofCheck for AnyProof {
     fn check(
         &self,
         _: &ElectionParams,
@@ -90,8 +90,8 @@ impl Setup {
         let calls = Arc::new(AtomicUsize::new(0));
         let v = calls.clone();
         let c = Cluster::start(name, n, move |cfg| {
-            cfg.validator = Some(Arc::new(AnyProof));
-            cfg.complaint_verifier = Some(Arc::new(Scripted(v)));
+            cfg.validator = with_policies(AnyProof);
+            cfg.complaint_verifier = Arc::new(Scripted(v));
             cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
             cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
             cfg.timeouts.ceremony_timeout = sc(cfg.timeouts.ceremony_timeout);
@@ -99,10 +99,9 @@ impl Setup {
         })
         .await;
         for w in &c.wardens {
-            w.set_behavior(|b| b.report = false);
+            w.set_behavior(|b| b.ready = false);
         }
         let mut org = Org::new(21, &ElectionSpec::new(4, 2, 3, 1, 8));
-        org.params.flags |= FLAG_VERIFIED;
         let vks = c.ready(&mut org).await;
         Setup { c, org, vks, calls }
     }
@@ -113,24 +112,26 @@ impl Setup {
         e
     }
 
-    async fn submit(&self, envs: &[BallotEnvelope]) -> Result<BatchCommittedResponse, ApiError> {
-        let body = encode(&self.org.batch(envs.to_vec())).unwrap();
-        let (s, b) = self
-            .c
-            .http
-            .post(&routes::batches(&self.org.eid()), body)
+    /// Submits `envs` and waits until each left the queue: `Ok` once all are logged, else the
+    /// statuses (SPEC.md "Ingest queue").
+    async fn submit(&self, envs: &[BallotEnvelope]) -> Result<(), Vec<PackageStatus>> {
+        let r = (self.c.http)
+            .submit_settled(&self.org.params, &self.org.batch(envs.to_vec()))
             .await;
-        if s == 200 {
-            Ok(decode(&b).unwrap())
+        if r.statuses
+            .iter()
+            .all(|s| matches!(s, PackageStatus::Logged { .. }))
+        {
+            Ok(())
         } else {
-            Err(decode(&b).unwrap())
+            Err(r.statuses)
         }
     }
 
     /// Two held packages: wardens 0 and 1 NACK both.
     async fn two_held(&mut self) -> [BallotEnvelope; 2] {
         let b = [self.ballot(0), self.ballot(1)];
-        let ds: Vec<Digest> = b.iter().map(|e| pkg_digest(&e.package)).collect();
+        let ds: Vec<Digest> = b.iter().map(|e| self.org.digest(e)).collect();
         for w in 0..2 {
             let ds = ds.clone();
             self.c.wardens[w].set_behavior(|x| x.nack = ds);
@@ -143,12 +144,12 @@ impl Setup {
     }
 
     fn complaint(&self, index: u8, e: &BallotEnvelope, proof: &[u8]) -> WardenToHub {
-        let blob = encode_complaint(&ComplaintClaim::Malformed, proof);
-        upload(self.org.eid(), index, pkg_digest(&e.package), blob)
+        let blob = encode_complaint(&ComplaintClaim::Malformed, &self.org.ct(e, index), proof);
+        upload(self.org.eid(), index, self.org.digest(e), blob)
     }
 
     async fn status(&self, e: &BallotEnvelope) -> PackageStatus {
-        let path = routes::package(&self.org.eid(), &pkg_digest(&e.package));
+        let path = routes::package(&self.org.eid(), &self.org.digest(e));
         self.c.http.get_ok(&path).await
     }
 
@@ -240,8 +241,8 @@ async fn an_unsigned_complaint_upload_bans_nobody() {
     let WardenToHub::Complaint { sig: other, .. } = upload(
         s.org.eid(),
         2,
-        pkg_digest(&b[0].package),
-        encode_complaint(&ComplaintClaim::Malformed, INVALID),
+        s.org.digest(&b[0]),
+        encode_complaint(&ComplaintClaim::Malformed, &s.org.ct(&b[0], 2), INVALID),
     ) else {
         unreachable!()
     };
@@ -307,7 +308,7 @@ async fn a_re_proved_complaint_completes_the_ready_that_signs_it() {
         unreachable!()
     };
     let entry = ReadyEntry {
-        digest: pkg_digest(&b.package),
+        digest: s.org.digest(&b),
         proof_digest: complaint_digest(blob_b),
     };
     let ready = Ready::create(&m, 1, vec![entry], w.sk(), &mut os_rng()).unwrap();
@@ -339,6 +340,63 @@ async fn a_re_proved_complaint_completes_the_ready_that_signs_it() {
     s.c.kill().await;
 }
 
+/// S1: complaint and Ready answers take room in a byte budget of their own, so with it full they
+/// are `Busy` after `admission_wait`, and served once it frees.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complaint_and_ready_answers_wait_for_their_budget() {
+    let mut s = Setup::with("complaint-budget", 4, |cfg| {
+        cfg.admission_wait = Duration::from_millis(200);
+    })
+    .await;
+    let b = s.ballot(0);
+    s.submit(std::slice::from_ref(&b)).await.expect("logged");
+    let eid = s.org.eid();
+    let _: CloseResponse = s.c.http.post_ok(&routes::close(&eid), &s.org.close()).await;
+    let m =
+        s.c.http
+            .get_ok::<ManifestResponse>(&routes::manifest(&eid))
+            .await
+            .manifest;
+    let w = &s.c.wardens[0];
+    let upload = s.complaint(1, &b, &[0xB]);
+    let WardenToHub::Complaint { proof: blob, .. } = &upload else {
+        unreachable!()
+    };
+    let entry = ReadyEntry {
+        digest: s.org.digest(&b),
+        proof_digest: complaint_digest(blob),
+    };
+    let ready = Ready::create(&m, 1, vec![entry], w.sk(), &mut os_rng()).unwrap();
+    assert_eq!(w.send_initiated(upload).await, Some(HubToWarden::Ok));
+    assert_eq!(
+        w.send_initiated(WardenToHub::Ready(ready)).await,
+        Some(HubToWarden::Ok)
+    );
+    let paths = [
+        routes::complaint(&eid, 1, &entry.digest),
+        routes::ready(&eid, 1),
+    ];
+    let hub = s.c.hub.as_ref().unwrap();
+    let held = hub.hold_answer_budget().await;
+    for p in &paths {
+        let (status, body) = s.c.http.get(p).await;
+        assert_eq!(status, 503, "{p}");
+        let e: wardens_protocol::wire::ApiError = wardens_protocol::wire::decode(&body).unwrap();
+        assert_eq!(e.code, ErrorCode::Busy);
+    }
+    drop(held);
+    let mut served = Vec::new();
+    for p in &paths {
+        served.push(s.c.http.get(p).await.0);
+    }
+    assert_eq!(served, [200, 200]);
+    // Each answer gave its room back.
+    let all = tokio::time::timeout(Duration::from_secs(5), hub.hold_answer_budget()).await;
+    assert!(matches!(all, Ok(Some(_))));
+    s.c.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ready_and_a_complaint_from_outside_the_committee_are_unauthorized() {
     // Warden 4 is registered and connected but not in the committee.
@@ -352,7 +410,7 @@ async fn a_ready_and_a_complaint_from_outside_the_committee_are_unauthorized() {
     );
     assert_eq!(s.calls(), 0);
     let eid = s.org.eid();
-    let path = routes::complaint(&eid, 1, &pkg_digest(&b.package));
+    let path = routes::complaint(&eid, 1, &s.org.digest(&b));
     assert_eq!(s.c.http.get(&path).await.0, 404, "no complaint stored");
     let _: CloseResponse = s.c.http.post_ok(&routes::close(&eid), &s.org.close()).await;
     let m =
@@ -398,7 +456,7 @@ async fn unsigned_or_repeated_readys_do_not_delay_the_freeze() {
         };
         // Warden 4 lists a complaint it never uploads: its Ready stays incomplete.
         let entry = ReadyEntry {
-            digest: pkg_digest(&b.package),
+            digest: s.org.digest(&b),
             proof_digest: [7; 32],
         };
         let incomplete = ready(3, vec![entry]);

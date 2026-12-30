@@ -1,5 +1,6 @@
 //! Typed SDK errors.
 use thiserror::Error;
+use wardens_ballot::params::PolicyError;
 use wardens_crypto::CryptoError;
 use wardens_protocol::credential::CredentialError;
 use wardens_protocol::error::{
@@ -31,14 +32,8 @@ pub enum VerifyError {
     CertHead,
     #[error("no exclusion set published")]
     MissingExclusionSet,
-    #[error("exclusion set does not recompute from the frozen reports")]
-    ExclusionNotUnion,
-    #[error("exclusion set or report is bound to another manifest head")]
+    #[error("exclusion set is bound to another manifest head")]
     ManifestHeadMismatch,
-    #[error("duplicate exclusion report from index {0}")]
-    DuplicateReport(u8),
-    #[error("{got} frozen exclusion reports, theta is {theta}")]
-    TooFewReports { got: usize, theta: u8 },
     #[error("tally of field {field} is {value}, above the bound {bound} honest ballots allow")]
     TallyOutOfRange {
         field: usize,
@@ -59,8 +54,6 @@ pub enum VerifyError {
     ResultMismatch,
     #[error("failed state claimed but the partials are consistent")]
     FailureNotProven,
-    #[error("not a verified election")]
-    NotVerifiedElection,
     #[error("no freeze certificate published")]
     MissingFreezeCertificate,
     #[error("no freeze request published")]
@@ -78,10 +71,23 @@ pub enum VerifyError {
     DuplicateRecord(u8),
     #[error("batch {batch_no} position {position}: package digest or (voter_id, nonce) repeats")]
     RepeatedPackage { batch_no: u32, position: u32 },
-    #[error("a ballot audit needs the ballot proof of every logged package")]
-    MissingBallotProofs,
     #[error("batch {batch_no}: {reason}")]
     BallotProof { batch_no: u32, reason: String },
+    /// No body is served for a counted package: no verdict on its proof (`incomplete`).
+    #[error("body of counted package {} not served", hex::encode(.digest))]
+    BodyMissing { digest: [u8; 32] },
+    /// No listing of an excluded package has its complaint served as signed (not found, or
+    /// other bytes): no verdict on the exclusion (`incomplete`).
+    #[error("complaint of excluded package {} not served", hex::encode(.digest))]
+    ComplaintMissing { digest: [u8; 32] },
+    /// The hub lists a body for a counted package other than the one the freeze bound, and that
+    /// body's proof verifies.
+    #[error("counted package {} listed with a body other than the frozen one", hex::encode(.digest))]
+    Substituted { digest: [u8; 32] },
+    /// The body served for a counted package does not hash to its address, does not decode, or
+    /// is not that package signed by its voter.
+    #[error("body of counted package {}: {reason}", hex::encode(.digest))]
+    BadBody { digest: [u8; 32], reason: String },
     /// A logged package whose voter is not in the census or did not sign it.
     #[error("batch {batch_no} position {position}: {error:?}")]
     Ineligible {
@@ -100,7 +106,7 @@ pub enum VerifyError {
 pub enum NotCounted {
     #[error("a later package of the same voter replaced it")]
     Superseded,
-    /// In a verified election: a warden proved it unopenable with a valid complaint.
+    /// A warden proved it unopenable with a valid complaint.
     #[error("it is in the exclusion set")]
     Excluded,
     /// Light check: the certified counted set does not hold it; the full check says whether
@@ -120,6 +126,10 @@ pub enum ReceiptError {
     NotCounted(NotCounted),
     #[error("the election is {0:?}: no verified tally")]
     NoTally(ElectionState),
+    /// Light check: the authenticated params are not the receipt's. The receipt is unsigned, so
+    /// this proves nothing about the hub's data.
+    #[error("the receipt's params are not the election's authenticated params")]
+    ReceiptParams,
 }
 
 #[derive(Debug, Error)]
@@ -137,6 +147,10 @@ pub enum SdkError {
     Verify(#[from] VerifyError),
     #[error("params: {0}")]
     Params(#[from] ParamsError),
+    /// The ballot policy is refused: an invalid mode, a packing over 24 lanes, or policy bytes
+    /// that do not bind the election's signed params.
+    #[error("ballot policy: {0}")]
+    Policy(#[from] PolicyError),
     #[error("package: {0}")]
     Package(#[from] PackageError),
     #[error("crypto: {0}")]
@@ -151,6 +165,8 @@ pub enum SdkError {
     CommitteeUnavailable { needed: usize, available: usize },
     #[error("the election has no key set yet")]
     KeySetNotReady,
+    #[error("the election has no manifest yet: it is not closed")]
+    NotClosed,
     #[error("election failed: {0:?}")]
     ElectionFailed(ElectionState),
     #[error("timed out waiting for {0}")]
@@ -158,6 +174,10 @@ pub enum SdkError {
     /// The hub's response body exceeded the client's cap for that route.
     #[error("hub response larger than {limit} bytes")]
     ResponseTooLarge { limit: usize },
+    /// A verification code names params other than the election's: it is not this election's
+    /// receipt, which says nothing about the hub's data (the code is unsigned).
+    #[error("receipt_params_mismatch: the code's params are not the election's")]
+    ReceiptCodeParams,
     /// A background fetch task panicked or was cancelled.
     #[error("fetch task: {0}")]
     Task(String),
@@ -165,13 +185,14 @@ pub enum SdkError {
 
 impl SdkError {
     /// Busy, insufficient custody, a stopping hub and connection errors are worth retrying
-    /// (SPEC.md "What if wardens are down?"), and so is a 502, 503 or 504 without an `ApiError`
-    /// body, as a proxy or a hub answering with a code this build does not know sends.
+    /// (SPEC.md "What if wardens are down?"), and so is a 408, 502 to 504 or 520 to 524 without
+    /// an `ApiError` body, as a proxy or a hub answering with a code this build does not know
+    /// sends: a submission sent again is idempotent (SPEC.md "Ingest queue").
     pub fn is_retryable(&self) -> bool {
         match self {
             SdkError::Transport(_) => true,
             SdkError::Api(e) => e.code.is_retryable(),
-            SdkError::Http { status, .. } => matches!(status, 502..=504),
+            SdkError::Http { status, .. } => matches!(status, 408 | 502..=504 | 520..=524),
             _ => false,
         }
     }

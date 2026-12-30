@@ -4,11 +4,8 @@
 
 use std::time::Instant;
 
-use wardens_circuit::config::PROFILE;
 use wardens_complaint::native::{PublicKey, encrypt, g, stream_seed};
-use wardens_complaint::proof::{
-    COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES, Public, Statement,
-};
+use wardens_complaint::proof::{COMPLAINT, Public, Statement};
 use wardens_complaint::{Claim, prove_complaint, verify_complaint};
 use wardens_crypto::{KemDecapsKey, KemSeed};
 
@@ -94,8 +91,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let st = Statement::new(&p)?;
     let bits = wardens_complaint::security::bits(&st)?;
     println!(
-        "profile {PROFILE} (complaint batch PoW {COMPLAINT_BATCH_POW_BITS}, {COMPLAINT_NUM_QUERIES} queries), kind {}, threads \
+        "profile {} ({} queries, query / commit / batch PoW {} / {} / {}), kind {}, threads \
          {threads}, parallel {}, H(ek) {:02x?}",
+        COMPLAINT.fri.name,
+        COMPLAINT.fri.num_queries,
+        COMPLAINT.fri.query_pow_bits,
+        COMPLAINT.fri.commit_pow_bits,
+        COMPLAINT.batch_pow_bits,
         if a.malformed { "malformed" } else { "seed" },
         cfg!(feature = "parallel"),
         &pk.h_ek[..4],
@@ -139,8 +141,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("  proof {bytes} bytes, peak RSS {rss:.2} GB");
     println!(
-        "ROW|{PROFILE}|{threads}|{ps:.3}|{vs:.3}|{bytes}|{rss:.2}|{:.2}|{:.2}",
-        bits.conjectured, bits.proven
+        "ROW|{}|{threads}|{ps:.3}|{vs:.3}|{bytes}|{rss:.2}|{:.2}|{:.2}|{:.2}|{:.2}",
+        COMPLAINT.fri.name,
+        bits.conjectured,
+        bits.proven[0].weakest,
+        bits.proven[1].weakest,
+        bits.proven[2].weakest
     );
     Ok(())
 }

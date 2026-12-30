@@ -23,6 +23,50 @@ pub struct LiveHint {
     pub queued: usize,
 }
 
+/// Consecutive reconcile steps of one election that failed to reach the hub (SPEC.md
+/// "Reconciliation"); kept by the election's session worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FailureStreak(pub u32);
+
+impl FailureStreak {
+    /// Counts one transport failure.
+    pub fn note(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+}
+
+/// Whether the hub answers, across every election of this warden: an outage is logged at `warn`
+/// once, on its first failure, and its end once at `info` (SPEC.md "Reconciliation").
+#[derive(Debug, Default)]
+pub struct HubReach {
+    down_since: std::sync::Mutex<Option<std::time::Instant>>,
+    outages: std::sync::atomic::AtomicU64,
+}
+
+impl HubReach {
+    /// Counts one failure to reach the hub; `true` for the first of an outage.
+    pub fn failed(&self) -> bool {
+        let mut down = crate::locked(&self.down_since);
+        if down.is_some() {
+            return false;
+        }
+        *down = Some(std::time::Instant::now());
+        self.outages
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// The hub answered; how long it was unreachable when this ends an outage.
+    pub fn reached(&self) -> Option<std::time::Duration> {
+        crate::locked(&self.down_since).take().map(|t| t.elapsed())
+    }
+
+    /// Outages seen since start-up.
+    pub fn outages(&self) -> u64 {
+        self.outages.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// How a hinted reconcile treated the catch-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatchUpOutcome {
@@ -36,7 +80,43 @@ pub enum CatchUpOutcome {
     Unsynced,
 }
 
+/// No answer from the hub, or its `Unavailable` while it starts or stops: an outage, not a
+/// fault of the answer.
+pub(crate) fn unreachable(e: &NodeError) -> bool {
+    matches!(
+        e,
+        NodeError::Unreachable(_)
+            | NodeError::Hub {
+                code: ErrorCode::Unavailable,
+                ..
+            }
+    )
+}
+
 impl Core {
+    /// Logs a failed step of `eid`: one that could not reach the hub at `warn` only as the
+    /// first of an outage, else at `debug`; any other failure at `warn`.
+    pub(crate) fn hub_failed(&self, eid: &ElectionId, e: &NodeError, what: &str) {
+        if !unreachable(e) {
+            tracing::warn!(election = %hex32(eid), error = %e, "{what}");
+        } else if self.hub_reach.failed() {
+            tracing::warn!(election = %hex32(eid), error = %e, "{what}; hub unreachable, further failures at debug until it answers");
+        } else {
+            tracing::debug!(election = %hex32(eid), error = %e, "{what}");
+        }
+    }
+
+    /// The hub answered a request: logs the end of an outage.
+    pub(crate) fn hub_answered(&self) {
+        if let Some(d) = self.hub_reach.reached() {
+            tracing::info!(
+                secs = d.as_secs(),
+                "hub reachable again after {}s",
+                d.as_secs()
+            );
+        }
+    }
+
     /// D8 destruction: records the terminal state (if given, dropping pending entries) and the
     /// destruction durably first, so no seed load starts after it; then zeroes, fsyncs and unlinks
     /// the seed and fsyncs the directory. Idempotent; a row-less id only loses its orphan seed.
@@ -63,6 +143,8 @@ impl Core {
         if removed {
             tracing::info!(election = %hex32(eid), "election seed destroyed");
         }
+        // The public data goes in a separate step that never delays the seed (SPEC.md "Retention").
+        self.purge_wake.notify_one();
         Ok(())
     }
 
@@ -180,10 +262,32 @@ impl<A: HubApi> Node<A> {
         eid: &ElectionId,
         hint: Option<LiveHint>,
     ) -> (Vec<WardenToHub>, CatchUpOutcome) {
+        self.reconcile_counted(eid, hint, &mut FailureStreak::default())
+            .await
+    }
+
+    /// As [`Self::reconcile_hinted`]; `streak` counts the election's failures in a row to reach
+    /// the hub, which [`Core::hub_failed`] logs.
+    pub async fn reconcile_counted(
+        &self,
+        eid: &ElectionId,
+        hint: Option<LiveHint>,
+        streak: &mut FailureStreak,
+    ) -> (Vec<WardenToHub>, CatchUpOutcome) {
         let mut outcome = CatchUpOutcome::Unsynced;
-        match self.reconcile_inner(*eid, hint, &mut outcome).await {
+        let r = self.reconcile_inner(*eid, hint, &mut outcome).await;
+        if !r.as_ref().is_err_and(unreachable) {
+            *streak = FailureStreak::default();
+        }
+        match r {
             Ok(v) => (v, outcome),
             Err(NodeError::Stopped) => (Vec::new(), CatchUpOutcome::Unsynced),
+            Err(e) if unreachable(&e) => {
+                streak.note();
+                self.core
+                    .hub_failed(eid, &e, "reconciliation step failed: hub unreachable");
+                (Vec::new(), CatchUpOutcome::Unsynced)
+            }
             Err(e) => {
                 tracing::warn!(election = %hex32(eid), error = %e, "reconciliation step failed");
                 (Vec::new(), CatchUpOutcome::Unsynced)
@@ -216,6 +320,7 @@ impl<A: HubApi> Node<A> {
             return Ok(Vec::new());
         }
         let info = self.api.election(&eid).await?;
+        self.core.hub_answered();
         if info.state.is_terminal() {
             let (core, state, sig) = (self.core.clone(), info.state, info.close_sig);
             if !blocking(move || core.destroy_if_closed(&eid, state, sig.as_ref())).await? {
@@ -239,8 +344,13 @@ impl<A: HubApi> Node<A> {
             Outcome::Silent => Vec::new(),
         };
         // Retries failed complaint proofs, and resumes proving after a restart.
-        if row.params.verified() {
-            self.core.kick_prover(eid);
+        self.core.kick_prover(eid);
+        // SPEC.md "Custody": own ciphertexts are repaired apart from the log, also after the close.
+        if matches!(info.state, ElectionState::Closing | ElectionState::Tallying)
+            && let Err(e) = self.repair_own_cts(&row).await
+        {
+            self.core
+                .hub_failed(&eid, &e, "own ciphertext repair failed");
         }
         match info.state {
             ElectionState::KeyCeremony => Ok(Vec::new()),
@@ -277,30 +387,22 @@ impl<A: HubApi> Node<A> {
             ElectionState::Tallying => {
                 let mut out = Vec::new();
                 if let Some(m) = self.api.manifest(&eid).await? {
+                    // A late Ready or progress still goes to the hub.
                     let o = self.on_tally_start(&m, info.close_sig.as_ref()).await?;
-                    // A late Ready or progress still goes to the hub; a report is not needed.
-                    if row.params.verified() {
-                        out.extend(reply(o));
-                    }
+                    out.extend(reply(o));
                 }
-                if row.params.verified() {
-                    // Publish under a certificate (acked or not); before one exists, ack the
-                    // freeze or re-send the stored ack.
-                    let freeze = self.api.freeze(&eid).await?;
-                    if let Some(cert) = freeze.certificate {
-                        out.extend(reply(self.on_freeze_certificate(&cert).await?));
-                        return Ok(out);
-                    }
-                    if let Some(summary) = freeze.summary {
-                        let req = self.fetch_freeze_request(&eid, summary).await?;
-                        out.extend(reply(self.on_freeze_request(&req).await?));
-                    }
+                // Publish under a certificate (acked or not); before one exists, ack the
+                // freeze or re-send the stored ack.
+                let freeze = self.api.freeze(&eid).await?;
+                if let Some(cert) = freeze.certificate {
+                    out.extend(reply(self.on_freeze_certificate(&cert).await?));
                     return Ok(out);
                 }
-                match self.api.exclusions(&eid).await?.set {
-                    Some(set) => Ok(reply(self.on_exclusion_set(&set).await?)),
-                    None => Ok(Vec::new()),
+                if let Some(summary) = freeze.summary {
+                    let req = self.fetch_freeze_request(&eid, summary).await?;
+                    out.extend(reply(self.on_freeze_request(&req).await?));
                 }
+                Ok(out)
             }
             // Destroyed above.
             ElectionState::Finished | ElectionState::Failed(_) => Ok(Vec::new()),

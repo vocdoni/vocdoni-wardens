@@ -201,7 +201,7 @@ fn zero_batch_election_tallies_to_zero_vector() {
     let zero = vec![Fp::ZERO; 4];
     let p: Vec<(u8, Vec<Fp>)> = (1..=3).map(|i| (i, zero.clone())).collect();
     assert_eq!(compute_tally(2, 4, &p).unwrap().tally, vec![0; 4]);
-    let set = ExclusionSet::from_reports([1; 32], [2; 32], &[]);
+    let set = ExclusionSet::from_digests([1; 32], [2; 32], []);
     assert!(set.excluded.is_empty());
     set.check().unwrap();
 }
@@ -211,28 +211,12 @@ fn signed_tally_messages_and_exclusion_set() {
     let mut f = fixture(3, 2, 2, 2, 1, 30);
     let eid = f.params.election_id;
     let head = [5u8; 32];
-    let r1 = ExclusionReport::create(
-        eid,
-        1,
-        head,
-        vec![[9; 32], [3; 32], [9; 32]],
-        &f.wardens[0],
-        &mut f.rng,
-    )
-    .unwrap();
-    assert_eq!(r1.bad, vec![[3; 32], [9; 32]]);
-    r1.verify(&f.params, &f.trusted).unwrap();
-    let r2 =
-        ExclusionReport::create(eid, 2, head, vec![[4; 32]], &f.wardens[1], &mut f.rng).unwrap();
-    let set = ExclusionSet::from_reports(eid, head, &[r1.clone(), r2]);
+    let set = ExclusionSet::from_digests(eid, head, [[9; 32], [3; 32], [9; 32], [4; 32]]);
     assert_eq!(set.excluded, vec![[3; 32], [4; 32], [9; 32]]);
     set.check().unwrap();
     let mut bad = set.clone();
     bad.excluded.swap(0, 1);
     assert_eq!(bad.check(), Err(TallyError::BadExclusionSet));
-    let mut unsorted = r1.clone();
-    unsorted.bad.reverse();
-    assert!(unsorted.verify(&f.params, &f.trusted).is_err());
 
     let mut sums = wardens_crypto::lattice::OpeningSum::new(2);
     sums.add(&wardens_crypto::lattice::Opening {
@@ -277,32 +261,5 @@ fn signed_tally_messages_and_exclusion_set() {
     assert_eq!(
         tally_partials(&f.params, &[p, other]),
         Err(TallyError::MismatchedInputs)
-    );
-}
-
-#[test]
-fn exclusion_threshold_counts_distinct_reporters() {
-    let report = |index: u8, bad: Vec<[u8; 32]>| ExclusionReport {
-        election_id: [1; 32],
-        index,
-        manifest_head: [2; 32],
-        bad,
-        sig: vec![],
-    };
-    // d7 by 1 and 2, d8 by 1, 2 and 3, d9 by warden 1 twice (counts once).
-    let reports = [
-        report(1, vec![[7; 32], [8; 32], [9; 32]]),
-        report(2, vec![[7; 32], [8; 32]]),
-        report(3, vec![[8; 32]]),
-        report(1, vec![[9; 32]]),
-    ];
-    let at = |n| ExclusionSet::from_reports_min([1; 32], [2; 32], &reports, n).excluded;
-    assert_eq!(at(1), vec![[7; 32], [8; 32], [9; 32]]);
-    assert_eq!(at(2), vec![[7; 32], [8; 32]]);
-    assert_eq!(at(3), vec![[8; 32]]);
-    assert!(at(4).is_empty());
-    assert_eq!(
-        ExclusionSet::from_reports([1; 32], [2; 32], &reports),
-        ExclusionSet::from_reports_min([1; 32], [2; 32], &reports, 1)
     );
 }

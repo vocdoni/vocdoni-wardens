@@ -10,7 +10,10 @@ use wardens_crypto::lattice::{
     ZETAS, ZETAS_INV, check, check_aggregate, commit, decode_r, expand_r, intt, kat, matrix_seed,
     ntt, opens, pointwise_acc, profile_bytes,
 };
-use wardens_crypto::{Fp, P, SHAKE_KIND_SEED, SharedKey, h, lattice_seed, seed_header};
+use wardens_crypto::{
+    CT_LEN, Fp, P, SHAKE_KIND_CT_MASK, SHAKE_KIND_SEED, SharedKey, h, lattice_seed, mask_ct,
+    seed_header,
+};
 
 fn random_poly(rng: &mut ChaCha20Rng) -> Poly {
     core::array::from_fn(|_| Fp::from_u64_reduced(rng.random()))
@@ -315,10 +318,68 @@ fn sampler_frequencies_match_the_table() {
 }
 
 #[test]
+fn mask_kind_differs_from_every_used_kind() {
+    assert_eq!(SHAKE_KIND_CT_MASK, 0x10);
+    for used in [
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+    ] {
+        assert_ne!(SHAKE_KIND_CT_MASK, used);
+    }
+}
+
+/// Python's `hashlib.shake_256` over the same 68 bytes.
+const PINNED_MASK: [u8; 16] = [
+    0x01, 0xa4, 0x5f, 0x39, 0xa1, 0xd9, 0xf8, 0x98, 0xef, 0x19, 0xd4, 0x99, 0xb6, 0xcc, 0x68, 0x95,
+];
+
+/// The stream is SHAKE256 of the 68 bytes written out here (stored rows depend on it), its own
+/// inverse, and another one for another key, digest or index.
+#[test]
+fn the_ciphertext_mask_is_pinned() {
+    use shake::{ExtendableOutput, Shake256, Update, XofReader};
+    let (key, digest) = ([0x51; 32], [0x52; 32]);
+    let stream = |k: [u8; 32], d: [u8; 32], i: u8| {
+        let mut ct = [0u8; CT_LEN];
+        mask_ct(&k, &d, i, &mut ct);
+        ct
+    };
+    let base = stream(key, digest, 3);
+    let mut x = Shake256::default();
+    x.update(&[&[0x76, 0x02, 0x10, 3][..], &key, &digest].concat());
+    let mut want = [0u8; CT_LEN];
+    x.finalize_xof().read(&mut want);
+    assert_eq!(base, want);
+    assert_eq!(base[..16], PINNED_MASK);
+    assert_ne!(base, stream([0x50; 32], digest, 3));
+    assert_ne!(base, stream(key, [0x53; 32], 3));
+    assert_ne!(base, stream(key, digest, 4));
+    let plain: [u8; CT_LEN] = std::array::from_fn(|k| k as u8);
+    let mut ct = plain;
+    mask_ct(&key, &digest, 3, &mut ct);
+    assert_ne!(ct, plain);
+    mask_ct(&key, &digest, 3, &mut ct);
+    assert_eq!(ct, plain);
+}
+
+/// Cost of one mask (`cargo test --release -p wardens-crypto --test lattice -- --ignored
+/// mask_cost --nocapture`).
+#[test]
+#[ignore = "a measurement"]
+fn mask_cost() {
+    let mut ct = [0u8; CT_LEN];
+    let n = 200_000u32;
+    let t = std::time::Instant::now();
+    for k in 0..n {
+        mask_ct(&[k as u8; 32], &[7; 32], 1, &mut ct);
+    }
+    println!("{:?} per ciphertext ({})", t.elapsed() / n, ct[0]);
+}
+
+#[test]
 fn seed_kind_differs_from_every_used_kind() {
     assert_eq!(SHAKE_KIND_SEED, 0x06);
     for used in [
-        0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
     ] {
         assert_ne!(SHAKE_KIND_SEED, used);
     }

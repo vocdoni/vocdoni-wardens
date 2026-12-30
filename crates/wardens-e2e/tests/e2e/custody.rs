@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use wardens_crypto::os_rng;
 use wardens_hub::HubTimeouts;
-use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, package_digests};
+use wardens_node::hooks::NodeHooks;
+use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest};
 use wardens_protocol::error::CustodyError;
-use wardens_protocol::package::pkg_digest;
 use wardens_protocol::state::ElectionState;
 use wardens_sdk::{VerifyError, verify_certificate_offline};
 
@@ -28,45 +28,48 @@ fn timeouts() -> HubTimeouts {
         nack_grace: Duration::from_millis(300),
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
+        offer_backoff: Duration::from_millis(500),
+        offer_backoff_max: Duration::from_secs(5),
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_e07_corrupted_ct_excluded_revote_counts() {
-    let c = Cluster::start("e07", ClusterConfig::new(3, timeouts())).await;
+    // Warden 2 acks without opening (as if offline at the admission), so the bad packages are
+    // logged and its proven complaints exclude them at the freeze.
+    let mut hooks = vec![NodeHooks::default(); 3];
+    hooks[1].skip_custody_open = true;
+    let c = Cluster::start(
+        "e07",
+        ClusterConfig {
+            node_hooks: hooks,
+            ..ClusterConfig::new(3, timeouts())
+        },
+    )
+    .await;
     let voters: Vec<u32> = (0..12).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     // Voters 10 and 11 vote 1 with a ciphertext corrupted toward warden 2; voter 11 later
     // revotes 1 validly, voter 10 does not.
     let honest: Vec<Vote> = (0..10).map(|n| (n, vec![u64::from(n % 2)])).collect();
     let mut b1 = build_ballots(&e.keys, &honest).await;
     let bad10 = build_corrupt_ballot(&e.keys, 10, vec![1], vec![2]).await;
     let bad11 = build_corrupt_ballot(&e.keys, 11, vec![1], vec![2]).await;
-    let bad = [pkg_digest(&bad10.package), pkg_digest(&bad11.package)];
+    let bad = [digest_of(&bad10.package), digest_of(&bad11.package)];
     b1.push(bad10);
     b1.push(bad11);
     c.submit(&e, b1).await;
     let revote = build_ballots(&e.keys, &[(11, vec![1])]).await;
-    let revote_digest = pkg_digest(&revote[0].package);
+    let revote_digest = digest_of(&revote[0].package);
     c.submit(&e, revote).await;
     c.close(&e).await;
 
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    // Only a voter's last package needs excluding: voter 11's revote supersedes its bad one.
     let ex = c.client().exclusions(&e.id).await.unwrap();
-    let mut want = bad.to_vec();
-    want.sort_unstable();
-    assert_eq!(ex.set.as_ref().unwrap().excluded, want);
+    assert_eq!(ex.set.as_ref().unwrap().excluded, [bad[0]]);
     assert!(!ex.set.unwrap().excluded.contains(&revote_digest));
-    // Only warden 2 reported them.
-    for rep in &ex.frozen_reports {
-        assert_eq!(
-            rep.bad.is_empty(),
-            rep.index != 2,
-            "report of {}",
-            rep.index
-        );
-    }
     let mut all = honest.clone();
     all.push((11, vec![1]));
     let expected = expected_tally(1, &all, &[]);
@@ -77,7 +80,7 @@ async fn ac_e07_corrupted_ct_excluded_revote_counts() {
     );
     assert_eq!(r.result.unwrap().tally, expected);
     let out = c.assert_verified(&e, &expected).await;
-    assert_eq!(out.excluded, 2);
+    assert_eq!(out.excluded, 1);
     c.shutdown().await;
 }
 
@@ -85,10 +88,13 @@ async fn ac_e07_corrupted_ct_excluded_revote_counts() {
 async fn ac_e10_certificate_offline_verification() {
     let c = Cluster::start("e10", ClusterConfig::new(3, timeouts())).await;
     let voters: Vec<u32> = (0..20).collect();
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
     let ballots = build_ballots(&e.keys, &votes).await;
-    let packages: Vec<Vec<u8>> = ballots[..10].iter().map(|b| b.package.clone()).collect();
+    // As the log holds and serves them: the public form.
+    let packages: Vec<Vec<u8>> = (ballots[..10].iter())
+        .map(|b| wardens_protocol::package::public_form(&e.params, &b.package).unwrap())
+        .collect();
     let resp = c.submit(&e, ballots[..10].to_vec()).await;
     let cert = resp.certificate;
     let log = c.client().log(&e.id).await.unwrap().entries;
@@ -140,7 +146,8 @@ async fn ac_e10_certificate_offline_verification() {
     // A certificate with q valid committee acks over real packages, for a (batch_no, D_b) the
     // log does not hold.
     let other_packages: Vec<Vec<u8>> = ballots[10..].iter().map(|b| b.package.clone()).collect();
-    let d_b = batch_digest(&e.id, &package_digests(&other_packages));
+    let digests: Vec<_> = other_packages.iter().map(|p| digest_of(p)).collect();
+    let d_b = batch_digest(&e.id, &digests);
     let (n, prev) = (1u32, resp.log_head);
     let acks = [1u8, 2]
         .iter()
@@ -166,17 +173,12 @@ async fn ac_e10_certificate_offline_verification() {
         k: 10,
         acks,
     };
-    unlogged
-        .verify_with_packages(p, &t, &other_packages)
-        .unwrap();
+    let public: Vec<Vec<u8>> = (other_packages.iter())
+        .map(|x| wardens_protocol::package::public_form(p, x).unwrap())
+        .collect();
+    unlogged.verify_with_packages(p, &t, &public).unwrap();
     assert_eq!(
-        custody(verify_certificate_offline(
-            p,
-            &t,
-            &unlogged,
-            &other_packages,
-            &log
-        )),
+        custody(verify_certificate_offline(p, &t, &unlogged, &public, &log)),
         CustodyError::CertNotInLog(1)
     );
     // The genuine certificate of batch 0 presented for a different position is not in the log

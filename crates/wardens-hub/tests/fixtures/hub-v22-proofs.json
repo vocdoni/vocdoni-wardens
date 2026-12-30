@@ -1,0 +1,11 @@
+{
+  "election_id": "36da3ecb846412bd6d9f67c1f2953f73f6984a612369afa433e249a7366c0cff",
+  "tally": [6],
+  "excluded": "35e0f119bbf3d5ed7ada949243d90feaf527edf6993aa7eb7e91f9423e2363ba",
+  "counted": "b63751853f1ec53ba27395be21b6963f396040010de66013b0204837c5405a7d",
+  "trusted_wardens": [
+    "d33e31150d0924427f1cfe4b9e0fad7e874c027c24cbb157f096776642107c9a warden-1",
+    "4856877ba90bf22883d81cf742144f8a0e89beb50ec30dbc6b3b1d85ba2b893d warden-2",
+    "0cebf7449ad9521443b317960fd8d50fb2f4edd4ebd9f0e0f2b618a85faf3bb7 warden-3"
+  ]
+}

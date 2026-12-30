@@ -8,6 +8,7 @@ use p3_air::WindowAccess;
 use p3_field::PrimeCharacteristicRing;
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
+use wardens_ballot::layout::Layout;
 use wardens_crypto::lattice::{D, RANK};
 
 use super::height;
@@ -15,7 +16,7 @@ use crate::blind::RING_MAIN;
 use crate::bus::{RANGE_BUS, TAG_XFER, XFER_BUS};
 use crate::config::Val;
 use crate::groups;
-use crate::ring::{CHUNK, Ntt, STAGES, StageMap};
+use crate::ring::{Ntt, StageMap};
 
 pub const NTT_STAGE: &str = "NTT-STAGE";
 pub const NTT_RANGE: &str = "NTT-RANGE";
@@ -31,23 +32,31 @@ struct NttConsts {
 #[derive(Clone)]
 pub struct NttAir {
     pub nu: usize,
+    layout: Layout,
     consts: Arc<NttConsts>,
 }
 
 impl core::fmt::Debug for NttAir {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("NttAir").field("nu", &self.nu).finish()
+        (f.debug_struct("NttAir").field("nu", &self.nu))
+            .field("layout", &self.layout)
+            .finish()
     }
 }
 
 impl NttAir {
-    pub fn new(nu: usize) -> Self {
-        let ntt = Ntt::new(STAGES);
+    pub fn new(nu: usize, layout: Layout) -> Self {
+        let ntt = Ntt::new(layout.stages);
         let maps = ntt.stage_maps();
         Self {
             nu,
+            layout,
             consts: Arc::new(NttConsts { ntt, maps }),
         }
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
     }
 
     pub fn ntt(&self) -> &Ntt {
@@ -67,9 +76,9 @@ impl NttAir {
         height(self.used())
     }
 
-    /// `r` and the output of every stage but the last: `STAGES·d` columns.
+    /// `r` and the output of every stage but the last: `stages·d` columns.
     pub fn width(&self) -> usize {
-        STAGES * D
+        self.layout.stages * D
     }
 
     pub(crate) fn preprocessed(&self) -> RowMajorMatrix<Val> {
@@ -84,7 +93,8 @@ impl NttAir {
         let local: Vec<AB::Var> = b.main().current_slice().to_vec();
         let pre: Vec<AB::Var> = b.preprocessed().current_slice().to_vec();
         let maps = &self.consts.maps;
-        if local.len() < self.width() || pre.len() < NTT_PRE_WIDTH || maps.len() != STAGES {
+        let (stages, chunk) = (self.layout.stages, self.layout.chunk());
+        if local.len() < self.width() || pre.len() < NTT_PRE_WIDTH || maps.len() != stages {
             // Unreachable: every builder sizes the windows from the AIR. Fail closed anyway.
             b.assert_zero(AB::Expr::ONE);
             return;
@@ -96,7 +106,7 @@ impl NttAir {
         };
         // Stage `s` reads block `s` (block 0 is `r`) and, but for the last, writes block `s + 1`.
         if groups::on(NTT_STAGE) {
-            for s in 0..STAGES - 1 {
+            for s in 0..stages - 1 {
                 for (x, terms) in maps[s].iter().enumerate() {
                     let out: AB::Expr = local[(s + 1) * D + x].into();
                     b.assert_zero(out - lin(s * D, terms));
@@ -109,15 +119,15 @@ impl NttAir {
             }
         }
         if groups::on(NTT_SEND) {
-            let last = STAGES - 1;
+            let last = stages - 1;
             let hat: Vec<AB::Expr> = (maps[last].iter())
                 .map(|terms| lin(last * D, terms))
                 .collect();
-            for (c, chunk) in hat.chunks(CHUNK).enumerate() {
+            for (c, part) in hat.chunks(chunk).enumerate() {
                 let fields: Vec<AB::Expr> =
                     [AB::Expr::from_usize(TAG_XFER as usize + c), pre[1].into()]
                         .into_iter()
-                        .chain(chunk.iter().cloned())
+                        .chain(part.iter().cloned())
                         .collect();
                 b.push_interaction(XFER_BUS, fields, Count::bounded(pre[0].into(), 1));
             }
@@ -134,7 +144,7 @@ pub fn ntt_trace(air: &NttAir, r: &[Val]) -> (RowMajorMatrix<Val>, Vec<Vec<Val>>
     for (row, coeffs) in t.values.chunks_exact_mut(width).zip(r.as_chunks::<D>().0) {
         row[..D].copy_from_slice(coeffs);
         let mut snaps = air.ntt().forward_stages(coeffs);
-        for (k, snap) in snaps.iter().take(STAGES - 1).enumerate() {
+        for (k, snap) in snaps.iter().take(air.layout.stages - 1).enumerate() {
             row[(k + 1) * D..][..D].copy_from_slice(snap);
         }
         hats.push(snaps.pop().unwrap_or_default());

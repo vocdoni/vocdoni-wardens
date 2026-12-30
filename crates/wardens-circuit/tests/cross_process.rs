@@ -13,7 +13,7 @@ use wardens_ballot::testing::fixture;
 use wardens_circuit::circuit::ElectionCircuit;
 use wardens_circuit::config::ProverConfig;
 use wardens_circuit::validator::StarkValidator;
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::validator::BallotValidator;
 
 const DIR_ENV: &str = "STARK_CHILD_DIR";
@@ -73,7 +73,9 @@ fn child_verify() {
     };
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
     let policy = StarkElectionParams::decode(&read("policy.bin")).unwrap();
-    let pkg = parse_package(&policy.wardens, &read("package.bin")).unwrap();
+    let pkg = parse_full_package(&policy.wardens, &read("package.bin"))
+        .unwrap()
+        .package;
     let proof = read("proof.bin");
     let validator = StarkValidator::new();
     validator.register(policy.clone()).unwrap();

@@ -1,13 +1,12 @@
-//! Verified mode (`FLAG_VERIFIED`): proofs kept and forwarded by the hub, checked by every
-//! warden on custody and catch-up, and exclusion by one valid complaint.
+//! Ballot proofs (the shared fake): kept and forwarded by the hub, checked by every warden on
+//! custody and catch-up, and exclusion by one valid complaint.
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
-use wardens_protocol::package::pkg_digest;
-use wardens_protocol::params::CensusEntry;
+use wardens_node::metrics::{FetchFailure, FetchSource};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
-use wardens_sdk::{RetryPolicy, SdkError};
+use wardens_sdk::SdkError;
 
 use crate::harness::*;
 
@@ -28,47 +27,34 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
         nack_grace: sc(Duration::from_secs(10)),
         reconnect_grace: sc(Duration::from_secs(2)),
         progress_stall: sc(Duration::from_secs(60)),
+        offer_backoff: Duration::from_millis(500),
+        offer_backoff_max: Duration::from_secs(5),
     }
 }
 
-/// Hub and wardens all check the test ballot proofs and the test complaint pair.
+/// Hub and wardens all check the fake ballot proofs and the test complaint pair.
 pub fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
-    ClusterConfig {
-        hub_validator: digest_validator(),
-        node_validator: digest_validator(),
-        complaints: true,
-        ..ClusterConfig::new(n, timeouts(ack))
-    }
+    ClusterConfig::new(n, timeouts(ack))
 }
 
 pub async fn verified_election(c: &Cluster, committee: &[usize], theta: u8, q: u8) -> Election {
-    let mut spec = c.spec(committee, theta, q, 1, 1, 600);
-    spec.verified = true;
+    let spec = c.spec(committee, theta, q, 1, 600);
     let voters: Vec<u32> = (0..20).collect();
     c.create(spec, &voters).await
 }
 
-fn insufficient_custody(r: Result<impl std::fmt::Debug, SdkError>) {
-    match r {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
-}
-
-/// A submission expected to commit, retried as the SDK does: the short ack timeouts of these
-/// tests can expire under load, and a re-offer gets the stored acks back at once.
+/// A submission expected to commit, retried as the SDK does; the hub re-offers a batch whose
+/// acks the short ack timeouts of these tests let expire, and gets the stored acks back.
 async fn submit_retrying(
     c: &Cluster,
     e: &Election,
     ballots: Vec<wardens_protocol::package::BallotEnvelope>,
-) -> Result<wardens_protocol::wire::BatchCommittedResponse, SdkError> {
-    c.sequencer()
-        .submit_batch(&e.keys, ballots, RetryPolicy::default())
-        .await
+) -> Result<crate::harness::cluster::Committed, SdkError> {
+    c.submit_retrying(e, ballots).await
 }
 
 /// Rows in warden `i`'s `packages` table.
-fn stored_packages(c: &Cluster, i: usize) -> i64 {
+pub fn stored_packages(c: &Cluster, i: usize) -> i64 {
     c.warden_db(i)
         .query_row("SELECT COUNT(*) FROM packages", [], |r| r.get(0))
         .unwrap()
@@ -81,7 +67,7 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
     let votes: Vec<Vote> = (0..12).map(|n| (n, vec![u64::from(n % 2)])).collect();
 
     // A ballot without a proof never reaches the wardens.
-    let bare = build_ballots(&e.keys, &votes[..1]).await;
+    let bare = without_proofs(build_ballots(&e.keys, &votes[..1]).await);
     match c.try_submit(&e, bare).await {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
@@ -90,36 +76,75 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
         other => panic!("expected BatchRejected, got {other:?}"),
     }
 
-    // Over MAX_BATCH_BYTES with its proofs (7 x 7 MiB): refused before admission.
+    // Proofs do not count toward MAX_BATCH_BYTES, only the public bytes do: 7 x 7 MiB of
+    // proofs is one request, and the hub refuses it per ballot (not a valid proof), not for size.
     let mut big = build_ballots(&e.keys, &votes[..7]).await;
     for b in &mut big {
         b.validity_proof = Some(vec![0; 7 << 20]);
     }
+    assert_eq!(wardens_sdk::split_for_submission(big.clone()).len(), 1);
     let req = SubmitBatch {
         election_id: e.id,
         envelopes: big,
     };
-    match c.client().submit_batch(&req).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::BatchTooLarge, "{a:?}"),
-        other => panic!("expected BatchTooLarge, got {other:?}"),
-    }
-    // The SDK splits the same envelopes instead of sending them as one batch.
-    assert_eq!(wardens_sdk::split_for_submission(req.envelopes).len(), 2);
-
-    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    let certs = c
-        .sequencer()
-        .submit_batches(&e.keys, ballots.clone(), RetryPolicy::default())
-        .await
-        .expect("submit verified batches");
-    assert_eq!(certs.len(), 1, "12 small ballots fit one verified batch");
-    // q = nu: every warden checked every proof and acked.
-    assert_eq!(certs[0].certificate.acks.len(), 3);
-    let served = c.client().batch(&e.id, 0).await.unwrap();
-    assert_eq!(
-        served.envelopes, ballots,
-        "the hub serves each envelope: package, voter key, signature and proof"
+    let r = c.client().submit(&req).await.expect("not refused for size");
+    assert_eq!(r.outcomes.len(), 7);
+    assert!(
+        r.outcomes.iter().all(|o| matches!(
+            o,
+            wardens_protocol::wire::SubmitOutcome::Refused {
+                error: AdmissionError::InvalidProof
+            }
+        )),
+        "{:?}",
+        r.outcomes
     );
+
+    let ballots = build_ballots(&e.keys, &votes).await;
+    let r = submit_retrying(&c, &e, ballots.clone())
+        .await
+        .expect("submit verified ballots");
+    let batches: std::collections::BTreeSet<u32> = (r.fates.iter())
+        .map(|f| match f {
+            wardens_sdk::Fate::Logged { batch_no, .. } => *batch_no,
+            f => panic!("{f:?}"),
+        })
+        .collect();
+    assert_eq!(batches.len(), 1, "12 small ballots fit one verified batch");
+    // q = nu: every warden checked every proof and acked.
+    assert_eq!(r.certificate.acks.len(), 3);
+    let served = c.client().batch(&e.id, 0).await.unwrap();
+    let public: Vec<_> = (ballots.iter())
+        .map(|b| {
+            let mut b = b.clone();
+            b.package = wardens_protocol::package::public_form(&e.params, &b.package).unwrap();
+            b
+        })
+        .collect();
+    // The batch carries the public envelopes; each proof is in the body the batch addresses.
+    let bare: Vec<_> = (public.iter())
+        .map(|b| {
+            let mut b = b.clone();
+            b.validity_proof = None;
+            b
+        })
+        .collect();
+    assert_eq!(
+        served.envelopes, bare,
+        "the hub serves each envelope: public package, voter key and signature"
+    );
+    assert_eq!(served.body_hashes.len(), public.len());
+    let max = wardens_protocol::body::max_body_len(&e.params);
+    for (hash, want) in served.body_hashes.iter().zip(&public) {
+        let bytes = c
+            .client()
+            .body(&e.id, hash, max)
+            .await
+            .unwrap()
+            .expect("the hub serves the body");
+        let got = wardens_protocol::body::open_body(&bytes, hash, None, max).unwrap();
+        assert_eq!(&got, want, "the body holds the envelope and its proof");
+    }
 
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
@@ -136,53 +161,58 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
     let c = Cluster::start(
         "v-wrong-proof",
         ClusterConfig {
-            hub_validator: Some(std::sync::Arc::new(AcceptAllValidator)),
+            hub_validator: Some(special(ProofCheck::AcceptAll)),
             ..verified_cluster(3, Duration::from_secs(5))
         },
     )
     .await;
     let e = verified_election(&c, &[1, 2, 3], 2, 2).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    // Verified mode itself makes the hub refuse a ballot without a proof.
-    let bare = build_ballots(&e.keys, &votes[..1]).await;
+    // Admission itself makes the hub refuse a ballot without a proof.
+    let bare = without_proofs(build_ballots(&e.keys, &votes[..1]).await);
     match c.try_submit(&e, bare).await {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.batch_errors, vec![(0, AdmissionError::InvalidProof)]);
         }
         other => panic!("expected BatchRejected, got {other:?}"),
     }
-    let mut ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    // A proof made for other bytes.
+    let mut ballots = build_ballots(&e.keys, &votes).await;
+    // A proof made for other bytes: every warden fails that body, so the hub refuses it with no
+    // offer (SPEC.md "Batches") and logs the others in batch 0.
     ballots[2].validity_proof = ballots[1].validity_proof.clone();
-    insufficient_custody(c.try_submit(&e, ballots.clone()).await);
-    for i in 1..=3 {
-        assert_eq!(
-            stored_packages(&c, i),
-            0,
-            "warden {i} stored a refused batch"
+    let bad = wardens_sdk::receipt(&e.params, &ballots[2]).unwrap();
+    let fates = c.settle(&e, ballots).await;
+    assert_eq!(
+        fates[2],
+        wardens_sdk::Fate::Refused(AdmissionError::CustodyRefused)
+    );
+    for k in [0, 1, 3] {
+        assert!(
+            matches!(fates[k], wardens_sdk::Fate::Logged { batch_no: 0, .. }),
+            "{fates:?}"
         );
     }
-    // Without the bad envelope the same ballots commit, as batch 0: the log did not move.
-    ballots.remove(2);
-    let r = submit_retrying(&c, &e, ballots).await.unwrap();
-    assert_eq!(r.certificate.batch_no, 0);
+    for i in 1..=3 {
+        assert!(!c.warden_holds(i, &bad), "warden {i} stored a refused body");
+        assert_eq!(stored_packages(&c, i), 3, "warden {i}");
+    }
     c.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_altered_ct_is_refused_by_the_wardens() {
+async fn verified_altered_cd_is_refused_by_the_wardens() {
     let c = Cluster::start(
-        "v-altered-ct",
+        "v-altered-cd",
         ClusterConfig {
-            alter_offered_ct: true,
+            alter_offered_cd: true,
             ..verified_cluster(3, Duration::from_secs(5))
         },
     )
     .await;
     let e = verified_election(&c, &[1, 2, 3], 2, 2).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    insufficient_custody(c.try_submit(&e, ballots).await);
+    let ballots = build_ballots(&e.keys, &votes).await;
+    c.refused_by_custody(&e, ballots).await;
     for i in 1..=3 {
         assert_eq!(
             stored_packages(&c, i),
@@ -190,12 +220,6 @@ async fn verified_altered_ct_is_refused_by_the_wardens() {
             "warden {i} stored an altered package"
         );
     }
-    // Without the flag the wardens check no proof, but the altered package no longer matches
-    // its voter's signature: refused all the same.
-    let plain = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1]).await;
-    let ballots = with_proofs(build_ballots(&plain.keys, &[(0, vec![1])]).await);
-    insufficient_custody(c.try_submit(&plain, ballots).await);
-    assert!(c.client().log(&plain.id).await.unwrap().entries.is_empty());
     c.shutdown().await;
 }
 
@@ -206,39 +230,41 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     c.kill_warden(3).await;
     c.wait_until_disconnected(&[3]).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let ballots = build_ballots(&e.keys, &votes).await;
     c.submit(&e, ballots).await;
 
     // A dishonest hub serves batch 0 with one proof replaced.
     let hub_db = rusqlite::Connection::open(c.hub_db_path()).unwrap();
     hub_db.busy_timeout(sc(Duration::from_secs(10))).unwrap();
-    let original: Vec<u8> = hub_db
+    let body: i64 = hub_db
         .query_row(
-            "SELECT proof FROM log_proofs WHERE batch_no = 0 AND position = 1",
+            "SELECT body_id FROM log_packages WHERE batch_no = 0 AND position = 1",
             [],
             |r| r.get(0),
         )
         .unwrap();
+    let bodies = wardens_hub::bodies::FileBodies::open(&c.hub_db_path());
+    let (envelope, original) = wardens_hub::store::read_body(&hub_db, &bodies, body).unwrap();
+    let original = original.unwrap();
+    let hash = wardens_hub::store::batch_body_hashes(&hub_db, &e.id, 0).unwrap()[1];
+    let file = bodies.address(&e.id, &hash);
+    // A dishonest hub owns its disk: it rewrites the body file at the same address.
     let set_proof = |p: &[u8]| {
-        hub_db
-            .execute(
-                "UPDATE log_proofs SET proof = ?1 WHERE batch_no = 0 AND position = 1",
-                [p],
-            )
-            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, [envelope.as_slice(), p].concat()).unwrap();
     };
-    // A dishonest hub owns its database: the write-once trigger does not stop it.
-    hub_db
-        .execute_batch("DROP TRIGGER log_proofs_immutable")
-        .unwrap();
     set_proof(&[0u8; 32]);
     c.restart_warden(3).await;
     c.wait_connected(&[3], CONNECT_TIMEOUT).await;
-    // Reconcile rounds try the catch-up; wait until two were refused, and none stored the batch.
+    // Reconcile rounds try the catch-up; the tampered body no longer hashes to its address, so
+    // each read of it from the hub is a fetch failure. Wait for two, and none stored the batch.
     wait_until(
         "two refused catch-ups",
         sc(Duration::from_secs(60)),
-        || async { (c.warden_metrics(3).batches_refused >= 2).then_some(()) },
+        || async {
+            let m = c.warden_metrics(3);
+            (m.body_fetch_failures(FetchSource::Hub, FetchFailure::Address) >= 2).then_some(())
+        },
     )
     .await;
     assert_eq!(
@@ -276,78 +302,21 @@ async fn verified_one_valid_complaint_excludes() {
     let mut ballots = build_ballots(&e.keys, &honest).await;
     let two = build_corrupt_ballot(&e.keys, 10, vec![1], vec![1, 2]).await;
     let three = build_corrupt_ballot(&e.keys, 11, vec![1], vec![3, 4, 5]).await;
-    let mut x = vec![pkg_digest(&two.package), pkg_digest(&three.package)];
+    let mut x = vec![digest_of(&two.package), digest_of(&three.package)];
     x.sort();
     ballots.push(two);
     ballots.push(three);
-    c.submit(&e, with_proofs(ballots)).await;
+    c.submit(&e, ballots).await;
     c.close(&e).await;
 
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let ex = c.client().exclusions(&e.id).await.unwrap();
-    assert!(
-        ex.frozen_reports.is_empty(),
-        "no unproven report in verified mode"
-    );
     assert_eq!(ex.set.unwrap().excluded, x);
     assert!(r.abstains.is_empty(), "{r:?}");
     let expected = expected_tally(1, &honest, &[]);
     assert_eq!(expected, vec![10]);
     assert_eq!(r.result.unwrap().tally, expected);
     c.assert_verified(&e, &expected).await;
-    c.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_warden_without_validator_refuses() {
-    let c = Cluster::start(
-        "v-no-validator",
-        ClusterConfig {
-            without_validator: vec![3],
-            ..verified_cluster(3, Duration::from_secs(5))
-        },
-    )
-    .await;
-    // Warden 3 cannot check proofs, so it does not key a verified election (SPEC.md "Verified
-    // mode"): the ceremony never completes and no voter can start.
-    let mut spec = c.spec(&[1, 2, 3], 2, 3, 1, 1, 600);
-    spec.verified = true;
-    let org = c.organizer();
-    let params = org
-        .create_election(spec, vec![CensusEntry::unit(voter_vid(0))], &c.trusted())
-        .await
-        .expect("the hub creates it");
-    let ready = org
-        .wait_ready(&params.election_id, &c.trusted(), Duration::from_secs(5))
-        .await;
-    assert!(ready.is_err(), "{ready:?}");
-    // An election without the flag needs no warden validator: warden 3 acks it. (The proof is
-    // for the hub's validator, which wants one in every election.)
-    let plain = c.create(c.spec(&[1, 2, 3], 2, 3, 1, 1, 600), &[0]).await;
-    let ballots = with_proofs(build_ballots(&plain.keys, &[(0, vec![1])]).await);
-    let r = submit_retrying(&c, &plain, ballots).await.unwrap();
-    assert_eq!(r.certificate.acks.len(), 3);
-    c.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_election_needs_a_hub_validator() {
-    let c = Cluster::start(
-        "v-hub-no-validator",
-        ClusterConfig::new(3, timeouts(Duration::from_secs(20))),
-    )
-    .await;
-    let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 1, 600);
-    spec.verified = true;
-    let census = vec![CensusEntry::unit(voter_vid(0))];
-    match c
-        .organizer()
-        .create_election(spec, census, &c.trusted())
-        .await
-    {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InvalidParams, "{a:?}"),
-        other => panic!("expected InvalidParams, got {other:?}"),
-    }
     c.shutdown().await;
 }

@@ -1,5 +1,5 @@
 //! Each refusal of the ceremony, custody, partial, params and decode paths, pinned to its exact
-//! error. `UnexpectedProof` and `NonCanonicalField` are reachable from the public API only here.
+//! error. `NonCanonicalField` is reachable from the public API only here.
 mod common;
 
 use common::*;
@@ -9,10 +9,9 @@ use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::error::{
     CeremonyError, CustodyError, DecodeError, PackageError, ParamsError, TallyError,
 };
-use wardens_protocol::package::{PackageLayout, build_package, parse_package};
+use wardens_protocol::package::{PackageLayout, build_package, parse_full_package, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, voter_id};
 use wardens_protocol::tally::PartialResult;
-use wardens_protocol::validator::{BallotValidator, NoProofValidator, ValidityError};
 use wardens_protocol::wire::{decode, encode};
 
 /// The trusted set without warden 0.
@@ -131,28 +130,6 @@ fn organizer_key_of_the_wrong_length_is_refused() {
 }
 
 #[test]
-fn the_default_validator_refuses_any_proof() {
-    let mut f = fixture(3, 2, 2, 1, 1, 65);
-    let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(
-        &f.verified,
-        &f.matrix,
-        &vid,
-        1,
-        f.verified.params.start,
-        &[1],
-        &mut f.rng,
-    )
-    .unwrap();
-    let pkg = parse_package(&f.params, &bytes).unwrap();
-    assert_eq!(NoProofValidator.check(&f.params, &pkg, 1, None), Ok(()));
-    assert_eq!(
-        NoProofValidator.check(&f.params, &pkg, 1, Some(&[])),
-        Err(ValidityError::UnexpectedProof)
-    );
-}
-
-#[test]
 fn non_canonical_words_and_trailing_bytes_are_named() {
     let mut f = fixture(3, 2, 2, 2, 1, 66);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
@@ -172,6 +149,22 @@ fn non_canonical_words_and_trailing_bytes_are_named() {
         layout.t1_range(2).unwrap().start,
     ] {
         let mut nc = bytes.clone();
+        nc[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            parse_full_package(&f.params, &nc),
+            Err(PackageError::Decode(DecodeError::NonCanonicalField))
+        );
+    }
+    // The same words of the public form.
+    let public = parse_full_package(&f.params, &bytes)
+        .unwrap()
+        .package
+        .to_bytes();
+    for at in [
+        layout.public_t0_range(2).unwrap().start,
+        layout.public_t1_range(2).unwrap().start,
+    ] {
+        let mut nc = public.clone();
         nc[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(
             parse_package(&f.params, &nc),
