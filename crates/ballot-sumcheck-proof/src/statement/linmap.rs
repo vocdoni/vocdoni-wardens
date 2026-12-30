@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use p3_field::PrimeCharacteristicRing;
+use p3_field::{Field, PrimeCharacteristicRing};
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::{PV_T0, pv_t1};
 use wardens_crypto::lattice::{D, PSI, RANK, ROWS, intt};
@@ -76,6 +76,29 @@ fn b_index(l: usize, t: usize) -> (bool, usize) {
     } else {
         (false, D - (t - l))
     }
+}
+
+/// `out[l·D + e] = ω_e^{-l}` for `l ∈ 0..lanes`, `e ∈ 0..D`. Uses `ω_e^{-1} = ω_{255−e}`:
+/// slot order is bit-reversed, so complementing the reversed index negates the odd exponent
+/// mod 512. `D·lanes` base-field mults walk the power; the verifier reuses it across `j`.
+fn omega_inv_powers(lanes: usize) -> Vec<F> {
+    let mut row = vec![F::ONE; D];
+    let mut inv = vec![F::ZERO; D];
+    for (e, slot) in inv.iter_mut().enumerate() {
+        *slot = omega(D - 1 - e);
+    }
+    let mut out = vec![F::ONE; lanes * D];
+    for l in 0..lanes {
+        for (e, &r) in row.iter().enumerate() {
+            if let Some(cell) = out.get_mut(l * D + e) {
+                *cell = r;
+            }
+        }
+        for (r, &iv) in row.iter_mut().zip(inv.iter()) {
+            *r *= iv;
+        }
+    }
+    out
 }
 
 /// `ℓ_y = log2(next_pow2(ν·1280 + νL))`. The `y` index space.
@@ -303,8 +326,8 @@ pub fn m_tilde_at_closed_form(
             let u_lo = u.get(0..8).unwrap_or(&[]);
             let u_mid = u.get(8..log_r).unwrap_or(&[]);
             let eq_mid = eq_table(u_mid);
-            let eq_u_lo = eq_table(u_lo);
-            // V(e, u_lo) = Π_{β<8} ((1 − u_β) + u_β · ω_e^{2^β}), one product per e.
+            // V(e, u_lo) = Π_{β<8} ((1 − u_β) + u_β · ω_e^{2^β}): the negacyclic NTT at slot e
+            // of the polynomial with coefficients eq_u_lo[t], read by both t0 and t1.
             let mut v_e = vec![K::ZERO; D];
             for (e, cell) in v_e.iter_mut().enumerate() {
                 let we = omega(e);
@@ -316,58 +339,104 @@ pub fn m_tilde_at_closed_form(
                 }
                 *cell = prod;
             }
-            // t̂0 R-contribution: Σ_{(i,j)} eq_mid[i·18+j]·Σ_e V_e[e]·Σ_k eq_ρ[i·1280+k·256+e]·Â_{k,j}[e].
-            let a_hat_slice = matrix.a_hat();
-            let mut t0_sum = K::ZERO;
+
+            // t0: eq_ρ_out splits over the R address (5i+k)·D+e as eq_hi[5i+k]·eq_lo[e], so the
+            // warden sum folds into C[k,j] = Σ_i eq_hi[5i+k]·eq_mid[18i+j] and Â is read once
+            // per call against W[e] = eq_lo[e]·V_e[e] (.tex "The lattice half as one linear map").
+            let rho_lo = rho.get(..8).unwrap_or(&[]);
+            let rho_hi = rho.get(8..).unwrap_or(&[]);
+            let eq_lo_rho = eq_table(rho_lo);
+            let eq_hi_rho = eq_table(rho_hi);
+            let mut w = vec![K::ZERO; D];
+            for (e, cell) in w.iter_mut().enumerate() {
+                let el = eq_lo_rho.get(e).copied().unwrap_or(K::ZERO);
+                let ve = v_e.get(e).copied().unwrap_or(K::ZERO);
+                *cell = el * ve;
+            }
+            let mut c = vec![K::ZERO; ROWS * RANK];
             for i in 0..nu {
-                for j in 0..RANK {
-                    let eq_ij = eq_mid.get(i * RANK + j).copied().unwrap_or(K::ZERO);
-                    if eq_ij == K::ZERO {
+                for k in 0..ROWS {
+                    let eh = eq_hi_rho.get(ROWS * i + k).copied().unwrap_or(K::ZERO);
+                    if eh == K::ZERO {
                         continue;
                     }
-                    let mut s_ij = K::ZERO;
-                    for k in 0..ROWS {
-                        if let Some(a_poly) = a_hat_slice.get(k * RANK + j) {
-                            let base = i * ROWS * D + k * D;
-                            for (e, &a_val) in a_poly.iter().enumerate() {
-                                let eq_rho = eq_rho_out.get(base + e).copied().unwrap_or(K::ZERO);
-                                let v = v_e.get(e).copied().unwrap_or(K::ZERO);
-                                s_ij += eq_rho * v * K::from(fp_to_f(a_val));
-                            }
+                    for j in 0..RANK {
+                        let em = eq_mid.get(i * RANK + j).copied().unwrap_or(K::ZERO);
+                        if let Some(cell) = c.get_mut(k * RANK + j) {
+                            *cell += eh * em;
                         }
                     }
-                    t0_sum += eq_ij * s_ij;
                 }
             }
-            // t1 R-contribution: Σ_{(i,j)} eq_mid[i·18+j]·Σ_l eq_ρ[out_t0_len+i·L+l]·
-            //                    Σ_t eq_u_lo[t]·sgn(l,t)·b_j[(l−t) mod 256].
-            let b_c = b_coeffs(matrix);
-            let mut t1_sum = K::ZERO;
+            let a_hat_slice = matrix.a_hat();
+            let mut t0_sum = K::ZERO;
+            for k in 0..ROWS {
+                for j in 0..RANK {
+                    let c_kj = c.get(k * RANK + j).copied().unwrap_or(K::ZERO);
+                    if c_kj == K::ZERO {
+                        continue;
+                    }
+                    if let Some(a_poly) = a_hat_slice.get(k * RANK + j) {
+                        let mut dot = K::ZERO;
+                        for (e, &a_val) in a_poly.iter().enumerate() {
+                            let we = w.get(e).copied().unwrap_or(K::ZERO);
+                            dot += we * K::from(fp_to_f(a_val));
+                        }
+                        t0_sum += c_kj * dot;
+                    }
+                }
+            }
+
+            // t1: S_j[l] = d⁻¹·Σ_e b̂_j[e]·V_e[e]·ω_e^{-l}, the inverse NTT of the pointwise
+            // product, is coefficient l of b_j·r_u with r_u = eq_u_lo. The t1 address has no eq
+            // split, so the warden sum is formed directly in C'[j,l]; t1_sum = Σ_{j,l} S·C'.
+            let inv_d = F::from_u64(D as u64).try_inverse().unwrap_or(F::ZERO);
+            let omega_inv_pow = omega_inv_powers(lanes);
+            let b_hat_slice = matrix.b_hat();
+            let mut s = vec![K::ZERO; RANK * lanes];
+            let mut p = vec![K::ZERO; D];
+            for j in 0..RANK {
+                let Some(bhat) = b_hat_slice.get(j) else {
+                    continue;
+                };
+                for (e, cell) in p.iter_mut().enumerate() {
+                    let be = fp_to_f(bhat.get(e).copied().unwrap_or(wardens_crypto::Fp::ZERO));
+                    let ve = v_e.get(e).copied().unwrap_or(K::ZERO);
+                    *cell = ve * K::from(be * inv_d);
+                }
+                for l in 0..lanes {
+                    let mut acc_l = K::ZERO;
+                    for (e, &pe) in p.iter().enumerate() {
+                        let w_el = omega_inv_pow.get(l * D + e).copied().unwrap_or(F::ZERO);
+                        acc_l += pe * K::from(w_el);
+                    }
+                    if let Some(cell) = s.get_mut(j * lanes + l) {
+                        *cell = acc_l;
+                    }
+                }
+            }
+            let mut c_prime = vec![K::ZERO; RANK * lanes];
             for i in 0..nu {
                 let base_i = out_t0_len + i * lanes;
                 for j in 0..RANK {
-                    let eq_ij = eq_mid.get(i * RANK + j).copied().unwrap_or(K::ZERO);
-                    if eq_ij == K::ZERO {
+                    let em = eq_mid.get(i * RANK + j).copied().unwrap_or(K::ZERO);
+                    if em == K::ZERO {
                         continue;
                     }
-                    let bj = b_c.get(j).copied().unwrap_or([F::ZERO; D]);
-                    let mut per_ij = K::ZERO;
                     for l in 0..lanes {
                         let eq_rho_l = eq_rho_out.get(base_i + l).copied().unwrap_or(K::ZERO);
-                        if eq_rho_l == K::ZERO {
-                            continue;
+                        if let Some(cell) = c_prime.get_mut(j * lanes + l) {
+                            *cell += em * eq_rho_l;
                         }
-                        let mut s_jl = K::ZERO;
-                        for t_idx in 0..D {
-                            let (sgn, idx) = b_index(l, t_idx);
-                            let bval = bj.get(idx).copied().unwrap_or(F::ZERO);
-                            let eq_t = eq_u_lo.get(t_idx).copied().unwrap_or(K::ZERO);
-                            let term = eq_t * K::from(bval);
-                            s_jl += if sgn { term } else { -term };
-                        }
-                        per_ij += eq_rho_l * s_jl;
                     }
-                    t1_sum += eq_ij * per_ij;
+                }
+            }
+            let mut t1_sum = K::ZERO;
+            for j in 0..RANK {
+                for l in 0..lanes {
+                    let s_jl = s.get(j * lanes + l).copied().unwrap_or(K::ZERO);
+                    let c_jl = c_prime.get(j * lanes + l).copied().unwrap_or(K::ZERO);
+                    t1_sum += s_jl * c_jl;
                 }
             }
             acc += tail_r * (t0_sum + t1_sum);
@@ -605,6 +674,14 @@ mod tests {
     }
 
     #[test]
+    fn omega_complement_is_the_inverse_slot_point() {
+        // Pins the identity `omega_inv_powers` relies on to avoid a field inverse per slot.
+        for e in 0..D {
+            assert_eq!(omega(e) * omega(D - 1 - e), F::ONE, "e={e}");
+        }
+    }
+
+    #[test]
     fn tabulate_dot_witness_equals_y_tilde_rho_on_bench() {
         // Σ_x T[x]·w[x] = ỹ(ρ) for the honest bench witness.
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
@@ -648,17 +725,32 @@ mod tests {
 
     #[test]
     fn m_tilde_closed_form_matches_the_table() {
-        // At random u, the closed-form evaluator agrees with `evaluate_k_at_k(tabulate(ρ), u)`.
-        let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
-        let matrix = Arc::new(Matrix::for_election(&f.policy.wardens.election_id).unwrap());
-        let layout = Layout::new(&f.policy, B16).unwrap();
-        let mut rng = StdRng::seed_from_u64(0xC105ED);
-        let rho: Vec<K> = (0..log_y(&layout)).map(|_| rand_k(&mut rng)).collect();
-        let log_n = layout.n.trailing_zeros() as usize;
-        let u: Vec<K> = (0..log_n).map(|_| rand_k(&mut rng)).collect();
-        let via_table = m_tilde_at(&f.policy, &matrix, &layout, &rho, &u, 7);
-        let via_closed = m_tilde_at_closed_form(&f.policy, &matrix, &layout, &rho, &u, 7);
-        assert_eq!(via_closed, via_table);
+        // At random ρ, u, the closed-form evaluator agrees with the table on every
+        // (ν, θ) ∈ {(3, 2), (5, 3), (16, 9)}, both profiles and weight ∈ {1, random} over
+        // bench_mode (weighted), so a regrouping error cannot hide at one shape.
+        use rand::RngExt;
+        for &(nu, theta) in &[(3u8, 2u8), (5, 3), (16, 9)] {
+            let f = fixture_with_census(nu, theta, bench_mode(), 10, 6, 6, 1);
+            let matrix = Arc::new(Matrix::for_election(&f.policy.wardens.election_id).unwrap());
+            let mut rng = StdRng::seed_from_u64(0xC105ED ^ (u64::from(nu) * 31 + u64::from(theta)));
+            for profile in [B16, crate::config::B4] {
+                let layout = Layout::new(&f.policy, profile).unwrap();
+                let log_n = layout.n.trailing_zeros() as usize;
+                let weights = [1u64, 2 + (rng.random::<u64>() % 8)];
+                for weight in weights {
+                    let rho: Vec<K> = (0..log_y(&layout)).map(|_| rand_k(&mut rng)).collect();
+                    let u: Vec<K> = (0..log_n).map(|_| rand_k(&mut rng)).collect();
+                    let via_table = m_tilde_at(&f.policy, &matrix, &layout, &rho, &u, weight);
+                    let via_closed =
+                        m_tilde_at_closed_form(&f.policy, &matrix, &layout, &rho, &u, weight);
+                    assert_eq!(
+                        via_closed, via_table,
+                        "nu={nu} theta={theta} profile={} weight={weight}",
+                        profile.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

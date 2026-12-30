@@ -165,7 +165,10 @@ their batched weights,
 `h_i(0) + h_i(1)` against the running claim, folds it to `h_i(r_i)`, and at the end checks
 the claim against `W̃_w(r)·w̃(r) + W̃_h(r)·h̃(r) + W̃_R(r)·R̃(r)` with the weights' MLEs in
 closed form (`M̃(ρ, r)` by `linmap::m_tilde_at_closed_form`, each claim by its
-`evaluate_at`, `W̃_R(r) = γ_R·eq(ζ_1, r)`). Every column is then opened at `r` by the PCS,
+`evaluate_at`, `W̃_R(r) = γ_R·eq(ζ_1, r)`). `m_tilde_at_closed_form` factors the warden
+sum out of both halves: each call reads the lattice matrix `Â` once, and the `t1`
+block is the inverse negacyclic NTT of the pointwise product `b̂_j · V(·, u_lo)` instead of
+a direct convolution per warden. Every column is then opened at `r` by the PCS,
 with the opened values absorbed before the PCS's batching challenge, so the per-column
 evaluations are fixed before they are combined. No `(q, g, s)` columns, no third commitment
 round and no degree gate: the sumcheck binds the claims to the committed columns directly.

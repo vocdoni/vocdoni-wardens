@@ -50,31 +50,62 @@ pub enum SumcheckError {
 }
 
 /// Lagrange interpolation at `x` of a degree-`d` polynomial whose evaluations at
-/// `{0, 1, ..., d}` are `evals` (unisolvent). Monomial form avoided for d <= 4.
+/// `{0, 1, ..., d}` are `evals` (unisolvent). The denominators `Π_{j≠i}(i−j)` are batched
+/// through Montgomery's trick, one field inverse per call; a zero product yields `K::ZERO`.
 pub fn interpolate(evals: &[K], x: K) -> K {
     let n = evals.len();
     if n == 0 {
         return K::ZERO;
     }
+    let mut den: Vec<K> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut d = K::ONE;
+        for j in 0..n {
+            if j == i {
+                continue;
+            }
+            if i >= j {
+                d *= K::from_u64((i - j) as u64);
+            } else {
+                d *= -K::from_u64((j - i) as u64);
+            }
+        }
+        den.push(d);
+    }
+    let mut prefix: Vec<K> = Vec::with_capacity(n);
+    let mut cur = K::ONE;
+    for d in &den {
+        cur *= *d;
+        prefix.push(cur);
+    }
+    let total_inv = match prefix.last().copied().and_then(|v| v.try_inverse()) {
+        Some(v) => v,
+        None => return K::ZERO,
+    };
+    let mut inv_den = vec![K::ZERO; n];
+    let mut suffix = total_inv;
+    for i in (0..n).rev() {
+        let prev = if i == 0 {
+            K::ONE
+        } else {
+            prefix.get(i - 1).copied().unwrap_or(K::ONE)
+        };
+        if let Some(cell) = inv_den.get_mut(i) {
+            *cell = suffix * prev;
+        }
+        suffix *= den.get(i).copied().unwrap_or(K::ONE);
+    }
     let mut out = K::ZERO;
     for i in 0..n {
-        // L_i(x) = Π_{j != i} (x - j) / (i - j), j, i in integers 0..=d.
         let mut num = K::ONE;
-        let mut den = K::ONE;
         for j in 0..n {
             if j == i {
                 continue;
             }
             num *= x - K::from_u64(j as u64);
-            if i >= j {
-                den *= K::from_u64((i - j) as u64);
-            } else {
-                den *= -K::from_u64((j - i) as u64);
-            }
         }
-        let inv_den = den.try_inverse().unwrap_or(K::ZERO);
-        if let Some(&ei) = evals.get(i) {
-            out += ei * num * inv_den;
+        if let (Some(&ei), Some(&id_i)) = (evals.get(i), inv_den.get(i)) {
+            out += ei * num * id_i;
         }
     }
     out
@@ -299,6 +330,39 @@ mod tests {
             brute += v;
         }
         assert_eq!(formula, brute);
+    }
+
+    #[test]
+    fn interpolate_matches_direct_lagrange_at_degrees_1_to_5() {
+        // At random x the batched-inverse result matches a direct Lagrange evaluation with one
+        // inverse per node (the oracle).
+        fn direct(evals: &[K], x: K) -> K {
+            let n = evals.len();
+            let mut out = K::ZERO;
+            for (i, &ei) in evals.iter().enumerate() {
+                let mut num = K::ONE;
+                let mut den = K::ONE;
+                for j in 0..n {
+                    if j == i {
+                        continue;
+                    }
+                    num *= x - K::from_u64(j as u64);
+                    if i >= j {
+                        den *= K::from_u64((i - j) as u64);
+                    } else {
+                        den *= -K::from_u64((j - i) as u64);
+                    }
+                }
+                out += ei * num * den.try_inverse().unwrap_or(K::ZERO);
+            }
+            out
+        }
+        let mut rng = StdRng::seed_from_u64(0xDA7A);
+        for d in 1u64..=5 {
+            let evals: Vec<K> = (0..=d).map(|_| rand_k(&mut rng)).collect();
+            let x = rand_k(&mut rng);
+            assert_eq!(interpolate(&evals, x), direct(&evals, x), "d={d}");
+        }
     }
 
     #[test]

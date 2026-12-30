@@ -290,15 +290,53 @@ y = \big(\hat t_{0,0}, \dots, \hat t_{0,\nu-1},\ t_{1,0}, \dots, t_{1,\nu-1}\big
 
 $M$ block-diagonal on $\mathsf{R}$, shared on $\mathsf{A}$ and $\mathsf{V}$, zero on every other block, and $y$ zero-padded to length $2^{a}$. It is checked as the \emph{map claim} of \S{}2.4, $\sum_x \tilde M(\rho, x)\, w(x) = \tilde y(\rho)$, for a verifier challenge $\rho \in \mathbb{K}^a$ drawn after $w$ is committed.
 
-Nothing of the NTT is committed. The prover tabulates $\tilde M(\rho, \cdot)$ over the cube: on $\mathsf{R}(i, j, \cdot)$ the $\hat t_0$ part is $t \mapsto \sum_e \big(\sum_k \mathrm{eq}(\rho, (i,k,e))\, \hat A_{k,j}[e]\big)\, \omega_e^{\,t}$, one transposed negacyclic NTT of length $d$ per $(i, j)$. The verifier evaluates $\tilde M(\rho, \sigma)$ at any $\sigma \in \mathbb{K}^n$ in closed form. Writing $\sigma = (\sigma_{\mathrm{lo}}, \sigma_{\mathrm{mid}}, \sigma_{\mathrm{tail}})$ with $\log_2 d$ variables for $t$, $\lceil \log_2 \nu m \rceil$ for $(i, j)$ and the block-selecting tail,
+On the witness block $\mathsf R$, the prover forms the $\hat t_0$ contribution to $\tilde M(\rho,\cdot)$ by a transposed negacyclic NTT of length $d$ for each $(i,j)$. Its input at frequency $e$ is $\sum_k \mathrm{eq}(\rho,(\eta i+k)d+e)\hat A_{k,j}[e]$.
 
+\paragraph{Verifier evaluation.}
+The public matrix $\hat A$ and public row $\hat b$ are shared by all wardens. The verifier can therefore sum the warden-dependent interpolation weights before contracting them with the public data. To make this separation explicit, write $\sigma=(\sigma_{\mathrm{lo}},\sigma_{\mathrm{mid}},\sigma_{\mathrm{tail}})$, with $\log_2 d$ coordinates for $t$, $\lceil\log_2(\nu m)\rceil$ for $mi+j$, and the remaining coordinates for the block address. Define
 \[
-\sum_{t < d} \mathrm{eq}(\sigma_{\mathrm{lo}}, t)\, \omega_e^{\,t}
-= \prod_{\beta' < \log_2 d} \big((1 - \sigma_{\mathrm{lo},\beta'}) + \sigma_{\mathrm{lo},\beta'}\, \omega_e^{\,2^{\beta'}}\big)
-=: V(e, \sigma_{\mathrm{lo}}),
+V_e=\sum_{t<d}\mathrm{eq}(\sigma_{\mathrm{lo}},t)\,\omega_e^t
+   =\prod_{\beta'<\log_2 d}
+     \bigl(1-\sigma_{\mathrm{lo},\beta'}+
+            \sigma_{\mathrm{lo},\beta'}\omega_e^{2^{\beta'}}\bigr).
 \]
+The product follows by writing $t$ in binary. Both contributions below use the same vector $(V_e)_{e<d}$.
 
-so the $\hat t_0$ contribution is $\sum_{i,j} \mathrm{eq}(\sigma_{\mathrm{mid}}, m i + j) \sum_e V(e, \sigma_{\mathrm{lo}}) \sum_k \mathrm{eq}(\rho, (i,k,e))\, \hat A_{k,j}[e]$, $O(\nu\, \eta\, m\, d)$ field operations, and the $t_1$, $\mathsf{A}$ and $\mathsf{V}$ contributions are short sums over their live entries weighted by $\mathrm{eq}$. The verifier also evaluates $\tilde y(\rho) = \sum_{\text{out}} \mathrm{eq}(\rho, \text{out})\, y[\text{out}]$ from the public values. With the univariate binding it further needs $\sum_x \tilde M(\rho, x) = N\, \tilde M(\rho, (\tfrac12, \dots, \tfrac12))$, one more closed-form call.
+\paragraph{Contribution from $\hat t_0$.}
+The output index is $(\eta i+k)d+e$. Since $d$ is a power of two, its low bits encode $e$ and its high bits encode $\eta i+k$. Splitting $\rho=(\rho_{\mathrm{lo}},\rho_{\mathrm{hi}})$ at the same boundary gives
+\[
+\mathrm{eq}(\rho,(\eta i+k)d+e)
+=\mathrm{eq}(\rho_{\mathrm{hi}},\eta i+k)\,
+ \mathrm{eq}(\rho_{\mathrm{lo}},e).
+\]
+Set
+\[
+\begin{aligned}
+C_{k,j}&=\sum_{i<\nu}\mathrm{eq}(\rho_{\mathrm{hi}},\eta i+k)\,
+                          \mathrm{eq}(\sigma_{\mathrm{mid}},mi+j),\\
+W_e&=\mathrm{eq}(\rho_{\mathrm{lo}},e)\,V_e.
+\end{aligned}
+\]
+The contraction restricted to $\mathsf R$ is
+\[
+R_0=\sum_{k<\eta}\sum_{j<m} C_{k,j}
+                   \sum_{e<d}W_e\hat A_{k,j}[e].
+\]
+The matrix scan now runs once for all wardens. Given the interpolation weights and $V_e$, computing $C_{k,j}$ costs $O(\nu\eta m)$ operations and contracting with $\hat A$ costs $O(\eta m d)$, compared with $O(\nu\eta m d)$ for the direct contraction.
+
+\paragraph{Contribution from $t_1$.}
+For a fixed $j$, the coefficient polynomial with coefficients $\mathrm{eq}(\sigma_{\mathrm{lo}},t)$ has negacyclic evaluations $V_e$. Multiplying its evaluations by $\hat b_j[e]$ and applying the inverse transform gives the weighted coefficient at lane $l$. Using the output offset $\nu\eta d$ of the $t_1$ block, define
+\[
+\begin{aligned}
+S_j[l]&=d^{-1}\sum_{e<d}\hat b_j[e]\,V_e\,\omega_e^{-l},\\
+D_{j,l}&=\sum_{i<\nu}\mathrm{eq}(\sigma_{\mathrm{mid}},mi+j)\,
+                        \mathrm{eq}(\rho,\nu\eta d+iL+l),\\
+R_1&=\sum_{j<m}\sum_{l<L}D_{j,l}S_j[l].
+\end{aligned}
+\]
+Each $S_j[l]$ is shared across wardens. Directly computing the $L$ requested coefficients costs $O(mLd)$ and forming their warden weights costs $O(\nu mL)$. A full inverse negacyclic NTT per $j$ is another way to compute the coefficients, at cost $O(md\log d)$ for $d\ge 2$.
+
+To obtain $\tilde M(\rho,\sigma)$, multiply $R_0+R_1$ by the equality weight for the $\mathsf R$ block address at $\sigma_{\mathrm{tail}}$ and add the contributions of $\mathsf A$ and $\mathsf V$, each evaluated with its own address weights. This regrouping preserves the map evaluation and the opening claims. The verifier obtains $\tilde y(\rho)=\sum_{\mathrm{out}}\mathrm{eq}(\rho,\mathrm{out})\,y[\mathrm{out}]$ from the public outputs. The univariate binding route uses the same evaluator once more, since $\sum_x\tilde M(\rho,x)=N\,\tilde M(\rho,(\tfrac12,\ldots,\tfrac12))$.
 
 \subsection{The claim list}
 

@@ -219,25 +219,33 @@ pub fn fold_leaf(values: &[K], x0: F, log_l: usize, rs: &[K]) -> Option<K> {
     }
     // ω_k = g^{M}, the primitive 2^k-th root of unity, with M = |L| / 2^k.
     let omega = F::two_adic_generator(k);
+    // One field inverse per call: x0, the coset point. ω^{2^k}=1, so ω^{-1}=ω^{2^k−1};
+    // ω_s^{-1} tracks by squaring, costing only base-field multiplications per slot.
+    let omega_inv = omega.exp_u64((1u64 << k) - 1);
     let mut vals = values.to_vec();
     let mut base = x0;
-    for (s, &r) in rs.iter().enumerate() {
-        let len = 1usize << (k - s);
-        let half = len / 2;
+    let mut base_inv = x0.try_inverse()?;
+    let mut omega_s = omega;
+    let mut omega_s_inv = omega_inv;
+    for &r in rs {
+        let half = vals.len() / 2;
         let mut next = Vec::with_capacity(half);
-        // y_m = (x0·ω^m)^{2^s}; the point of slot m + half is −y_m.
-        let omega_s = omega.exp_power_of_2(s);
         let mut y = base;
+        let mut y_inv = base_inv;
         for m in 0..half {
             let lo = *vals.get(m)?;
             let hi = *vals.get(m + half)?;
             let sum = (lo + hi).halve();
-            let diff = (lo - hi).halve() * y.inverse();
+            let diff = (lo - hi).halve() * y_inv;
             next.push(sum + r * diff);
             y *= omega_s;
+            y_inv *= omega_s_inv;
         }
         vals = next;
         base = base.square();
+        base_inv = base_inv.square();
+        omega_s = omega_s.square();
+        omega_s_inv = omega_s_inv.square();
     }
     vals.first().copied()
 }
@@ -323,13 +331,14 @@ pub fn round_poly(f: &[K], w: &[K]) -> [K; 3] {
     h
 }
 
-/// `h(r)` from `h(0), h(1), h(2)` by Lagrange interpolation.
+/// `h(r)` from `h(0), h(1), h(2)` by Lagrange interpolation. The `1/2` factors of `l_0, l_2`
+/// are folded into `.halve()`, so no field inverse runs on the hot path.
 pub fn eval_round(h: &[K; 3], r: K) -> K {
     let one = K::ONE;
     let two = K::TWO;
-    let l0 = (r - one) * (r - two) * (two).inverse();
+    let l0 = ((r - one) * (r - two)).halve();
     let l1 = -(r * (r - two));
-    let l2 = r * (r - one) * two.inverse();
+    let l2 = (r * (r - one)).halve();
     h[0] * l0 + h[1] * l1 + h[2] * l2
 }
 
@@ -444,6 +453,45 @@ mod tests {
                 .is_err()
         );
         assert!(trees.verify_base(&root, 8, 16, &[5, 9], &opening).is_err());
+    }
+
+    #[test]
+    fn fold_leaf_matches_the_per_slot_inverse_oracle() {
+        // On each coset size the fold equals the direct per-slot formula with one inverse per
+        // slot (the oracle).
+        fn fold_leaf_oracle(values: &[K], x0: F, k: usize, rs: &[K]) -> K {
+            let omega = F::two_adic_generator(k);
+            let mut vals = values.to_vec();
+            let mut base = x0;
+            for (s, &r) in rs.iter().enumerate() {
+                let half = vals.len() / 2;
+                let mut next = Vec::with_capacity(half);
+                let omega_s = omega.exp_power_of_2(s);
+                let mut y = base;
+                for m in 0..half {
+                    let lo = vals[m];
+                    let hi = vals[m + half];
+                    let sum = (lo + hi).halve();
+                    let diff = (lo - hi).halve() * y.inverse();
+                    next.push(sum + r * diff);
+                    y *= omega_s;
+                }
+                vals = next;
+                base = base.square();
+            }
+            vals[0]
+        }
+        let mut rng = StdRng::seed_from_u64(0xBEEF);
+        for k in 1usize..=4 {
+            let log_l = k + 2;
+            let values: Vec<K> = (0..1usize << k).map(|_| rand_k(&mut rng)).collect();
+            let rs: Vec<K> = (0..k).map(|_| rand_k(&mut rng)).collect();
+            let shift = coset_shift();
+            let x0 = coset_point(shift, log_l, 3);
+            let got = fold_leaf(&values, x0, log_l, &rs).unwrap();
+            let expect = fold_leaf_oracle(&values, x0, k, &rs);
+            assert_eq!(got, expect, "k={k}");
+        }
     }
 
     #[test]
