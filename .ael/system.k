@@ -220,6 +220,22 @@ ael.Component("complaint") {
     uses = [ref.component("circuit"), ref.component("ballot"), ref.component("protocol"), ref.component("crypto")]
 }
 
+ael.Component("sumcheck_proof") {
+    title = "Sumcheck ballot proof benchmark"
+    statement = "Proves the ballot statement with Libra-masked sumchecks over a hash-based polynomial commitment, four backends, to measure against the ballot STARK; no party runs it."
+    runtime = "in_process_rust_crate"
+    uses = [
+        ael.Use(ref.component("ballot")) {purpose = "Ballot modes, packing, witness encoding and public values"}
+        ael.Use(ref.component("protocol")) {purpose = "Packages, params and the hedge domain"}
+        ael.Use(ref.component("crypto")) {purpose = "Hashing and the lattice commitment"}
+    ]
+    forbids = [
+        ael.Forbid(ref.component("hub")) {reason = "A measurement benchmark, wired into no party."}
+        ael.Forbid(ref.component("warden")) {reason = "A measurement benchmark, wired into no party."}
+        ael.Forbid(ref.component("sdk")) {reason = "A measurement benchmark, wired into no party."}
+    ]
+}
+
 ael.Component("daemons") {
     title = "Production daemons"
     statement = "Builds the only hub and warden binaries, injecting the ballot STARK validator and complaint proofs; policies arrive with CreateElection."
@@ -476,6 +492,7 @@ impl.Bind(ref.component("ballot")) {owns = [impl.glob("crates/wardens-ballot/**"
 impl.Bind(ref.component("circuit")) {owns = [impl.glob("crates/wardens-circuit/**")]}
 impl.Bind(ref.component("complaint")) {owns = [impl.glob("crates/wardens-complaint/**")]}
 impl.Bind(ref.component("daemons")) {owns = [impl.glob("crates/wardens-daemons/**")]}
+impl.Bind(ref.component("sumcheck_proof")) {owns = [impl.glob("crates/ballot-sumcheck-proof/**")]}
 impl.Bind(ref.component("sdk")) {owns = [impl.glob("crates/wardens-sdk/**")]}
 impl.Bind(ref.component("sdk_wasm")) {owns = [impl.glob("crates/wardens-sdk-wasm/**")]}
 impl.Bind(ref.component("browser_prover")) {owns = [impl.glob("crates/wardens-wasm/**")]}
