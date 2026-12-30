@@ -2,37 +2,67 @@
 //! the prover followed (STATEMENT.md "Transcript"), verifies the five zero-checks, then
 //! binds the linear claims either through the Aurora identity at `ζ` (FRI) or through the
 //! collapse sumcheck at `r` (STATEMENT.md "Checks" §U-LIN, §U-LIN-ML) and the backend's
-//! opening. The verifier never builds a size-`N` table: ZC-L's activity indicator is the
+//! opening. The verifier never builds a size-`N` table: ZC-G's activity indicator is the
 //! closed-form prefix MLE.
 
 use p3_field::{Field, PrimeCharacteristicRing};
 use wardens_ballot::public::public_values;
 use wardens_protocol::package::Package;
 
-use crate::ballot::{
-    BALLOT_ZC_DEGREE, ZC_G_DEGREE, ZC_T_S, ZcFShape, zc_f_act, zc_f_closure, zc_p_act,
-    zc_p_closure, zc_s_act, zc_s_closure,
-};
-use crate::claims::{
-    ZcRecord, build_claims, build_h_claims, mask_k_offsets, widths_for, zc_f_column_blocks,
-    zc_p_column_blocks, zc_s_column_blocks, zc_t_column_blocks,
-};
 use crate::field::K;
 use crate::linear::{c_over_n, g_degree_identity, ulin_identity};
-use crate::linmap::{log_y, m_tilde_at_closed_form, y_tilde_at};
-use crate::lookup::{TABLE_LEN, table as lookup_table};
 use crate::mle::{eq_closed_form, evaluate_k_at_k, prefix_mle_at};
 use crate::pcs::merkle::eval_round;
 use crate::pcs::{Pcs, Point};
 use crate::prover::{Prover, VerifyError, k_unit};
-use crate::sumcheck;
+use crate::statement::ballot::{
+    BALLOT_ZC_DEGREE, ZC_G_DEGREE, ZC_T_S, ZcFShape, zc_f_act, zc_f_closure, zc_p_act,
+    zc_p_closure, zc_s_act, zc_s_closure,
+};
+use crate::statement::claims::{
+    ZcRecord, build_claims, build_h_claims, mask_k_offsets, widths_for, zc_f_column_blocks,
+    zc_p_column_blocks, zc_s_column_blocks, zc_t_column_blocks,
+};
+use crate::statement::linmap::{log_y, m_tilde_at_closed_form, y_tilde_at};
+use crate::statement::lookup::{
+    ht_act, ht_table_column, sc_sum_closure, zc_g_closure, zc_t_closure,
+};
+use crate::sumcheck::{self, SumcheckTrace};
 use crate::transcript::Transcript;
 use crate::wire::Binding;
 use crate::zerocheck::gamma_powers;
 
+/// What a verification exposed, for an outer verifier that replays the sumchecks:
+/// every sumcheck in transcript order (`ZC-F`, `ZC-P` if `unique`, `ZC-S`, `ZC-G`, `ZC-T`,
+/// `SC-SUM`, and `collapse` with a multilinear backend), with its rounds and challenges.
+#[derive(Clone, Debug, Default)]
+pub struct VerifyRecord {
+    pub sumchecks: Vec<SumcheckTrace>,
+}
+
 impl<P: Pcs> Prover<P> {
     /// Verifies `bytes` against `pkg` and `weight`.
     pub fn verify(&self, pkg: &Package, weight: u64, bytes: &[u8]) -> Result<(), VerifyError> {
+        self.verify_inner(pkg, weight, bytes, false).map(|_| ())
+    }
+
+    /// `verify`, returning what the aggregate proof re-checks. Same acceptance, same cost.
+    pub fn verify_recorded(
+        &self,
+        pkg: &Package,
+        weight: u64,
+        bytes: &[u8],
+    ) -> Result<VerifyRecord, VerifyError> {
+        self.verify_inner(pkg, weight, bytes, true)
+    }
+
+    fn verify_inner(
+        &self,
+        pkg: &Package,
+        weight: u64,
+        bytes: &[u8],
+        record: bool,
+    ) -> Result<VerifyRecord, VerifyError> {
         let pv = public_values(&self.params, pkg, weight)
             .map_err(|e| VerifyError::Policy(e.to_string()))?;
         let proof = crate::prover::decode::<P>(self.profile, bytes)?;
@@ -45,9 +75,10 @@ impl<P: Pcs> Prover<P> {
         let commit_h = proof.commit_h.clone();
 
         let mut tp = Transcript::new(self.profile);
-        for v in &pv {
-            tp.observe_u64(*v);
+        if record {
+            tp.start_recording();
         }
+        tp.observe_statement(&pv);
         tp.observe_commitment(&commit_w);
 
         // Mask sums per ZC (five, or four when `!unique_values`), then ρ.
@@ -158,13 +189,12 @@ impl<P: Pcs> Prover<P> {
         )?;
         zc_idx += 1;
 
-        // α, then commit_h, then ZC-L and ZC-T.
+        // α, then commit_h, then ZC-G and ZC-T.
         let alpha: K = tp.sample_k();
         tp.observe_commitment(&commit_h);
 
         // ZC-G over the `log N − 1` group variables: `(h_lo + u·h_hi)(α − w_e)(α − w_o) = 1`
         // on the live R groups.
-        let u = k_unit();
         let zc_g_active = crate::groups::on("ZC-G");
         let zc_g_rec = verify_zc(
             &proof,
@@ -176,17 +206,7 @@ impl<P: Pcs> Prover<P> {
             4,
             1,
             mask_sums.get(zc_idx).copied().unwrap_or(K::ZERO),
-            move |cols: &[K]| {
-                if zc_g_active {
-                    let h = cols.first().copied().unwrap_or(K::ZERO)
-                        + u * cols.get(1).copied().unwrap_or(K::ZERO);
-                    let w_e = cols.get(2).copied().unwrap_or(K::ZERO);
-                    let w_o = cols.get(3).copied().unwrap_or(K::ZERO);
-                    vec![h * (alpha - w_e) * (alpha - w_o) - K::ONE]
-                } else {
-                    vec![K::ZERO]
-                }
-            },
+            zc_g_closure(alpha, zc_g_active),
             Act::Prefix(self.layout.r.live / 2),
             zc_idx,
             vec![],
@@ -240,12 +260,13 @@ impl<P: Pcs> Prover<P> {
             &zc_g_rec,
             &zc_t_rec,
             &sc_sum_rec,
-        );
+        )?;
         let h_claims = build_h_claims(&self.layout, &zc_g_rec, &zc_t_rec, &sc_sum_rec, lookup_sum);
         let gammas_w: Vec<K> = (0..w_claims.len()).map(|_| tp.sample_k()).collect();
         let gammas_h: Vec<K> = (0..h_claims.len()).map(|_| tp.sample_k()).collect();
         // C = γ_M·ỹ(ρ) + Σ γ_m_w·c_m + Σ γ_m_h·c_m + γ_R·δ_R.
-        let mut big_c = gamma_m * y_tilde_at(&self.params, &pv, &rho) + gamma_r * delta_r;
+        let mut big_c = crate::prover::map_value(gamma_m, y_tilde_at(&self.params, &pv, &rho))
+            + gamma_r * delta_r;
         for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
             big_c += *gi * c.value();
         }
@@ -276,6 +297,7 @@ impl<P: Pcs> Prover<P> {
                 tp.label(b"collapse");
                 let mut claim = big_c;
                 let mut r_point: Vec<K> = Vec::with_capacity(log_n);
+                let mut rounds: Vec<Vec<K>> = Vec::with_capacity(log_n);
                 for chunk in rounds_flat.as_chunks::<3>().0 {
                     let mut h = [K::ZERO; 3];
                     for (dst, wk) in h.iter_mut().zip(chunk.iter()) {
@@ -290,16 +312,27 @@ impl<P: Pcs> Prover<P> {
                     let r: K = tp.sample_k();
                     claim = eval_round(&h, r);
                     r_point.push(r);
+                    rounds.push(h.to_vec());
                 }
-                let mut a_w = gamma_m
-                    * m_tilde_at_closed_form(
+                tp.record(SumcheckTrace {
+                    label: b"collapse",
+                    degree: 2,
+                    claim: big_c,
+                    rounds,
+                    challenges: r_point.clone(),
+                    final_value: claim,
+                });
+                let mut a_w = crate::prover::map_value(
+                    gamma_m,
+                    m_tilde_at_closed_form(
                         &self.params,
                         &self.matrix,
                         &self.layout,
                         &rho,
                         &r_point,
                         weight,
-                    );
+                    ),
+                );
                 for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
                     a_w += *gi * c.evaluate_at(&r_point);
                 }
@@ -324,7 +357,9 @@ impl<P: Pcs> Prover<P> {
                     &proof.pcs_opening,
                     tp.inner(),
                 )?;
-                return Ok(());
+                return Ok(VerifyRecord {
+                    sumchecks: tp.take_record(),
+                });
             }
             Binding::Univariate {
                 commit_qg,
@@ -390,7 +425,7 @@ impl<P: Pcs> Prover<P> {
         );
         let sum_m = K::from_u64(big_n as u64) * m_tilde_half;
         let e_m_z = inv_n * (one_minus_zn * sum_m + zeta_n * prod * m_tilde_zstar);
-        let mut a_w_z = gamma_m * e_m_z;
+        let mut a_w_z = crate::prover::map_value(gamma_m, e_m_z);
         for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
             let sum_c = c.sum();
             let tilde = c.evaluate_at(&z_star);
@@ -445,7 +480,9 @@ impl<P: Pcs> Prover<P> {
             &proof.pcs_opening,
             tp.inner(),
         )?;
-        Ok(())
+        Ok(VerifyRecord {
+            sumchecks: tp.take_record(),
+        })
     }
 }
 
@@ -465,7 +502,7 @@ fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
     constraint: C,
     act: Act,
     zc_idx: usize,
-    columns: Vec<crate::layout::Block>,
+    columns: Vec<crate::statement::layout::Block>,
     mask_base_k: usize,
 ) -> Result<ZcRecord, VerifyError> {
     tp.label(label_outer);
@@ -502,9 +539,12 @@ fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
     let act_at_sigma = act.at(&sigma);
     let cs = constraint(&final_evals);
     let gp = gamma_powers(gamma, m_constraints);
+    if cs.len() != gp.len() {
+        return Err(VerifyError::ZeroCheck("constraint count"));
+    }
     let mut c_sum = K::ZERO;
-    for (m, &cm) in cs.iter().enumerate() {
-        c_sum += gp.get(m).copied().unwrap_or(K::ZERO) * cm;
+    for (&g, &cm) in gp.iter().zip(cs.iter()) {
+        c_sum += g * cm;
     }
     let expected = eq_s * act_at_sigma * c_sum + lambda * g_at_sigma;
     if expected != final_value {
@@ -521,14 +561,13 @@ fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
         columns,
         mask_base_k,
         mask_s: s,
+        mask_d: d_total,
     })
 }
 
-/// Prefix indicator of `len` ones on `{0,1}^log_n`, lifted to K (STATEMENT.md "Checks" §ZC-L).
-/// Uses the O(N) table form; the closed-form `prefix_mle_at` is used only for σ evaluation.
-/// The public activity indicator of a zero-check, evaluated at `σ`: a small table for the
-/// ballot blocks, or the prefix of the `R` rows in closed form for ZC-L, so the verifier
-/// never materialises the `N`-long indicator.
+/// The public activity indicator of a zero-check, evaluated at `σ` (STATEMENT.md "Checks"
+/// §ZC-G): a small table for the ballot blocks, or the prefix of the `R` rows in closed
+/// form for ZC-G, so the verifier never materialises the `N`-long indicator.
 enum Act {
     Table(Vec<K>),
     Prefix(usize),
@@ -552,7 +591,7 @@ fn verify_zc_t<P: Pcs>(
     tp: &mut Transcript,
     mask_sum: K,
     zc_idx: usize,
-    layout: &crate::layout::Layout,
+    layout: &crate::statement::layout::Layout,
     alpha: K,
     mask_base_k: usize,
     active: bool,
@@ -586,39 +625,23 @@ fn verify_zc_t<P: Pcs>(
     };
     let sigma = sumcheck::verify(&sc_proof, claim, s, BALLOT_ZC_DEGREE, tp, b"ZC-T-sc")
         .map_err(|_| VerifyError::ZeroCheck("ZC-T"))?;
-    // act_T is the first 256 of 512 (STATEMENT.md "Checks" §ZC-T).
-    let act_f = {
-        let mut v = vec![K::ZERO; 512];
-        for cell in v.iter_mut().take(TABLE_LEN) {
-            *cell = K::ONE;
-        }
-        v
-    };
+    // `act_T` and the public `T` column are the HT block's (STATEMENT.md "Checks" §ZC-T); the
+    // verifier builds both locally (the block is small) and checks the prover's `T` value
+    // against `T̃(σ_T)` before the closure consumes it.
     let eq_s = eq_closed_form(&tau, &sigma);
-    let act_at_sigma = evaluate_k_at_k(&act_f, &sigma);
-    // Public T̃(σ_T) over 512 entries: table[0..256] + table[0..256] repeated so the second
-    // half is non-live. The MLE is the table repeated; verifier builds it O(512) locally.
-    let mut t_tab: Vec<K> = Vec::with_capacity(512);
-    let table = lookup_table();
-    for i in 0..512 {
-        t_tab.push(table.get(i % TABLE_LEN).copied().unwrap_or(K::ZERO));
-    }
-    let t_eval = evaluate_k_at_k(&t_tab, &sigma);
+    let act_at_sigma = evaluate_k_at_k(&ht_act(layout.ht.len), &sigma);
+    let t_eval = evaluate_k_at_k(&ht_table_column(layout.ht.len), &sigma);
     if final_evals.get(3).copied().unwrap_or(K::ZERO) != t_eval {
         return Err(VerifyError::ZeroCheck("ZC-T T col"));
     }
-    let cs: Vec<K> = if active {
-        let ht = final_evals.first().copied().unwrap_or(K::ZERO)
-            + k_unit() * final_evals.get(1).copied().unwrap_or(K::ZERO);
-        let mu = final_evals.get(2).copied().unwrap_or(K::ZERO);
-        vec![ht * (alpha - t_eval) - mu]
-    } else {
-        vec![K::ZERO]
-    };
+    let cs: Vec<K> = zc_t_closure(alpha, active)(&final_evals);
     let gp = gamma_powers(_gamma, 1);
+    if cs.len() != gp.len() {
+        return Err(VerifyError::ZeroCheck("ZC-T constraint count"));
+    }
     let mut c_sum = K::ZERO;
-    for (m, &cm) in cs.iter().enumerate() {
-        c_sum += gp.get(m).copied().unwrap_or(K::ZERO) * cm;
+    for (&g, &cm) in gp.iter().zip(cs.iter()) {
+        c_sum += g * cm;
     }
     let expected = eq_s * act_at_sigma * c_sum + lambda * g_at_sigma;
     if expected != final_value {
@@ -635,6 +658,7 @@ fn verify_zc_t<P: Pcs>(
         columns: zc_t_column_blocks(layout),
         mask_base_k,
         mask_s: s,
+        mask_d: BALLOT_ZC_DEGREE,
     })
 }
 
@@ -647,7 +671,7 @@ fn verify_sc_sum<P: Pcs>(
     tp: &mut Transcript,
     mask_sum: K,
     zc_idx: usize,
-    layout: &crate::layout::Layout,
+    layout: &crate::statement::layout::Layout,
     alpha: K,
     mask_base_k: usize,
     active: bool,
@@ -684,16 +708,7 @@ fn verify_sc_sum<P: Pcs>(
     let sigma = sumcheck::verify(&sc_proof, claim, s, BALLOT_ZC_DEGREE, tp, b"SC-SUM-sc")
         .map_err(|_| VerifyError::ZeroCheck("SC-SUM"))?;
     let act_at_sigma = Act::Prefix(layout.r.live / 2).at(&sigma);
-    let u = k_unit();
-    let constraint = |c: &[K]| -> Vec<K> {
-        if !active {
-            return vec![K::ZERO];
-        }
-        let h = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
-        let w_e = c.get(2).copied().unwrap_or(K::ZERO);
-        let w_o = c.get(3).copied().unwrap_or(K::ZERO);
-        vec![h * (alpha.double() - w_e - w_o)]
-    };
+    let constraint = sc_sum_closure(alpha, active);
     let zp = crate::zerocheck::ZeroCheckProof {
         sumcheck: sc_proof,
         final_evals: final_evals.clone(),
@@ -720,18 +735,19 @@ fn verify_sc_sum<P: Pcs>(
         columns: vec![],
         mask_base_k,
         mask_s: s,
+        mask_d: BALLOT_ZC_DEGREE,
     })
 }
 
-fn zc_f_act_lifted(layout: &crate::layout::Layout) -> Act {
+fn zc_f_act_lifted(layout: &crate::statement::layout::Layout) -> Act {
     Act::Table(zc_f_act(layout).into_iter().map(K::from).collect())
 }
 
-fn zc_p_act_lifted(layout: &crate::layout::Layout) -> Option<Act> {
+fn zc_p_act_lifted(layout: &crate::statement::layout::Layout) -> Option<Act> {
     zc_p_act(layout).map(|v| Act::Table(v.into_iter().map(K::from).collect()))
 }
 
-fn zc_s_act_lifted(layout: &crate::layout::Layout) -> Act {
+fn zc_s_act_lifted(layout: &crate::statement::layout::Layout) -> Act {
     Act::Table(zc_s_act(layout).into_iter().map(K::from).collect())
 }
 

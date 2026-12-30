@@ -22,6 +22,37 @@ use rand::{Rng, RngExt, SeedableRng};
 use wardens_ballot::mode::BallotMode;
 use wardens_ballot::testing::fixture_with_census;
 
+/// The FRI prover and the package of the honest proof, for fuzzing `verify` as well as the decoder.
+fn fri_prover() -> SumcheckProver {
+    let f = fixture_with_census(5, 3, fuzz_mode(), 10, 6, 6, 1);
+    SumcheckProver::new(f.policy.clone()).unwrap()
+}
+
+fn fri_pkg() -> wardens_protocol::package::Package {
+    let f = fixture_with_census(5, 3, fuzz_mode(), 10, 6, 6, 1);
+    f.ballot(
+        0,
+        &[3, 1, 0, 2, 3, 3, 0, 1],
+        7,
+        &mut StdRng::seed_from_u64(0xF1EE),
+    )
+    .1
+}
+
+fn fuzz_mode() -> BallotMode {
+    BallotMode {
+        num_fields: 8,
+        min_value: 0,
+        max_value: 3,
+        unique_values: false,
+        cost_exponent: 2,
+        max_value_sum: 72,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: true,
+    }
+}
+
 fn honest_proof_bytes() -> Vec<u8> {
     let mode = BallotMode {
         num_fields: 8,
@@ -79,7 +110,10 @@ fn bit_flips_of_an_honest_proof_never_panic() {
         let bit = rng.random_range(0..8);
         let mut copy = bytes.clone();
         copy[idx] ^= 1u8 << bit;
-        let res = catch_unwind(AssertUnwindSafe(|| decode_proof::<FriPcs>(B16, &copy)));
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _ = decode_proof::<FriPcs>(B16, &copy);
+            fri_prover().verify(&fri_pkg(), 7, &copy)
+        }));
         assert!(res.is_ok(), "panicked on bit flip at {idx} bit {bit}");
     }
 }

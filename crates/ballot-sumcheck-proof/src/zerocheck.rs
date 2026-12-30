@@ -436,9 +436,12 @@ pub fn final_check<CFn: Fn(&[K]) -> Vec<K>>(
 ) -> Result<(), SumcheckError> {
     let cs = constraint(&proof.final_evals);
     let gp = gamma_powers(gamma, m_constraints);
+    if cs.len() != gp.len() {
+        return Err(SumcheckError::ConstraintCount);
+    }
     let mut c_sum = K::ZERO;
-    for (m, &cm) in cs.iter().enumerate() {
-        c_sum += gp.get(m).copied().unwrap_or(K::ZERO) * cm;
+    for (&g, &cm) in gp.iter().zip(cs.iter()) {
+        c_sum += g * cm;
     }
     let expected = weight_at_sigma * act_at_sigma * c_sum + lambda * g_at_sigma;
     if expected != proof.sumcheck.final_value {

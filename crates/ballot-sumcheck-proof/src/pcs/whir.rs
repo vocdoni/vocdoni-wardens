@@ -29,7 +29,7 @@ use super::merkle::{
     fold_leaf, fold_table, leaf_value, powers, round_poly,
 };
 use super::{Pcs, PcsError, Point, column_shape, pow_point};
-use crate::config::{Backend, Challenger, Commitment, Profile};
+use crate::config::{Backend, Challenger, Commitment, OOD_SAMPLES, Profile};
 use crate::field::{F, K, wipe_f, wipe_k};
 use crate::linear::mobius_k;
 use crate::mle::{eq_closed_form, eq_table, evaluate_f_at_k, mobius};
@@ -101,8 +101,12 @@ impl Drop for ProverData {
 /// The WHIR opening (STATEMENT.md "PCS backends" §WHIR).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WhirProof {
-    /// `f̂_0(z_ood)` of the batched input.
-    pub ood0: K,
+    /// Grinding witness before `β` (`Profile::batch_pow_bits`).
+    pub beta_pow: F,
+    /// `f̂_0(z_ood)` of the batched input at each out-of-domain sample.
+    pub ood0: [K; OOD_SAMPLES],
+    /// Grinding witness before `γ_0`.
+    pub gamma0_pow: F,
     /// One entry per step of the fold schedule.
     pub rounds: Vec<WhirRound>,
     /// The last `2^{log_final_poly_len}` coefficients.
@@ -113,11 +117,16 @@ pub struct WhirProof {
 pub struct WhirRound {
     /// `h(0), h(1), h(2)` per sumcheck round of this step.
     pub sumcheck: Vec<[K; 3]>,
+    /// Grinding witness before each folding challenge (`Round::fold_pow` bits).
+    pub fold_pow: Vec<F>,
     /// Root of the next layer's codeword; absent in the last round.
     pub commit: Option<Commitment>,
-    /// `ĝ_{i+1}(z_ood)`; absent in the last round.
-    pub ood: Option<K>,
-    pub pow_witness: F,
+    /// `ĝ_{i+1}(z_ood)` at each out-of-domain sample; absent in the last round.
+    pub ood: Option<[K; OOD_SAMPLES]>,
+    /// Grinding witness before the query positions (`Profile::query_pow_bits`).
+    pub query_pow: F,
+    /// Grinding witness before `γ_i`; absent in the last round.
+    pub gamma_pow: Option<F>,
     /// Round 0 only: the queried input leaves of every committed round.
     pub inputs: Vec<LayerOpening<F>>,
     /// Rounds after the first: the queried leaves of this round's layer.
@@ -125,30 +134,49 @@ pub struct WhirRound {
 }
 
 /// Per-round geometry: layer `i` is a codeword of `2^{n_i}` coefficients on a domain of
-/// `2^{log_l}` points, folded by `k` variables with `t` queries.
+/// `2^{log_l}` points, folded by `k` variables with `fold_pow` grinding bits before each
+/// folding challenge and tested with `queries` queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Round {
     pub n: usize,
     pub log_l: usize,
     pub k: usize,
     pub queries: usize,
+    pub fold_pow: usize,
 }
 
-/// The rounds of `profile` at `N = 2^log_n` (`None` when `n ≤ log_final_poly_len`).
+/// The rounds of `profile` at `N = 2^log_n` (`None` when `n ≤ log_final_poly_len`): round 0
+/// draws `num_queries`, later rounds their `query_schedule` entry (the last one repeated);
+/// `fold_pow_bits` is read the same way (STATEMENT.md "Profiles").
 pub fn rounds(profile: &Profile, log_n: usize) -> Option<Vec<Round>> {
     let steps = schedule(profile, log_n)?;
     let lb = profile.log_blowup;
     let mut out = Vec::with_capacity(steps.len());
     let mut n = log_n;
     let mut log_l = log_n + lb;
-    for k in steps {
-        let log_inv_rate = log_l - n;
-        let queries = (profile.num_queries * lb).div_ceil(log_inv_rate).max(1);
+    for (i, k) in steps.into_iter().enumerate() {
+        let queries = match i {
+            0 => profile.num_queries,
+            _ => profile
+                .query_schedule
+                .get(i - 1)
+                .or(profile.query_schedule.last())
+                .copied()
+                .unwrap_or(profile.num_queries),
+        }
+        .max(1);
+        let fold_pow = profile
+            .fold_pow_bits
+            .get(i)
+            .or(profile.fold_pow_bits.last())
+            .copied()
+            .unwrap_or(0);
         out.push(Round {
             n,
             log_l,
             k,
             queries,
+            fold_pow,
         });
         n -= k;
         log_l -= 1;
@@ -250,6 +278,7 @@ impl Pcs for WhirPcs {
         for v in opened.iter().flatten() {
             ch.observe_algebra_element(*v);
         }
+        let beta_pow = ch.grind(self.profile.batch_pow_bits);
         let beta: K = ch.sample_algebra_element();
         let all_cols: Vec<&[F]> = inputs
             .iter()
@@ -259,15 +288,15 @@ impl Pcs for WhirPcs {
         let mut table = batch_columns(&all_cols, beta);
         let mut coeffs = mobius_k(&table);
         let mut w_table = eq_table(&z);
-        let z_ood0: K = ch.sample_algebra_element();
-        let ood0 = eval_coeffs(&coeffs, z_ood0);
-        ch.observe_algebra_element(ood0);
+        let z_ood0 = sample_ood(ch);
+        let ood0 = z_ood0.map(|z| eval_coeffs(&coeffs, z));
+        for y in ood0 {
+            ch.observe_algebra_element(y);
+        }
+        let gamma0_pow = ch.grind(self.profile.batch_pow_bits);
         let gamma0: K = ch.sample_algebra_element();
-        for (dst, src) in w_table
-            .iter_mut()
-            .zip(eq_table(&pow_point(z_ood0, log_n)).iter())
-        {
-            *dst += gamma0 * *src;
+        for (g, z) in powers(gamma0, OOD_SAMPLES + 1).iter().skip(1).zip(z_ood0) {
+            add_eq(&mut w_table, *g, &pow_point(z, log_n));
         }
 
         let mut proof_rounds: Vec<WhirRound> = Vec::with_capacity(rounds.len());
@@ -275,9 +304,10 @@ impl Pcs for WhirPcs {
         let mut cur_tree: Option<ExtTree> = None;
         let mut cur_shift = shift;
         for (i, rd) in rounds.iter().enumerate() {
-            // k_i sumcheck rounds.
+            // k_i sumcheck rounds, each folding challenge behind its grind.
             let mut rs = Vec::with_capacity(rd.k);
             let mut sumcheck = Vec::with_capacity(rd.k);
+            let mut fold_pow = Vec::with_capacity(rd.k);
             for j in 0..rd.k {
                 let mut h = round_poly(&table, &w_table);
                 if tamper() == Some(Tamper::LastRound) && i + 1 == rounds.len() && j + 1 == rd.k {
@@ -286,6 +316,7 @@ impl Pcs for WhirPcs {
                 for v in h {
                     ch.observe_algebra_element(v);
                 }
+                fold_pow.push(ch.grind(rd.fold_pow));
                 let r: K = ch.sample_algebra_element();
                 let next_table = fold_table(&table, r);
                 wipe_k(&mut table);
@@ -312,9 +343,11 @@ impl Pcs for WhirPcs {
                 let (root, tree) = self.trees.commit_ext(&code, nx.log_l, nx.k)?;
                 ch.observe(root.clone());
                 next_tree = Some(tree);
-                let z_ood: K = ch.sample_algebra_element();
-                let y = eval_coeffs(&coeffs, z_ood);
-                ch.observe_algebra_element(y);
+                let z_ood = sample_ood(ch);
+                let y = z_ood.map(|z| eval_coeffs(&coeffs, z));
+                for v in y {
+                    ch.observe_algebra_element(v);
+                }
                 (Some(root), Some(y), Some(z_ood))
             } else {
                 final_poly = coeffs.clone();
@@ -325,7 +358,7 @@ impl Pcs for WhirPcs {
             };
 
             // Queries on this round's layer.
-            let pow_witness = ch.grind(self.profile.query_pow_bits);
+            let query_pow = ch.grind(self.profile.query_pow_bits);
             let log_m = rd.log_l - rd.k;
             let positions: Vec<usize> = (0..rd.queries).map(|_| ch.sample_bits(log_m)).collect();
             let mut vals: Vec<K> = Vec::with_capacity(rd.queries);
@@ -363,21 +396,24 @@ impl Pcs for WhirPcs {
             }
 
             // Fold the query claims and the out-of-domain claim into the next weight.
+            let mut gamma_pow = None;
             if let Some(z_ood) = z_ood {
+                gamma_pow = Some(ch.grind(self.profile.batch_pow_bits));
                 let gamma: K = ch.sample_algebra_element();
-                let gammas = powers(gamma, rd.queries + 2);
-                add_eq(&mut w_table, gamma, &pow_point(z_ood, n_next));
-                for (q, y) in ys.iter().enumerate() {
-                    let g = gammas.get(q + 2).copied().unwrap_or(K::ZERO);
-                    add_eq(&mut w_table, g, &pow_point(K::from(*y), n_next));
+                let gammas = powers(gamma, rd.queries + OOD_SAMPLES + 1);
+                let points = z_ood.iter().copied().chain(ys.iter().map(|y| K::from(*y)));
+                for (g, pt) in gammas.iter().skip(1).zip(points) {
+                    add_eq(&mut w_table, *g, &pow_point(pt, n_next));
                 }
             }
 
             proof_rounds.push(WhirRound {
                 sumcheck,
+                fold_pow,
                 commit,
                 ood,
-                pow_witness,
+                query_pow,
+                gamma_pow,
                 inputs: input_openings,
                 leaves,
             });
@@ -390,7 +426,9 @@ impl Pcs for WhirPcs {
         Ok((
             opened,
             WhirProof {
+                beta_pow,
                 ood0,
+                gamma0_pow,
                 rounds: proof_rounds,
                 final_poly,
             },
@@ -421,30 +459,50 @@ impl Pcs for WhirPcs {
         for v in &claimed {
             ch.observe_algebra_element(*v);
         }
+        let batch_pow = self.profile.batch_pow_bits;
+        if !ch.check_witness(batch_pow, proof.beta_pow) {
+            return Err(PcsError::Verify("pow"));
+        }
         let beta: K = ch.sample_algebra_element();
         let betas = powers(beta, claimed.len());
         let mut claim: K = claimed.iter().zip(betas.iter()).map(|(y, b)| *y * *b).sum();
-        let z_ood0: K = ch.sample_algebra_element();
-        ch.observe_algebra_element(proof.ood0);
+        let z_ood0 = sample_ood(ch);
+        for y in proof.ood0 {
+            ch.observe_algebra_element(y);
+        }
+        if !ch.check_witness(batch_pow, proof.gamma0_pow) {
+            return Err(PcsError::Verify("pow"));
+        }
         let gamma0: K = ch.sample_algebra_element();
         let mut constraints = Constraints {
-            items: vec![(K::ONE, z), (gamma0, pow_point(z_ood0, log_n))],
+            items: vec![(K::ONE, z)],
         };
-        claim += gamma0 * proof.ood0;
+        for ((g, z), y) in powers(gamma0, OOD_SAMPLES + 1)
+            .iter()
+            .skip(1)
+            .zip(z_ood0)
+            .zip(proof.ood0)
+        {
+            constraints.push(*g, pow_point(z, log_n));
+            claim += *g * y;
+        }
 
         let mut cur_shift = shift;
         let mut cur_root: Option<&Commitment> = None;
         for (i, (rd, pr)) in rounds.iter().zip(proof.rounds.iter()).enumerate() {
-            if pr.sumcheck.len() != rd.k {
+            if pr.sumcheck.len() != rd.k || pr.fold_pow.len() != rd.k {
                 return Err(PcsError::Verify("sumcheck shape"));
             }
             let mut rs = Vec::with_capacity(rd.k);
-            for h in &pr.sumcheck {
+            for (h, &fw) in pr.sumcheck.iter().zip(pr.fold_pow.iter()) {
                 if h[0] + h[1] != claim {
                     return Err(PcsError::Verify("sumcheck round"));
                 }
                 for v in h {
                     ch.observe_algebra_element(*v);
+                }
+                if !ch.check_witness(rd.fold_pow, fw) {
+                    return Err(PcsError::Verify("pow"));
                 }
                 let r: K = ch.sample_algebra_element();
                 claim = eval_round(h, r);
@@ -457,8 +515,10 @@ impl Pcs for WhirPcs {
             let z_ood = match (last, &pr.commit, &pr.ood) {
                 (false, Some(root), Some(y)) => {
                     ch.observe(root.clone());
-                    let z_ood: K = ch.sample_algebra_element();
-                    ch.observe_algebra_element(*y);
+                    let z_ood = sample_ood(ch);
+                    for v in y {
+                        ch.observe_algebra_element(*v);
+                    }
                     Some(z_ood)
                 }
                 (true, None, None) => {
@@ -470,7 +530,7 @@ impl Pcs for WhirPcs {
                 _ => return Err(PcsError::Verify("round shape")),
             };
 
-            if !ch.check_witness(self.profile.query_pow_bits, pr.pow_witness) {
+            if !ch.check_witness(self.profile.query_pow_bits, pr.query_pow) {
                 return Err(PcsError::Verify("pow"));
             }
             let log_m = rd.log_l - rd.k;
@@ -530,18 +590,27 @@ impl Pcs for WhirPcs {
 
             match z_ood {
                 Some(z_ood) => {
+                    let gw = pr.gamma_pow.ok_or(PcsError::Verify("round shape"))?;
+                    if !ch.check_witness(batch_pow, gw) {
+                        return Err(PcsError::Verify("pow"));
+                    }
                     let gamma: K = ch.sample_algebra_element();
-                    let gammas = powers(gamma, rd.queries + 2);
+                    let gammas = powers(gamma, rd.queries + OOD_SAMPLES + 1);
                     let y_ood = pr.ood.ok_or(PcsError::Verify("round shape"))?;
-                    constraints.push(gamma, pow_point(z_ood, n_next));
-                    claim += gamma * y_ood;
-                    for (q, (y, v)) in ys.iter().zip(vals.iter()).enumerate() {
-                        let g = gammas.get(q + 2).copied().unwrap_or(K::ZERO);
-                        constraints.push(g, pow_point(K::from(*y), n_next));
-                        claim += g * *v;
+                    let claims = z_ood
+                        .iter()
+                        .copied()
+                        .zip(y_ood)
+                        .chain(ys.iter().map(|y| K::from(*y)).zip(vals.iter().copied()));
+                    for (g, (pt, v)) in gammas.iter().skip(1).zip(claims) {
+                        constraints.push(*g, pow_point(pt, n_next));
+                        claim += *g * v;
                     }
                 }
                 None => {
+                    if pr.gamma_pow.is_some() {
+                        return Err(PcsError::Verify("round shape"));
+                    }
                     for (y, v) in ys.iter().zip(vals.iter()) {
                         if crate::groups::on("PCS-WHIR-FINAL")
                             && eval_coeffs(&proof.final_poly, K::from(*y)) != *v
@@ -561,6 +630,11 @@ impl Pcs for WhirPcs {
         }
         Ok(())
     }
+}
+
+/// The out-of-domain points of one committed layer.
+fn sample_ood(ch: &mut Challenger) -> [K; OOD_SAMPLES] {
+    core::array::from_fn(|_| ch.sample_algebra_element())
 }
 
 /// `w += coef·eq(point, ·)` on the hypercube table.
@@ -599,7 +673,7 @@ mod tests {
         let r = rounds(&WHIR_B16, 15).unwrap();
         let got: Vec<(usize, usize, usize, usize)> =
             r.iter().map(|x| (x.n, x.log_l, x.k, x.queries)).collect();
-        // log2(1/ρ): 4, 5, 8, 11 → queries 46·4/log2(1/ρ) rounded up.
+        // log2(1/ρ): 4, 5, 8, 11; the schedule holds 46·4/log2(1/ρ) rounded up.
         assert_eq!(
             got,
             vec![
@@ -675,11 +749,11 @@ mod tests {
     #[test]
     fn neg_tampered_ood_answer_rejected() {
         let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 4);
-        proof.ood0 += K::ONE;
+        proof.ood0[1] += K::ONE;
         assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
         let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 5);
         if let Some(y) = proof.rounds[0].ood.as_mut() {
-            *y += K::ONE;
+            y[0] += K::ONE;
         }
         assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
     }
@@ -713,7 +787,63 @@ mod tests {
     #[test]
     fn neg_wrong_pow_rejected() {
         let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 10);
-        proof.rounds[1].pow_witness += F::ONE;
+        proof.rounds[1].query_pow += F::ONE;
         assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
+    }
+
+    /// `WHIR_W6` with cheap grinds, so a test pays milliseconds for every grinding site.
+    fn ground() -> Profile {
+        Profile {
+            query_pow_bits: 4,
+            fold_pow_bits: &[3, 2],
+            batch_pow_bits: 3,
+            ..crate::config::WHIR_W6
+        }
+    }
+
+    #[test]
+    fn neg_wrong_fold_pow_rejected() {
+        let p = ground();
+        let (rounds, point, proof) = roundtrip::<WhirPcs>(p, 10, 11);
+        for (i, j) in [(0usize, 0usize), (0, 3), (1, 0)] {
+            let mut bad = proof.clone();
+            bad.rounds[i].fold_pow[j] += F::ONE;
+            assert!(
+                matches!(
+                    verify_with::<WhirPcs>(p, 10, &rounds, &point, &bad),
+                    Err(PcsError::Verify("pow"))
+                ),
+                "fold grind {i}.{j}"
+            );
+        }
+        let mut short = proof.clone();
+        short.rounds[0].fold_pow.pop();
+        assert!(verify_with::<WhirPcs>(p, 10, &rounds, &point, &short).is_err());
+    }
+
+    #[test]
+    fn neg_wrong_batch_pow_rejected() {
+        let p = ground();
+        let (rounds, point, proof) = roundtrip::<WhirPcs>(p, 10, 12);
+        let mut bad = proof.clone();
+        bad.beta_pow += F::ONE;
+        assert!(matches!(
+            verify_with::<WhirPcs>(p, 10, &rounds, &point, &bad),
+            Err(PcsError::Verify("pow"))
+        ));
+        let mut bad = proof.clone();
+        bad.gamma0_pow += F::ONE;
+        assert!(matches!(
+            verify_with::<WhirPcs>(p, 10, &rounds, &point, &bad),
+            Err(PcsError::Verify("pow"))
+        ));
+        let mut bad = proof.clone();
+        if let Some(g) = bad.rounds[0].gamma_pow.as_mut() {
+            *g += F::ONE;
+        }
+        assert!(matches!(
+            verify_with::<WhirPcs>(p, 10, &rounds, &point, &bad),
+            Err(PcsError::Verify("pow"))
+        ));
     }
 }

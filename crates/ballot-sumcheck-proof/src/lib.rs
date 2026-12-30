@@ -13,23 +13,17 @@
     )
 )]
 
-pub mod ballot;
 pub mod bounded;
-pub mod claims;
 pub mod config;
 pub mod field;
 pub mod groups;
-pub mod layout;
 pub mod linear;
-pub mod linmap;
-pub mod lookup;
 pub mod mle;
 pub mod pcs;
 pub mod prover;
 #[cfg(test)]
 mod security;
-#[cfg(test)]
-mod statement_tests;
+pub mod statement;
 pub mod sumcheck;
 pub mod transcript;
 pub mod verifier;
@@ -38,4 +32,4 @@ pub mod witness;
 pub mod zerocheck;
 
 /// Crate identifier, absorbed into the Fiat-Shamir transcript.
-pub const DOMAIN: &str = "vocdoni-wardens sumcheck v0";
+pub const DOMAIN: &str = "vocdoni-wardens sumcheck v1";

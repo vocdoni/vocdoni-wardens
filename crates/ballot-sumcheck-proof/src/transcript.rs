@@ -10,11 +10,19 @@ use p3_field::PrimeCharacteristicRing;
 use crate::DOMAIN;
 use crate::config::{Challenger, Profile};
 use crate::field::{F, K};
+use crate::sumcheck::SumcheckTrace;
+
+/// The transcript binds the two digest word blocks and the weight of `wardens_ballot::public`
+/// (STATEMENT.md "Transcript"). `t0` and `t1` are covered by `pkgDigest` and not absorbed,
+/// so an outer verifier replays the transcript without hashing them.
+const STATEMENT_DIGEST_WORDS: usize = 16;
 
 /// Labelled Fiat-Shamir transcript. Constructed with the profile; the domain string and the
-/// profile version byte are absorbed before anything else.
+/// profile version byte are absorbed before anything else. With `start_recording` it also
+/// keeps every verified sumcheck's rounds and challenges for an outer proof.
 pub struct Transcript {
     ch: Challenger,
+    record: Option<Vec<SumcheckTrace>>,
 }
 
 impl Transcript {
@@ -24,6 +32,7 @@ impl Transcript {
     pub fn new(profile: Profile) -> Self {
         let mut t = Self {
             ch: Challenger::from_hasher(vec![], Blake3),
+            record: None,
         };
         t.observe_bytes(DOMAIN.as_bytes());
         t.observe_fp(F::from_u64(u64::from(profile.version)));
@@ -36,13 +45,43 @@ impl Transcript {
         self.observe_bytes(tag);
     }
 
+    /// Absorbs the statement: the 16 digest words and the weight of the public values, in
+    /// order. A slice shorter than the digest words is absorbed whole, which no caller passes.
+    pub fn observe_statement(&mut self, pv: &[u64]) {
+        let head = pv.get(..STATEMENT_DIGEST_WORDS).unwrap_or(pv);
+        self.observe_u64(head.len() as u64);
+        for v in head {
+            self.observe_u64(*v);
+        }
+        if let Some(weight) = pv
+            .get(STATEMENT_DIGEST_WORDS..)
+            .and_then(|rest| rest.last())
+        {
+            self.observe_u64(*weight);
+        }
+    }
+
+    /// Keeps every sumcheck verified on this transcript (`sumcheck::verify` and the collapse
+    /// of `verifier.rs`) until `take_record`.
+    pub fn start_recording(&mut self) {
+        self.record = Some(Vec::new());
+    }
+
+    /// Appends a verified sumcheck's trace when recording.
+    pub fn record(&mut self, trace: SumcheckTrace) {
+        if let Some(r) = self.record.as_mut() {
+            r.push(trace);
+        }
+    }
+
+    /// The recorded traces, in verification order; empty when not recording.
+    pub fn take_record(&mut self) -> Vec<SumcheckTrace> {
+        self.record.take().unwrap_or_default()
+    }
+
     /// Absorbs public base-field words (public values are `u64`s in F).
     pub fn observe_fp(&mut self, x: F) {
         self.ch.observe(x);
-    }
-
-    pub fn observe_fp_slice(&mut self, xs: &[F]) {
-        self.ch.observe_slice(xs);
     }
 
     pub fn observe_u64(&mut self, x: u64) {
@@ -52,10 +91,6 @@ impl Transcript {
     /// Absorbs a `K` element as its two base components.
     pub fn observe_k(&mut self, x: K) {
         self.ch.observe_algebra_element(x);
-    }
-
-    pub fn observe_k_slice(&mut self, xs: &[K]) {
-        self.ch.observe_algebra_slice(xs);
     }
 
     /// Absorbs a byte string with a length prefix: every 7 bytes pack LE into one `F`, and a

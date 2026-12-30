@@ -2,7 +2,8 @@
 //! (`ballot-sumcheck-proof`) on one `wardens-wasm` fixture. Usage:
 //! `compare <fixture-dir> <prover> [runs]`, prover in `stark` or one of the sumcheck
 //! backend profiles `fri-b16`, `fri-b4`, `basefold-b16`, `basefold-b4`, `ligero-b16`,
-//! `ligero-b4`, `whir-b16`, `whir-b4` (`sumcheck-b16`/`sumcheck-b4` alias the FRI ones);
+//! `ligero-b4`, `whir-b16`, `whir-b4`, `whir-w6`, `whir-w5` (`sumcheck-b16`/`sumcheck-b4`
+//! alias the FRI ones);
 //! runs defaults 6 (one cold, the rest warm). Prints one JSON line per prove run and one
 //! line with verify min/median/max over 7 calls on the last proof, and the process's
 //! peak RSS (`VmHWM` from `/proc/self/status`). `scripts/sumcheck-bench.sh` runs this once

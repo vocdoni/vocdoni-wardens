@@ -19,6 +19,8 @@ let prover = SumcheckProver::new(policy)?;              // p3 FRI, profile B16
 // or: SumcheckProver::with_profile(policy, B4)?
 let bytes = prover.prove(&pkg, &witness, weight)?;      // one proof
 prover.verify(&pkg, weight, &bytes)?;                   // verify the same proof
+let record = prover.verify_recorded(&pkg, weight, &bytes)?; // same check, plus every
+// sumcheck's rounds and challenges, for an outer verifier that replays them
 
 // Any backend: `Prover<P>` with a profile that names it (`config::ALL_PROFILES`).
 let whir = Prover::<WhirPcs>::with_profile(policy, WHIR_B16)?;
@@ -26,10 +28,31 @@ let whir = Prover::<WhirPcs>::with_profile(policy, WHIR_B16)?;
 
 Backends and their profile constants (`config`): `pcs::fri::FriPcs` (`B16`, `B4`),
 `pcs::basefold::BasefoldPcs` (`BASEFOLD_B16`, `BASEFOLD_B4`), `pcs::ligero::LigeroPcs`
-(`LIGERO_B16`, `LIGERO_B4`), `pcs::whir::WhirPcs` (`WHIR_B16`, `WHIR_B4`). `B16` is the
-STARK's own FRI dial (log blowup 4, 46 queries, 16-bit PoW) and `B4` the low-blowup one
-(log blowup 2, 93 queries); every backend keeps the same rate, query count and PoW. The
-first proof byte names the backend and profile, so a proof of one is refused by another.
+(`LIGERO_B16`, `LIGERO_B4`), `pcs::whir::WhirPcs` (`WHIR_B16`, `WHIR_B4`, `WHIR_W6`,
+`WHIR_W5`). `B16` is the STARK's own FRI dial (log blowup 4, 46 queries, 16-bit PoW) and
+`B4` the low-blowup one (log blowup 2, 93 queries); every backend keeps the same rate,
+query count and PoW in those two. `WHIR_W6` and `WHIR_W5` are instead parameterised for
+100 proven bits (STATEMENT.md "Profiles"): log blowup 6 or 5, per-round query counts and
+grinding before every folding, batching and query challenge. The first proof byte names
+the backend and profile, so a proof of one is refused by another.
+
+## Security and audit status
+
+- **Two WHIR profiles are proven at 100 bits; the rest is an equal-dial comparison.**
+  `WHIR_W6` and `WHIR_W5` clear 100 proven bits at `N = 2^15` and `2^17` under both
+  readings of the Reed–Solomon proximity theorems in `src/security.rs` (fixed-margin
+  Johnson, and BCHKS25 at the best explicit `m`, both with the DKT26 line count), every
+  term of the opening charged: batching, folds, out-of-domain samples, queries and
+  combinations. FRI at these `N` has 94.6 to 97.9 proven Johnson bits, the equal-dial WHIR
+  profiles 86 to 95, and Basefold and Ligero are accounted by their query phase only with no
+  theorem covering their list-decoding soundness. Every "smaller" or "faster than the STARK"
+  figure of the `B16` and `B4` rows in `BENCHMARK.md` compares at equal rate, queries and
+  grinding; the `W6` and `W5` rows compare at the project's proven bar.
+- **Basefold, Ligero and WHIR are hand-written verifiers with no external reference
+  vectors.** Their tests are self-consistency (honest proofs verify, each proximity check has
+  a negative and a kill test); none has been cross-checked against another implementation.
+  Treat them as unaudited.
+- The prover is not constant time and the crate is a proof of concept (STATEMENT.md).
 
 ## Test and lint
 
@@ -52,27 +75,33 @@ scripts/sumcheck-bench.sh path/to/out.md        # or elsewhere
 The script builds the pinned `compare` and `fixture` binaries once, copies them to
 `$HOME/.cache/vocdoni-wardens/bin/`, builds two fixtures (ν = 5 θ = 3 n = 8 and ν = 16 θ = 9
 n = 8 under `bench`), and runs each prover (`stark`, then `fri-b16`, `fri-b4`,
-`basefold-b16`, `basefold-b4`, `ligero-b16`, `ligero-b4`, `whir-b16`, `whir-b4`) in its own
+`basefold-b16`, `basefold-b4`, `ligero-b16`, `ligero-b4`, `whir-b16`, `whir-b4`, `whir-w6`,
+`whir-w5`) in its own
 `RAYON_NUM_THREADS=1` process, six prove runs plus seven verify calls. Peak RSS is read
 from `/proc/self/status` (`VmHWM`), so no GNU `/usr/bin/time` is required.
 
-The current numbers at commit `c12d417` on AMD Ryzen 9 5900XT, rustc 1.99.1 release
-(`BENCHMARK.md`), warm prove median, proof size and verify median:
+The current numbers at commit `436136e` on AMD Ryzen 9 5900XT, rustc 1.99.1 release, warm prove median, proof size and verify median:
 
 | Prover | ν = 5 prove | ν = 5 proof | ν = 5 verify | ν = 16 prove | ν = 16 proof | ν = 16 verify |
 |---|---|---|---|---|---|---|
-| STARK (P16x4) | 216 ms | 584 KB | 3.1 ms | 766 ms | 613 KB | 3.6 ms |
-| fri-b16 | 324 ms | 138 KB | 3.4 ms | 1586 ms | 164 KB | 8.0 ms |
-| fri-b4 | 140 ms | 192 KB | 3.9 ms | 583 ms | 245 KB | 8.5 ms |
-| basefold-b16 | 302 ms | 98 KB | 2.0 ms | 1242 ms | 124 KB | 4.5 ms |
-| basefold-b4 | 97 ms | 136 KB | 2.5 ms | 372 ms | 176 KB | 5.1 ms |
-| ligero-b16 | 95 ms | 109 KB | 3.0 ms | 451 ms | 190 KB | 7.4 ms |
-| ligero-b4 | 48 ms | 156 KB | 2.5 ms | 175 ms | 272 KB | 5.9 ms |
-| whir-b16 | 200 ms | 83 KB | 2.0 ms | 782 ms | 93 KB | 4.5 ms |
-| whir-b4 | 84 ms | 113 KB | 2.4 ms | 296 ms | 133 KB | 4.9 ms |
+| STARK (P16x4) | 214 ms | 584 KB | 3.1 ms | 770 ms | 615 KB | 3.7 ms |
+| fri-b16 | 327 ms | 135 KB | 3.3 ms | 1605 ms | 166 KB | 7.8 ms |
+| fri-b4 | 152 ms | 192 KB | 4.0 ms | 596 ms | 246 KB | 8.7 ms |
+| basefold-b16 | 307 ms | 96 KB | 2.0 ms | 1256 ms | 123 KB | 4.4 ms |
+| basefold-b4 | 97 ms | 134 KB | 2.5 ms | 378 ms | 175 KB | 4.9 ms |
+| ligero-b16 | 99 ms | 109 KB | 3.0 ms | 449 ms | 191 KB | 6.9 ms |
+| ligero-b4 | 46 ms | 155 KB | 2.4 ms | 169 ms | 272 KB | 5.7 ms |
+| whir-b16 | 198 ms | 82 KB | 2.0 ms | 774 ms | 94 KB | 4.2 ms |
+| whir-b4 | 80 ms | 114 KB | 2.4 ms | 293 ms | 133 KB | 4.6 ms |
+| whir-w6 | 891 ms | 62 KB | 1.7 ms | 3228 ms | 70 KB | 3.9 ms |
+| whir-w5 | 491 ms | 64 KB | 1.8 ms | 1664 ms | 80 KB | 4.0 ms |
 
-WHIR gives the smallest proofs (about seven times under the STARK). At the `B4` rate every
-backend proves faster than the STARK at both sizes, Ligero in under a quarter of its time
-and WHIR in about 40 percent, at half the STARK's memory; at `B16` Ligero is still faster
-and WHIR level with it. See `BENCHMARK.md` for the full method, peak RSS, the exact pinned
-commands and the reading of the numbers.
+At the shared dial WHIR gives the smallest proofs (about seven times under the STARK). At
+the `B4` rate every backend proves faster than the STARK at both sizes, Ligero in under a
+quarter of its time and WHIR in about a third, at half the STARK's memory; at `B16` Ligero
+is still faster and WHIR just under it. The two profiles proven at 100 bits are smaller
+still, 62 to 80 KB (nine times under the STARK), and pay for the bar in prover time: about
+4.5 million single-threaded Blake3 evaluations of grinding and a codeword domain 4× (`W6`)
+or 2× (`W5`) larger than `B16`'s, so they prove in 2.2 to 4.2 times the STARK's time. See
+`BENCHMARK.md` for the full method, peak RSS, the exact pinned commands and the reading of
+the numbers.
