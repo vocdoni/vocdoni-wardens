@@ -69,6 +69,28 @@ equations for each reduction.
 
 \section{The ballot relation}
 
+\subsection{What the proof establishes}
+
+The proof shows that there are private vote values, shares, and commitment openings
+that satisfy the election rules and agree with the public ballot commitments.
+
+\begin{itemize}
+\item \textbf{Vote values and cost.} Every vote value is in the allowed range. Fields that
+the election requires to differ have different values, and the total cost is within
+the election's bounds.
+\item \textbf{Eligibility weight.} The verifier checks the public weight against the
+allowed range. The ballot uses that same weight wherever the election policy calls
+for it in the cost limit or vote packing.
+\item \textbf{Packing and sharing.} The vote values are packed into lanes according
+to the election policy. Each committee member's share comes from the same
+threshold-sharing polynomial for that lane, with the packed value as its constant term.
+\item \textbf{Lattice commitment openings.} Each member's opening uses randomness
+whose coefficients are within the shortness bound. That same randomness and the
+member's shares reproduce both parts of the public lattice commitment.
+\end{itemize}
+
+\subsection{Formal statement}
+
 An election fixes the field count $n_f$, the interval $[\mathsf{min},\mathsf{max}]$, a set $\mathcal D$ of pairs of field indices required to differ, a cost exponent $e\in\{1,2,3\}$, and the lower cost bound $\mathsf{minSum}$. Pairwise distinctness corresponds to $\mathcal D=\{(a,b):0\le a<b<n_f\}$, and $\mathcal D=\varnothing$ imposes no distinctness condition. The public policy also specifies the functions $\mathsf{limit}(w)$ and $\mathsf{wt}(w)$ of the eligibility weight $w$. The former is either the constant $\mathsf{maxSum}$ or the identity, and the latter is either the constant $1$ or the identity. Below, $\mathsf{limit}$ and $\mathsf{wt}$ abbreviate the values of these functions at the public eligibility weight. Other public parameters are $\mathsf{maxWeight}$, the packing into $L$ lanes of $k_s$ slots of $B$ bits, the committee size $\nu$, the threshold $\theta$, and the matrix $(\hat A,b)$. The public ballot data include a commitment $(\hat t_{0,i},t_{1,i})$ for each $i<\nu$, with $\hat t_{0,i}\in\mathbb F^{\eta\times d}$ and $t_{1,i}\in\mathbb F^L$.
 
 \textbf{Public input.}
@@ -104,7 +126,7 @@ Clauses 5 to 7 say that $(s_i, r_i)$ is a \emph{short opening} of party $i$'s co
 
 \subsection{Multilinear and Möbius forms}
 
-Sumcheck treats the witness as a multilinear polynomial. The Möbius transform gives a coefficient representation that also lets a univariate commitment scheme such as FRI authenticate the witness. The univariate binding argument in \S~\ref{sec:binding} first batches the claims at arbitrary multilinear points into a polynomial identity, then checks that identity at one univariate point using FRI openings. The multilinear binding route opens the witness directly at its final multilinear point.
+The witness vector gives the values of its multilinear extension $\tilde v$ on the Boolean cube, which is the representation used by sumcheck. The FRI-based binding route needs a univariate polynomial that still encodes this same $\tilde v$. The Möbius transform converts the Boolean values into multilinear monomial coefficients. We then assign each monomial a distinct power of a single variable by substituting $X_k=Y^{2^k}$. This preserves every coefficient and lets the verifier interpret a univariate opening at $\zeta$ as a value of $\tilde v$ at $(\zeta^{2^k})_k$. In \S~\ref{sec:binding}, the univariate binding argument uses such an opening to check a polynomial identity batching the original claims at arbitrary multilinear points. The multilinear route opens $\tilde v$ directly at its final binding point.
 
 For $v \in \mathbb{F}^N$ the \emph{Möbius transform} $c = \mu(v)$ is defined per variable by $(v_0, v_1) \mapsto (v_0, v_1 - v_0)$, so that $v[x] = \sum_{i \subseteq x} c_i$ (bitwise inclusion) and
 
@@ -118,7 +140,7 @@ The \emph{Möbius polynomial} of $v$ is the univariate $P_v(Y) = \sum_{i < N} c_
 P_v(Y) = \tilde v\big(Y, Y^2, Y^4, \dots, Y^{2^{n-1}}\big).
 \]
 
-A univariate commitment scheme commits and opens $P_v$; a multilinear one opens $\tilde v$ directly. A Möbius opening at $\zeta$ is the multilinear opening at $(\zeta^{2^k})_k$, so the two forms are interchangeable at the interface.
+A univariate commitment scheme opens $P_v$ at a univariate point. A multilinear scheme can open $\tilde v$ at any multilinear point.
 
 \emph{Aligned blocks.} If a block of $2^{m'}$ entries starts at index $\mathrm{id} \cdot 2^{m'}$ of $v$, then for $\sigma \in \mathbb{K}^{m'}$ the block's MLE at $\sigma$ is $\tilde v$ at the point $(\sigma, \mathrm{bits}(\mathrm{id}))$: the block-local variables followed by the block's address bits as constants. Every block of the witness vector below is aligned, so every block-level evaluation is one point evaluation of $\tilde w$.
 
@@ -172,20 +194,48 @@ whose $X^1, \dots, X^{\mathrm{d}}$ coefficients are the fresh uniform $c_{i,k}$;
 \subsection{Linear claims}
 \label{sec:linear-claims}
 
-A \emph{linear claim} on a committed vector $f \in \mathbb{F}^N$ is a pair $(A, c)$ with $A : \{0,1\}^n \to \mathbb{K}$ public and $c \in \mathbb{K}$, stating $\sum_x A(x) f(x) = c$. Four shapes occur:
+Linear claims give the verifier a common way to express the checks that must be tied to the committed data. For example, when a sumcheck ends at $z$, the prover reports a column value $c$. The verifier can use $c$ in the terminal equation, and it records the separate claim $\tilde f(z)=c$ so that the binding argument can check where that value came from. The cost equations, lookup sums, and projected lattice equations use the same representation.
+
+For a committed vector $f\in\mathbb F^N$ with $N=2^n$, a \emph{linear claim} consists of public weights $A:\{0,1\}^n\to\mathbb K$ and a target $c\in\mathbb K$. It asserts
+\[
+\sum_{x\in\{0,1\}^n} A(x)f(x)=c.
+\]
+The verifier derives the weights from the public data and protocol challenges. The target is either public or a value supplied by the prover that the protocol must authenticate. The following choices of $A$ express the checks used in this protocol.
 
 \begin{itemize}
-\item \emph{point}: $A = \mathrm{eq}(z, \cdot)$, the statement $\tilde f(z) = c$;
-\item \emph{sparse}: $A = \sum_j \kappa_j \mathrm{eq}(x_j, \cdot)$ for a few indices $x_j$ and coefficients $\kappa_j \in \mathbb{K}$, a public linear relation among a few cells;
-\item \emph{prefix}: $A = \kappa \cdot \mathbf{1}_{<\ell}$ on an aligned block, a scaled block sum;
-\item \emph{map}: for a public matrix $M \in \mathbb{F}^{2^a \times N}$ and a verifier challenge $\rho \in \mathbb{K}^a$, set
+\item \emph{Point.} For $z\in\mathbb K^n$, take $A(x)=\mathrm{eq}(z,x)$. The claim becomes
 \[
-A = \tilde M(\rho, \cdot) = \sum_{\text{out}} \mathrm{eq}(\rho, \text{out})\, M[\text{out}, \cdot],
-\qquad c = \tilde y(\rho)
+\sum_{x\in\{0,1\}^n}\mathrm{eq}(z,x)f(x)=\tilde f(z)=c.
 \]
- for a public $y \in \mathbb{F}^{2^a}$. Since $\sum_x \tilde M(\rho, x) f(x) = \widetilde{(Mf)}(\rho)$, the claim holds for random $\rho$ only if $Mf = y$, except with probability $a / \lvert \mathbb{K} \rvert$.
+If $z$ is Boolean, $\mathrm{eq}(z,x)$ is $1$ at $x=z$ and $0$ elsewhere, so the claim is $f(z)=c$. At a general field point $z$, the same sum evaluates the multilinear extension.
+
+\item \emph{Sparse.} For Boolean addresses $x_j$ and public weights $\kappa_j\in\mathbb K$, take $A(x)=\sum_j\kappa_j\mathrm{eq}(x_j,x)$. Each equality indicator selects one cell, so
+\[
+\sum_x A(x)f(x)
+=\sum_j\kappa_j\sum_x\mathrm{eq}(x_j,x)f(x)
+=\sum_j\kappa_j f(x_j)=c.
+\]
+
+\item \emph{Prefix.} Let an aligned block start at index $b$ and let $A(x)$ equal $\kappa$ on its first $\ell$ entries and $0$ elsewhere. Writing $f[b+j]$ for the entry at integer index $b+j$, the claim is
+\[
+\sum_x A(x)f(x)=\kappa\sum_{j=0}^{\ell-1}f[b+j]=c.
+\]
+
+\item \emph{Map.} For a public matrix $M\in\mathbb F^{2^a\times N}$, public output $y\in\mathbb F^{2^a}$, and challenge $\rho\in\mathbb K^a$, take
+\[
+A(x)=\tilde M(\rho,x)=\sum_{o\in\{0,1\}^a}\mathrm{eq}(\rho,o)M[o,x],
+\qquad c=\tilde y(\rho).
+\]
+Exchanging the input and output sums gives
+\[
+\sum_x A(x)f(x)
+=\sum_{o\in\{0,1\}^a}\mathrm{eq}(\rho,o)
+     \underbrace{\sum_x M[o,x]f(x)}_{(Mf)[o]}
+=\widetilde{(Mf)}(\rho).
+\]
+Thus the claim compares $\widetilde{(Mf)}(\rho)$ with $\tilde y(\rho)$. If $Mf\ne y$, the equality holds at a uniform $\rho$ with probability at most $a/|\mathbb K|$.
 \end{itemize}
-Every claim is known to the verifier through two quantities, $\tilde A(z)$ at any point $z$ and $\sum_x A(x)$, both computable in closed form without a table of size $N$. Claims on several columns are batched with fresh random weights into one claim per column; a false claim survives the batch with probability $1 / \lvert \mathbb{K} \rvert$.
+The verifier needs two operations on the weights for the binding step: evaluating $\tilde A$ at a point and computing the total weight $\sum_x A(x)$. The multilinear route uses the first to evaluate the batched weight at its final sumcheck point. The univariate route uses both to evaluate the corresponding weight polynomial (see \S~\ref{sec:binding}). For the weight functions above, these operations have closed forms. The prover and verifier batch the claims with fresh random weights, then use PCS openings to tie the final check to the committed vectors.
 
 \subsection{LogUp}
 \label{sec:logup}
@@ -198,7 +248,35 @@ For a committed block $(w_x)_{x \in R}$ and a public table $T = (T_v)_{v < \lver
 \sum_{x \in R} \frac{1}{\alpha - w_x} = \sum_{v} \frac{\mu_v}{\alpha - T_v}
 \]
 
-as rational functions of $\alpha$: the poles on the left are exactly the values taken, the right side has poles only at table values, and $\lvert R \rvert < p$ so no multiplicity wraps. A random $\alpha \in \mathbb{K}$ tests the identity with error $(\lvert R \rvert + \lvert T \rvert)/\lvert \mathbb{K} \rvert$. The identity is proved by committing the inverses as a column and running sumchecks on them (\S~\ref{sec:shortness}).
+as rational functions of $\alpha$: the poles on the left are exactly the values taken, the right side has poles only at table values, and $\lvert R \rvert < p$ so no multiplicity wraps. A random $\alpha \in \mathbb{K}$ tests the identity with error $(\lvert R \rvert + \lvert T \rvert)/\lvert \mathbb{K} \rvert$.
+
+After the prover commits to $w$ and the multiplicities $\mu$, the verifier samples
+$\alpha$. The ballot proof groups the witness entries into pairs $(w_{2g},w_{2g+1})$.
+For each live pair and each live table entry, the prover commits to auxiliary values
+$h_g$ and $q_v$ satisfying
+\[
+\begin{aligned}
+(\alpha-w_{2g})(\alpha-w_{2g+1})h_g &= 1 &&\text{for each live pair }g,\\
+(\alpha-T_v)q_v &= \mu_v &&\text{for each live table entry }v.
+\end{aligned}
+\]
+The verifier uses the sumcheck-based zero-checks \texttt{ZC-G} and \texttt{ZC-T} to
+check these pointwise equations. The pair contributes
+\[
+(2\alpha-w_{2g}-w_{2g+1})h_g
+=\frac{1}{\alpha-w_{2g}}+\frac{1}{\alpha-w_{2g+1}}
+\]
+to the witness side of the identity. The prover supplies a common value $S$ and
+the verifier checks
+\[
+\underbrace{\sum_{g\ \mathrm{live}}
+  (2\alpha-w_{2g}-w_{2g+1})h_g}_{\text{witness sum}}
+= S =
+\underbrace{\sum_{v\ \mathrm{live}} q_v}_{\text{table sum}}.
+\]
+The witness sum is proved by \texttt{SC-SUM}. The table sum is a prefix claim on
+the committed auxiliary column, checked by the linear binding argument.
+Section~\ref{sec:shortness} specifies the column layout and activity indicators.
 
 \subsection{Hash-based polynomial commitment}
 
