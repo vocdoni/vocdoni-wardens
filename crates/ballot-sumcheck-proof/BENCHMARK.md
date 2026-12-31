@@ -1,6 +1,6 @@
 # Benchmark: sumcheck (four PCS backends) vs. STARK, native
 
-Measured on 2026-12-30 at commit `323cc46` (`323cc469823127e802d128d954ebe4c64f2f50c8`). The sumcheck prover of
+Measured on 2026-12-31 at commit `5d37ad9` (`5d37ad9b6d432c43813cb0685fc7c9a088254252`). The sumcheck prover of
 this crate, once per PCS backend and profile (STATEMENT.md §PCS backends, §Profiles), and
 the deployed STARK of `wardens-circuit` prove the same ballot STATEMENT (crate STATEMENT.md
 §Statement); this table compares them on the same fixtures with the same toolchain, binary,
@@ -38,17 +38,17 @@ full tables with cold prove and peak RSS follow):
 
 | Prover | Proven bits | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof | ν = 16 verify |
 |---|---|---|---|---|---|---|
-| STARK (P64x4q29) | 101.4 | 1069 ms | 314 KB | 2953 ms | 334 KB | 2.5 ms |
-| fri-b16 | 94.6 | 318 ms | 132 KB | 1574 ms | 165 KB | 2.5 ms |
-| basefold-b16 | 97.8* | 317 ms | 99 KB | 1261 ms | 122 KB | 1.6 ms |
-| ligero-b16 | 96.3* | 96 ms | 109 KB | 448 ms | 191 KB | 4.5 ms |
-| whir-b16 | 86.4 | 187 ms | 81 KB | 767 ms | 94 KB | 1.3 ms |
-| fri-b4 | 96.2 | 138 ms | 191 KB | 573 ms | 239 KB | 3.2 ms |
-| basefold-b4 | 96.2* | 95 ms | 136 KB | 384 ms | 180 KB | 2.1 ms |
-| ligero-b4 | 94.7* | 45 ms | 154 KB | 184 ms | 272 KB | 3.0 ms |
-| whir-b4 | 90.4 | 75 ms | 114 KB | 285 ms | 133 KB | 1.5 ms |
-| whir-w6 | 100.4 | 841 ms | 61 KB | 3274 ms | 70 KB | 1.1 ms |
-| whir-w5 | 100.4 | 447 ms | 64 KB | 1845 ms | 79 KB | 1.3 ms |
+| STARK (P64x4q29) | 101.4 | 1005 ms | 312 KB | 2630 ms | 327 KB | 2.4 ms |
+| fri-b16 | 94.6 | 332 ms | 133 KB | 1609 ms | 162 KB | 2.6 ms |
+| basefold-b16 | 97.8* | 260 ms | 98 KB | 1063 ms | 120 KB | 1.7 ms |
+| ligero-b16 | 96.3* | 57 ms | 110 KB | 305 ms | 190 KB | 2.7 ms |
+| whir-b16 | 86.4 | 120 ms | 83 KB | 467 ms | 94 KB | 1.4 ms |
+| fri-b4 | 96.2 | 148 ms | 192 KB | 597 ms | 245 KB | 3.2 ms |
+| basefold-b4 | 96.2* | 86 ms | 137 KB | 339 ms | 177 KB | 2.1 ms |
+| ligero-b4 | 94.7* | 43 ms | 156 KB | 157 ms | 273 KB | 2.5 ms |
+| whir-b4 | 90.4 | 67 ms | 113 KB | 237 ms | 133 KB | 1.6 ms |
+| whir-w6 | 100.4 | 469 ms | 62 KB | 1721 ms | 70 KB | 1.1 ms |
+| whir-w5 | 100.4 | 373 ms | 64 KB | 1166 ms | 80 KB | 1.2 ms |
 
 \* Basefold and Ligero are accounted by their query phase only; the figure is recorded, not
 proven (STATEMENT.md §Security status). The sumcheck figures are the proven Johnson bits at
@@ -59,33 +59,33 @@ the weakest of its three accountings, BCHKS25 (SPEC.md "STARK security").
 
 | Prover | Prove (warm median) | Prove (cold) | Proof bytes | Peak RSS | Verify (median) |
 |---|---|---|---|---|---|
-| STARK (P64x4q29) | 1069.1 ms | 1120.3 ms | 321689 (314.1 KB) | 194 MB | 1.82 ms |
-| sumcheck fri-b16 | 317.9 ms | 412.6 ms | 135238 (132.1 KB) | 220 MB | 1.60 ms |
-| sumcheck fri-b4 | 138.3 ms | 169.8 ms | 195137 (190.6 KB) | 68 MB | 2.19 ms |
-| sumcheck basefold-b16 | 317.3 ms | 333.3 ms | 101090 (98.7 KB) | 59 MB | 1.08 ms |
-| sumcheck basefold-b4 | 95.4 ms | 100.8 ms | 138958 (135.7 KB) | 21 MB | 1.43 ms |
-| sumcheck ligero-b16 | 95.9 ms | 118.8 ms | 111598 (109.0 KB) | 37 MB | 2.17 ms |
-| sumcheck ligero-b4 | 44.7 ms | 57.9 ms | 157747 (154.0 KB) | 19 MB | 1.57 ms |
-| sumcheck whir-b16 | 187.2 ms | 200.1 ms | 83069 (81.1 KB) | 55 MB | 0.86 ms |
-| sumcheck whir-b4 | 74.9 ms | 79.5 ms | 116294 (113.6 KB) | 20 MB | 1.12 ms |
-| sumcheck whir-w6 | 840.9 ms | 835.8 ms | 62505 (61.0 KB) | 138 MB | 0.69 ms |
-| sumcheck whir-w5 | 447.4 ms | 431.8 ms | 65864 (64.3 KB) | 82 MB | 0.72 ms |
+| STARK (P64x4q29) | 1004.8 ms | 905.9 ms | 319961 (312.5 KB) | 194 MB | 1.87 ms |
+| sumcheck fri-b16 | 331.9 ms | 436.4 ms | 136524 (133.3 KB) | 220 MB | 1.69 ms |
+| sumcheck fri-b4 | 147.8 ms | 180.3 ms | 196836 (192.2 KB) | 68 MB | 2.33 ms |
+| sumcheck basefold-b16 | 259.8 ms | 276.7 ms | 100023 (97.7 KB) | 59 MB | 1.11 ms |
+| sumcheck basefold-b4 | 86.3 ms | 93.2 ms | 139991 (136.7 KB) | 21 MB | 1.47 ms |
+| sumcheck ligero-b16 | 57.0 ms | 75.6 ms | 112600 (110.0 KB) | 37 MB | 1.37 ms |
+| sumcheck ligero-b4 | 43.4 ms | 47.0 ms | 160084 (156.3 KB) | 19 MB | 1.39 ms |
+| sumcheck whir-b16 | 120.1 ms | 140.7 ms | 84761 (82.8 KB) | 54 MB | 0.93 ms |
+| sumcheck whir-b4 | 66.7 ms | 66.1 ms | 115899 (113.2 KB) | 21 MB | 1.19 ms |
+| sumcheck whir-w6 | 468.6 ms | 445.9 ms | 63562 (62.1 KB) | 138 MB | 0.75 ms |
+| sumcheck whir-w5 | 372.7 ms | 310.6 ms | 65580 (64.0 KB) | 82 MB | 0.77 ms |
 
 ν = 16, θ = 9, n = 8 (`bench` fixture, `N = 2^17`):
 
 | Prover | Prove (warm median) | Prove (cold) | Proof bytes | Peak RSS | Verify (median) |
 |---|---|---|---|---|---|
-| STARK (P64x4q29) | 2952.7 ms | 3517.1 ms | 341725 (333.7 KB) | 543 MB | 2.47 ms |
-| sumcheck fri-b16 | 1573.6 ms | 1764.8 ms | 168978 (165.0 KB) | 861 MB | 2.47 ms |
-| sumcheck fri-b4 | 573.4 ms | 695.3 ms | 245182 (239.4 KB) | 257 MB | 3.18 ms |
-| sumcheck basefold-b16 | 1260.6 ms | 1341.1 ms | 124839 (121.9 KB) | 224 MB | 1.58 ms |
-| sumcheck basefold-b4 | 384.2 ms | 399.5 ms | 183998 (179.7 KB) | 71 MB | 2.06 ms |
-| sumcheck ligero-b16 | 448.4 ms | 495.7 ms | 195783 (191.2 KB) | 146 MB | 4.49 ms |
-| sumcheck ligero-b4 | 183.8 ms | 194.1 ms | 278509 (272.0 KB) | 63 MB | 2.98 ms |
-| sumcheck whir-b16 | 767.0 ms | 848.2 ms | 96210 (94.0 KB) | 207 MB | 1.29 ms |
-| sumcheck whir-b4 | 285.2 ms | 311.7 ms | 136646 (133.4 KB) | 71 MB | 1.53 ms |
-| sumcheck whir-w6 | 3273.9 ms | 3222.0 ms | 71708 (70.0 KB) | 513 MB | 1.10 ms |
-| sumcheck whir-w5 | 1845.1 ms | 1811.1 ms | 81024 (79.1 KB) | 318 MB | 1.27 ms |
+| STARK (P64x4q29) | 2630.1 ms | 2877.3 ms | 335069 (327.2 KB) | 543 MB | 2.42 ms |
+| sumcheck fri-b16 | 1609.3 ms | 1849.4 ms | 165653 (161.8 KB) | 862 MB | 2.59 ms |
+| sumcheck fri-b4 | 597.2 ms | 720.9 ms | 251359 (245.5 KB) | 258 MB | 3.23 ms |
+| sumcheck basefold-b16 | 1063.3 ms | 1121.2 ms | 123078 (120.2 KB) | 221 MB | 1.70 ms |
+| sumcheck basefold-b4 | 339.4 ms | 380.3 ms | 181040 (176.8 KB) | 70 MB | 2.08 ms |
+| sumcheck ligero-b16 | 305.0 ms | 329.2 ms | 194827 (190.3 KB) | 149 MB | 2.74 ms |
+| sumcheck ligero-b4 | 156.6 ms | 177.5 ms | 279334 (272.8 KB) | 63 MB | 2.53 ms |
+| sumcheck whir-b16 | 466.7 ms | 547.7 ms | 95885 (93.6 KB) | 210 MB | 1.43 ms |
+| sumcheck whir-b4 | 236.8 ms | 258.0 ms | 136280 (133.1 KB) | 69 MB | 1.64 ms |
+| sumcheck whir-w6 | 1720.6 ms | 1916.7 ms | 71797 (70.1 KB) | 541 MB | 1.14 ms |
+| sumcheck whir-w5 | 1166.4 ms | 1055.6 ms | 82038 (80.1 KB) | 303 MB | 1.25 ms |
 
 ## Ratios against the STARK
 
@@ -93,16 +93,16 @@ Prove time and proof size of every profile over the STARK's, at each size (warm 
 
 | Prover | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof |
 |---|---|---|---|---|
-| fri-b16 | 0.30x | 0.42x | 0.53x | 0.49x |
-| basefold-b16 | 0.30x | 0.31x | 0.43x | 0.37x |
-| ligero-b16 | 0.09x | 0.35x | 0.15x | 0.57x |
-| whir-b16 | 0.18x | 0.26x | 0.26x | 0.28x |
-| fri-b4 | 0.13x | 0.61x | 0.19x | 0.72x |
-| basefold-b4 | 0.09x | 0.43x | 0.13x | 0.54x |
-| ligero-b4 | 0.04x | 0.49x | 0.06x | 0.82x |
-| whir-b4 | 0.07x | 0.36x | 0.10x | 0.40x |
-| whir-w6 | 0.79x | 0.19x | 1.11x | 0.21x |
-| whir-w5 | 0.42x | 0.20x | 0.62x | 0.24x |
+| fri-b16 | 0.33x | 0.43x | 0.61x | 0.49x |
+| basefold-b16 | 0.26x | 0.31x | 0.40x | 0.37x |
+| ligero-b16 | 0.06x | 0.35x | 0.12x | 0.58x |
+| whir-b16 | 0.12x | 0.26x | 0.18x | 0.29x |
+| fri-b4 | 0.15x | 0.62x | 0.23x | 0.75x |
+| basefold-b4 | 0.09x | 0.44x | 0.13x | 0.54x |
+| ligero-b4 | 0.04x | 0.50x | 0.06x | 0.83x |
+| whir-b4 | 0.07x | 0.36x | 0.09x | 0.41x |
+| whir-w6 | 0.47x | 0.20x | 0.65x | 0.21x |
+| whir-w5 | 0.37x | 0.20x | 0.44x | 0.24x |
 
 ## Security
 

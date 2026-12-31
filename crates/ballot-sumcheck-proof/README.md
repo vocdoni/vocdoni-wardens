@@ -81,27 +81,27 @@ n = 8 under `bench`), and runs each prover (`stark`, then `fri-b16`, `fri-b4`,
 `RAYON_NUM_THREADS=1` process, six prove runs plus seven verify calls. Peak RSS is read
 from `/proc/self/status` (`VmHWM`), so no GNU `/usr/bin/time` is required.
 
-The current numbers at commit `323cc46` on AMD Ryzen 9 5900XT, rustc 1.99.1 release, warm prove median, proof size and verify median:
+The current numbers at commit `5d37ad9` on AMD Ryzen 9 5900XT, rustc 1.99.1 release, warm prove median, proof size and verify median:
 
 | Prover | ν = 5 prove | ν = 5 proof | ν = 5 verify | ν = 16 prove | ν = 16 proof | ν = 16 verify |
 |---|---|---|---|---|---|---|
-| STARK (P64x4q29) | 1069 ms | 314 KB | 1.8 ms | 2953 ms | 334 KB | 2.5 ms |
-| fri-b16 | 318 ms | 132 KB | 1.6 ms | 1574 ms | 165 KB | 2.5 ms |
-| fri-b4 | 138 ms | 191 KB | 2.2 ms | 573 ms | 239 KB | 3.2 ms |
-| basefold-b16 | 317 ms | 99 KB | 1.1 ms | 1261 ms | 122 KB | 1.6 ms |
-| basefold-b4 | 95 ms | 136 KB | 1.4 ms | 384 ms | 180 KB | 2.1 ms |
-| ligero-b16 | 96 ms | 109 KB | 2.2 ms | 448 ms | 191 KB | 4.5 ms |
-| ligero-b4 | 45 ms | 154 KB | 1.6 ms | 184 ms | 272 KB | 3.0 ms |
-| whir-b16 | 187 ms | 81 KB | 0.9 ms | 767 ms | 94 KB | 1.3 ms |
-| whir-b4 | 75 ms | 114 KB | 1.1 ms | 285 ms | 133 KB | 1.5 ms |
-| whir-w6 | 841 ms | 61 KB | 0.7 ms | 3274 ms | 70 KB | 1.1 ms |
-| whir-w5 | 447 ms | 64 KB | 0.7 ms | 1845 ms | 79 KB | 1.3 ms |
+| STARK (P64x4q29) | 1005 ms | 312 KB | 1.9 ms | 2630 ms | 327 KB | 2.4 ms |
+| fri-b16 | 332 ms | 133 KB | 1.7 ms | 1609 ms | 162 KB | 2.6 ms |
+| fri-b4 | 148 ms | 192 KB | 2.3 ms | 597 ms | 246 KB | 3.2 ms |
+| basefold-b16 | 260 ms | 98 KB | 1.1 ms | 1063 ms | 120 KB | 1.7 ms |
+| basefold-b4 | 86 ms | 137 KB | 1.5 ms | 339 ms | 177 KB | 2.1 ms |
+| ligero-b16 | 57 ms | 110 KB | 1.4 ms | 305 ms | 190 KB | 2.7 ms |
+| ligero-b4 | 43 ms | 156 KB | 1.4 ms | 157 ms | 273 KB | 2.5 ms |
+| whir-b16 | 120 ms | 83 KB | 0.9 ms | 467 ms | 94 KB | 1.4 ms |
+| whir-b4 | 67 ms | 113 KB | 1.2 ms | 237 ms | 133 KB | 1.6 ms |
+| whir-w6 | 469 ms | 62 KB | 0.8 ms | 1721 ms | 70 KB | 1.1 ms |
+| whir-w5 | 373 ms | 64 KB | 0.8 ms | 1166 ms | 80 KB | 1.2 ms |
 
 The STARK row is the deployed `P64x4q29` proof, at the project's proven bar. The two WHIR
-profiles at that bar prove in a third to two thirds (`W5`) and 0.7 to 1.2 times (`W6`) of
+profiles at that bar prove in about two fifths (`W5`) and half to two thirds (`W6`) of
 the STARK's time, with a fifth to a quarter of its bytes. The equal-dial profiles run a
 lighter dial than the STARK's and are not proven at 100 bits (STATEMENT.md "Security
 status"): at `B4` every backend proves in under a quarter of the STARK's time, Ligero in
-under a tenth, and at `B16` in under two thirds; their proofs are a quarter to four fifths
+under a tenth, and at `B16` in under two thirds; their proofs are a quarter to five sixths
 of the STARK's, WHIR's the smallest. See `BENCHMARK.md` for the full method, peak RSS, the
 pinned commands, the ratios against the STARK and the reading of the numbers.

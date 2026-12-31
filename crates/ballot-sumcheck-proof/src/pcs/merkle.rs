@@ -11,9 +11,8 @@
 
 use p3_blake3::Blake3;
 use p3_commit::{ExtensionMmcs, Mmcs as P3Mmcs};
-use p3_dft::{Radix2DitParallel, TwoAdicSubgroupDft};
+use p3_dft::{Radix2Bowers, TwoAdicSubgroupDft};
 use p3_field::{BasedVectorSpace, Field, PrimeCharacteristicRing, TwoAdicField};
-use p3_matrix::Matrix;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_merkle_tree::MerkleTreeHidingMmcs;
 use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
@@ -270,39 +269,63 @@ pub fn fold_coeffs(c: &[K], r: K) -> Vec<K> {
         .collect()
 }
 
-/// Evaluations on `shift·H_{2^log_l}` of the polynomial with base coefficients `c`
-/// (zero-padded; `c.len() ≤ 2^log_l`).
+/// Evaluations on `shift·H_{2^log_l}`, natural order, of the polynomial with base
+/// coefficients `c` (zero-padded; `c.len() ≤ 2^log_l`).
 pub fn coset_evals_base(c: &[F], log_l: usize, shift: F) -> Vec<F> {
-    let l = 1usize << log_l;
-    let mut padded = Vec::with_capacity(l);
-    padded.extend_from_slice(c);
-    padded.resize(l, F::ZERO);
-    let dft: Radix2DitParallel<F> = Radix2DitParallel::default();
-    dft.coset_dft(padded, shift)
+    coset_evals_columns(&[c], log_l, shift)
 }
 
-/// `coset_evals_base` for `K` coefficients: the DFT is `F`-linear, so the two base
-/// components are transformed as two columns.
+/// [`coset_evals_base`] for `K` coefficients: the DFT is `F`-linear, so the two base
+/// components run as two interleaved columns and come back as pairs.
 pub fn coset_evals_ext(c: &[K], log_l: usize, shift: F) -> Vec<K> {
-    let l = 1usize << log_l;
-    let mut flat = Vec::with_capacity(2 * l);
-    for x in c {
-        let (a, b) = k_to_base(*x);
-        flat.push(a);
-        flat.push(b);
-    }
-    flat.resize(2 * l, F::ZERO);
-    let dft: Radix2DitParallel<F> = Radix2DitParallel::default();
-    let evals = dft
-        .coset_dft_batch(RowMajorMatrix::new(flat, 2), shift)
-        .to_row_major_matrix();
-    evals
-        .values
+    let (a, b): (Vec<F>, Vec<F>) = c.iter().map(|x| k_to_base(*x)).unzip();
+    coset_evals_columns(&[&a, &b], log_l, shift)
         .as_chunks::<2>()
         .0
         .iter()
         .map(|[a, b]| base_to_k(*a, *b))
         .collect()
+}
+
+/// The kernel of both: `cols` coefficient vectors of one length `≤ 2^log_l`, evaluated on
+/// `shift·H_L` and returned point-major (`out[p·cols + j]` is column `j` at point `p`).
+///
+/// With `N = 2^log_n ≥ len`, `shift·H_L` is the disjoint union of the `B = L/N` cosets
+/// `s_b·H_N`, `s_b = shift·g_L^b`, point `m` of coset `b` being point `b + m·B`. Column
+/// `(b, j)` of one `N`-row batch holds `c_j[i]·s_b^i`, so its row-major output is the natural order.
+fn coset_evals_columns(cols: &[&[F]], log_l: usize, shift: F) -> Vec<F> {
+    let l = 1usize << log_l;
+    let n_cols = cols.len();
+    let len = cols.iter().map(|c| c.len().min(l)).max().unwrap_or(0);
+    if len == 0 {
+        return vec![F::ZERO; l * n_cols];
+    }
+    let n = len.next_power_of_two();
+    let b = l / n;
+    let width = b * n_cols;
+    let g_l = F::two_adic_generator(log_l);
+    let mut starts: Vec<F> = Vec::with_capacity(b);
+    let mut cur = shift;
+    for _ in 0..b {
+        starts.push(cur);
+        cur *= g_l;
+    }
+    // Row `i` is `c_j[i]·s_b^i` for every `(b, j)`; `pow[b]` walks `s_b^i` down the rows.
+    let mut pow = vec![F::ONE; b];
+    let mut flat = vec![F::ZERO; n * width];
+    for (i, row) in flat.chunks_exact_mut(width).enumerate() {
+        for (chunk, p) in row.chunks_exact_mut(n_cols).zip(pow.iter()) {
+            for (cell, col) in chunk.iter_mut().zip(cols) {
+                *cell = col.get(i).copied().unwrap_or(F::ZERO) * *p;
+            }
+        }
+        for (p, s) in pow.iter_mut().zip(&starts) {
+            *p *= *s;
+        }
+    }
+    Radix2Bowers
+        .dft_batch(RowMajorMatrix::new(flat, width))
+        .values
 }
 
 /// `Σ_i c_i·x^i` by Horner.
@@ -519,5 +542,85 @@ mod tests {
         let z: Vec<K> = (0..4).map(|_| rand_k(&mut rng)).collect();
         assert_eq!(eval_coeffs_multilinear(&ck, &z), evaluate_k_at_k(&vk, &z));
         assert_eq!(k_dims(), 2);
+    }
+
+    /// Horner at every coset point, the oracle of `coset_evals_*` (natural order, zero-padded).
+    fn naive_coset_evals(c: &[K], log_l: usize, shift: F) -> Vec<K> {
+        let g = F::two_adic_generator(log_l);
+        let mut x = shift;
+        let mut out = Vec::with_capacity(1 << log_l);
+        for _ in 0..(1usize << log_l) {
+            let mut acc = K::ZERO;
+            for &ci in c.iter().rev() {
+                acc = acc * K::from(x) + ci;
+            }
+            out.push(acc);
+            x *= g;
+        }
+        out
+    }
+
+    #[test]
+    fn coset_evals_match_horner_on_every_point() {
+        // Power-of-two and odd coefficient counts (Ligero rows are `ℓ + t` long), the
+        // no-blowup case `N = L`, a one-coefficient constant, the `W6` blowup `B = 64` and the
+        // largest `W5` re-encode `B = 512`; `sq` is the squared shift the WHIR re-encodes pass.
+        let mut rng = StdRng::seed_from_u64(0x0D47);
+        for &(len, log_l, sq) in &[
+            (16usize, 4usize, false),
+            (16, 6, false),
+            (13, 6, true),
+            (37, 8, false),
+            (1, 3, true),
+            (32, 9, false),
+            (64, 12, true),
+            (8, 12, false),
+        ] {
+            let shift = if sq {
+                coset_shift().square()
+            } else {
+                coset_shift()
+            };
+            let ck: Vec<K> = (0..len).map(|_| rand_k(&mut rng)).collect();
+            let want = naive_coset_evals(&ck, log_l, shift);
+            assert_eq!(
+                coset_evals_ext(&ck, log_l, shift),
+                want,
+                "ext len={len} log_l={log_l}"
+            );
+            let cf: Vec<F> = ck.iter().map(|x| k_to_base(*x).0).collect();
+            let want_f: Vec<F> = naive_coset_evals(
+                &cf.iter().map(|&a| K::from(a)).collect::<Vec<_>>(),
+                log_l,
+                shift,
+            )
+            .into_iter()
+            .map(|v| k_to_base(v).0)
+            .collect();
+            assert_eq!(
+                coset_evals_base(&cf, log_l, shift),
+                want_f,
+                "base len={len} log_l={log_l}"
+            );
+        }
+    }
+
+    #[test]
+    fn coset_evals_match_p3_reference_dft() {
+        // The former implementation: one full-size p3 DFT of the zero-padded coefficients.
+        use p3_dft::Radix2DitParallel;
+        let mut rng = StdRng::seed_from_u64(0x0D48);
+        let (log_n, log_l) = (10usize, 14usize);
+        let shift = coset_shift();
+        let c: Vec<F> = (0..1usize << log_n)
+            .map(|_| k_to_base(rand_k(&mut rng)).0)
+            .collect();
+        let mut padded = c.clone();
+        padded.resize(1 << log_l, F::ZERO);
+        let dft: Radix2DitParallel<F> = Radix2DitParallel::default();
+        assert_eq!(
+            coset_evals_base(&c, log_l, shift),
+            dft.coset_dft(padded, shift)
+        );
     }
 }
