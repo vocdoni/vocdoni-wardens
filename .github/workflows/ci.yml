@@ -174,7 +174,7 @@ jobs:
       - run: >-
           cargo test --release --locked
           -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm
-          -p wardens-sdk-wasm -p wardens-cli -p ballot-sumcheck-proof
+          -p wardens-sdk-wasm -p wardens-cli -p ballot-sumcheck-proof -p ballot-proof-aggr
           -- --test-threads=2
       # Concurrent provers on multithreaded Plonky3 with a small rayon pool; a deadlock fails it.
       - run: >-

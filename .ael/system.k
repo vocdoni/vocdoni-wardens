@@ -236,6 +236,23 @@ ael.Component("sumcheck_proof") {
     ]
 }
 
+ael.Component("proof_aggr") {
+    title = "Ballot proof aggregator (record-binding table)"
+    statement = "Plonky3 batch-STARK aggregator of ballot-sumcheck-proof's algebraic checks over a chunk of ballots; verifier runs the native half through the split verifier and the STARK binds the records as preprocessed columns through the vendored digest mode."
+    runtime = "in_process_rust_crate"
+    uses = [
+        ael.Use(ref.component("sumcheck_proof")) {purpose = "BallotRecord, RecordLayout and verify_record/verify_algebra"}
+        ael.Use(ref.component("circuit")) {purpose = "Batch-STARK engine, PublicConfig, setup_with_digest, bounded decoder"}
+        ael.Use(ref.component("ballot")) {purpose = "StarkElectionParams, Profile and public-values words_le helper"}
+        ael.Use(ref.component("protocol")) {purpose = "Package, MAX_PROOF_BYTES ceiling"}
+    ]
+    forbids = [
+        ael.Forbid(ref.component("hub")) {reason = "Library plus tests; no party reads it."}
+        ael.Forbid(ref.component("warden")) {reason = "Library plus tests; no party reads it."}
+        ael.Forbid(ref.component("sdk")) {reason = "Library plus tests; no party reads it."}
+    ]
+}
+
 ael.Component("daemons") {
     title = "Production daemons"
     statement = "Builds the only hub and warden binaries, injecting the ballot STARK validator and complaint proofs; policies arrive with CreateElection."
@@ -493,6 +510,7 @@ impl.Bind(ref.component("circuit")) {owns = [impl.glob("crates/wardens-circuit/*
 impl.Bind(ref.component("complaint")) {owns = [impl.glob("crates/wardens-complaint/**")]}
 impl.Bind(ref.component("daemons")) {owns = [impl.glob("crates/wardens-daemons/**")]}
 impl.Bind(ref.component("sumcheck_proof")) {owns = [impl.glob("crates/ballot-sumcheck-proof/**")]}
+impl.Bind(ref.component("proof_aggr")) {owns = [impl.glob("crates/ballot-proof-aggr/**")]}
 impl.Bind(ref.component("sdk")) {owns = [impl.glob("crates/wardens-sdk/**")]}
 impl.Bind(ref.component("sdk_wasm")) {owns = [impl.glob("crates/wardens-sdk-wasm/**")]}
 impl.Bind(ref.component("browser_prover")) {owns = [impl.glob("crates/wardens-wasm/**")]}

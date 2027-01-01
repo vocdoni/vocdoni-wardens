@@ -12,6 +12,7 @@ use p3_batch_stark::{
 use p3_lookup::{InteractionSymbolicBuilder, check_bus_widths, check_multiplicity_height_bound};
 use p3_matrix::Matrix;
 use p3_matrix::dense::RowMajorMatrix;
+use p3_symmetric::Hash;
 use p3_uni_stark::StarkGenericConfig;
 
 use crate::config::{
@@ -92,6 +93,54 @@ where
             .enable_compact_openings(airs, NUM_RANDOM_CODEWORDS);
     }
     // batch-stark leaves the uniform-width check of every bus to the caller.
+    check_bus_widths(&pd.common.lookups).map_err(|e| StarkError::Setup(e.to_string()))?;
+    check_multiplicity_height_bound(&pd.common.lookups, heights)
+        .map_err(|e| StarkError::Setup(e.to_string()))?;
+    Ok(pd)
+}
+
+/// Setup that absorbs a caller-supplied 32-byte `digest` in place of the preprocessed PCS
+/// commitment. `commit = true` keeps the preprocessed LDE (the quotient needs it); `commit =
+/// false` skips `commit_preprocessing` altogether (no LDE, no Merkle), which is what lets a
+/// verifier pay no preprocessed setup cost. Compact openings are always on in this mode, so the
+/// preprocessed polynomials are never opened through the PCS; the caller must bind their
+/// contents through `digest` or the public traces are unbound.
+pub fn setup_with_digest<A>(
+    cfg: &PublicConfig,
+    airs: &[A],
+    heights: &[usize],
+    budgets: &[usize],
+    digest: [u8; 32],
+    commit: bool,
+) -> Result<ProverData<Config>, StarkError>
+where
+    A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
+{
+    let log_blowup = cfg.log_blowup();
+    let cfg = cfg.inner();
+    if airs.len() != heights.len() || airs.len() != budgets.len() {
+        return Err(StarkError::Shape);
+    }
+    let bits = ext_degree_bits(cfg, heights).ok_or(StarkError::Shape)?;
+    for (air, &h) in airs.iter().zip(heights) {
+        if BaseAir::<Val>::preprocessed_trace(air).is_some_and(|p| p.height() != h) {
+            return Err(StarkError::Shape);
+        }
+    }
+    // `MerkleCap` wraps one 32-byte digest (a power-of-two-length cap) through `Hash`: the
+    // PCS commitment type for this config is a Merkle cap.
+    let commitment = Hash::<Val, u8, 32>::from(digest).into();
+    let pd = ProverData::from_airs_and_degrees_with_digest(
+        cfg,
+        airs,
+        &bits,
+        budgets,
+        log_blowup,
+        NUM_RANDOM_CODEWORDS,
+        commitment,
+        commit,
+    )
+    .map_err(|e| StarkError::Setup(format!("{e:?}")))?;
     check_bus_widths(&pd.common.lookups).map_err(|e| StarkError::Setup(e.to_string()))?;
     check_multiplicity_height_bound(&pd.common.lookups, heights)
         .map_err(|e| StarkError::Setup(e.to_string()))?;

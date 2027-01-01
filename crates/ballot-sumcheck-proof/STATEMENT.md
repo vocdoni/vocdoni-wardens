@@ -56,6 +56,39 @@ covers the witness, layout, wire, PCS, policy, setup and entropy failures; `Veri
 the wire, layout, PCS and policy ones plus `IdentityFailed`, `CommitDecode` and
 `ZeroCheck(id)`.
 
+### Split verifier (WHIR only)
+
+The WHIR backend exposes two extra methods on `Prover<WhirPcs>` so an outer aggregate
+verifier can run the native half as its own circuit preprocessed columns:
+
+- `verify_record(&pkg, weight, &bytes) -> Result<BallotRecord, VerifyError>` performs every
+  non-algebraic check of `verify` in transcript order (decode, shapes, transcript rebuild,
+  grinding, Merkle paths), computes the initial sumcheck claims and the WHIR query folds
+  (`batched_coset`, `fold_leaf`), computes `ỹ(ρ)` from the package, and fills a
+  `record::BallotRecord` with every verifier-side value in the exact order the record
+  layout names. The returned record has header slot `0`; the aggregator writes it with
+  `BallotRecord::set_slot(b)`. `verify_record` does not run any algebraic identity.
+- `verify_algebra(&rec) -> Result<(), VerifyError>` runs the remaining algebra in
+  transcript order, each behind the same `groups::on(ID)` switch as `verify`: every
+  zero-check's sumcheck consistency (sum01 per round, `interpolate(r) == final_value`) and
+  its final equation (`eq(τ,σ)·act(σ)·Σγ^m·C_m + λ·g(σ) == final_value`), ZC-T's
+  `T̃(σ_T) == final_evals[3]` check, SC-SUM's `final_check`, the claim batching into `C`,
+  the collapse sumcheck's per-round consistency and final identity
+  (`claim == a_w·p_w + a_h·p_h + a_r·p_r`), and the WHIR algebra replay (the β-batched
+  claim, `h[0]+h[1] == claim` per round, `eval_coeffs(final, y_q) == v_q` and
+  `constraints.apply(final) == claim`). `verify_algebra` never hashes and never touches
+  the proof bytes.
+
+`verify` stays the acceptance reference: `verify_record(...)?; verify_algebra(&rec)` is
+acceptance-equivalent for every honest or tampered proof (transcript-consistent tampers
+match `verify`'s error variant; a proof that derails the transcript refuses in
+`verify_record` with a hashing, shape or grinding variant).
+
+The checks table splits as: native (`verify_record`) covers decode, shape, transcript
+rebuild, grinding, Merkle paths, initial sumcheck claims, the WHIR query folds and `ỹ(ρ)`;
+algebra (`verify_algebra`) covers everything else (the five zero-checks' identities,
+SC-SUM, U-LIN-ML and the three WHIR algebraic checks `PCS-WHIR-SUM`/`PCS-WHIR-FINAL`).
+
 ## §Witness vector
 
 One `w ∈ F^N` laid out in aligned blocks (`src/statement/layout.rs::Layout::new`). Every block

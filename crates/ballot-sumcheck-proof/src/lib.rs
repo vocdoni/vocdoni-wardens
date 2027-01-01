@@ -21,6 +21,7 @@ pub mod linear;
 pub mod mle;
 pub mod pcs;
 pub mod prover;
+pub mod record;
 #[cfg(test)]
 mod security;
 pub mod statement;

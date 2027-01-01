@@ -37,6 +37,7 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
 | `crates/ballot-sumcheck-proof` | Sumcheck-based proof of the ballot STATEMENT behind a `pcs::Pcs` trait with four hash-based backends (p3's FRI, Basefold, Ligero, WHIR), two profiles each: five Libra-masked zero-checks and the linear claims bound through U-LIN (FRI) or a collapse sumcheck (the others). Its own `STATEMENT.md` is the relation, `ballot-sumcheck-proof.tex` the full specification with `ballot-sumcheck-proof.pdf` built from it (both committed, kept in step with the code); `BENCHMARK.md` compares every backend with `wardens-circuit`. Not in `default-members` |
+| `crates/ballot-proof-aggr` | Plonky3 batch-STARK aggregating the algebraic half of `ballot-sumcheck-proof`'s WHIR verifier over a chunk of ballots: `BallotRecord`s are bound as preprocessed columns through the vendored digest mode, the hashing stays native. Its own `STATEMENT.md` is the statement. Not in `default-members` |
 | `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
 | `crates/wardens-daemons` | The only hub and warden binaries, `wardens-hub` and `warden`, with the `StarkValidator` and the complaint proofs always injected; the ballot policy comes with `CreateElection`, there are no policy directories |
 | `crates/wardens-sdk-wasm` | The SDK's wasm-bindgen exports (keys, organizer, voter, verifier); the TypeScript SDK loads it |
@@ -78,7 +79,8 @@ Gotchas:
 - `default-members` in `Cargo.toml` lists the eight fast crates (`csp`, `wardens-crypto`,
   `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-gate`,
   `wardens-e2e`). A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`,
-  `-complaint`, `-daemons`, `-sim`, `-e2e-verified`, `-wasm` and `ballot-sumcheck-proof`. Use
+  `-complaint`, `-daemons`, `-sim`, `-e2e-verified`, `-wasm`, `ballot-sumcheck-proof` and
+  `ballot-proof-aggr`. Use
   `--workspace` or `-p` for them.
 - Proving tests need `--release`: debug builds prove slowly, and Plonky3's debug constraint checks
   panic instead of returning an error.
@@ -94,7 +96,7 @@ Gotchas:
   cargo test --release -p wardens-e2e --locked -- --test-threads=1
   cargo test --release --locked -p wardens-ballot -p wardens-circuit -p wardens-complaint \
     -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm \
-    -p ballot-sumcheck-proof -- --test-threads=2
+    -p ballot-sumcheck-proof -p ballot-proof-aggr -- --test-threads=2
   # Concurrent provers on multithreaded Plonky3 (ignored by default, about 20 s).
   cargo test --release --locked -p wardens-circuit --features parallel --test concurrent_provers \
     -- --ignored

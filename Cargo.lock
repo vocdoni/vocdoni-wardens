@@ -185,6 +185,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ballot-proof-aggr"
+version = "0.1.0"
+dependencies = [
+ "ballot-sumcheck-proof",
+ "blake3",
+ "p3-air",
+ "p3-batch-stark",
+ "p3-field",
+ "p3-lookup",
+ "p3-matrix",
+ "postcard",
+ "rand 0.10.4",
+ "serde",
+ "thiserror",
+ "wardens-ballot",
+ "wardens-circuit",
+ "wardens-protocol",
+]
+
+[[package]]
 name = "ballot-sumcheck-proof"
 version = "0.1.0"
 dependencies = [
@@ -3022,6 +3042,7 @@ dependencies = [
 name = "wardens-circuit"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "getrandom 0.4.3",
  "p3-air",
  "p3-batch-stark",

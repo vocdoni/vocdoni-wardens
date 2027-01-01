@@ -1,10 +1,11 @@
 # Upstream record
 
 Vendored from `p3-batch-stark` 0.8.0 (crates.io, Plonky3 commit
-`a21e3ed42905040ad49c519e402f018381c12d0c`, `batch-stark/`) with three changes: the
+`a21e3ed42905040ad49c519e402f018381c12d0c`, `batch-stark/`) with four changes: the
 quotient-degree cache described in `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md`, applied
-unchanged, the deadlock fix under "Local fix" below and the compact openings of ballot suite 0xB7
-under "Local change" below.
+unchanged, the deadlock fix under "Local fix" below, the compact openings of ballot suite 0xB7
+under "Local change: compact openings" below and the preprocessed digest mode under "Local
+change: preprocessed digest mode" below.
 
 Why: `verify_batch` re-infers each instance's quotient degree (a symbolic walk of the AIR and its
 LogUp constraints) on every proof, which is most of a ballot verification. The patch computes it
@@ -114,8 +115,35 @@ and complaint proofs need. The verifier's setup decides, never the proof.
   refuses a `zeta` inside that domain. It checks each preprocessed trace's degree bits against the
   proof's, as the skipped round does, and that domain against twice the trace's height.
 
-The hunks below are the difference from the vendored tree before this change (upstream plus the
-patch and the fix above); `scripts/check-vendor.sh` undoes them before comparing the rest.
+The hunks of this change and the preprocessed digest mode below live in a single ` ```diff
+compact ` block after the next section; `scripts/check-vendor.sh` undoes that one block before
+comparing the rest of the tree against upstream plus the cache patch and the local fix.
+
+## Local change: preprocessed digest mode
+`ProverData::from_airs_and_degrees_with_digest` absorbs a caller-supplied 32-byte digest into
+the transcript in place of the PCS preprocessed commitment and lets the verifier skip
+`commit_preprocessing` for its preprocessed traces, while the prover still commits (the quotient
+needs the preprocessed LDE). Compact openings are always on in this mode, so the preprocessed
+polynomials are never opened through the PCS. The existing `enable_compact_openings` and
+`from_airs_and_degrees_with_lookup_budgets` keep their signatures and behaviour: ballot suite
+0xB7 runs unchanged, with byte-identical proofs and transcripts.
+
+- Why: without it the verifier would LDE and hash `C · record_len · 2^{log_blowup + 1}` Goldilocks
+  elements per aggregate chunk to recompute the preprocessed commitment, spending the whole
+  per-ballot verify share before any algebra (spec audit finding F1 / ruling R3).
+- What: a new public constructor on `ProverData` plus a private helper that the existing public
+  constructor also calls, so the two paths stay one code body. `prover.rs`, `verifier/mod.rs`
+  and `transcript.rs` are not edited: they already absorb `GlobalPreprocessed.commitment`, so
+  setting that field to the caller's digest suffices on both sides.
+- Soundness: under compact openings the preprocessed polynomials are never opened through the
+  PCS; the verifier evaluates the public preprocessed traces itself at the OOD point. The digest
+  binds the statement to the transcript as the PCS commitment did: if a verifier holds a
+  different preprocessed trace, its digest differs (or its algebra diverges) and the proof is
+  refused. The caller derives the digest from every preprocessed trace's contents or the public
+  traces are unbound.
+
+The hunks of both local changes are inside the ` ```diff compact ` block below, which the script
+undoes as one patch.
 
 ```diff compact
 diff -ru base/src/common.rs vendored/src/common.rs
@@ -195,14 +223,186 @@ diff -ru base/src/common.rs vendored/src/common.rs
          }
      }
  }
-@@ -447,6 +483,7 @@
+@@ -251,6 +287,68 @@
+         SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
+         A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>,
+     {
++        Self::from_airs_and_degrees_impl(
++            config,
++            airs,
++            trace_ext_degree_bits,
++            lookup_budget_overrides,
++            log_blowup,
++            None,
++        )
++    }
++
++    /// As [`Self::from_airs_and_degrees_with_lookup_budgets`], but the transcript absorbs the
++    /// caller-supplied `digest` in place of the PCS's preprocessed commitment, and the verifier
++    /// can skip the preprocessed LDE.
++    ///
++    /// The prover calls this with `commit = true`: the quotient needs the preprocessed LDE, so
++    /// the PCS still commits; its commitment is dropped and `digest` replaces it. The verifier
++    /// calls it with `commit = false`: `commit_preprocessing` is skipped entirely (no LDE, no
++    /// Merkle), and `digest` is what the transcript absorbs. Compact openings are always on, so
++    /// the preprocessed polynomials are never opened through the PCS; the caller must derive
++    /// `digest` from every preprocessed trace's contents or the public traces are unbound.
++    pub fn from_airs_and_degrees_with_digest<A>(
++        config: &SC,
++        airs: &[A],
++        trace_ext_degree_bits: &[usize],
++        lookup_budget_overrides: &[usize],
++        log_blowup: usize,
++        random_codewords: usize,
++        digest: Commitment<SC>,
++        commit: bool,
++    ) -> Result<Self, ProvingError<PcsProverError<SC>>>
++    where
++        SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
++        A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>,
++    {
++        Self::from_airs_and_degrees_impl(
++            config,
++            airs,
++            trace_ext_degree_bits,
++            lookup_budget_overrides,
++            log_blowup,
++            Some(DigestMode {
++                digest,
++                commit,
++                random_codewords,
++            }),
++        )
++    }
++
++    /// Shared body of the two public constructors. `digest_mode = None` reproduces the upstream
++    /// flow (commit the preprocessed traces, absorb the PCS commitment, no compact openings).
++    fn from_airs_and_degrees_impl<A>(
++        config: &SC,
++        airs: &[A],
++        trace_ext_degree_bits: &[usize],
++        lookup_budget_overrides: &[usize],
++        log_blowup: usize,
++        digest_mode: Option<DigestMode<SC>>,
++    ) -> Result<Self, ProvingError<PcsProverError<SC>>>
++    where
++        SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
++        A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>,
++    {
+         assert_eq!(
+             airs.len(),
+             trace_ext_degree_bits.len(),
+@@ -308,23 +406,50 @@
+             }));
+         }
+ 
+-        let (preprocessed, preprocessed_prover_data) = if domains_and_traces.is_empty() {
+-            (None, None)
+-        } else {
+-            let (commitment, prover_data) =
+-                pcs.commit_preprocessing(domains_and_traces)
+-                    .map_err(|source| ProvingError::Pcs {
+-                        phase: "preprocessing commitment",
+-                        source,
++        // Digest mode may skip the PCS commit (verifier) but always absorbs `digest`; upstream
++        // commits every preprocessed trace and absorbs the PCS commitment.
++        let (preprocessed, preprocessed_prover_data) = match &digest_mode {
++            None if domains_and_traces.is_empty() => (None, None),
++            None => {
++                let (commitment, prover_data) =
++                    pcs.commit_preprocessing(domains_and_traces).map_err(|source| {
++                        ProvingError::Pcs {
++                            phase: "preprocessing commitment",
++                            source,
++                        }
+                     })?;
+-            (
+-                Some(GlobalPreprocessed {
+-                    commitment,
+-                    instances: instances_meta,
+-                    matrix_to_instance,
+-                }),
+-                Some(prover_data),
+-            )
++                (
++                    Some(GlobalPreprocessed {
++                        commitment,
++                        instances: instances_meta,
++                        matrix_to_instance,
++                    }),
++                    Some(prover_data),
++                )
++            }
++            Some(dm) => {
++                let prover_data = if dm.commit && !domains_and_traces.is_empty() {
++                    // The PCS commitment is dropped; `digest` is what the transcript absorbs.
++                    let (_commitment, prover_data) =
++                        pcs.commit_preprocessing(domains_and_traces).map_err(|source| {
++                            ProvingError::Pcs {
++                                phase: "preprocessing commitment",
++                                source,
++                            }
++                        })?;
++                    Some(prover_data)
++                } else {
++                    None
++                };
++                (
++                    Some(GlobalPreprocessed {
++                        commitment: dm.digest.clone(),
++                        instances: instances_meta,
++                        matrix_to_instance,
++                    }),
++                    prover_data,
++                )
++            }
+         };
+ 
+         // Build each AIR's lookups, then fold same-bus globals into shared columns.
+@@ -442,11 +567,32 @@
+             })
+             .collect();
+ 
++        // Digest mode always opens through compact openings: the preprocessed polynomials are
++        // never opened through the PCS, and the verifier evaluates the public traces it kept.
++        let compact = digest_mode.map(|dm| {
++            let preprocessed = airs
++                .iter()
++                .enumerate()
++                .map(|(i, air)| {
++                    let has_meta = preprocessed
++                        .as_ref()
++                        .and_then(|g| g.instances.get(i).and_then(|m| m.as_ref()))
++                        .is_some();
++                    has_meta.then(|| air.preprocessed_trace()).flatten()
++                })
++                .collect();
++            CompactOpenings {
++                preprocessed,
++                random_codewords: dm.random_codewords,
++            }
++        });
++
+         Ok(Self {
+             common: CommonData {
                  preprocessed,
                  lookups,
                  log_quotient_chunks,
-+                compact: None,
++                compact,
              },
              prover_only: ProverOnlyData {
                  preprocessed_prover_data,
+@@ -454,3 +600,10 @@
+         })
+     }
+ }
++
++/// Configuration of [`ProverData::from_airs_and_degrees_with_digest`].
++struct DigestMode<SC: SGC> {
++    digest: Commitment<SC>,
++    commit: bool,
++    random_codewords: usize,
++}
 diff -ru base/src/prover.rs vendored/src/prover.rs
 --- base/src/prover.rs
 +++ vendored/src/prover.rs

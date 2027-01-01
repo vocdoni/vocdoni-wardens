@@ -443,6 +443,55 @@ impl Pcs for WhirPcs {
         proof: &Self::Proof,
         ch: &mut Challenger,
     ) -> Result<(), PcsError> {
+        self.walk(inputs, log_n, point, proof, ch, &mut NoSink, true)
+    }
+}
+
+/// Reports every derived value of a WHIR transcript walk to the outer aggregate verifier
+/// (STATEMENT.md §API). The record builder's implementation fills the WHIR section of
+/// `BallotRecord` in transcript order; `NoSink` drops everything.
+pub(crate) trait WhirSink {
+    fn beta(&mut self, beta: K);
+    fn ood0(&mut self, points: &[K; OOD_SAMPLES], answers: &[K; OOD_SAMPLES]);
+    fn gamma0(&mut self, gamma0: K);
+    fn round_poly(&mut self, round: usize, step: usize, h: [K; 3], r: K);
+    fn ood(&mut self, round: usize, points: &[K; OOD_SAMPLES], answers: &[K; OOD_SAMPLES]);
+    fn query(&mut self, round: usize, y_q: &[F], v_q: &[K]);
+    fn gamma(&mut self, round: usize, gamma: K);
+    fn final_poly(&mut self, poly: &[K]);
+}
+
+/// Drops every reported value: `verify` calls `walk` with this so the original behaviour is
+/// unchanged and no record is built.
+pub(crate) struct NoSink;
+
+impl WhirSink for NoSink {
+    fn beta(&mut self, _beta: K) {}
+    fn ood0(&mut self, _points: &[K; OOD_SAMPLES], _answers: &[K; OOD_SAMPLES]) {}
+    fn gamma0(&mut self, _gamma0: K) {}
+    fn round_poly(&mut self, _round: usize, _step: usize, _h: [K; 3], _r: K) {}
+    fn ood(&mut self, _round: usize, _points: &[K; OOD_SAMPLES], _answers: &[K; OOD_SAMPLES]) {}
+    fn query(&mut self, _round: usize, _y_q: &[F], _v_q: &[K]) {}
+    fn gamma(&mut self, _round: usize, _gamma: K) {}
+    fn final_poly(&mut self, _poly: &[K]) {}
+}
+
+impl WhirPcs {
+    /// Runs today's [`Pcs::verify`] body, reporting each derived value to `sink` and gating
+    /// the algebraic checks on `check`. Transcript, grinding and Merkle checks always run:
+    /// `verify` is `walk(.., &mut NoSink, true)`; the aggregate record builder calls it with
+    /// `check = false` so an algebraic mismatch does not hide later hashing failures.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn walk(
+        &self,
+        inputs: &[(Commitment, Vec<K>)],
+        log_n: usize,
+        point: &Point,
+        proof: &WhirProof,
+        ch: &mut Challenger,
+        sink: &mut dyn WhirSink,
+        check: bool,
+    ) -> Result<(), PcsError> {
         if inputs.is_empty() {
             return Err(PcsError::EmptyRound);
         }
@@ -464,16 +513,19 @@ impl Pcs for WhirPcs {
             return Err(PcsError::Verify("pow"));
         }
         let beta: K = ch.sample_algebra_element();
+        sink.beta(beta);
         let betas = powers(beta, claimed.len());
         let mut claim: K = claimed.iter().zip(betas.iter()).map(|(y, b)| *y * *b).sum();
         let z_ood0 = sample_ood(ch);
         for y in proof.ood0 {
             ch.observe_algebra_element(y);
         }
+        sink.ood0(&z_ood0, &proof.ood0);
         if !ch.check_witness(batch_pow, proof.gamma0_pow) {
             return Err(PcsError::Verify("pow"));
         }
         let gamma0: K = ch.sample_algebra_element();
+        sink.gamma0(gamma0);
         let mut constraints = Constraints {
             items: vec![(K::ONE, z)],
         };
@@ -494,8 +546,8 @@ impl Pcs for WhirPcs {
                 return Err(PcsError::Verify("sumcheck shape"));
             }
             let mut rs = Vec::with_capacity(rd.k);
-            for (h, &fw) in pr.sumcheck.iter().zip(pr.fold_pow.iter()) {
-                if h[0] + h[1] != claim {
+            for (j, (h, &fw)) in pr.sumcheck.iter().zip(pr.fold_pow.iter()).enumerate() {
+                if check && h[0] + h[1] != claim {
                     return Err(PcsError::Verify("sumcheck round"));
                 }
                 for v in h {
@@ -505,6 +557,7 @@ impl Pcs for WhirPcs {
                     return Err(PcsError::Verify("pow"));
                 }
                 let r: K = ch.sample_algebra_element();
+                sink.round_poly(i, j, *h, r);
                 claim = eval_round(h, r);
                 rs.push(r);
             }
@@ -519,12 +572,14 @@ impl Pcs for WhirPcs {
                     for v in y {
                         ch.observe_algebra_element(*v);
                     }
+                    sink.ood(i, &z_ood, y);
                     Some(z_ood)
                 }
                 (true, None, None) => {
                     for v in &proof.final_poly {
                         ch.observe_algebra_element(*v);
                     }
+                    sink.final_poly(&proof.final_poly);
                     None
                 }
                 _ => return Err(PcsError::Verify("round shape")),
@@ -587,6 +642,7 @@ impl Pcs for WhirPcs {
             for v in &vals {
                 ch.observe_algebra_element(*v);
             }
+            sink.query(i, &ys, &vals);
 
             match z_ood {
                 Some(z_ood) => {
@@ -595,6 +651,7 @@ impl Pcs for WhirPcs {
                         return Err(PcsError::Verify("pow"));
                     }
                     let gamma: K = ch.sample_algebra_element();
+                    sink.gamma(i, gamma);
                     let gammas = powers(gamma, rd.queries + OOD_SAMPLES + 1);
                     let y_ood = pr.ood.ok_or(PcsError::Verify("round shape"))?;
                     let claims = z_ood
@@ -611,17 +668,19 @@ impl Pcs for WhirPcs {
                     if pr.gamma_pow.is_some() {
                         return Err(PcsError::Verify("round shape"));
                     }
-                    for (y, v) in ys.iter().zip(vals.iter()) {
-                        if crate::groups::on("PCS-WHIR-FINAL")
-                            && eval_coeffs(&proof.final_poly, K::from(*y)) != *v
-                        {
-                            return Err(PcsError::Verify("final poly"));
+                    if check {
+                        for (y, v) in ys.iter().zip(vals.iter()) {
+                            if crate::groups::on("PCS-WHIR-FINAL")
+                                && eval_coeffs(&proof.final_poly, K::from(*y)) != *v
+                            {
+                                return Err(PcsError::Verify("final poly"));
+                            }
                         }
-                    }
-                    if crate::groups::on("PCS-WHIR-SUM")
-                        && constraints.apply(&proof.final_poly) != claim
-                    {
-                        return Err(PcsError::Verify("sumcheck final"));
+                        if crate::groups::on("PCS-WHIR-SUM")
+                            && constraints.apply(&proof.final_poly) != claim
+                        {
+                            return Err(PcsError::Verify("sumcheck final"));
+                        }
                     }
                 }
             }
@@ -635,6 +694,118 @@ impl Pcs for WhirPcs {
 /// The out-of-domain points of one committed layer.
 fn sample_ood(ch: &mut Challenger) -> [K; OOD_SAMPLES] {
     core::array::from_fn(|_| ch.sample_algebra_element())
+}
+
+/// Verifier-side values the aggregate verifier re-checks from the record (STATEMENT.md §API).
+/// Every slice comes from the WHIR section of `BallotRecord`, in transcript order.
+pub(crate) struct WhirAlgebra<'a> {
+    pub claimed: &'a [K],
+    pub point: &'a [K],
+    pub beta: K,
+    pub ood0_points: &'a [K; OOD_SAMPLES],
+    pub ood0_answers: &'a [K; OOD_SAMPLES],
+    pub gamma0: K,
+    pub rounds: Vec<WhirAlgebraRound<'a>>,
+    pub final_poly: &'a [K],
+}
+
+/// One round's record data the aggregate verifier re-reads.
+pub(crate) struct WhirAlgebraRound<'a> {
+    pub sumcheck: &'a [[K; 3]],
+    pub folding_challenges: &'a [K],
+    pub ood_points: Option<&'a [K; OOD_SAMPLES]>,
+    pub ood_answers: Option<&'a [K; OOD_SAMPLES]>,
+    pub y_q: &'a [F],
+    pub v_q: &'a [K],
+    pub gamma: Option<K>,
+}
+
+/// Re-runs the algebraic half of [`WhirPcs::walk`] from the recorded WHIR transcript
+/// (STATEMENT.md §API): the per-round claim consistency, the final polynomial check and the
+/// final sumcheck claim, all behind the same `groups::on` switches the live walk uses.
+pub(crate) fn whir_algebra_from_record(
+    profile: &Profile,
+    log_n: usize,
+    alg: &WhirAlgebra<'_>,
+) -> Result<(), PcsError> {
+    let rds = rounds(profile, log_n).ok_or(PcsError::Shape)?;
+    if alg.rounds.len() != rds.len() {
+        return Err(PcsError::Verify("shape"));
+    }
+    let lfpl = profile.log_final_poly_len;
+    if alg.final_poly.len() != 1usize << lfpl {
+        return Err(PcsError::Verify("shape"));
+    }
+    let betas = powers(alg.beta, alg.claimed.len());
+    let mut claim: K = alg
+        .claimed
+        .iter()
+        .zip(betas.iter())
+        .map(|(y, b)| *y * *b)
+        .sum();
+    let mut constraints = Constraints {
+        items: vec![(K::ONE, alg.point.to_vec())],
+    };
+    for ((g, z), y) in powers(alg.gamma0, OOD_SAMPLES + 1)
+        .iter()
+        .skip(1)
+        .zip(alg.ood0_points.iter().copied())
+        .zip(alg.ood0_answers.iter().copied())
+    {
+        constraints.push(*g, pow_point(z, log_n));
+        claim += *g * y;
+    }
+    for (i, (rd, ar)) in rds.iter().zip(alg.rounds.iter()).enumerate() {
+        if ar.sumcheck.len() != rd.k || ar.folding_challenges.len() != rd.k {
+            return Err(PcsError::Verify("sumcheck shape"));
+        }
+        for (h, r) in ar.sumcheck.iter().zip(ar.folding_challenges.iter()) {
+            if crate::groups::on("PCS-WHIR-SUM") && h[0] + h[1] != claim {
+                return Err(PcsError::Verify("sumcheck round"));
+            }
+            claim = eval_round(h, *r);
+        }
+        constraints.fold(ar.folding_challenges);
+        let n_next = rd.n - rd.k;
+        let last = i + 1 == rds.len();
+        if last {
+            if ar.ood_points.is_some() || ar.ood_answers.is_some() || ar.gamma.is_some() {
+                return Err(PcsError::Verify("round shape"));
+            }
+            if ar.y_q.len() != rd.queries || ar.v_q.len() != rd.queries {
+                return Err(PcsError::Verify("round shape"));
+            }
+            for (y, v) in ar.y_q.iter().zip(ar.v_q.iter()) {
+                if crate::groups::on("PCS-WHIR-FINAL")
+                    && eval_coeffs(alg.final_poly, K::from(*y)) != *v
+                {
+                    return Err(PcsError::Verify("final poly"));
+                }
+            }
+            if crate::groups::on("PCS-WHIR-SUM") && constraints.apply(alg.final_poly) != claim {
+                return Err(PcsError::Verify("sumcheck final"));
+            }
+        } else {
+            let z_ood = ar.ood_points.ok_or(PcsError::Verify("round shape"))?;
+            let y_ood = ar.ood_answers.ok_or(PcsError::Verify("round shape"))?;
+            let gamma = ar.gamma.ok_or(PcsError::Verify("round shape"))?;
+            if ar.y_q.len() != rd.queries || ar.v_q.len() != rd.queries {
+                return Err(PcsError::Verify("round shape"));
+            }
+            let gammas = powers(gamma, rd.queries + OOD_SAMPLES + 1);
+            let claims = z_ood.iter().copied().zip(y_ood.iter().copied()).chain(
+                ar.y_q
+                    .iter()
+                    .map(|y| K::from(*y))
+                    .zip(ar.v_q.iter().copied()),
+            );
+            for (g, (pt, v)) in gammas.iter().skip(1).zip(claims) {
+                constraints.push(*g, pow_point(pt, n_next));
+                claim += *g * v;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `w += coef·eq(point, ·)` on the hypercube table.

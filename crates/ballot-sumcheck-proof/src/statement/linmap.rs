@@ -12,9 +12,9 @@ use wardens_ballot::public::{PV_T0, pv_t1};
 use wardens_crypto::lattice::{D, PSI, RANK, ROWS, intt};
 
 use crate::field::{F, K, fp_to_f};
+use crate::mle::eq_table;
 #[cfg(test)]
 use crate::mle::evaluate_k_at_k;
-use crate::mle::{eq_table, evaluate_f_at_k};
 use crate::statement::layout::Layout;
 
 /// `ψ^(2·bitrev8(e)+1)`, the point slot `e` of the NTT holds.
@@ -307,10 +307,25 @@ pub fn m_tilde_at_closed_form(
     let n_out = out_t0_len
         .saturating_add(nu.saturating_mul(lanes))
         .next_power_of_two();
-    if rho.len() != n_out.trailing_zeros() as usize {
+    let log_y_v = n_out.trailing_zeros() as usize;
+    if rho.len() != log_y_v {
         return K::ZERO;
     }
-    let eq_rho_out = eq_table(rho);
+    // eq(ρ, addr) as a split product: the t1, A and V blocks read at most ν·lanes addresses
+    // of the 2^{log_y} table, so two tables of 2^8 and 2^{log_y−8} entries replace it and the
+    // t0 part shares them (`eq_out_lo[addr & 0xFF] · eq_out_hi[addr >> 8]`).
+    let log_lo = 8usize.min(log_y_v);
+    let rho_lo_out = rho.get(..log_lo).unwrap_or(&[]);
+    let rho_hi_out = rho.get(log_lo..).unwrap_or(&[]);
+    let eq_out_lo = eq_table(rho_lo_out);
+    let eq_out_hi = eq_table(rho_hi_out);
+    let eq_at_out = |addr: usize| -> K {
+        let lo = addr & ((1usize << log_lo) - 1);
+        let hi = addr >> log_lo;
+        let el = eq_out_lo.get(lo).copied().unwrap_or(K::ZERO);
+        let eh = eq_out_hi.get(hi).copied().unwrap_or(K::ZERO);
+        el * eh
+    };
     let mut acc = K::ZERO;
 
     // ----- R block: addr = (i*18+j)·256 + t, i<ν, j<18, t<256, a prefix of the cube -----
@@ -343,20 +358,17 @@ pub fn m_tilde_at_closed_form(
             // t0: eq_ρ_out splits over the R address (5i+k)·D+e as eq_hi[5i+k]·eq_lo[e], so the
             // warden sum folds into C[k,j] = Σ_i eq_hi[5i+k]·eq_mid[18i+j] and Â is read once
             // per call against W[e] = eq_lo[e]·V_e[e] (.tex "The lattice half as one linear map").
-            let rho_lo = rho.get(..8).unwrap_or(&[]);
-            let rho_hi = rho.get(8..).unwrap_or(&[]);
-            let eq_lo_rho = eq_table(rho_lo);
-            let eq_hi_rho = eq_table(rho_hi);
+            // `eq_out_lo`/`eq_out_hi` (split at bit 8) are shared with the t1/A/V reads.
             let mut w = vec![K::ZERO; D];
             for (e, cell) in w.iter_mut().enumerate() {
-                let el = eq_lo_rho.get(e).copied().unwrap_or(K::ZERO);
+                let el = eq_out_lo.get(e).copied().unwrap_or(K::ZERO);
                 let ve = v_e.get(e).copied().unwrap_or(K::ZERO);
                 *cell = el * ve;
             }
             let mut c = vec![K::ZERO; ROWS * RANK];
             for i in 0..nu {
                 for k in 0..ROWS {
-                    let eh = eq_hi_rho.get(ROWS * i + k).copied().unwrap_or(K::ZERO);
+                    let eh = eq_out_hi.get(ROWS * i + k).copied().unwrap_or(K::ZERO);
                     if eh == K::ZERO {
                         continue;
                     }
@@ -424,7 +436,7 @@ pub fn m_tilde_at_closed_form(
                         continue;
                     }
                     for l in 0..lanes {
-                        let eq_rho_l = eq_rho_out.get(base_i + l).copied().unwrap_or(K::ZERO);
+                        let eq_rho_l = eq_at_out(base_i + l);
                         if let Some(cell) = c_prime.get_mut(j * lanes + l) {
                             *cell += em * eq_rho_l;
                         }
@@ -465,10 +477,7 @@ pub fn m_tilde_at_closed_form(
                     }
                     let mut s_i = K::ZERO;
                     for i in 0..nu {
-                        let eq_rho_l = eq_rho_out
-                            .get(out_t0_len + i * lanes + l)
-                            .copied()
-                            .unwrap_or(K::ZERO);
+                        let eq_rho_l = eq_at_out(out_t0_len + i * lanes + l);
                         let mut p = F::ONE;
                         for _ in 0..k {
                             p *= F::from_u64((i + 1) as u64);
@@ -517,10 +526,7 @@ pub fn m_tilde_at_closed_form(
                 let coeff = power * wt;
                 let mut s_i = K::ZERO;
                 for i in 0..nu {
-                    let eq_rho_l = eq_rho_out
-                        .get(out_t0_len + i * lanes + lane)
-                        .copied()
-                        .unwrap_or(K::ZERO);
+                    let eq_rho_l = eq_at_out(out_t0_len + i * lanes + lane);
                     s_i += eq_rho_l;
                 }
                 sum += eq_v * s_i * K::from(coeff);
@@ -531,7 +537,10 @@ pub fn m_tilde_at_closed_form(
     acc
 }
 
-/// `ỹ(ρ) = Σ_out eq(ρ, out)·y[out]` over the `y` index space.
+/// `ỹ(ρ) = Σ_out eq(ρ, out)·y[out]` over the `y` index space, as a split product: `y` is zero
+/// outside the t0 prefix `[0, ν·ROWS·D)` and the t1 block at `out_t0_len`, so
+/// `eq(ρ, addr) = eq_lo[addr & 0xFF]·eq_hi[addr >> 8]` gives every needed entry without a
+/// 2^{log_y}-long vector.
 pub fn y_tilde_at(params: &StarkElectionParams, public_values: &[u64], rho: &[K]) -> K {
     let nu = usize::from(params.wardens.nu);
     let lanes = usize::from(params.packing().lanes);
@@ -539,35 +548,52 @@ pub fn y_tilde_at(params: &StarkElectionParams, public_values: &[u64], rho: &[K]
     let n_out = out_t0_len
         .saturating_add(nu.saturating_mul(lanes))
         .next_power_of_two();
-    if rho.len() != n_out.trailing_zeros() as usize {
+    let log_y_v = n_out.trailing_zeros() as usize;
+    if rho.len() != log_y_v {
         return K::ZERO;
     }
-    let mut y = vec![F::ZERO; n_out];
+    let log_lo = 8usize.min(log_y_v);
+    let rho_lo = rho.get(..log_lo).unwrap_or(&[]);
+    let rho_hi = rho.get(log_lo..).unwrap_or(&[]);
+    let eq_lo = eq_table(rho_lo);
+    let eq_hi = eq_table(rho_hi);
+    let mask_lo = (1usize << log_lo).saturating_sub(1);
+    let mut acc = K::ZERO;
+    // t0 block: address (i·ROWS+k)·D + e = hi·256 + e. `hi = i·ROWS + k` is an upper-bit
+    // index; `e` is the low 8 bits. eq(ρ, addr) = eq_lo[e]·eq_hi[hi].
     for i in 0..nu {
         for k in 0..ROWS {
+            let hi = i * ROWS + k;
+            let eh = eq_hi.get(hi).copied().unwrap_or(K::ZERO);
+            if eh == K::ZERO {
+                continue;
+            }
+            let mut row = K::ZERO;
             for e in 0..D {
-                let addr = i * ROWS * D + k * D + e;
                 let pv = public_values
                     .get(PV_T0 + i * (ROWS * D) + k * D + e)
                     .copied()
                     .unwrap_or(0);
-                if let Some(c) = y.get_mut(addr) {
-                    *c = F::from_u64(pv);
-                }
+                let el = eq_lo.get(e).copied().unwrap_or(K::ZERO);
+                row += el * K::from(F::from_u64(pv));
             }
+            acc += eh * row;
         }
+    }
+    // t1 block: address out_t0_len + i·lanes + l; not D-aligned in general.
+    for i in 0..nu {
         for l in 0..lanes {
             let addr = out_t0_len + i * lanes + l;
+            let el = eq_lo.get(addr & mask_lo).copied().unwrap_or(K::ZERO);
+            let eh = eq_hi.get(addr >> log_lo).copied().unwrap_or(K::ZERO);
             let pv = public_values
                 .get(pv_t1(nu) + i * lanes + l)
                 .copied()
                 .unwrap_or(0);
-            if let Some(c) = y.get_mut(addr) {
-                *c = F::from_u64(pv);
-            }
+            acc += el * eh * K::from(F::from_u64(pv));
         }
     }
-    evaluate_f_at_k(&y, rho)
+    acc
 }
 
 #[cfg(test)]
@@ -777,5 +803,64 @@ mod tests {
         let yb = y_tilde_at(&f.policy, &pv_b, &rho);
         let ysum = y_tilde_at(&f.policy, &pv_sum, &rho);
         assert_eq!(ya + yb, ysum);
+    }
+
+    /// Oracle: build the full `y` vector of `2^{log_y}` base-field entries and compute
+    /// `Σ_out eq(ρ, out)·y[out]` with the naive multilinear extension (`evaluate_f_at_k`).
+    /// The split-product `y_tilde_at` must agree at every fixture shape and both profiles.
+    #[test]
+    fn y_tilde_split_form_matches_naive_oracle() {
+        use crate::mle::evaluate_f_at_k;
+        use rand::RngExt;
+        for &(nu, theta) in &[(3u8, 2u8), (5, 3), (16, 9)] {
+            let f = fixture_with_census(nu, theta, bench_mode(), 10, 6, 6, 1);
+            let mut rng = StdRng::seed_from_u64(0xFADE ^ (u64::from(nu) * 7 + u64::from(theta)));
+            for profile in [B16, crate::config::B4] {
+                let nu_u = usize::from(f.policy.wardens.nu);
+                let lanes = usize::from(f.policy.packing().lanes);
+                let out_t0_len = nu_u * ROWS * D;
+                let n_out = (out_t0_len + nu_u * lanes).next_power_of_two();
+                let log_y_v = n_out.trailing_zeros() as usize;
+                let n_pv = wardens_ballot::public::num_public_values(
+                    nu_u,
+                    usize::from(f.policy.packing().lanes),
+                );
+                let pv: Vec<u64> = (0..n_pv)
+                    .map(|_| rng.random::<u64>() % 0xFFFF_FFFF_0000_0001)
+                    .collect();
+                let rho: Vec<K> = (0..log_y_v).map(|_| rand_k(&mut rng)).collect();
+
+                // Naive: build the full y vector and evaluate its MLE.
+                let mut y_full = vec![F::ZERO; n_out];
+                for i in 0..nu_u {
+                    for k in 0..ROWS {
+                        for e in 0..D {
+                            let addr = i * ROWS * D + k * D + e;
+                            let v = pv
+                                .get(PV_T0 + i * (ROWS * D) + k * D + e)
+                                .copied()
+                                .unwrap_or(0);
+                            if let Some(c) = y_full.get_mut(addr) {
+                                *c = F::from_u64(v);
+                            }
+                        }
+                    }
+                    for l in 0..lanes {
+                        let addr = out_t0_len + i * lanes + l;
+                        let v = pv.get(pv_t1(nu_u) + i * lanes + l).copied().unwrap_or(0);
+                        if let Some(c) = y_full.get_mut(addr) {
+                            *c = F::from_u64(v);
+                        }
+                    }
+                }
+                let naive = evaluate_f_at_k(&y_full, &rho);
+                let split = y_tilde_at(&f.policy, &pv, &rho);
+                assert_eq!(
+                    split, naive,
+                    "nu={nu} theta={theta} profile={}",
+                    profile.name
+                );
+            }
+        }
     }
 }
