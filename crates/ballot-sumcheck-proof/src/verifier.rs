@@ -11,7 +11,7 @@ use wardens_protocol::package::Package;
 
 use crate::field::K;
 use crate::linear::{c_over_n, g_degree_identity, ulin_identity};
-use crate::mle::{eq_closed_form, evaluate_k_at_k, prefix_mle_at};
+use crate::mle::{block_prefix_mle_at, eq_closed_form, evaluate_k_at_k, prefix_mle_at};
 use crate::pcs::merkle::eval_round;
 use crate::pcs::{Pcs, Point};
 use crate::prover::{Prover, VerifyError, k_unit};
@@ -229,9 +229,8 @@ impl<P: Pcs> Prover<P> {
         )?;
         zc_idx += 1;
 
-        // SC-SUM: the lookup sum over the pairs, claimed as `S` and tied to the HT entries by
-        // the prefix claim on `h`.
-        let lookup_sum = proof.lookup_sum.into_k().ok_or(VerifyError::CommitDecode)?;
+        // SC-SUM: zero-sum over the group columns; the public act columns are checked in
+        // closed form after the sumcheck (STATEMENT.md "Checks" §SC-SUM).
         let sc_sum_rec = verify_sc_sum(
             &proof,
             &mut tp,
@@ -241,7 +240,6 @@ impl<P: Pcs> Prover<P> {
             alpha,
             widths.sum_off,
             crate::groups::on("SC-SUM"),
-            lookup_sum,
         )?;
 
         // ζ_1, δ_R, γ_M, γ_R, then one γ_m per w-claim, then one per h-claim.
@@ -261,7 +259,7 @@ impl<P: Pcs> Prover<P> {
             &zc_t_rec,
             &sc_sum_rec,
         )?;
-        let h_claims = build_h_claims(&self.layout, &zc_g_rec, &zc_t_rec, &sc_sum_rec, lookup_sum);
+        let h_claims = build_h_claims(&self.layout, &zc_g_rec, &zc_t_rec, &sc_sum_rec);
         let gammas_w: Vec<K> = (0..w_claims.len()).map(|_| tp.sample_k()).collect();
         let gammas_h: Vec<K> = (0..h_claims.len()).map(|_| tp.sample_k()).collect();
         // C = γ_M·ỹ(ρ) + Σ γ_m_w·c_m + Σ γ_m_h·c_m + γ_R·δ_R.
@@ -662,9 +660,9 @@ fn verify_zc_t<P: Pcs>(
     })
 }
 
-/// SC-SUM verifier (STATEMENT.md "Checks" §SC-SUM): a plain sum (no `eq` weight) over the
-/// `log N − 1` group variables with the claim `S + λ·G_S`, `S` read from the wire and
-/// absorbed as the first message of the check.
+/// SC-SUM verifier (STATEMENT.md "Checks" §SC-SUM): zero-sum over the six group columns; the
+/// claim is `λ·G_S`. After the sumcheck, `act_G` and `act_HT` (final_evals[4] and [5]) are
+/// compared to their closed forms before the final check.
 #[allow(clippy::too_many_arguments)]
 fn verify_sc_sum<P: Pcs>(
     proof: &crate::wire::Proof<P>,
@@ -675,11 +673,9 @@ fn verify_sc_sum<P: Pcs>(
     alpha: K,
     mask_base_k: usize,
     active: bool,
-    lookup_sum: K,
 ) -> Result<ZcRecord, VerifyError> {
     let s = layout.n.trailing_zeros() as usize - 1;
     tp.label(b"SC-SUM");
-    tp.observe_k(lookup_sum);
     let gamma: K = tp.sample_k();
     let lambda: K = tp.sample_k();
     let wire_zc = proof
@@ -696,18 +692,27 @@ fn verify_sc_sum<P: Pcs>(
         .sumcheck_final_value
         .into_k()
         .ok_or(VerifyError::CommitDecode)?;
-    if final_evals.len() != 4 {
+    if final_evals.len() != 6 {
         return Err(VerifyError::ZeroCheck("SC-SUM column count"));
     }
-    let claim_base = if active { lookup_sum } else { K::ZERO };
-    let claim = claim_base + lambda * mask_sum;
+    let claim = lambda * mask_sum;
     let sc_proof = sumcheck::Proof {
         rounds,
         final_value,
     };
     let sigma = sumcheck::verify(&sc_proof, claim, s, BALLOT_ZC_DEGREE, tp, b"SC-SUM-sc")
         .map_err(|_| VerifyError::ZeroCheck("SC-SUM"))?;
-    let act_at_sigma = Act::Prefix(layout.r.live / 2).at(&sigma);
+    // Check act_G (index 4) and act_HT (index 5) against their closed forms (STATEMENT.md
+    // "Checks" §SC-SUM). This parallels how verify_zc_t checks the public T column.
+    let act_g_expected = prefix_mle_at(&sigma, layout.r.live / 2);
+    if final_evals.get(4).copied().unwrap_or(K::ZERO) != act_g_expected {
+        return Err(VerifyError::ZeroCheck("SC-SUM act_G col"));
+    }
+    let log_ht = layout.ht.len.trailing_zeros() as usize;
+    let act_ht_expected = block_prefix_mle_at(&sigma, layout.ht.offset, log_ht, layout.ht.live);
+    if final_evals.get(5).copied().unwrap_or(K::ZERO) != act_ht_expected {
+        return Err(VerifyError::ZeroCheck("SC-SUM act_HT col"));
+    }
     let constraint = sc_sum_closure(alpha, active);
     let zp = crate::zerocheck::ZeroCheckProof {
         sumcheck: sc_proof,
@@ -721,7 +726,7 @@ fn verify_sc_sum<P: Pcs>(
         1,
         lambda,
         g_at_sigma,
-        act_at_sigma,
+        K::ONE,
     )
     .map_err(|_| VerifyError::ZeroCheck("SC-SUM"))?;
     for e in &final_evals {

@@ -222,7 +222,7 @@ ael.Component("complaint") {
 
 ael.Component("sumcheck_proof") {
     title = "Sumcheck ballot proof benchmark"
-    statement = "Proves the ballot statement with Libra-masked sumchecks over a hash-based polynomial commitment, four backends, to measure against the ballot STARK; no party runs it."
+    statement = "Proves the ballot statement with Libra-masked sumchecks over a hash-based polynomial commitment, two backends (FRI and WHIR), to measure against the ballot STARK; no party runs it."
     runtime = "in_process_rust_crate"
     uses = [
         ael.Use(ref.component("ballot")) {purpose = "Ballot modes, packing, witness encoding and public values"}

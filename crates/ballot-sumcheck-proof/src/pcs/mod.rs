@@ -4,9 +4,9 @@
 //! every round at one [`Point`]: either the Möbius value `P_v(ζ) = ṽ(ζ, ζ², …, ζ^{2^{n−1}})`
 //! of a univariate point `ζ ∈ K` (STATEMENT.md "Conventions"), or the multilinear value
 //! `ṽ(r)` of a point `r ∈ K^n`. The univariate FRI backend serves the first form only; the
-//! multilinear backends (Basefold, Ligero, WHIR) serve both, since the Möbius value is the
-//! multilinear value at `(ζ^{2^j})_j`. The prover, verifier and wire format never name a
-//! backend; they pick the binding path from `Pcs::MULTILINEAR`.
+//! multilinear backend (WHIR) serves both, since the Möbius value is the multilinear value at
+//! `(ζ^{2^j})_j`. The prover, verifier and wire format never name a backend; they pick the
+//! binding path from `Pcs::MULTILINEAR`.
 //!
 //! Every backend hashes with the shared `MerkleTreeHidingMmcs` (salted leaves) and draws its
 //! challenges from the caller's `Challenger`, after the caller has absorbed every commitment
@@ -18,9 +18,7 @@ use serde::de::DeserializeOwned;
 use crate::config::{Backend, Challenger, Commitment, Profile};
 use crate::field::{F, K};
 
-pub mod basefold;
 pub mod fri;
-pub mod ligero;
 pub mod merkle;
 pub mod whir;
 
@@ -141,7 +139,14 @@ pub fn pow_point(zeta: K, n: usize) -> Vec<K> {
 /// call fails, so the tests exercise only the envelope.
 #[cfg(test)]
 pub mod testing {
+    use p3_challenger::{CanObserve, FieldChallenger};
+    use p3_field::PrimeCharacteristicRing;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
     use super::*;
+    use crate::mle::evaluate_f_at_k;
+    use crate::pcs::fri::new_challenger;
 
     pub struct BytesPcs;
 
@@ -178,5 +183,114 @@ pub mod testing {
         ) -> Result<(), PcsError> {
             Err(PcsError::Verify("stand-in"))
         }
+    }
+
+    /// Random base-field column of length `n` seeded by `seed`.
+    pub(crate) fn rand_col(n: usize, seed: u64) -> Vec<F> {
+        use rand::RngExt;
+        let mut rng = StdRng::seed_from_u64(seed);
+        (0..n)
+            .map(|_| F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001))
+            .collect()
+    }
+
+    /// Rounds, point and proof of one [`roundtrip`].
+    pub(crate) type Roundtrip<P> = (Vec<(Commitment, Vec<K>)>, Point, <P as Pcs>::Proof);
+
+    /// Three rounds of (3, 2, 6) columns at `N = 2^log_n`, opened and verified with fresh
+    /// transcripts; returns the proof and the claimed values for tamper tests.
+    pub(crate) fn roundtrip<P: Pcs>(profile: Profile, log_n: usize, seed: u64) -> Roundtrip<P> {
+        roundtrip_at::<P>(profile, log_n, seed, false)
+    }
+
+    /// A Möbius point, or a uniformly random multilinear point when `multilinear` (the
+    /// collapse path of `Prover<P>`), drawn from the transcript.
+    pub(crate) fn sample_point(ch: &mut Challenger, log_n: usize, multilinear: bool) -> Point {
+        if multilinear {
+            Point::Multilinear((0..log_n).map(|_| ch.sample_algebra_element()).collect())
+        } else {
+            Point::Mobius(ch.sample_algebra_element())
+        }
+    }
+
+    /// [`roundtrip`] at either kind of point; the verifier must accept and the claimed
+    /// values are checked against the Möbius / multilinear values.
+    pub(crate) fn roundtrip_at<P: Pcs>(
+        profile: Profile,
+        log_n: usize,
+        seed: u64,
+        multilinear: bool,
+    ) -> Roundtrip<P> {
+        let (rt, res) = attempt::<P>(profile, log_n, seed, multilinear);
+        res.unwrap();
+        let (rounds, point, _) = &rt;
+        let n = 1usize << log_n;
+        for (ri, (_, vals)) in rounds.iter().enumerate() {
+            for (c, v) in vals.iter().enumerate() {
+                let col = rand_col(n, seed * 100 + (ri * 10 + c) as u64);
+                let z = point.coords(log_n).unwrap();
+                assert_eq!(*v, evaluate_f_at_k(&col, &z));
+            }
+        }
+        rt
+    }
+
+    /// Commits three rounds of (3, 2, 6) columns, opens and verifies with fresh
+    /// transcripts; returns the proof and the verifier's result (for the tamper tests).
+    pub(crate) fn attempt<P: Pcs>(
+        profile: Profile,
+        log_n: usize,
+        seed: u64,
+        multilinear: bool,
+    ) -> (Roundtrip<P>, Result<(), PcsError>) {
+        let n = 1usize << log_n;
+        let pcs = P::new(profile, [seed as u8; 32]);
+        let widths = [3usize, 2, 6];
+        let mut tp = new_challenger();
+        tp.observe(F::from_u64(u64::from(profile.version)));
+        let mut data = Vec::new();
+        let mut roots = Vec::new();
+        for (ri, w) in widths.iter().enumerate() {
+            let cols: Vec<Vec<F>> = (0..*w)
+                .map(|c| rand_col(n, seed * 100 + (ri * 10 + c) as u64))
+                .collect();
+            let refs: Vec<&[F]> = cols.iter().map(Vec::as_slice).collect();
+            let (root, pd) = pcs.commit(&refs).unwrap();
+            tp.observe(root.clone());
+            roots.push(root);
+            data.push(pd);
+        }
+        let point = sample_point(&mut tp, log_n, multilinear);
+        let refs: Vec<&P::ProverData> = data.iter().collect();
+        let (opened, proof) = pcs.open(&refs, &point, &mut tp).unwrap();
+
+        let mut tv = new_challenger();
+        tv.observe(F::from_u64(u64::from(profile.version)));
+        for r in &roots {
+            tv.observe(r.clone());
+        }
+        let point_v = sample_point(&mut tv, log_n, multilinear);
+        assert_eq!(point, point_v);
+        let rounds: Vec<(Commitment, Vec<K>)> = roots.into_iter().zip(opened).collect();
+        let res = pcs.verify(&rounds, log_n, &point_v, &proof, &mut tv);
+        ((rounds, point, proof), res)
+    }
+
+    /// Verifies `proof` against `rounds` with a fresh transcript.
+    pub(crate) fn verify_with<P: Pcs>(
+        profile: Profile,
+        log_n: usize,
+        rounds: &[(Commitment, Vec<K>)],
+        point: &Point,
+        proof: &P::Proof,
+    ) -> Result<(), PcsError> {
+        let pcs = P::new(profile, [9; 32]);
+        let mut tv = new_challenger();
+        tv.observe(F::from_u64(u64::from(profile.version)));
+        for (r, _) in rounds {
+            tv.observe(r.clone());
+        }
+        let _ = sample_point(&mut tv, log_n, matches!(point, Point::Multilinear(_)));
+        pcs.verify(rounds, log_n, point, proof, &mut tv)
     }
 }

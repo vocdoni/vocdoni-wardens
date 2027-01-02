@@ -26,8 +26,10 @@ pub fn zc_g_closure(alpha: K, active: bool) -> impl Fn(&[K]) -> Vec<K> + Clone {
     }
 }
 
-/// SC-SUM summand on the same group columns: `(h_lo + u·h_hi)·(2α − w_even − w_odd)`, the two
-/// LogUp terms of a pair over their shared inverse (STATEMENT.md "Checks" §SC-SUM).
+/// SC-SUM summand on the six group columns `[h_lo, h_hi, w_even, w_odd, act_G, act_HT]`:
+/// `act_G·(h_lo + u·h_hi)·(2α − w_even − w_odd) − act_HT·(h_lo + u·h_hi)`, the two LogUp terms
+/// of a live pair over their shared inverse minus a live table term (STATEMENT.md "Checks"
+/// §SC-SUM); the sum over every group is zero. `active` is the check's kill switch.
 pub fn sc_sum_closure(alpha: K, active: bool) -> impl Fn(&[K]) -> Vec<K> + Clone {
     let u = k_unit();
     move |c: &[K]| -> Vec<K> {
@@ -37,8 +39,27 @@ pub fn sc_sum_closure(alpha: K, active: bool) -> impl Fn(&[K]) -> Vec<K> + Clone
         let h = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
         let w_e = c.get(2).copied().unwrap_or(K::ZERO);
         let w_o = c.get(3).copied().unwrap_or(K::ZERO);
-        vec![h * (alpha.double() - w_e - w_o)]
+        let act_g = c.get(4).copied().unwrap_or(K::ZERO);
+        let act_ht = c.get(5).copied().unwrap_or(K::ZERO);
+        vec![act_g * h * (alpha.double() - w_e - w_o) - act_ht * h]
     }
+}
+
+/// `act_HT` over the `N/2` groups: one on the live table groups `[ht.offset, ht.offset +
+/// TABLE_LEN)`, zero elsewhere (the prover's sixth SC-SUM column; the verifier evaluates it
+/// in closed form with `mle::block_prefix_mle_at`).
+pub fn ht_act_groups(layout: &crate::statement::layout::Layout) -> Vec<K> {
+    let half = layout.n / 2;
+    let ht_off = layout.ht.offset;
+    (0..half)
+        .map(|g| {
+            if g >= ht_off && g < ht_off + TABLE_LEN {
+                K::ONE
+            } else {
+                K::ZERO
+            }
+        })
+        .collect()
 }
 
 /// ZC-T constraint on the HT columns `[ht_lo, ht_hi, mu, T]`: `(ht_lo + u·ht_hi)·(α − T) − mu`

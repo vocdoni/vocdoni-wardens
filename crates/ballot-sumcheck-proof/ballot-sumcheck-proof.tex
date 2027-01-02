@@ -266,21 +266,20 @@ check these pointwise equations. The pair contributes
 (2\alpha-w_{2g}-w_{2g+1})h_g
 =\frac{1}{\alpha-w_{2g}}+\frac{1}{\alpha-w_{2g+1}}
 \]
-to the witness side of the identity. The prover supplies a common value $S$ and
-the verifier checks
+to the witness side of the identity. Both sides live in group space, so one plain
+sumcheck proves that their difference is zero:
 \[
-\underbrace{\sum_{g\ \mathrm{live}}
-  (2\alpha-w_{2g}-w_{2g+1})h_g}_{\text{witness sum}}
-= S =
-\underbrace{\sum_{v\ \mathrm{live}} q_v}_{\text{table sum}}.
+\sum_{g} \Bigl[\mathsf{act}_G(g)\,(h_{\mathrm{lo}}+u\,h_{\mathrm{hi}})(g)\,(2\alpha-w_{2g}-w_{2g+1})
+  - \mathsf{act}_{\mathrm{HT}}(g)\,(h_{\mathrm{lo}}+u\,h_{\mathrm{hi}})(g)\Bigr] = 0.
 \]
-The witness sum is proved by \texttt{SC-SUM}. The table sum is a prefix claim on
-the committed auxiliary column, checked by the linear binding argument.
+No witness-derived scalar is sent before \texttt{SC-SUM}; the activity indicators
+$\mathsf{act}_G$ and $\mathsf{act}_{\mathrm{HT}}$ are public and computed by the verifier
+in closed form.
 Section~\ref{sec:shortness} specifies the column layout and activity indicators.
 
 \subsection{Hash-based polynomial commitment}
 
-A scheme $\mathsf{PCS}$ with $\mathsf{Commit}(v_1, \dots, v_c)$ for a round of columns $v_j \in \mathbb{F}^N$ (one Merkle root under $\mathcal{H}$ over an encoding of the columns, with uniform salts in every leaf) and an opening protocol that, for every committed column of every round, proves the value of $\tilde v_j$ at one point: a multilinear point $r \in \mathbb{K}^n$, or the Möbius value $P_{v_j}(\zeta)$ at $\zeta \in \mathbb{K}$. The instantiations in \S~\ref{sec:pcs-instances} are FRI (Möbius openings only), Basefold, Ligero and WHIR (both forms). Each is a Reed--Solomon proximity test with public rate and query parameters. The commitment scheme binds every committed column to a polynomial of degree at most $N$ (Möbius form) or to a multilinear polynomial in $n$ variables, and its soundness is the backend's. Every other error term in the protocol is a sumcheck or batching term, a small degree divided by $\lvert \mathbb{K} \rvert$.
+A scheme $\mathsf{PCS}$ with $\mathsf{Commit}(v_1, \dots, v_c)$ for a round of columns $v_j \in \mathbb{F}^N$ (one Merkle root under $\mathcal{H}$ over an encoding of the columns, with uniform salts in every leaf) and an opening protocol that, for every committed column of every round, proves the value of $\tilde v_j$ at one point: a multilinear point $r \in \mathbb{K}^n$, or the Möbius value $P_{v_j}(\zeta)$ at $\zeta \in \mathbb{K}$. The instantiations in \S~\ref{sec:pcs-instances} are FRI (Möbius openings only) and WHIR (both forms). Each is a Reed--Solomon proximity test with public rate and query parameters. The commitment scheme binds every committed column to a polynomial of degree at most $N$ (Möbius form) or to a multilinear polynomial in $n$ variables, and its soundness is the backend's. Every other error term in the protocol is a sumcheck or batching term, a small degree divided by $\lvert \mathbb{K} \rvert$.
 
 \section{The ballot-sumcheck-proof scheme}
 
@@ -310,7 +309,7 @@ $\mathsf{S}$ & $\mathsf{cost}$, then the bits $\mathsf{clo}_c$ of $\mathsf{cost}
 $\mathsf{MU}$ & the LogUp multiplicities $\mu_v$, $\lvert T \rvert$ live entries \\
 $\mathsf{G}$ & the Libra mask coefficients for the sumchecks used by the policy, each $\mathbb{K}$ coefficient as two base cells \\
 pads & uniform entries past the live rows of every block opened at a point (at least $[\mathbb{K} : \mathbb{F}] = 2$ per such block), in every alignment gap from $\mathsf{V}$ on, and in the second half of the $\mathsf{MU}$ block; $\mathsf{A}$ is read by the map claim only, never at a point, and its tail is zero \\
-$\mathsf{PADW}$ & an aligned block of uniform entries at the end of $w$, at least $q_{\mathrm{clear}} + 2 \cdot 7$ long, where $q_{\mathrm{clear}}$ is the number of positions of one committed column the backend opens in the clear (\S~\ref{sec:security}) and $7$ the number of points $w$ or $h$ is opened at; $h$ carries a block of the same size at the same address \\
+$\mathsf{PADW}$ & an aligned block of uniform entries at the end of $w$, at least $q_{\mathrm{clear}} + 2 \cdot 7$ long, where $q_{\mathrm{clear}}$ is the number of positions of one committed column the backend opens in the clear (\S~\ref{sec:security}) and $7$ the number of points $w$ or $h$ is opened at; $h$, indexed by pairs, carries its random block in group space: $\mathsf{pad\_len}/2$ groups at group address $\mathsf{PADW}/2$, each one cell in the low half and one in the high half of $h$, $\mathsf{pad\_len}$ uniform cells in all, past the live $\mathsf{R}$ groups and off the $\mathsf{HT}$ block \\
 \bottomrule
 \end{longtable}
 
@@ -372,17 +371,27 @@ Three sumchecks tie $h$ to $w$ and $\mu$. \texttt{ZC-G} and \texttt{SC-SUM} run 
 \begin{aligned}
 \texttt{ZC-G}:&\quad \mathsf{act}_G(g)\,\Big(\big(h_{\mathrm{lo}} + u\, h_{\mathrm{hi}}\big)(g)\,(\alpha - w_{2g})(\alpha - w_{2g+1}) - 1\Big) = 0, \\
 \texttt{ZC-T}:&\quad \mathsf{act}_T(v)\,\Big(\big(\mathsf{ht}_{\mathrm{lo}} + u\, \mathsf{ht}_{\mathrm{hi}}\big)(v)\,(\alpha - T_v) - \mu_v\Big) = 0, \\
-\texttt{SC-SUM}:&\quad \sum_g \mathsf{act}_G(g)\,\big(h_{\mathrm{lo}} + u\, h_{\mathrm{hi}}\big)(g)\,\big(2\alpha - w_{2g} - w_{2g+1}\big) = S .
+\texttt{SC-SUM}:&\quad \sum_g \Bigl[\mathsf{act}_G(g)\,\big(h_{\mathrm{lo}} + u\, h_{\mathrm{hi}}\big)(g)\,\big(2\alpha - w_{2g} - w_{2g+1}\big) \\
+&\qquad\qquad - \mathsf{act}_{\mathrm{HT}}(g)\,\big(h_{\mathrm{lo}} + u\, h_{\mathrm{hi}}\big)(g)\Bigr] = 0.
 \end{aligned}
 \]
 
-\texttt{SC-SUM} is a plain sumcheck (weight $1$, no $\mathrm{eq}$) whose value $S$ the prover sends before the rounds; by partial fractions
-
+\texttt{SC-SUM} is a plain zero-sum (weight $1$, no $\mathrm{eq}$) over the six group columns
+$[h_{\mathrm{lo}}, h_{\mathrm{hi}}, w_{\mathrm{even}}, w_{\mathrm{odd}}, \mathsf{act}_G,
+\mathsf{act}_{\mathrm{HT}}]$. By partial fractions
 \[
 \frac{2\alpha - a - b}{(\alpha - a)(\alpha - b)} = \frac{1}{\alpha - a} + \frac{1}{\alpha - b},
 \]
-
-so with \texttt{ZC-G} its left side is $\sum_{x \in \mathsf{R}} 1/(\alpha - w_x)$. The right side of the LogUp identity is bound by the \emph{prefix claim} $S = \sum_{v < \lvert T \rvert} h(\mathrm{HT} + v)$ on $h$ (coefficient $1$ on the low half of the block, $u$ on the high half), and \texttt{ZC-T} makes each $h(\mathrm{HT} + v)$ equal $\mu_v / (\alpha - T_v)$. Together the three sumchecks and the prefix claim are the identity of \S~\ref{sec:logup}, so every entry of $\mathsf{R}$ is the lift of an integer in $[-\beta, \beta]$. \texttt{ZC-G}'s constraint has degree $3$ in the columns, so its round polynomials have degree $5$; the other two have degree $4$. Sharing one inverse per pair halves the length of $h$ and removes one sumcheck variable.
+so with \texttt{ZC-G} the witness terms of the sum are $\sum_{x \in \mathsf{R}} 1/(\alpha - w_x)$
+and the table terms are $\sum_{v < \lvert T \rvert} \mu_v/(\alpha - T_v)$; \texttt{ZC-T} ties
+each $h(\mathrm{HT} + v)$ to $\mu_v / (\alpha - T_v)$. Together \texttt{ZC-G}, \texttt{ZC-T}
+and \texttt{SC-SUM} give the LogUp identity at $\alpha$ (\S~\ref{sec:logup}), so every entry
+of $\mathsf{R}$ is the lift of an integer in $[-\beta, \beta]$. The indicators
+$\mathsf{act}_G$ and $\mathsf{act}_{\mathrm{HT}}$ are public and computed by the verifier
+in closed form; no witness-derived scalar is sent before the sumcheck.
+\texttt{ZC-G}'s constraint has degree $3$ in the columns, so its round polynomials have
+degree $5$; the other two have degree $4$. Sharing one inverse per pair halves the length
+of $h$ and removes one sumcheck variable.
 
 \subsection{The lattice half as one linear map (clauses 2, 4, 6, 7)}
 \label{sec:linear-map}
@@ -466,7 +475,7 @@ After the six sumchecks the verifier holds, for each, the point $\sigma$ it ende
 \mathrm{eq}(\tau, \sigma)\, \widetilde{\mathsf{act}}(\sigma) \sum_m \gamma^m C_m(\text{values}) + \lambda\, g(\sigma)
 \]
 
-(with weight $1$ instead of $\mathrm{eq}(\tau, \sigma)$ for \texttt{SC-SUM}, and the public $\tilde T(\sigma_T)$ computed by the verifier itself for \texttt{ZC-T}), so the remaining task is to show that those values are the committed columns' values. Every one is a linear claim:
+(with weight $1$ instead of $\mathrm{eq}(\tau, \sigma)$ for \texttt{SC-SUM}; the public $\tilde T(\sigma_T)$ for \texttt{ZC-T} and the two public activity values $\mathsf{act}_G(\sigma)$, $\mathsf{act}_{\mathrm{HT}}(\sigma)$ for \texttt{SC-SUM} are all computed by the verifier in closed form like $\tilde T(\sigma_T)$), so the remaining task is to show that those values are the committed columns' values. Every one is a linear claim:
 
 \emph{On $w$.}
 
@@ -482,7 +491,6 @@ After the six sumchecks the verifier holds, for each, the point $\sigma$ it ende
 \begin{itemize}
 \item For \texttt{ZC-G} and \texttt{SC-SUM}: $\tilde h(\sigma, 0) = h_{\mathrm{lo}}$, $\tilde h(\sigma, 1) = h_{\mathrm{hi}}$ (the half bit is the top variable).
 \item For \texttt{ZC-T}: the same two at $((\sigma_T, \mathrm{bits}(\mathrm{HT})), b)$.
-\item The prefix claim $\sum_{v < \lvert T \rvert} h(\mathrm{HT} + v) = S$.
 \end{itemize}
 \emph{On $Z$.} One point claim $\tilde Z(\zeta_1) = \delta_Z$ at a fresh $\zeta_1 \in \mathbb{K}^n$, where $\tilde Z = \tilde Z_0 + u\, \tilde Z_1$. Its role is masking, not soundness (\S~\ref{sec:security}).
 
@@ -506,13 +514,13 @@ C &= \gamma_M\, \tilde y(\rho) + \sum_m \gamma_m c_m + \gamma_Z\, \delta_Z .
 
 Two ways to prove it, chosen by the backend.
 
-\textbf{Multilinear binding (\texttt{U-LIN-ML}, with Basefold, Ligero or WHIR).} The identity is a sumcheck of degree $2$ per variable over the four base columns $w, h, Z_0, Z_1$ with weights $W_w, W_h, W_Z, u\, W_Z$: $n$ rounds of three values each, ending at $r \in \mathbb{K}^n$ with a running claim $C_n$. The prover reports $\tilde w(r), \tilde h(r), \tilde Z_0(r), \tilde Z_1(r)$ and the verifier checks
+\textbf{Multilinear binding (\texttt{U-LIN-ML}, with WHIR).} The identity is a sumcheck of degree $2$ per variable over the four base columns $w, h, Z_0, Z_1$ with weights $W_w, W_h, W_Z, u\, W_Z$: $n$ rounds of three values each, ending at $r \in \mathbb{K}^n$ with a running claim $C_n$. The prover reports $\tilde w(r), \tilde h(r), \tilde Z_0(r), \tilde Z_1(r)$ and the verifier checks
 
 \[
 C_n = \tilde W_w(r)\, \tilde w(r) + \tilde W_h(r)\, \tilde h(r) + \tilde W_Z(r)\, \tilde Z(r),
 \]
 
-evaluating every $\tilde W(r)$ in closed form: $\tilde M(\rho, r)$ by \S~\ref{sec:linear-map}, each point claim as $\mathrm{eq}(z, r)$, each sparse claim as $\sum_j \kappa_j \mathrm{eq}(x_j, r)$, the prefix claim by the prefix closed form, and $\tilde W_Z(r) = \gamma_Z \mathrm{eq}(\zeta_1, r)$. Then the PCS opens the four columns at $r$ and the verifier checks the opened values equal the four reported ones. The opened values are absorbed before the backend draws its batching challenge, so each column's value is fixed before the columns are combined.
+evaluating every $\tilde W(r)$ in closed form: $\tilde M(\rho, r)$ by \S~\ref{sec:linear-map}, each point claim as $\mathrm{eq}(z, r)$, each sparse claim as $\sum_j \kappa_j \mathrm{eq}(x_j, r)$, and $\tilde W_Z(r) = \gamma_Z \mathrm{eq}(\zeta_1, r)$. Then the PCS opens the four columns at $r$ and the verifier checks the opened values equal the four reported ones. The opened values are absorbed before the backend draws its batching challenge, so each column's value is fixed before the columns are combined.
 
 \textbf{Univariate binding (\texttt{U-LIN}, with FRI).} FRI opens Möbius values, so the same identity is written as a sum over $H_N$. For a weight vector $W$ define $E_W$ as the unique polynomial of degree $< N$ with
 
@@ -567,7 +575,7 @@ The transcript applies the Fiat--Shamir transform~\cite{fiat-shamir} over a hash
 \item \emph{Round 1.} $\mathsf{cm}_1 = \mathsf{PCS.Commit}(w, Z_0, Z_1)$. Absorb $\mathsf{cm}_1$ and the mask sums $G_S$. Squeeze $\rho \in \mathbb{K}^a$.
 \item \emph{Ballot zero-checks.} For \texttt{ZC-F}, \texttt{ZC-P} (if $\mathcal D\ne\varnothing$), \texttt{ZC-S} in turn: squeeze $\tau, \gamma, \lambda$; run the Libra-masked sumcheck of \S~\ref{sec:zerocheck} (absorbing the claim $\lambda G_S$, each round's values before its challenge, and the final value); absorb the column values at $\sigma$. Squeeze $\alpha$.
 \item \emph{Round 2.} Define $h$ by the rational expressions in \S~\ref{sec:committed-vectors}. Abort if any denominator is zero. $\mathsf{cm}_2 = \mathsf{PCS.Commit}(h)$; absorb it.
-\item \emph{Lookup sumchecks.} \texttt{ZC-G} and \texttt{ZC-T} as in step 3; then \texttt{SC-SUM}: absorb $S = \sum_{v} h(\mathrm{HT} + v)$, squeeze $\gamma, \lambda$, run the masked plain sumcheck with claim $S + \lambda G_S$, absorb the column values.
+\item \emph{Lookup sumchecks.} \texttt{ZC-G} and \texttt{ZC-T} as in step 3; then \texttt{SC-SUM}: squeeze $\gamma, \lambda$, run the masked plain zero-sum with claim $\lambda G_S$, absorb the six column values (the four group columns and the two public activity values).
 \item \emph{Mask point.} Squeeze $\zeta_1 \in \mathbb{K}^n$; absorb $\delta_Z = \tilde Z_0(\zeta_1) + u\, \tilde Z_1(\zeta_1)$.
 \item \emph{Batch weights.} Squeeze $\gamma_M, \gamma_Z$, then one $\gamma_m$ per $w$-claim and per $h$-claim of \S~\ref{sec:claim-list} in a fixed order. Tabulate $W_w, W_h, W_Z$ and compute $C$.
 \item \emph{Binding.} Either (multilinear) run the collapse sumcheck of \S~\ref{sec:binding}, absorbing three values per round and squeezing $r_i$, then $\mathsf{PCS.Open}(\{w, Z_0, Z_1\}, \{h\};\ r)$; or (univariate) compute $E_{W_w}, E_{W_h}, E_{W_Z}$ as coefficient vectors, the products with $P_w, P_h, P_Z$ in $\mathbb K[Y]$, and the decomposition $(q, g, s, c)$. Set
@@ -575,13 +583,13 @@ The transcript applies the Fiat--Shamir transform~\cite{fiat-shamir} over a hash
 \mathsf{cm}_3 = \mathsf{PCS.Commit}(q_0, q_1, g_0, g_1, s_0, s_1).
 \]
 Then absorb $\mathsf{cm}_3$ and $c$, squeeze $\zeta$, and $\mathsf{PCS.Open}(\{w, Z_0, Z_1\}, \{h\}, \{q_0, \dots, s_1\};\ \zeta)$. The backend absorbs its own messages and squeezes its own challenges from the same sponge.
-\item \emph{Output.} The commitments, the mask sums, every sumcheck's round values, final value, column values and $g(\sigma)$, $\delta_Z$, $S$, the opened values, the binding data (the collapse rounds, or $\mathsf{cm}_3$, its opened values and $c$) and the backend's opening proof.
+\item \emph{Output.} The commitments, the mask sums, every sumcheck's round values, final value, column values and $g(\sigma)$, $\delta_Z$, the opened values, the binding data (the collapse rounds, or $\mathsf{cm}_3$, its opened values and $c$) and the backend's opening proof.
 \end{enumerate}
 \textbf{Verifier} $\mathsf{V}(\mathsf{x}, \pi)$:
 
 \begin{enumerate}
 \item Check $\mathsf{weight}\in[1,\mathsf{maxWeight}]$ and that it equals the weight field of the package, and interpret $\pi$ according to the message spaces fixed by the public parameters.
-\item Replay steps 2 to 7 of the prover on the transcript, squeezing the same challenges. For each sumcheck, check $h_i(0) + h_i(1) = C_i$ in every round, fold $C_{i+1} = h_i(r_i)$, and check the final value against $\mathrm{eq}(\tau, \sigma)\, \widetilde{\mathsf{act}}(\sigma) \sum_m \gamma^m C_m(\text{values}) + \lambda g(\sigma)$ with $\widetilde{\mathsf{act}}$ by the prefix closed form; for \texttt{ZC-T} also check the claimed $T$-column value against $\tilde T(\sigma_T)$. Assemble the claim list of \S~\ref{sec:claim-list} and $C$, using $\tilde y(\rho)$ from the public values.
+\item Replay steps 2 to 7 of the prover on the transcript, squeezing the same challenges. For each sumcheck, check $h_i(0) + h_i(1) = C_i$ in every round, fold $C_{i+1} = h_i(r_i)$, and check the final value against $\mathrm{eq}(\tau, \sigma)\, \widetilde{\mathsf{act}}(\sigma) \sum_m \gamma^m C_m(\text{values}) + \lambda g(\sigma)$ with $\widetilde{\mathsf{act}}$ by the prefix closed form; for \texttt{ZC-T} also check the claimed $T$-column value against $\tilde T(\sigma_T)$; for \texttt{SC-SUM} also compute $\mathsf{act}_G(\sigma)$ and $\mathsf{act}_{\mathrm{HT}}(\sigma)$ in closed form and check them against the prover's claimed values. Assemble the claim list of \S~\ref{sec:claim-list} and $C$, using $\tilde y(\rho)$ from the public values.
 \item \emph{Multilinear:} fold the collapse rounds from $C$ to $C_n$ at $r$, evaluate every $\tilde W(r)$ in closed form and check $C_n = \tilde W_w(r) \tilde w(r) + \tilde W_h(r) \tilde h(r) + \tilde W_Z(r) \tilde Z(r)$ on the opened values; then $\mathsf{PCS.Verify}$ of the openings at $r$. \emph{Univariate:} absorb $\mathsf{cm}_3$ and $c$, squeeze $\zeta$, compute $z^\star$ and the $E_W(\zeta)$ of every weight vector from the claims' sums and $\tilde A(z^\star)$, check the identity and the degree gate of \S~\ref{sec:binding}, then $\mathsf{PCS.Verify}$ of the openings at $\zeta$.
 \item Accept if every check passes.
 \end{enumerate}
@@ -590,22 +598,20 @@ Then absorb $\mathsf{cm}_3$ and $c$, squeeze $\zeta$, and $\mathsf{PCS.Open}(\{w
 
 \textbf{Completeness} is algebraic: \S~\ref{sec:linear-map} rewrites clauses 6 and 7 with $X^{d} = -1$; an honest $\mathsf{R}$ lies in $T$ so the LogUp identity holds for every $\alpha$ with the prover's $\mu$; the Aurora decomposition exists with $\deg g \le N - 2$ because $\deg p \le 2N - 2$.
 
-\textbf{Knowledge soundness.} Given an accepting prover, the PCS extractor yields $w, Z, h$ (and $q, g, s$) as the committed polynomials. If the batched identity holds for random weights, every claim holds on its own except with probability $(\#\text{claims} + 1)/\lvert \mathbb{K} \rvert$. Then: the point claims make the sumchecks' final checks statements about the committed columns, so each sumcheck's zero (or sum) statement holds up to its $s\,\mathrm{d} / \lvert \mathbb{K} \rvert$ and $(s + M)/\lvert \mathbb{K} \rvert$ terms; \texttt{ZC-G}, \texttt{ZC-T}, \texttt{SC-SUM} and the prefix claim give the LogUp identity at $\alpha$, hence $\mathsf{R} \subset T$ (error $(\nu m d + \lvert T \rvert)/\lvert \mathbb{K} \rvert$ over $\alpha$); the map claim gives $M w = y$ (error $a / \lvert \mathbb{K} \rvert$ over $\rho$), which is clauses 2, 4, 6, 7 for the extracted $v, a, r$; \texttt{ZC-F}, \texttt{ZC-P}, \texttt{ZC-S} and the four sparse claims give clause 1 as integer statements; the verifier's own range check gives clause 3. Hence the extracted witness satisfies $\mathcal{R}_{\mathrm{ballot}}$. Every field term is a small degree over $\lvert \mathbb{K} \rvert$; the security level of an instantiation is set by the backend's proximity test (\S~\ref{sec:pcs-instances}).
+\textbf{Knowledge soundness.} Given an accepting prover, the PCS extractor yields $w, Z, h$ (and $q, g, s$) as the committed polynomials. If the batched identity holds for random weights, every claim holds on its own except with probability $(\#\text{claims} + 1)/\lvert \mathbb{K} \rvert$. Then: the point claims make the sumchecks' final checks statements about the committed columns, so each sumcheck's zero (or sum) statement holds up to its $s\,\mathrm{d} / \lvert \mathbb{K} \rvert$ and $(s + M)/\lvert \mathbb{K} \rvert$ terms; \texttt{ZC-G}, \texttt{ZC-T} and \texttt{SC-SUM} give the LogUp identity at $\alpha$, hence $\mathsf{R} \subset T$ (error $(\nu m d + \lvert T \rvert)/\lvert \mathbb{K} \rvert$ over $\alpha$); the map claim gives $M w = y$ (error $a / \lvert \mathbb{K} \rvert$ over $\rho$), which is clauses 2, 4, 6, 7 for the extracted $v, a, r$; \texttt{ZC-F}, \texttt{ZC-P}, \texttt{ZC-S} and the four sparse claims give clause 1 as integer statements; the verifier's own range check gives clause 3. Hence the extracted witness satisfies $\mathcal{R}_{\mathrm{ballot}}$. Every field term is a small degree over $\lvert \mathbb{K} \rvert$; the outer protocol's field terms are accounted in \texttt{security.rs}; the security level of an instantiation is set by the backend's proximity test (\S~\ref{sec:pcs-instances}).
 
 \textbf{Non-malleability.} The challenges depend on the digests and the weight, so a proof verifies only against the package and weight it was made for; moving it to another package requires a fresh proof, hence the witness.
 
-\textbf{Honest-verifier zero knowledge.} Three independent masks cover three disjoint reveal sets. (i) The Libra masks make every round polynomial of every sumcheck uniform given the consistency relation (\S~\ref{sec:zerocheck}). (ii) Every value the binding exposes on the batched columns, the collapse round values, $\delta_Z$, the opened values and the backend's own round values, is an evaluation of $\tilde Z$ (with a fresh $\mathrm{eq}$ weight) plus the corresponding evaluation of $\tilde w$ or $\tilde h$; the $\mathrm{eq}$ vectors of these observations have full rank over $\mathbb{K}$ minus exactly the $2n + 1$ sumcheck relations the verifier recomputes, so with $Z$ uniform the observations are uniform subject to those relations. The leaves a query opens hold the columns separately, so a queried position of the codeword of $w$ or $h$ is revealed in the clear: it is a public linear functional of the column with full support, and the uniform $\mathsf{PADW}$ (or $h$-random) block makes the revealed positions jointly uniform as long as their number stays under the block's size, which the layout rule of \S~\ref{sec:committed-vectors} enforces ($q_{\mathrm{clear}}$ is $t\,2^{k}$ for FRI and Basefold, $t\,2^{k_0} + 2$ for WHIR and $0$ for Ligero, whose row pads already randomize every opened symbol). (iii) Every column value revealed at a sumcheck point $\sigma$ is $\sum_{\text{live}} \mathrm{eq}(\sigma, x) w_x + \sum_{\text{pads}} \mathrm{eq}(\sigma, x)\, p_x$; a $\mathbb{K}$ value is $[\mathbb{K} : \mathbb{F}]$ base equations, and as many uniform base pads whose $\mathrm{eq}$ weights are $\mathbb{F}$-independent solve them for any live values, so the reveal is uniform in $\mathbb{K}$. The Merkle leaves carry uniform salts. A simulator draws each reveal class as uniform, derives the rest from the public relations and commits to random columns; the composition is perfect up to the hiding of the commitments.
+\textbf{Honest-verifier zero knowledge.} Three independent masks cover three disjoint reveal sets. (i) The Libra masks make every round polynomial of every sumcheck uniform given the consistency relation (\S~\ref{sec:zerocheck}). (ii) Every value the binding exposes on the batched columns, the collapse round values, $\delta_Z$, the opened values and the backend's own round values, is an evaluation of $\tilde Z$ (with a fresh $\mathrm{eq}$ weight) plus the corresponding evaluation of $\tilde w$ or $\tilde h$; the $\mathrm{eq}$ vectors of these observations have full rank over $\mathbb{K}$ minus exactly the $2n + 1$ sumcheck relations the verifier recomputes, so with $Z$ uniform the observations are uniform subject to those relations. The leaves a query opens hold the columns separately, so a queried position of the codeword of $w$ or $h$ is revealed in the clear: it is a public linear functional of the column with full support, and the uniform $\mathsf{PADW}$ (or $h$-random) block makes the revealed positions jointly uniform as long as their number stays under the block's size, which the layout rule of \S~\ref{sec:committed-vectors} enforces ($q_{\mathrm{clear}}$ is $t\,2^{k}$ for FRI and $t\,2^{k_0} + 2$ for WHIR). (iii) Every column value revealed at a sumcheck point $\sigma$ is $\sum_{\text{live}} \mathrm{eq}(\sigma, x) w_x + \sum_{\text{pads}} \mathrm{eq}(\sigma, x)\, p_x$; a $\mathbb{K}$ value is $[\mathbb{K} : \mathbb{F}]$ base equations, and as many uniform base pads whose $\mathrm{eq}$ weights are $\mathbb{F}$-independent solve them for any live values, so the reveal is uniform in $\mathbb{K}$. The Merkle leaves carry uniform salts. A simulator draws each reveal class as uniform, derives the rest from the public relations and commits to random columns; the composition is perfect up to the hiding of the commitments.
 
 \subsection{Polynomial commitment instantiations}
 \label{sec:pcs-instances}
 
-All four instantiations use salted Merkle commitments~\cite{merkle} under $\mathcal H$ and reduce evaluation claims to Reed--Solomon proximity checks~\cite{reed-solomon}. A profile may put a proof of work before a challenge: the prover sends a witness that the transcript absorbs, and the verifier checks its leading zero bits before squeezing; every profile grinds before its query positions, and the WHIR profiles tuned for the proven bar also before each folding and batching challenge.
+Both instantiations use salted Merkle commitments~\cite{merkle} under $\mathcal H$ and reduce evaluation claims to Reed--Solomon proximity checks~\cite{reed-solomon}. A profile may put a proof of work before a challenge: the prover sends a witness that the transcript absorbs, and the verifier checks its leading zero bits before squeezing; every profile grinds before its query positions, and the WHIR profiles tuned for the proven bar also before each folding and batching challenge.
 
 \begin{itemize}
 \item \textbf{FRI}~\cite{fri} (univariate). A column is committed as the evaluations of $P_v$ on a coset of the evaluation domain. To open every column at $\zeta$, prover and verifier batch the quotients $(P_{v_j}(Y) - P_{v_j}(\zeta))/(Y - \zeta)$ with powers of a challenge and run the FRI folding rounds down to a final polynomial sent in the clear; each query opens one position per committed layer and checks the folds.
-\item \textbf{Basefold}~\cite{basefold} (multilinear). A column is committed as the Reed--Solomon codeword of its coefficient form $\mu(v)$. The claim $\tilde v(z) = y$ is the sumcheck of $\sum_b v(b) \mathrm{eq}(z, b)$; fixing $X_0 = r_i$ in the coefficient form is exactly the FRI fold of the codeword by $r_i$, so each sumcheck round is paired with a fold, the folded codewords are committed every few rounds, and queries check the folds against the committed layers. The last claim is checked against $\mathrm{eq}(z_{\mathrm{head}}, r)\, \tilde v_{\mathrm{final}} (z_{\mathrm{tail}})$ on the sent final coefficients.
-\item \textbf{Ligero}~\cite{ligero} (multilinear and Möbius). The coefficient vector is cut into rows, each padded with as many uniform coefficients as there are queries and Reed--Solomon encoded; a leaf is one position of every row. Both $P_v(\zeta) = \sum_r \zeta^{r \ell} \sum_j c_{r,j} \zeta^j$ and $\tilde v(r) = \sum_i c_i \prod_{k \in i} r_k$ are tensor functionals $a^{\top} C\, b$ of the coefficient matrix $C$, so the prover sends $a^{\top} C$ (batched over columns) together with a random combination of the rows, the verifier checks $\langle a^{\top} C, b \rangle$ against the claimed values and, at the queried positions, that both combinations agree with the opened symbols. The pads make the opened positions independent of the row data.
-\item \textbf{WHIR}~\cite{whir} (multilinear and Möbius). Basefold's commitment and sumcheck-with-folds with three changes: the evaluation domain only halves per round, so a fold of several variables improves the rate; after every commitment the verifier samples out-of-domain points whose answers join the constraints; and a query's folded value is not re-opened in the next layer but becomes an $\mathrm{eq}$-constraint of the next round's sumcheck, weighted by a fresh challenge. Its parameters can be chosen so that every proximity, fold, out-of-domain and query term is bounded by the proven (Johnson-bound) mutual-correlated-agreement theorems at the target security level.
+\item \textbf{WHIR}~\cite{whir} (multilinear and Möbius). A column is committed as the Reed--Solomon codeword of its coefficient form on the coset $7 \cdot H_{N \cdot 2^{b}}$ of rate $2^{-b}$ ($b$ the profile's log blowup), with leaves that hold one $2^{k_0}$-coset of the domain. The claim $\tilde v(z) = y$ is proven by a sumcheck interleaved with folds: round $0$ folds $k_0$ variables of the coefficient form and every later round $k$ (\texttt{whir::schedule}), the domain only halving per round so each fold improves the rate; after every commitment the verifier samples out-of-domain points whose answers join the sumcheck constraints; and a query's folded value becomes an $\mathrm{eq}$-constraint of the next round's sumcheck rather than being re-opened, weighted by a fresh challenge. Its parameters can be chosen so that every proximity, fold, out-of-domain and query term is bounded by the proven (Johnson-bound) mutual-correlated-agreement theorems at the target security level.
 \end{itemize}
 
 \begin{thebibliography}{99}
@@ -662,18 +668,6 @@ Eli Ben-Sasson, Iddo Bentov, Yinon Horesh, and Michael Riabzev.
 \newblock Fast Reed--Solomon interactive oracle proofs of proximity.
 \newblock ICALP, 2018.
 \newblock \href{https://doi.org/10.4230/LIPIcs.ICALP.2018.14}{DOI 10.4230/LIPIcs.ICALP.2018.14}.
-
-\bibitem{basefold}
-Hadas Zeilberger, Binyi Chen, and Ben Fisch.
-\newblock BaseFold: Efficient field-agnostic polynomial commitment schemes from foldable codes.
-\newblock CRYPTO, 2024.
-\newblock \href{https://eprint.iacr.org/2023/1705}{IACR ePrint 2023/1705}.
-
-\bibitem{ligero}
-Scott Ames, Carmit Hazay, Yuval Ishai, and Muthuramakrishnan Venkitasubramaniam.
-\newblock Ligero: Lightweight sublinear arguments without a trusted setup.
-\newblock ACM CCS, 2017.
-\newblock \href{https://doi.org/10.1145/3133956.3134104}{DOI 10.1145/3133956.3134104}.
 
 \bibitem{whir}
 Gal Arnon, Alessandro Chiesa, Giacomo Fenzi, and Eylon Yogev.

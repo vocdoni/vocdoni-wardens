@@ -653,6 +653,7 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
         &[
             "neg_bal_coefficient_above_bound_is_refused",
             "neg_sc_sum_mu_tampered_is_refused",
+            "neg_sc_sum_public_act_column_tampered_is_refused",
         ],
         &["kill_sc_sum_group_off_passes_mu_tamper"],
     ),
@@ -678,41 +679,8 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
     // PCS: only neg tests, one set per backend; a kill switch over a Merkle or proximity
     // check is not a thing (STATEMENT.md "Checks" §PCS — documented exception).
     ("PCS", &["tampered_opened_value_rejected"], &[]),
-    // The hand-written backends: wire tampers die at the PoW or Merkle stage, so each
-    // proximity check also gets a prover-side tamper that reaches it and a kill switch.
-    (
-        "PCS/BASEFOLD",
-        &[
-            "neg_fold_layer_is_refused_by_the_fold_check",
-            "neg_final_poly_shift_is_refused_by_the_final_check",
-            "neg_tampered_claimed_value_rejected",
-            "neg_tampered_round_polynomial_rejected",
-            "neg_tampered_final_poly_rejected",
-            "neg_tampered_fold_leaf_rejected",
-            "neg_tampered_input_leaf_rejected",
-            "neg_wrong_pow_rejected",
-        ],
-        &[
-            "kill_fold_check_off_passes_fold_layer",
-            "kill_final_check_off_passes_final_poly_shift",
-        ],
-    ),
-    (
-        "PCS/LIGERO",
-        &[
-            "neg_row_off_code_is_refused_by_the_column_check",
-            "neg_wrong_claim_is_refused_by_the_evaluation_check",
-            "neg_tampered_claimed_value_rejected",
-            "neg_tampered_u_eval_rejected",
-            "neg_tampered_u_prox_rejected",
-            "neg_tampered_opened_symbol_rejected",
-            "neg_wrong_pow_rejected",
-        ],
-        &[
-            "kill_column_check_off_passes_row_off_code",
-            "kill_evaluation_check_off_passes_wrong_claim",
-        ],
-    ),
+    // WHIR wire tampers die at the PoW or Merkle stage; each proximity check also gets a
+    // prover-side tamper that reaches it and a kill switch.
     (
         "PCS/WHIR",
         &[
@@ -774,8 +742,6 @@ fn every_check_has_neg_and_kill() {
         include_str!("../prover.rs"),
         include_str!("tests.rs"),
         include_str!("../pcs/fri.rs"),
-        include_str!("../pcs/basefold.rs"),
-        include_str!("../pcs/ligero.rs"),
         include_str!("../pcs/whir.rs"),
     ];
     for (id, negs, kills) in NEG_KILL_REGISTRY {
@@ -1055,10 +1021,10 @@ fn zk_every_opened_block_has_two_pads() {
             lay.padw.len
         );
         assert!(
-            lay.h_random.len >= need,
-            "{}: h_random {} < {need}",
+            2 * lay.h_random.len >= need,
+            "{}: h_random {} cells < {need}",
             profile.label(),
-            lay.h_random.len
+            2 * lay.h_random.len
         );
     }
 }

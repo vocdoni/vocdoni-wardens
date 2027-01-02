@@ -1,7 +1,6 @@
-//! Shared pieces of the folding backends (Basefold, WHIR) and of Ligero: salted Merkle trees
-//! over `F` and `K` matrices through p3's `MerkleTreeHidingMmcs`, the coset-grouped leaf
-//! layout, prover- and verifier-side folds, coset evaluation of coefficient vectors and the
-//! degree-2 sumcheck round of `Σ_b f(b)·w(b)`.
+//! Salted Merkle trees over `F` and `K` matrices through p3's `MerkleTreeHidingMmcs`, the
+//! coset-grouped leaf layout, prover- and verifier-side folds, coset evaluation of coefficient
+//! vectors and the degree-2 sumcheck round of `Σ_b f(b)·w(b)` shared by FRI and WHIR.
 //!
 //! Leaf layout: a codeword of length `|L| = 2^log_l` on the coset `shift·H_L`, in natural
 //! order, is committed with leaf `j < M = |L| / 2^k` holding the `2^k` values at
@@ -562,9 +561,9 @@ mod tests {
 
     #[test]
     fn coset_evals_match_horner_on_every_point() {
-        // Power-of-two and odd coefficient counts (Ligero rows are `ℓ + t` long), the
-        // no-blowup case `N = L`, a one-coefficient constant, the `W6` blowup `B = 64` and the
-        // largest `W5` re-encode `B = 512`; `sq` is the squared shift the WHIR re-encodes pass.
+        // Power-of-two and odd coefficient counts, the no-blowup case `N = L`, a
+        // one-coefficient constant, the `W6` blowup `B = 64` and the largest `W5` re-encode
+        // `B = 512`; `sq` is the squared shift the WHIR re-encodes pass.
         let mut rng = StdRng::seed_from_u64(0x0D47);
         for &(len, log_l, sq) in &[
             (16usize, 4usize, false),

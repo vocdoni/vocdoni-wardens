@@ -92,7 +92,9 @@ pub struct Layout {
     /// `h`'s HT block in group space (`h` is indexed by pairs of `w` rows): offset
     /// `mu.offset / 2`, 512 groups with the 256 table entries live (STATEMENT.md "Checks").
     pub ht: Block,
-    /// `h`'s aligned random block (same rule as `PADW` for `h`).
+    /// `h`'s random block in group space: `h` is indexed by pairs, so the block holds
+    /// `pad_len / 2` groups, each a cell in both halves of `h`, `pad_len` uniform cells
+    /// in all (STATEMENT.md "Zero knowledge").
     pub h_random: Block,
     pub n: usize,
 }
@@ -263,14 +265,27 @@ impl Layout {
         };
         off = padw.offset + padw.len;
 
+        // h_random in group space: group g maps to h[g] and h[N/2 + g], so the block
+        // covering the same region as PADW is at padw.offset/2 and has pad_len/2 groups,
+        // spanning pad_len cells across both halves (STATEMENT.md "Zero knowledge").
         let h_random = Block {
-            offset: padw.offset,
+            offset: padw.offset / 2,
             live: 0,
-            len: pad_len,
+            len: pad_len / 2,
         };
 
         // Round N up to a power of two.
         let n = pow2_ceil(off);
+        // h_random must be past the live R groups and HT, and within [0, N/2)
+        // (STATEMENT.md "Zero knowledge").
+        let hr_end = h_random.offset + h_random.len;
+        let ht_end = ht.offset + ht.len;
+        if h_random.offset < r.live / 2
+            || (h_random.offset < ht_end && hr_end > ht.offset)
+            || hr_end > n / 2
+        {
+            return Err(LayoutError::HRandomNotFree);
+        }
         if pad_len < pad_min {
             return Err(LayoutError::PadTooSmall);
         }
@@ -334,6 +349,8 @@ pub enum LayoutError {
     BlockWithoutPad,
     #[error("the Libra masks do not fit the G block")]
     MaskSpace,
+    #[error("h's random block overlaps live groups")]
+    HRandomNotFree,
 }
 
 fn place(off: &mut usize, live: usize, len: usize) -> Block {
@@ -478,6 +495,45 @@ mod tests {
         let lay = Layout::new(&p, B16).unwrap();
         for b in [lay.r, lay.a, lay.v, lay.s, lay.mu, lay.g, lay.padw] {
             assert_eq!(b.offset & b.len.saturating_sub(1), 0, "{b:?}");
+        }
+    }
+
+    /// `h_random` in group space must start past the live R groups, not overlap HT, and
+    /// stay within [0, N/2) (STATEMENT.md "Zero knowledge").
+    #[test]
+    fn h_random_block_is_past_the_live_groups() {
+        let base_mode = BallotMode {
+            num_fields: 8,
+            min_value: 0,
+            max_value: 3,
+            unique_values: false,
+            cost_exponent: 2,
+            max_value_sum: 72,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        };
+        for (nu, theta) in [(3u8, 2u8), (5, 3), (7, 4), (8, 5), (16, 9)] {
+            let f = fixture_with_census(nu, theta, base_mode, 10, 6, 6, 42);
+            for profile in crate::config::ALL_PROFILES {
+                let lay = Layout::new(&f.policy, profile).expect(profile.name);
+                let n = lay.n;
+                let hr = lay.h_random;
+                let hr_end = hr.offset + hr.len;
+                assert!(
+                    hr.offset >= lay.r.live / 2,
+                    "ν={nu} {}: h_random starts in live R groups",
+                    profile.name
+                );
+                let ht = lay.ht;
+                let no_overlap = hr.offset >= ht.offset + ht.len || hr_end <= ht.offset;
+                assert!(no_overlap, "ν={nu} {}: h_random overlaps HT", profile.name);
+                assert!(
+                    hr_end <= n / 2,
+                    "ν={nu} {}: h_random exceeds N/2",
+                    profile.name
+                );
+            }
         }
     }
 }

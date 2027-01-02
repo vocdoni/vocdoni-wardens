@@ -42,8 +42,6 @@ pub mod hash {
     pub const STARK_HEDGE: &str = "stark-hedge";
     /// The ballot prover's hedge input, from its witness and package (`wardens-circuit`).
     pub const BALLOT_HEDGE: &str = "ballot-hedge";
-    /// The prover-randomness hedge of the sumcheck ballot proof (`ballot-sumcheck-proof`).
-    pub const SUMCHECK_HEDGE: &str = "sumcheck-hedge";
     /// The organizer nonce of an election with a description: `H(tag, document bytes)`.
     pub const ELECTION_METADATA: &str = "election-metadata";
     /// The digest of a gate invitation list (`wardens_sdk::gate::invitations_body`).
@@ -138,7 +136,6 @@ pub const ALL: &[&str] = &[
     hash::COMPLAINT_SEED_STATEMENT,
     hash::STARK_HEDGE,
     hash::BALLOT_HEDGE,
-    hash::SUMCHECK_HEDGE,
     hash::ELECTION_METADATA,
     hash::GATE_INVITATIONS,
     hash::GROUP_ROLL,
@@ -217,7 +214,6 @@ mod tests {
         );
         assert_eq!(super::hash::STARK_HEDGE, "stark-hedge");
         assert_eq!(super::hash::BALLOT_HEDGE, "ballot-hedge");
-        assert_eq!(super::hash::SUMCHECK_HEDGE, "sumcheck-hedge");
     }
 
     /// The tags the SDK, the hub and the gate share with browsers keep their strings.

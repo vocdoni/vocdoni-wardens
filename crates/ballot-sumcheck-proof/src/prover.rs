@@ -29,8 +29,8 @@ use crate::statement::claims::{
 use crate::statement::layout::{Block, Layout, LayoutError};
 use crate::statement::linmap::{log_y, tabulate_m_rho, y_tilde_at};
 use crate::statement::lookup::{
-    TABLE_LEN, ht_act, ht_table_column, sc_sum_closure, table as lookup_table, zc_g_closure,
-    zc_t_closure,
+    TABLE_LEN, ht_act, ht_act_groups, ht_table_column, sc_sum_closure, table as lookup_table,
+    zc_g_closure, zc_t_closure,
 };
 use crate::transcript::Transcript;
 use crate::wire::{Binding, Proof, WireError, WireK, WireZeroCheck, decode_proof, encode_proof};
@@ -367,7 +367,7 @@ impl<P: Pcs> Prover<P> {
             alpha,
             &mut tp,
         )?;
-        let (sc_sum_rec, lookup_sum) = run_sc_sum(
+        let sc_sum_rec = run_sc_sum(
             &self.layout,
             &self.params.mode,
             &masks,
@@ -410,7 +410,6 @@ impl<P: Pcs> Prover<P> {
             &zc_g_record,
             &zc_t_record,
             &sc_sum_record,
-            lookup_sum,
         );
         let gammas_w: Vec<K> = (0..w_claims.len()).map(|_| tp.sample_k()).collect();
         let gammas_h: Vec<K> = (0..h_claims.len()).map(|_| tp.sample_k()).collect();
@@ -608,7 +607,6 @@ impl<P: Pcs> Prover<P> {
             zero_checks,
             mask_sums,
             delta_r: WireK::from_k(delta_r),
-            lookup_sum: WireK::from_k(lookup_sum),
         };
         // The base-field secret columns are cleared before they drop (STATEMENT.md "Zero
         // knowledge"); the K-valued sumcheck tables derived from them are not.
@@ -960,9 +958,9 @@ fn run_zc_g(
     })
 }
 
-/// SC-SUM (STATEMENT.md "Checks" §SC-SUM): `Σ_g act_G(g)·h(g)·(2α − w_even(g) − w_odd(g)) = S`
-/// with `S = Σ_v ht_v`, the two LogUp terms of a pair sharing one inverse. `S` goes on the
-/// transcript before the sumcheck and is the value of the HT prefix claim on `h`.
+/// SC-SUM (STATEMENT.md "Checks" §SC-SUM): zero-sum over the six group columns
+/// `[h_lo, h_hi, w_even, w_odd, act_G, act_HT]`; `act_G` and `act_HT` are columns 4 and 5
+/// so the verifier checks them in closed form. The sumcheck `act` is all ones.
 fn run_sc_sum(
     layout: &Layout,
     mode: &wardens_ballot::mode::BallotMode,
@@ -971,28 +969,24 @@ fn run_sc_sum(
     hcol: &[F],
     alpha: K,
     tp: &mut Transcript,
-) -> Result<(ZcCompleteRecord, K), ProveError> {
-    let (cols, act_k, s) = group_columns(layout, w_vec, hcol);
+) -> Result<ZcCompleteRecord, ProveError> {
+    let (mut cols, act_g, s) = group_columns(layout, w_vec, hcol);
     let half = layout.n / 2;
-    let u = k_unit();
-    let ht_off = layout.ht.offset;
-    let lookup_sum: K = (0..TABLE_LEN)
-        .map(|v| {
-            K::from(hcol.get(ht_off + v).copied().unwrap_or(F::ZERO))
-                + u * K::from(hcol.get(half + ht_off + v).copied().unwrap_or(F::ZERO))
-        })
-        .sum();
+    // `act_HT`: one on the live table groups, zero elsewhere (STATEMENT.md "Checks" §SC-SUM).
+    let act_ht = ht_act_groups(layout);
+    cols.push(act_g);
+    cols.push(act_ht);
+    // The sumcheck `act` is all ones; the public activity factors are inside the columns.
+    let ones: Vec<K> = vec![K::ONE; half];
     tp.label(b"SC-SUM");
-    tp.observe_k(lookup_sum);
     let gamma: K = tp.sample_k();
     let lambda: K = tp.sample_k();
     let (mask_sum, mask_s) = (masks.sc_sum.sum(), masks.sc_sum.s);
     let active = crate::groups::on("SC-SUM");
     let closure = sc_sum_closure(alpha, active);
-    let claim_base = if active { lookup_sum } else { K::ZERO };
     let (zp, sigma) = zerocheck::prove_sum(
         cols,
-        &act_k,
+        &ones,
         s,
         gamma,
         closure,
@@ -1000,7 +994,7 @@ fn run_sc_sum(
         BALLOT_ZC_DEGREE,
         lambda,
         masks.sc_sum.clone(),
-        claim_base,
+        K::ZERO,
         tp,
         b"SC-SUM-sc",
     );
@@ -1008,21 +1002,18 @@ fn run_sc_sum(
         tp.observe_k(*e);
     }
     let g_at_sigma = masks.sc_sum.evaluate(&sigma);
-    Ok((
-        ZcCompleteRecord {
-            sigma,
-            final_evals: zp.final_evals.clone(),
-            mask_sum,
-            columns: vec![],
-            mask_base_k: crate::statement::claims::widths_for(layout, mode).sum_off,
-            mask_s,
-            mask_d: 4,
-            sumcheck_final_value: zp.sumcheck.final_value,
-            g_at_sigma,
-            sumcheck: zp,
-        },
-        lookup_sum,
-    ))
+    Ok(ZcCompleteRecord {
+        sigma,
+        final_evals: zp.final_evals.clone(),
+        mask_sum,
+        columns: vec![],
+        mask_base_k: crate::statement::claims::widths_for(layout, mode).sum_off,
+        mask_s,
+        mask_d: 4,
+        sumcheck_final_value: zp.sumcheck.final_value,
+        g_at_sigma,
+        sumcheck: zp,
+    })
 }
 
 /// ZC-T: `act_T · ((ht_lo + u·ht_hi)·(α − T) − mu) = 0` over the 9-variable HT block of `h`
@@ -1338,9 +1329,7 @@ mod tests {
     #[test]
     fn roundtrip_every_backend_at_nu5() {
         use crate::config::{ALL_PROFILES, Backend};
-        use crate::pcs::basefold::BasefoldPcs;
         use crate::pcs::fri::FriPcs;
-        use crate::pcs::ligero::LigeroPcs;
         use crate::pcs::whir::WhirPcs;
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let (_, pkg, w) = f.ballot(
@@ -1358,22 +1347,6 @@ mod tests {
                     let b = p.prove(&pkg, &w, 7).expect("prove");
                     p.verify(&pkg, 7, &b).expect("verify");
                     assert!(p.verify(&pkg, 0, &b).is_err(), "weight = 0");
-                    b
-                }
-                Backend::Basefold => {
-                    let p = Prover::<BasefoldPcs>::with_profile(f.policy.clone(), profile).unwrap();
-                    let b = p.prove(&pkg, &w, 7).expect("prove");
-                    p.verify(&pkg, 7, &b).expect("verify");
-                    assert!(p.verify(&pkg, 0, &b).is_err(), "weight = 0");
-                    assert!(p.verify(&pkg, 7, &fri_bytes).is_err(), "fri proof refused");
-                    b
-                }
-                Backend::Ligero => {
-                    let p = Prover::<LigeroPcs>::with_profile(f.policy.clone(), profile).unwrap();
-                    let b = p.prove(&pkg, &w, 7).expect("prove");
-                    p.verify(&pkg, 7, &b).expect("verify");
-                    assert!(p.verify(&pkg, 0, &b).is_err(), "weight = 0");
-                    assert!(p.verify(&pkg, 7, &fri_bytes).is_err(), "fri proof refused");
                     b
                 }
                 Backend::Whir => {
@@ -1417,10 +1390,11 @@ mod tests {
 
     #[test]
     fn profile_of_another_backend_is_refused() {
-        use crate::config::BASEFOLD_B16;
+        use crate::config::WHIR_B16;
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
+        // `SumcheckProver` is `Prover::<FriPcs>`; a WHIR profile is refused with a backend error.
         assert!(matches!(
-            SumcheckProver::with_profile(f.policy.clone(), BASEFOLD_B16),
+            SumcheckProver::with_profile(f.policy.clone(), WHIR_B16),
             Err(ProveError::Pcs(PcsError::Backend { .. }))
         ));
     }
@@ -1776,8 +1750,8 @@ mod tests {
     #[test]
     fn neg_sc_sum_mu_tampered_is_refused() {
         // MU[idx] incremented before h is built, so ZC-T still holds (ht follows mu) and
-        // only SC-SUM, whose claimed S = Σ_HT ht no longer equals the pair sum, refuses
-        // (STATEMENT.md "Checks" §SC-SUM).
+        // only SC-SUM refuses: the table terms of its zero-sum no longer cancel the pair
+        // terms (STATEMENT.md "Checks" §SC-SUM).
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1800,10 +1774,61 @@ mod tests {
         ));
     }
 
+    /// Tamper `act_G` (`final_evals[4]`) of the SC-SUM zero-check: the verifier checks this
+    /// column against `prefix_mle_at(&sigma, layout.r.live / 2)` in closed form. No kill
+    /// switch exists for this check (it has no secret input, unlike the constraint checks).
+    #[test]
+    fn neg_sc_sum_public_act_column_tampered_is_refused() {
+        let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
+        let p = SumcheckProver::new(f.policy.clone()).unwrap();
+        let (_, pkg, w) = f.ballot(
+            0,
+            &[3, 1, 0, 2, 3, 3, 0, 1],
+            7,
+            &mut StdRng::seed_from_u64(0xB4),
+        );
+        let bytes = p.prove(&pkg, &w, 7).expect("prove honestly");
+        // SC-SUM is the last zero-check.
+        let sc_sum_idx = {
+            let proof = decode::<FriPcs>(B16, &bytes).unwrap();
+            proof.zero_checks.len() - 1
+        };
+        // Tamper act_G (index 4): verifier compares to prefix_mle_at in closed form.
+        let mut proof = decode::<FriPcs>(B16, &bytes).unwrap();
+        if let Some(fe) = proof.zero_checks.get_mut(sc_sum_idx)
+            && let Some(wk) = fe.final_evals.get_mut(4)
+        {
+            wk.a = wk.a.wrapping_add(1);
+        }
+        let tampered = encode_proof(B16, &proof).unwrap();
+        assert!(
+            matches!(
+                p.verify(&pkg, 7, &tampered),
+                Err(VerifyError::ZeroCheck("SC-SUM act_G col"))
+            ),
+            "expected SC-SUM act_G col rejection"
+        );
+        // Tamper act_HT (index 5): verifier compares to block_prefix_mle_at in closed form.
+        let mut proof = decode::<FriPcs>(B16, &bytes).unwrap();
+        if let Some(fe) = proof.zero_checks.get_mut(sc_sum_idx)
+            && let Some(wk) = fe.final_evals.get_mut(5)
+        {
+            wk.a = wk.a.wrapping_add(1);
+        }
+        let tampered = encode_proof(B16, &proof).unwrap();
+        assert!(
+            matches!(
+                p.verify(&pkg, 7, &tampered),
+                Err(VerifyError::ZeroCheck("SC-SUM act_HT col"))
+            ),
+            "expected SC-SUM act_HT col rejection"
+        );
+    }
+
     #[test]
     fn kill_sc_sum_group_off_passes_mu_tamper() {
         // Kill pair of `neg_sc_sum_mu_tampered_is_refused`: with SC-SUM off the same MU
-        // tamper verifies (ZC-T follows mu, the HT prefix claim takes the prover's S).
+        // tamper verifies (ZC-T follows mu, the lookup sum is zero over the groups).
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1977,5 +2002,54 @@ mod tests {
         let d2 = decode::<FriPcs>(B16, &b2).unwrap();
         assert_ne!(d1.mask_sums, d2.mask_sums, "mask sums must be fresh");
         assert_ne!(d1.opened_round1, d2.opened_round1, "openings must be fresh");
+    }
+
+    /// `h_random` is in group space: groups in that block hold fresh uniform values for any
+    /// two distinct seeds, live R / HT groups stay deterministic from the witness, and the
+    /// block must sit past the live groups (at ν = 5 a block at `PADW`'s address overlaps).
+    #[test]
+    fn h_random_block_is_random_in_h() {
+        use crate::field::base_to_k;
+        // α = 1000 + i is not a table value, so no zero denominator (STATEMENT.md "Checks").
+        let alpha = base_to_k(F::from_u64(1000), F::ONE);
+        for (nu, theta) in [(3u8, 2u8), (5, 3), (7, 4), (8, 5), (16, 9)] {
+            let f = fixture_with_census(nu, theta, bench_mode(), 10, 6, 6, 42);
+            let layout = Layout::new(&f.policy, B16).expect("layout");
+            let n = layout.n;
+            let w_vec = vec![F::ZERO; n];
+            let h1 =
+                build_h_column(&layout, &w_vec, alpha, &mut StdRng::seed_from_u64(1)).expect("h1");
+            let h2 =
+                build_h_column(&layout, &w_vec, alpha, &mut StdRng::seed_from_u64(2)).expect("h2");
+            let half = n / 2;
+            for g in layout.h_random.offset..layout.h_random.offset + layout.h_random.len {
+                assert_ne!(h1[g], h2[g], "ν={nu}: group {g} first half not random");
+                assert_ne!(
+                    h1[half + g],
+                    h2[half + g],
+                    "ν={nu}: group {g} second half not random"
+                );
+            }
+            // Live R groups are deterministic: same w_vec → same inverse regardless of rng.
+            let r_groups = layout.r.live / 2;
+            for g in 0..r_groups {
+                assert_eq!(h1[g], h2[g], "ν={nu}: R group {g} first half differs");
+                assert_eq!(
+                    h1[half + g],
+                    h2[half + g],
+                    "ν={nu}: R group {g} second half differs"
+                );
+            }
+            // Live HT groups are deterministic: mu_v = 0 (zero w_vec) → ht_v = 0 for both.
+            let ht_off = layout.ht.offset;
+            for g in ht_off..ht_off + layout.ht.live {
+                assert_eq!(h1[g], h2[g], "ν={nu}: HT group {g} first half differs");
+                assert_eq!(
+                    h1[half + g],
+                    h2[half + g],
+                    "ν={nu}: HT group {g} second half differs"
+                );
+            }
+        }
     }
 }

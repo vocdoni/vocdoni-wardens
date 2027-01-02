@@ -36,13 +36,12 @@ pub type Pcs = TwoAdicFriPcs<Val, Dft, Mmcs, ChallengeMmcs>;
 pub type Commitment = <Mmcs as p3_commit::Mmcs<Val>>::Commitment;
 
 /// The polynomial commitment backends (STATEMENT.md "PCS backends"); the high nibble of a
-/// profile's version byte names one (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7` WHIR),
-/// so a proof of one backend is never fed to another.
+/// profile's version byte names one (`0x4` FRI, `0x8` WHIR), so a proof of one backend is
+/// never fed to another. Nibbles `0x5`, `0x6`, `0x7` and the bytes `0x49, 0x4A, 0x7B–0x7E`
+/// are retired and must never be reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Fri,
-    Basefold,
-    Ligero,
     Whir,
 }
 
@@ -50,8 +49,6 @@ impl Backend {
     pub const fn name(self) -> &'static str {
         match self {
             Backend::Fri => "fri",
-            Backend::Basefold => "basefold",
-            Backend::Ligero => "ligero",
             Backend::Whir => "whir",
         }
     }
@@ -88,13 +85,11 @@ impl Profile {
 
     /// Upper bound on the positions of one committed column an opening reveals in the clear
     /// (`Layout` sizes `PADW` from it, STATEMENT.md "Zero knowledge"): the query siblings
-    /// for FRI and Basefold, plus the out-of-domain samples for WHIR; Ligero reveals none.
+    /// for FRI, plus the out-of-domain samples for WHIR.
     pub fn w_reveals(&self) -> usize {
         match self.backend {
             Backend::Fri => self.num_queries << self.max_log_arity,
-            Backend::Basefold => self.num_queries << self.log_first_fold,
             Backend::Whir => (self.num_queries << self.log_first_fold) + OOD_SAMPLES,
-            Backend::Ligero => 0,
         }
     }
 }
@@ -109,7 +104,7 @@ pub const B4: Profile = FRI_B4;
 pub const FRI_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Fri,
-    version: 0x49,
+    version: 0x4B,
     log_blowup: 4,
     num_queries: 46,
     query_pow_bits: 16,
@@ -124,7 +119,7 @@ pub const FRI_B16: Profile = Profile {
 pub const FRI_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Fri,
-    version: 0x4A,
+    version: 0x4C,
     log_blowup: 2,
     num_queries: 93,
     query_pow_bits: 16,
@@ -136,45 +131,13 @@ pub const FRI_B4: Profile = Profile {
     batch_pow_bits: 0,
 };
 
-/// Basefold at the FRI profiles' rate, query count and PoW: the same proximity dial, folded
-/// two variables per committed step as p3's arity-4 FRI.
-pub const BASEFOLD_B16: Profile = Profile {
-    name: "B16",
-    backend: Backend::Basefold,
-    version: 0x59,
-    ..FRI_B16
-};
-
-pub const BASEFOLD_B4: Profile = Profile {
-    name: "B4",
-    backend: Backend::Basefold,
-    version: 0x5A,
-    ..FRI_B4
-};
-
-/// Ligero at the same code parameters and PoW, opening `num_queries` columns; its rate is
-/// `(ℓ + t)/(ℓ·2^log_blowup)`, a little below `2^−log_blowup` (STATEMENT.md "Profiles").
-pub const LIGERO_B16: Profile = Profile {
-    name: "B16",
-    backend: Backend::Ligero,
-    version: 0x69,
-    ..FRI_B16
-};
-
-pub const LIGERO_B4: Profile = Profile {
-    name: "B4",
-    backend: Backend::Ligero,
-    version: 0x6A,
-    ..FRI_B4
-};
-
 /// WHIR at the same initial rate, first-round query count and query PoW, no fold or batch
 /// grinding; `k_0 = 2` keeps the input-codeword openings as wide as FRI's, later rounds fold
 /// four variables at a time and draw `⌈t_0·log_blowup / log2(1/ρ_i)⌉` queries.
 pub const WHIR_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Whir,
-    version: 0x7B,
+    version: 0x8B,
     max_log_arity: 4,
     query_schedule: &[37, 23, 17],
     ..FRI_B16
@@ -183,7 +146,7 @@ pub const WHIR_B16: Profile = Profile {
 pub const WHIR_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Whir,
-    version: 0x7C,
+    version: 0x8C,
     max_log_arity: 4,
     query_schedule: &[62, 31, 21],
     ..FRI_B4
@@ -195,7 +158,7 @@ pub const WHIR_B4: Profile = Profile {
 pub const WHIR_W6: Profile = Profile {
     name: "W6",
     backend: Backend::Whir,
-    version: 0x7D,
+    version: 0x8D,
     log_blowup: 6,
     num_queries: 29,
     query_pow_bits: 20,
@@ -212,7 +175,7 @@ pub const WHIR_W6: Profile = Profile {
 pub const WHIR_W5: Profile = Profile {
     name: "W5",
     backend: Backend::Whir,
-    version: 0x7E,
+    version: 0x8E,
     log_blowup: 5,
     num_queries: 36,
     query_pow_bits: 20,
@@ -225,18 +188,7 @@ pub const WHIR_W5: Profile = Profile {
 };
 
 /// Every profile, in benchmark order.
-pub const ALL_PROFILES: [Profile; 10] = [
-    FRI_B16,
-    FRI_B4,
-    BASEFOLD_B16,
-    BASEFOLD_B4,
-    LIGERO_B16,
-    LIGERO_B4,
-    WHIR_B16,
-    WHIR_B4,
-    WHIR_W6,
-    WHIR_W5,
-];
+pub const ALL_PROFILES: [Profile; 6] = [FRI_B16, FRI_B4, WHIR_B16, WHIR_B4, WHIR_W6, WHIR_W5];
 
 #[cfg(test)]
 mod tests {
@@ -254,11 +206,22 @@ mod tests {
             );
             let nibble = match p.backend {
                 Backend::Fri => 0x4,
-                Backend::Basefold => 0x5,
-                Backend::Ligero => 0x6,
-                Backend::Whir => 0x7,
+                Backend::Whir => 0x8,
             };
             assert_eq!(p.version >> 4, nibble, "{}", p.label());
+            // Retired nibbles and bytes from prior wire revisions must never be reused.
+            assert!(
+                !matches!(p.version >> 4, 0x5..=0x7),
+                "{} has a retired high nibble 0x{:x}",
+                p.label(),
+                p.version >> 4
+            );
+            assert!(
+                ![0x49u8, 0x4A, 0x7B, 0x7C, 0x7D, 0x7E].contains(&p.version),
+                "{} reuses a retired byte 0x{:02x}",
+                p.label(),
+                p.version
+            );
             // Never a byte the ballot STARK uses or reserves (wardens_circuit::wire).
             assert!(
                 !(0x01..=0x06).contains(&p.version)

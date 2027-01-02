@@ -1,9 +1,8 @@
 //! Side-by-side timing of the STARK (`wardens-circuit`) and the sumcheck prover
 //! (`ballot-sumcheck-proof`) on one `wardens-wasm` fixture. Usage:
 //! `compare <fixture-dir> <prover> [runs]`, prover in `stark` or one of the sumcheck
-//! backend profiles `fri-b16`, `fri-b4`, `basefold-b16`, `basefold-b4`, `ligero-b16`,
-//! `ligero-b4`, `whir-b16`, `whir-b4`, `whir-w6`, `whir-w5` (`sumcheck-b16`/`sumcheck-b4`
-//! alias the FRI ones);
+//! backend profiles `fri-b16`, `fri-b4`, `whir-b16`, `whir-b4`, `whir-w6`, `whir-w5`
+//! (`sumcheck-b16`/`sumcheck-b4` alias the FRI ones);
 //! runs defaults 6 (one cold, the rest warm). Prints one JSON line per prove run and one
 //! line with verify min/median/max over 7 calls on the last proof, and the process's
 //! peak RSS (`VmHWM` from `/proc/self/status`). `scripts/sumcheck-bench.sh` runs this once
@@ -15,9 +14,7 @@ use std::time::Instant;
 
 use ballot_sumcheck_proof::config::{ALL_PROFILES, Backend, Profile};
 use ballot_sumcheck_proof::pcs::Pcs;
-use ballot_sumcheck_proof::pcs::basefold::BasefoldPcs;
 use ballot_sumcheck_proof::pcs::fri::FriPcs;
-use ballot_sumcheck_proof::pcs::ligero::LigeroPcs;
 use ballot_sumcheck_proof::pcs::whir::WhirPcs;
 use ballot_sumcheck_proof::prover::Prover;
 use wardens_ballot::params::StarkElectionParams;
@@ -56,12 +53,6 @@ impl<P: Pcs> Sumcheck for Prover<P> {
 fn sumcheck_for(policy: StarkElectionParams, profile: Profile) -> Box<dyn Sumcheck> {
     match profile.backend {
         Backend::Fri => Box::new(Prover::<FriPcs>::with_profile(policy, profile).expect("fri")),
-        Backend::Basefold => {
-            Box::new(Prover::<BasefoldPcs>::with_profile(policy, profile).expect("basefold"))
-        }
-        Backend::Ligero => {
-            Box::new(Prover::<LigeroPcs>::with_profile(policy, profile).expect("ligero"))
-        }
         Backend::Whir => Box::new(Prover::<WhirPcs>::with_profile(policy, profile).expect("whir")),
     }
 }

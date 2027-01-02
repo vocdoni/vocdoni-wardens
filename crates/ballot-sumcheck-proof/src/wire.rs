@@ -132,9 +132,6 @@ pub struct Proof<P: Pcs> {
     pub mask_sums: Vec<WireK>,
     /// Mask reveal `δ_R` (STATEMENT.md "Zero knowledge").
     pub delta_r: WireK,
-    /// `S = Σ_v ht_v`, the claimed value of SC-SUM and of the HT prefix claim on `h`
-    /// (STATEMENT.md "Checks" §SC-SUM).
-    pub lookup_sum: WireK,
 }
 
 impl<P: Pcs> Proof<P> {
@@ -153,7 +150,7 @@ impl<P: Pcs> Proof<P> {
             .chain(self.opened_round2.iter())
             .chain(binding.iter())
             .chain(self.mask_sums.iter())
-            .chain([&self.delta_r, &self.lookup_sum])
+            .chain([&self.delta_r])
             .chain(self.zero_checks.iter().flat_map(|zc| {
                 zc.rounds_flat
                     .iter()
@@ -178,7 +175,6 @@ impl<P: Pcs> fmt::Debug for Proof<P> {
             .field("zero_checks", &self.zero_checks.len())
             .field("mask_sums", &self.mask_sums.len())
             .field("delta_r", &self.delta_r)
-            .field("lookup_sum", &self.lookup_sum)
             .finish_non_exhaustive()
     }
 }
@@ -312,9 +308,9 @@ pub fn expected_lengths(
     // ZC-T: 9 rounds, four columns (ht_lo, ht_hi, mu, T) — T is public but still a slot.
     rounds_per_zc.push(crate::statement::ballot::ZC_T_S * (d + 1));
     final_evals_per_zc.push(4);
-    // SC-SUM: `log N − 1` rounds, the four group columns again.
+    // SC-SUM: `log N − 1` rounds, the four group columns plus the public `act_G` and `act_HT`.
     rounds_per_zc.push((log_n - 1) * (d + 1));
-    final_evals_per_zc.push(4);
+    final_evals_per_zc.push(6);
     let zero_checks = rounds_per_zc.len();
     ExpectedLengths {
         collapse_rounds: 3 * log_n,
@@ -420,7 +416,6 @@ mod tests {
             zero_checks: vec![],
             mask_sums: vec![],
             delta_r: WireK::default(),
-            lookup_sum: WireK { a: 25, b: 26 },
         }
     }
 

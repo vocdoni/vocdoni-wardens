@@ -1,7 +1,7 @@
-//! WHIR behind the [`Pcs`] trait (STATEMENT.md "PCS backends" §WHIR). Same commitment as
-//! Basefold (Reed–Solomon codeword of the coefficient form on `7·H_{N·2^{log_blowup}}`,
-//! coset-grouped leaves), and the opening is Basefold's sumcheck-with-folds with the three
-//! WHIR changes:
+//! WHIR behind the [`Pcs`] trait (STATEMENT.md "PCS backends" §WHIR). Commits the
+//! coefficient form of each column as a Reed–Solomon codeword on `7·H_{N·2^{log_blowup}}`
+//! (coset-grouped leaves) and opens with a sumcheck interleaved with folds; the three
+//! WHIR differences from FRI are:
 //!
 //! - the domain only halves per round (`L_{i+1} = L_i²`), so folding `k` variables improves
 //!   the rate by `2^{k−1}` and round `i` needs `t_i = ⌈t_0·log_blowup / log2(1/ρ_i)⌉`
@@ -22,7 +22,6 @@ use p3_challenger::{CanObserve, CanSampleBits, FieldChallenger, GrindingChalleng
 use p3_field::PrimeCharacteristicRing;
 use serde::{Deserialize, Serialize};
 
-use super::basefold::schedule;
 use super::merkle::{
     BaseTree, ExtTree, LayerOpening, Trees, batch_columns, coset_evals_base, coset_evals_ext,
     coset_point, coset_shift, eval_coeffs, eval_coeffs_multilinear, eval_round, fold_coeffs,
@@ -33,6 +32,26 @@ use crate::config::{Backend, Challenger, Commitment, OOD_SAMPLES, Profile};
 use crate::field::{F, K, wipe_f, wipe_k};
 use crate::linear::mobius_k;
 use crate::mle::{eq_closed_form, eq_table, evaluate_f_at_k, mobius};
+
+/// Variables folded per committed step: `k_0` first, then `k`, until `log_final_poly_len`
+/// remain. `None` when `n ≤ log_final_poly_len`.
+pub fn schedule(profile: &Profile, log_n: usize) -> Option<Vec<usize>> {
+    let total = log_n.checked_sub(profile.log_final_poly_len)?;
+    if total == 0 || profile.log_first_fold == 0 || profile.max_log_arity == 0 {
+        return None;
+    }
+    let mut steps = Vec::new();
+    let mut left = total;
+    let first = profile.log_first_fold.min(left);
+    steps.push(first);
+    left -= first;
+    while left > 0 {
+        let k = profile.max_log_arity.min(left);
+        steps.push(k);
+        left -= k;
+    }
+    Some(steps)
+}
 
 /// Test-only tamper of the prover: commits or absorbs data that is Merkle- and
 /// transcript-consistent but off the protocol, so the negative tests of the proximity
@@ -666,7 +685,21 @@ fn batched_coset(rows: &[&[F]], cols: &[usize], k: usize, betas: &[K]) -> Result
 mod tests {
     use super::*;
     use crate::config::{WHIR_B4, WHIR_B16};
-    use crate::pcs::basefold::tests::{attempt, roundtrip, roundtrip_at, verify_with};
+    use crate::pcs::testing::{attempt, roundtrip, roundtrip_at, verify_with};
+
+    #[test]
+    fn schedule_folds_first_then_arity_until_final() {
+        // WHIR_B16: log_first_fold = 2, max_log_arity = 4, log_final_poly_len = 4.
+        assert_eq!(schedule(&WHIR_B16, 10), Some(vec![2, 4]));
+        let p = Profile {
+            log_first_fold: 3,
+            max_log_arity: 4,
+            ..WHIR_B16
+        };
+        assert_eq!(schedule(&p, 15), Some(vec![3, 4, 4]));
+        assert_eq!(schedule(&p, 17), Some(vec![3, 4, 4, 2]));
+        assert_eq!(schedule(&p, 4), None);
+    }
 
     #[test]
     fn rounds_halve_the_domain_and_scale_queries_by_rate() {
@@ -824,7 +857,7 @@ mod tests {
     #[test]
     fn neg_wrong_batch_pow_rejected() {
         let p = ground();
-        let (rounds, point, proof) = roundtrip::<WhirPcs>(p, 10, 12);
+        let (rounds, point, proof) = roundtrip::<WhirPcs>(p, 10, 13);
         let mut bad = proof.clone();
         bad.beta_pow += F::ONE;
         assert!(matches!(

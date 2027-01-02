@@ -5,13 +5,9 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use ballot_sumcheck_proof::config::{
-    B4, B16, BASEFOLD_B16, Backend, LIGERO_B16, Profile, WHIR_B16,
-};
+use ballot_sumcheck_proof::config::{B4, B16, Profile, WHIR_B16};
 use ballot_sumcheck_proof::pcs::Pcs;
-use ballot_sumcheck_proof::pcs::basefold::BasefoldPcs;
 use ballot_sumcheck_proof::pcs::fri::FriPcs;
-use ballot_sumcheck_proof::pcs::ligero::LigeroPcs;
 use ballot_sumcheck_proof::pcs::whir::WhirPcs;
 use ballot_sumcheck_proof::prover::{Prover, SumcheckProver};
 use ballot_sumcheck_proof::wire::{
@@ -173,17 +169,6 @@ fn fuzz_backend<P: Pcs>(profile: Profile) {
             profile.label()
         );
     }
-}
-
-#[test]
-fn basefold_decoder_and_verifier_never_panic() {
-    assert_eq!(BASEFOLD_B16.backend, Backend::Basefold);
-    fuzz_backend::<BasefoldPcs>(BASEFOLD_B16);
-}
-
-#[test]
-fn ligero_decoder_and_verifier_never_panic() {
-    fuzz_backend::<LigeroPcs>(LIGERO_B16);
 }
 
 #[test]

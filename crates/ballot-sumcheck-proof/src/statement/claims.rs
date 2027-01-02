@@ -8,7 +8,6 @@
 use p3_field::PrimeCharacteristicRing;
 
 use crate::field::{F, K, base_to_k};
-use crate::mle::block_prefix_mle_at;
 use crate::statement::ballot::{MaskWidths, ZC_T_S, ZcFShape, mask_widths};
 use crate::statement::layout::{Block, Layout};
 use wardens_ballot::mode::BallotMode;
@@ -206,48 +205,22 @@ pub struct ZcRecord {
 pub enum HClaim {
     /// `Ã(u) = eq(z, u)`; sum = 1.
     Point { z: Vec<K>, value: K },
-    /// Coefficient-weighted sum of block prefixes; MLE and sum are additive over `parts`.
-    MultiPrefix { parts: Vec<PrefixPart>, value: K },
-}
-
-/// One aligned block prefix on the N hypercube: value `coeff` on the first `len` entries of
-/// an aligned block starting at `block_offset` of size `2^log_len`, zero elsewhere.
-#[derive(Clone, Debug)]
-pub struct PrefixPart {
-    pub block_offset: usize,
-    pub log_len: usize,
-    pub len: usize,
-    pub coeff: K,
 }
 
 impl HClaim {
     pub fn value(&self) -> K {
         match self {
-            HClaim::Point { value, .. } | HClaim::MultiPrefix { value, .. } => *value,
+            HClaim::Point { value, .. } => *value,
         }
     }
     pub fn sum(&self) -> K {
         match self {
             HClaim::Point { .. } => K::ONE,
-            HClaim::MultiPrefix { parts, .. } => {
-                let mut acc = K::ZERO;
-                for p in parts {
-                    acc += p.coeff * K::from_u64(p.len as u64);
-                }
-                acc
-            }
         }
     }
     pub fn evaluate_at(&self, z_star: &[K]) -> K {
         match self {
             HClaim::Point { z, .. } => eq_point(z, z_star),
-            HClaim::MultiPrefix { parts, .. } => {
-                let mut acc = K::ZERO;
-                for p in parts {
-                    acc += p.coeff * block_prefix_mle_at(z_star, p.block_offset, p.log_len, p.len);
-                }
-                acc
-            }
         }
     }
     /// Tabulate `A(x)` over `{0,1}^{log_n}` for the prover's `W_h` batching.
@@ -262,17 +235,6 @@ impl HClaim {
                     tab.truncate(n);
                 }
                 tab
-            }
-            HClaim::MultiPrefix { parts, .. } => {
-                let mut v = vec![K::ZERO; n];
-                for p in parts {
-                    for i in 0..p.len.min(1usize << p.log_len) {
-                        if let Some(cell) = v.get_mut(p.block_offset + i) {
-                            *cell += p.coeff;
-                        }
-                    }
-                }
-                v
             }
         }
     }
@@ -296,18 +258,16 @@ pub fn pair_point(bit: K, sigma: &[K]) -> Vec<K> {
     z
 }
 
-/// The `h` list: the base and `u` halves of `h` at the ZC-G, ZC-T and SC-SUM points, and the
-/// HT sum `Σ_v ht_v = S` as one MultiPrefix over both halves (STATEMENT.md "Checks" §SC-SUM).
+/// The `h` list: the base and `u` halves of `h` at the ZC-G, ZC-T and SC-SUM points
+/// (STATEMENT.md "Checks" §SC-SUM). SC-SUM is a zero-sum, so no prefix claim on the HT
+/// block is needed.
 pub fn build_h_claims(
     layout: &Layout,
     zc_g: &ZcRecord,
     zc_t: &ZcRecord,
     sc_sum: &ZcRecord,
-    lookup_sum: K,
 ) -> Vec<HClaim> {
     let log_n = layout.n.trailing_zeros() as usize;
-    let half = layout.n / 2;
-    let u = k_unit();
     let mut out = Vec::new();
     for rec in [zc_g, sc_sum] {
         for (bit, idx) in [(K::ZERO, 0usize), (K::ONE, 1)] {
@@ -325,24 +285,6 @@ pub fn build_h_claims(
             value: zc_t.final_evals.get(idx).copied().unwrap_or(K::ZERO),
         });
     }
-    let ht_log_len = layout.ht.len.trailing_zeros() as usize;
-    out.push(HClaim::MultiPrefix {
-        parts: vec![
-            PrefixPart {
-                block_offset: layout.ht.offset,
-                log_len: ht_log_len,
-                len: layout.ht.live,
-                coeff: K::ONE,
-            },
-            PrefixPart {
-                block_offset: half + layout.ht.offset,
-                log_len: ht_log_len,
-                len: layout.ht.live,
-                coeff: u,
-            },
-        ],
-        value: lookup_sum,
-    });
     out
 }
 
