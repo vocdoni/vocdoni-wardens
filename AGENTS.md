@@ -7,6 +7,12 @@ is the usage guide and [SPEC.md](SPEC.md) the specification.
 > limit, a security assumption, the trust model or a measured cost updates SPEC.md in the same
 > commit. README.md stays a usage guide. Docs describe the current state only: no history, no
 > "used to", no change logs.
+>
+> **Keep the sumcheck specification in step with its crate.** Any change to
+> `crates/ballot-sumcheck-proof` that touches the relation, a check, an encoding, a parameter, a
+> profile, a backend or a security claim updates `ballot-sumcheck-proof.tex` (and `STATEMENT.md`)
+> and rebuilds `ballot-sumcheck-proof.pdf` from it in the same commit. The `.tex` and the `.pdf`
+> never disagree: do not edit one without the other.
 
 ## Project overview
 
@@ -30,6 +36,7 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-ballot` | Ballot modes, policy and `ballot_rules`, packing, witness encoding, and the native `keccak_ref.rs` and `rq_ref.rs` references that only `wardens-complaint` uses; no Plonky3 |
 | `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
+| `crates/ballot-sumcheck-proof` | Sumcheck-based proof of the ballot STATEMENT behind a `pcs::Pcs` trait with two hash-based backends, p3's FRI (two profiles) and WHIR (four): five Libra-masked zero-checks and the linear claims bound through U-LIN (FRI) or a collapse sumcheck (WHIR). Its own `STATEMENT.md` is the relation, `ballot-sumcheck-proof.tex` the full specification with `ballot-sumcheck-proof.pdf` built from it (both committed, kept in step with the code); `BENCHMARK.md` compares both backends with `wardens-circuit`. Not in `default-members` |
 | `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
 | `crates/wardens-daemons` | The only hub and warden binaries, `wardens-hub` and `warden`, with the `StarkValidator` and the complaint proofs always injected; the ballot policy comes with `CreateElection`, there are no policy directories |
 | `crates/wardens-sdk-wasm` | The SDK's wasm-bindgen exports (keys, organizer, voter, verifier); the TypeScript SDK loads it |
@@ -62,6 +69,8 @@ cargo test --release --workspace --locked       # every test (about 1,100 pass, 
 cargo test --release -p <crate> --locked        # one crate
 scripts/wasm-kat.sh                             # lattice known answers under wasm32 (Node)
 scripts/check-vendor.sh                         # each vendored crate equals upstream plus its recorded diff
+cd crates/ballot-sumcheck-proof && pdflatex ballot-sumcheck-proof.tex && pdflatex ballot-sumcheck-proof.tex
+                                                # rebuild the sumcheck PDF after editing the .tex (two passes: TOC and references)
 ```
 
 Gotchas:
@@ -69,7 +78,8 @@ Gotchas:
 - `default-members` in `Cargo.toml` lists the eight fast crates (`csp`, `wardens-crypto`,
   `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-gate`,
   `wardens-e2e`). A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`,
-  `-complaint`, `-daemons`, `-sim`, `-e2e-verified` and `-wasm`. Use `--workspace` or `-p` for them.
+  `-complaint`, `-daemons`, `-sim`, `-e2e-verified`, `-wasm` and `ballot-sumcheck-proof`. Use
+  `--workspace` or `-p` for them.
 - Proving tests need `--release`: debug builds prove slowly, and Plonky3's debug constraint checks
   panic instead of returning an error.
 - The e2e and SLH-DSA-heavy tests measure real time. Debug builds, or a loaded machine, can make
@@ -83,12 +93,17 @@ Gotchas:
     -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-gate -- --test-threads=1
   cargo test --release -p wardens-e2e --locked -- --test-threads=1
   cargo test --release --locked -p wardens-ballot -p wardens-circuit -p wardens-complaint \
-    -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm -- --test-threads=2
+    -p wardens-daemons -p wardens-sim -p wardens-e2e-verified -p wardens-wasm \
+    -p ballot-sumcheck-proof -- --test-threads=2
   # Concurrent provers on multithreaded Plonky3 (ignored by default, about 20 s).
   cargo test --release --locked -p wardens-circuit --features parallel --test concurrent_provers \
     -- --ignored
   ```
 
+- `ballot-sumcheck-proof.pdf` is built with `pdflatex` (TeX Live, packages `lmodern`,
+  `microtype`, `booktabs`, `hyperref`, `etoolbox`). Run it twice so the table of contents and the
+  cross references resolve, commit the `.tex` and the `.pdf` together, and do not commit the
+  `.aux`, `.log`, `.out` or `.toc` by-products.
 - `scripts/wasm-kat.sh` builds the wasm library, wraps it with `wasm-bindgen` and runs
   `crates/wardens-wasm/kat.mjs`; it fails early if the CLI version differs from `Cargo.lock`.
 - Release binaries for deployment: `cargo build --release --locked -p wardens-daemons --features
@@ -204,7 +219,9 @@ skills with `ael skill install`.
 - Stage explicit paths (`git add -- <paths>`); never `git add -A` or `git add .`.
 - Never commit `docs/` or `.delivery/`.
 - A change to the protocol, a format, a limit, a security assumption, the trust model or a
-  measured cost includes the SPEC.md update in the same commit.
+  measured cost includes the SPEC.md update in the same commit. A change to the relation, checks,
+  encodings, parameters, profiles, backends or security claims of `crates/ballot-sumcheck-proof`
+  includes the updated `ballot-sumcheck-proof.tex` and the rebuilt `ballot-sumcheck-proof.pdf`.
 
 ## Licensing
 

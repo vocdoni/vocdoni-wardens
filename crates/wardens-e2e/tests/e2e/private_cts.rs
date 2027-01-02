@@ -478,8 +478,11 @@ async fn a_withheld_catch_up_ciphertext_excludes_nothing() {
 /// over a ciphertext the package does not bind, so it proves nothing and excludes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_the_checks_a_flipped_catch_up_ciphertext_excludes_its_package() {
+    // The complaint rows are counted after the terminal state, and the purge that follows the
+    // victim's seed destruction deletes them: held back so the count reads what was filed.
     let skip = NodeHooks {
         skip_ct_check: true,
+        hold_purge: true,
         ..Default::default()
     };
     let (stored, excluded, complaints) =

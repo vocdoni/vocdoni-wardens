@@ -118,9 +118,8 @@ describe('the voting page in Chromium (AC12)', () => {
     cpSync(join(FIXTURES, '..', '..', 'browser', 'page'), dir, { recursive: true });
     await node([bin('vite/bin/vite.js'), 'build'], dir);
 
-    // The port is known only once the app server listens, and the hub must name its origin.
-    const appPort = 20000 + Math.floor(Math.random() * 20000);
-    hub = await mockHub(`http://${APP_HOST}:${appPort}`);
+    // The app server takes any free port (a fixed one collides on a shared runner); the hub
+    // needs that origin, and the config route reads the hub's port only when the page asks.
     site = await serve(join(dir, 'dist'), {
       headers: { 'content-security-policy': CSP },
       route: (req, res) => {
@@ -136,8 +135,9 @@ describe('the voting page in Chromium (AC12)', () => {
         );
         return true;
       },
-      port: appPort,
     });
+    const appPort = site.port;
+    hub = await mockHub(`http://${APP_HOST}:${appPort}`);
     browser = await launchChromium([`--host-resolver-rules=MAP *.wardens.test 127.0.0.1`]);
     context = await browser.newContext();
     const page = await context.newPage();
