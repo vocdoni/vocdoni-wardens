@@ -1,6 +1,6 @@
 # Benchmark: sumcheck (two PCS backends) vs. STARK, native
 
-Measured on 2027-01-02 at commit `9be4c7a` (`9be4c7a5e88f8cb04e8cc18b29731cb8080b88ea`). The sumcheck prover of
+Measured on 2027-01-02 at commit `66bc256` (`66bc2560a30e76b73edcefbb6b1877d7fba84b7d`). The sumcheck prover of
 this crate, once per PCS backend and profile (STATEMENT.md §PCS backends, §Profiles), and
 the deployed STARK of `wardens-circuit` prove the same ballot STATEMENT (crate STATEMENT.md
 §Statement); this table compares them on the same fixtures with the same toolchain, binary,

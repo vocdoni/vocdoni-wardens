@@ -78,7 +78,7 @@ n = 8 under `bench`), and runs each prover (`stark`, then `fri-b16`, `fri-b4`, `
 plus seven verify calls. Peak RSS is read from `/proc/self/status` (`VmHWM`), so no GNU
 `/usr/bin/time` is required.
 
-The current numbers at commit `9be4c7a` on AMD Ryzen 9 5900XT, rustc 1.99.1 release, warm prove median, proof size and verify median:
+The current numbers at commit `66bc256` on AMD Ryzen 9 5900XT, rustc 1.99.1 release, warm prove median, proof size and verify median:
 
 | Prover | Proven bits | ν = 5 prove | ν = 5 proof | ν = 16 prove | ν = 16 proof | ν = 16 verify |
 |---|---|---|---|---|---|---|
